@@ -2,7 +2,7 @@
 
 > **Purpose.** Architecture, session flow, protocol, the shared-world catalogue, the per-feature designs (puppets, companions, character models, shared monsters, friendly fire, container locks, story events, options and HUD), and the record of every RF4S.exe structure, function and patch site the mod touches (§20).
 > **Verified** Every RVA was read from the RF4S.exe IDB (read-only); every patched site's bytes and every called function's first bytes are checked at runtime before the mod uses them. Protocol and session details were read from the code (`src/`, `tests/`) on 2026-10-20.
-> **Status.** 2026-10-20: state-sync build on branch `state-sync`, `PROTO` 11. Verified in game: `mode=local` (puppet, friendly fire, shared monsters with the echo, companion copies, character models), host + headless bot guest (join, snapshots, deltas, puppets, options, nights, locks, crop refresh, allocation, barn suspension), the ImGui panel (two QA passes, §17). Not yet run: two real games on two PCs (§18).
+> **Status.** 2026-10-20: state-sync build on branch `state-sync`, `PROTO` 13. Verified in game: `mode=local` (puppet, friendly fire, shared monsters with the echo, companion copies, character models), host + headless bot guest (join, snapshots, deltas, puppets, options, nights, locks, crop refresh, allocation, barn suspension), the ImGui panel (two QA passes, §17). Not yet run: two real games on two PCs (§18).
 
 All addresses are `RF4S.exe+RVA`. "file +0xNNNN" is a field's offset in `rf4_sNN.sav`; the live save buffer `g_slotSave_checksum` (+0xE728F8) is file +0.
 
@@ -153,7 +153,7 @@ Datagram (little-endian, at most 1,200 bytes):
 
 Reliable channel: one fragment sequence per direction and peer, a window of 512 fragments (~600 KB), selective acks, resend after the RTO (RFC 6298 estimate, 300 ms initial, 40 ms..3 s, per-packet backoff) or once three later fragments are acked, AIMD congestion window (initial 32, minimum 16, slow start, halved once per RTT on loss). Reliable messages up to 64 MB, delivered once and in order. A peer silent for 30 s is dropped. Internet play needs the host's UDP port reachable (see Port forwarding); relay or hole punching is future work.
 
-### Session messages (`PROTO` 11)
+### Session messages (`PROTO` 13)
 
 The first byte of every message is its type. All little-endian, packed. Types 1..15 are in `proto.h`, 16..19 in `locks.h`, 20..22 in `events.h`, 24 in `world.h`. On the host, `from` is replaced by the actual sender before a relay; a relay goes to the synced guests other than the sender.
 
@@ -175,7 +175,7 @@ The first byte of every message is its type. All little-endian, packed. Types 1.
 | `M_VITALS` 12 | both (host relays) | unrel | u8 from, u16 room (0xFFFF = no world), i32 hp, hp_max, rp, rp_max, u8 in_field, u8 reserved[3]; every 30 frames |
 | `M_MONSTER` 13 | both (host relays to the guests whose room is the header's room) | per kind (below) | `MonMsgHdr` rest (u8 kind, u8 from, u8 to, u16 room, u8 count, u8 version 3, u32 place) + the kind's body (§10) |
 | `M_COMPANIONS` 14 | both (host relays) | unrel | u8 from, u16 seq, u16 map, u8 count, u8 version (1), count × `CompState` (56 B, §8); every 2 frames, count 0 included |
-| `M_PLACE` 15 | both (host relays to every synced guest) | rel | u8 from, u16 room, u32 place, `MonMazeRun` (24 B, §10); the receiver stores the place for its same-map test |
+| `M_PLACE` 15 | both (host relays to every synced guest) | rel | `MsgPlace` (40 B): u8 from, u16 room, u32 place, `MonMazeRun` (28 B, §10), u16 `in_mode` + u16 `in_run` (the run the sender is on); the receiver stores the place for its same-map test |
 | `M_LOCK` 16 | g→h | rel | u8 seq, u8 op (0 release, 1 acquire all, 2 acquire any), u16 mask |
 | `M_LOCKREPLY` 17 | h→g | rel | u8 seq, u16 mask, u16 granted (0 = refused) |
 | `M_DEPOSIT` 18 | g→h | rel | u8 container (page index), u8 item[28] |
@@ -538,11 +538,11 @@ Each PC shows the other players' companions (up to 2 villagers or tamed monsters
 
 **Checked first:** 16 bytes of the transform, the player post-tick, `Sprite_Tick3DAnimations_Type1` and `Actor_FreeAnimObject`; 10..12 bytes of the clip bind, archive load/release, text load and `Memory_Free`. A mismatch turns the choice off. `RF4MP_TEST_MODEL=<char>` applies a character without storing it. Verified in game: Clorica, Chipsqueek, Bane Dragon, and back to Default from the F9 combo.
 
-## 10. Shared monsters (`monsters.c`, `MON_VER` 3)
+## 10. Shared monsters (`monsters.c`, `MON_VER` 4)
 
 Players on the same place see and fight the same field and dungeon monsters. Per place one PC (the **map authority**) simulates them with the game's own encounter manager; every other PC on that place shows **mirrors** driven by its stream. Hits on mirrors go to the authority, monster attacks on a remote player go to that player's PC, and kills arrive everywhere. A **place** is a room id plus a place key: 0 outside the procedural dungeon, a maze-cell key on floors 442..453 (below). Two players are on the same map when room and place key are equal (`peer_on_my_map`: fresh `M_PLAYER` under 2 s, `PF_IN_WORLD`, synced, same room, same `M_PLACE` key).
 
-Nothing is patched in code bytes beyond E8 redirects: two target-pick sites, three tame sites and two maze-generator sites through `hook_call`, plus pvp.c's existing pair-handler patch (a callback). One task tick pointer is swapped at runtime. 22 core functions are checked by their first 10 bytes (a mismatch disables sharing); further groups disable only their feature: adoption (7 functions), solid mirrors (1), taming (4), maze (1 + both call sites), bosses (1), test warp (2). Without pvp.c's patch shared monsters are off (a local hit would run `Combat_ResolveHit` on a mirror).
+Nothing is patched in code bytes beyond E8/E9 redirects: two target-pick sites, three tame sites, two maze-generator sites and the two tail jumps into `Boss_BeginDefeatSequence` through `hook_call`, plus pvp.c's existing pair-handler patch (a callback); events.c wraps 20 script-op slots for the boss-room intro skip (§13). One task tick pointer is swapped at runtime. 22 core functions are checked by their first 10 bytes (a mismatch disables sharing); further groups disable only their feature: adoption (7 functions), solid mirrors (1), taming (4), maze (1 + both call sites), bosses (1), test warp (2), and v4: defeat routing (the explosion tick + both jumps), grabs (2), thrown food (1), each species visual (1, the Crystal Mammoth phase 2). Without pvp.c's patch shared monsters are off (a local hit would run `Combat_ResolveHit` on a mirror).
 
 ### How the game spawns field monsters
 
@@ -607,17 +607,43 @@ Shared: gate actors, and kill-list actors that were in a live gate's list when f
 
 A mirror PC's tame attempts go to the authority. The roll call `MonsterTame_RollAttemptWithItem` (+0x96F30) is redirected at +0x166E0F (`Player_TickFieldInteraction`, give in hand) and +0xA43DB (`Combat_IsImmuneToHit`, thrown food), and `MonsterFarm_HandlePetInteractionAndRollStatBump` (+0x1E3FC0) at +0x174EBD (`Player_TickBrushOrShearPet`). On a mirror they send `MK_TAME` (item id and level, the giver's level) and return −1 / handled locally (the item is spent as usual). The authority rolls on its real monster with the giver's level in place of its own: tamed (roll > 180) → the monster is destroyed silently there (mirrors get DESPAWN) and `MK_TAME_RESULT` goes back; refused (24..179) → `MonsterTame_StashRollResultAndBeginReaction` (+0x15E770) plays the eat / shake-off reaction, which streams. On the giver's PC a successful result makes the mirror real (`promote_restore`) and runs the game's success reaction on it (barn entry in the shared table, naming, companion). Petting bumps the authority's counter.
 
+**Thrown food (v4).** An item this player threw (item actor flag 0x10, thrower at +264) that touches a mirror's body plays the item sound (0x100224B), spends a charge where the game would (`InventorySlot_ShiftAndDecChargesU5` +0x46170 for a multi-use item record at +380) and sends `MK_TAME` for the record's item and level, as hand-feeding does; the pair counts as a hit, so the item ends its flight as on a real monster. Items 1102/1103/1106/1107 (the prank path) pass through. The item's own effect on the monster (heal, thrown damage) is not applied, as with hand-feeding; a boss or gate mirror only spends the item.
+
 ### Maze floors (rooms 442..453)
 
 The floor rooms are reused on every floor and cell, so the place key names the run, floor, layout and cell: FNV-1a of the run seed (dung work +152), the dungeon area (`g_currentBossState_modeFlag` +0xE95CF8), the floor (+168) and the door nibbles of the 14 × 10 grid, in the high 24 bits, and the cell index (+172 x + 14 · +174 y) in the low 8. An unknown layout gets a key no other PC can have.
 
-**Identical layout.** Both calls of `Dungeon_GenerateLayoutAndSelectBoss` (+0x17B750) are wrapped: +0x17B4A5 in `Dungeon_SpawnTaskAndInitForArea` (first floor) and +0x1409D0 in `Scene_FinalizeMajorTransition` (victory portal). The first wrapper applies the run inputs agreed for (host daily seed, area): seed (+144 LCG and +152), room count (+160), growth/floors (+164), level/final boss (+176). The first PC to enter proposes its values (seed = FNV of the host's synced daily seed and the area); the host keeps the first record it sees and broadcasts it (`MRUN_CANON`) in `M_PLACE`, and re-sends today's decisions in turn every 60 ticks for late joiners; a PC whose own run differs plays it until it re-enters. Both wrappers zero 2 KB of stack below the call (the generator reads path-array entries a dead-end step never wrote) and seed the global gameplay LCG `g_mmixRandomState` (+0xE980A8) from the layout LCG for the call, restoring it afterwards (the floor guardian pick draws from it).
+**Identical layout.** Both calls of `Dungeon_GenerateLayoutAndSelectBoss` (+0x17B750) are wrapped: +0x17B4A5 in `Dungeon_SpawnTaskAndInitForArea` (first floor) and +0x1409D0 in `Scene_FinalizeMajorTransition` (victory portal). The first wrapper applies the run inputs agreed for (host daily seed, area, run number): seed (+144 LCG and +152), room count (+160), growth/floors (+164), level/final boss (+176). **Runs (v4).** A PC entering an area where another player is on a run (`MsgPlace.in_mode` / `in_run`, heard in the last 200 ticks) joins that run; otherwise it starts run (highest number it knows for that day and area + 1), so re-entering gives a new layout while players who enter together share one. The seed is FNV of the host's synced daily seed, the area and the run number, so every PC computes the same seed; the first PC to enter proposes the other inputs, the host keeps the first record it sees per (day, area, run) and broadcasts it (`MRUN_CANON`) in `M_PLACE`, and re-sends today's decisions in turn every 60 ticks for late joiners; a PC whose own run differs plays it until it re-enters. Both wrappers zero 2 KB of stack below the call (the generator reads path-array entries a dead-end step never wrote) and seed the global gameplay LCG `g_mmixRandomState` (+0xE980A8) from the layout LCG for the call, restoring it afterwards (the floor guardian pick draws from it).
 
 **Cells.** Maze monsters are shared like gate monsters: the cell's contents spawn only on the authority (the withheld request keeps `ProcDungeon_SpawnRoomContentsByCellType` from running). While this PC is OFF, or a mirror without the stream yet, the countdown +100 is held at 2, so the room-clear check does not open the doors early. The authority's populated cell type (`Dungeon_MarkCurrentCellPopulated`: 1 or 4) travels in `MK_PRESENCE` and `M_PLACE`; every PC of that floor copies it into its grid, so a cell is never populated twice.
 
 ### Bosses (char 200..253, flag 0x800, ids 12..15)
 
 The authority tracks its bosses from the kill list (maze bosses) and the event actor list (`g_eventActorMng` +0xE98E08: +32 + 40·i actor, +1280 count), with a destroy wrapper for their lifetime. On the other PCs the boss their own event spawned is **demoted in place** into a mirror of the authority's boss (same char; its AI script task parked), so each PC's event keeps its own actor, BGM and HP bar; when no own boss appears within 120 ticks (the event was refused or the story state differs), in the maze and in echo mode a plain mirror is spawned and later rebound if the own boss appears. A boss's KILL is sent as soon as its HP reaches 0, and every PC runs the game's own defeat on its actor: `Boss_BeginDefeatSequence` (+0xA8020) → explosion → `Actor_OnDefeatedCleanup` (XP, drops, boss flags) or, with flag 0x10000, this PC's own defeat event, so each PC's story flags are set by its own event. A boss of a char the authority already killed here is sent into its defeat when it appears. While a boss is mirrored, this PC's own kill-list monsters are removed (the summons and adds exist on the authority and are streamed). Removing a bound mirror makes the own boss real again.
+
+**Hits (v4).** An event-spawned actor (+486 ≥ 0, `Actor_SpawnByCharId`'s a3: every boss a scene spawns with `SpawnEventActor`; also chars 273..275 / 301..303) only takes hits whose attacker resolves to a player, companion or 0x10000 actor (`Combat_ResolveHit`; `Actor_SpawnAtPos` gives −1, so the Ctrl+F5 test boss is not affected). A forwarded hit on such a monster dresses the puppet as flags 8 | 0x8000 with +264 = this PC's player: `Combat_ResolveHit` resolves a 0x8000 attacker through its +264 owner, nothing else reads it, and damage, knockback, aggro and +288 stay the puppet's. A rejected forwarded hit logs the rule that rejected it (paused pool, untouchable, more than 44 units up, attack flag 0x100, status 0x20, the event-actor rule, hit frames +164). Status +172 bit 0x20 (invulnerable: intro, phase, defeat) is streamed as `MSF_UNTOUCHABLE` with control 0x20, so a mirror does not pretend to take such a hit.
+
+**Defeats (v4).** `Boss_BeginDefeatSequence` is reached only through two tail jumps (in `Actor_OnHitDispatchKnockbackOrDefeat` and `Actor_TickKnockdownRecover`); both go to `defeat_hook`, which calls the original and returns its value. On the authority a tracked boss's KILL is sent from inside the defeat, whatever the defeat does: the explosion tick (`Monster_TickBossDefeatExplosionSequence` +0xA8790), or the story path (239 with story 390/395, 236 with 398, room 347: healed +5000, story event queued as game event 27, the boss stays; its HP may never be seen at 0), sent with `MEF_STORY`. Kill-list entries that a 240 / 248 (maze) defeat force-defeats inside the call (HP 0, `Actor_OnDefeatedCleanup`) are marked so their removal is a KILL (`MEF_CHAIN`). A mirror PC runs the game's own defeat on its actor; when that takes the story path, a bound event boss becomes this PC's real actor again (its event drives it) and a plain mirror is removed. During a 240 / 248 defeat this PC's mirrors are taken out of the kill list for the call, so they die from the authority's KILLs (with this PC's own rewards). The story defeat scene itself (map bank type 2, key ≥ 1025) stays token-gated (§13): it plays on one PC and its flags sync.
+
+**Late joiners** of a running boss fight skip the room's intro (§13, boss rooms); the authority advertises the fight with `MPF_BOSS` in its presence.
+
+### Grabs (v4)
+
+A tracked monster whose tick becomes `Actor_TickGrabSlamAndThrow` (+0x161E10) with a puppet at +264 cannot hold it here (the victim's body is on its own PC, and the tick would move, damage and throw the puppet). Its grab ends on the authority the way that tick ends an invalid grab (+264 = NULL, the +72 return callback), and the victim gets one `MK_ATTACK` with `MHF_GRAB`: the slam's six pulses of rand(stats+16 + stats+28) + 1 as one base, the throw's knockdown (knockback speed 40960, launch −12288) and the status procs the throw rolls (16 · (min(level, 96) + 64)), applied by `Combat_ResolveHit` on its player. Marionetta's carry (char 231, attack flag 0x8000) is an ordinary forwarded hit: on the victim it runs `Actor_OnGrabbedByMount` with the mirror as carrier, and the carried tick (`Actor_TickWhileCarriedByMount` +0xAA1C0) follows the mirror while the mirror's action state +460 (streamed as `anim_ord`) is 17/18, throwing at 18 with anim time ≥ 36. Until the stream shows 17/18 the mirror holds +460 = 17 (at most 90 ticks). A mirror that is removed or killed clears every party actor's +272 that points at it, so the carried tick releases on its own exit path. Limits: no grab animation on the victim; grabs done by effects (bind / drain actions) still do not reach a remote player.
+
+### Species visuals (v4, `MK_VIS`)
+
+A mirror's post-tick is replaced (render sync only), so species post-ticks never run there. The authority sends `MK_VIS` (`MonVis`, 20 B per monster, unreliable, every 10 ticks for ids whose state changed, at least every 60 ticks) with what those post-ticks draw, and the mirror applies only that:
+
+| Char | Post-tick | On the mirror |
+|---|---|---|
+| 205 / 206 (non-event) | `Boss_TickProgressiveDamageOrDeathSequenceWithSfx` +0x162750 | phase (AI ctx +184, 0..9) → model +400, the secondary animation (model +376) refreshed (`N3DAnimationObject_RefreshCurrentTimeFromVtable` +0x3C5F40, vtable 1, vtable 2 with model +216); the step sound |
+| 222 | +0x8EB50 | 14 mesh-mask bits at model +0x51C (indices from the byte table +0x4BB790) |
+| 246..248 | `Actor_TickMultiPartCreature_EaseFour4PartRgb…` +0x94DC0 | four RGB tints (model floats 231..236, 243..248) |
+| 237 | `Actor_TickFlyingCreature_AltitudeTint…` +0x92520 | the wing-flap sound at anim time 60 in states 1 / 3 (no MK_VIS; the altitude scale is already `MonState.scale`) |
+| 164 / 165 / 249 | `Actor_PostTickEnvAndSetSpriteMotionFlagFromVelocityX` +0x162B50 | model +396 = moving, from the stream (no MK_VIS) |
+
+Not shown: the 241 spike-armour flash (effect 0x154 every 16 frames while moving; the effect may carry its own damage volume, so it is not spawned on a mirror; control 0x80000 travels as `MVF_SPIKE` for later), 225's counter (AI only), auras and effects that the boss AI starts through actions, status effects on monsters. Spawn-time auras (202/203, 225) come with `Actor_SpawnByCharId` on the mirror already.
 
 ### Drops and XP
 
@@ -630,10 +656,10 @@ This PC is the authority and also mirrors its own stream 48 units to the right; 
 ### Not handled
 
 - Remote companions are invisible to the authority, so monsters never attack them; a mirror PC's companions' hits count (credited to their player).
-- Grab and throw attacks (bosses included) land as ordinary hits on the victim.
-- Status effects on monsters are not shown on mirrors (stats +172 is sent, not applied); species-specific post-tick visuals (auras, boss effects) are absent on mirrors.
+- Grabs: no grab animation on the victim; effect grabs (bind / drain) do not reach a remote player (Grabs, above).
+- Status effects on monsters are not shown on mirrors (stats +172 is sent, not applied); species visuals are partly shown (Species visuals, above).
 - Map-object spawners (sealed rooms), scripted spawns, barn and companion monsters stay per PC.
-- Thrown food reaches a mirror only through `Combat_IsImmuneToHit`, which a mirror's hit filter does not reach for thrown items (open, §18).
+- A thrown item's own effect (heal, thrown damage) on a mirror is not applied on the authority.
 
 ## 11. Friendly fire (`pvp.c`)
 
@@ -739,6 +765,8 @@ Without the scan the trigger-type rule would miss Volkanon's FestivalTalkDuring 
 
 **Deferred map scenes.** A refused type 6 / 15 scene is the map's own setup (NPC placement, barriers, a first-visit scene) and must still run for this player. events.c asks again every 60 frames without parking; when the token is granted, this PC is still on that room and the VM is idle, it restarts the scene as a walk-in box does: the map bank reloaded (`MycfBankSlot_LoadBank` +0x23F9C0) if it was swapped, `g_scenePendingEventPc` (context +0x10) = pc, context +0x78 |= 1, game event 14 into the empty queue head. The kick-off at +0x1F512D then finds the token held; the scene's own gate decides, with the flags synced. Dropped on a room change or after 60 s; a grant that never started is handed back after 120 frames.
 
+**Boss rooms (v4).** A repeatable boss room's entry scene (map bank type 6, sometimes 15) spawns the boss with `SpawnEventActor`, plays a cutscene (camera pans, walks, waits, the roar animation, shake, sound) and then sets the fight up: `PlayMusic` + `FLG_BGM_NOT_RETURN`, the room's fight flag (`SetFlagBit(99)`), `MakeActorUntameable`, `WarpMonstersToPlayer`. When such a scene (map scene of type 6 / 15 whose reachable code has op 153..155, scan flag `SC_SPAWN`) starts while `monsters_boss_fight_state()` > 0 (a streamed boss, a boss mirror or a peer's `MPF_BOSS` presence on this place; 2 = it was already killed here on this visit), it runs without a token and with its choreography completing at once: events.c wraps 20 slots of the action table (+0x4DB790): ops 2 and 4 (waits: one frame), 110, 125, 129, 142, 145, 149, 152, 160, 162, 164, 169, 190, 195, 197, 387, 496, 498, 502 return "done" for that VM only. Spawns, music, flag writes, `MakeActorUntameable` and `WarpMonstersToPlayer` run, so no flag is lost; this PC's own event boss is spawned and monsters.c binds it as the mirror of the authority's boss (HP bar, music, kill list, doors); the player stays where it entered. When the fight already ended, the boss goes straight into its defeat (monsters.c's killed-char rule) and the room is cleared. While the state is unknown (−1: just arrived while other players are on this map, before their presence came in) the scene is parked up to 120 frames, then gated as before. Story boss intros (story banks 211..224, types 69 / 15) are refused by `EVK_STORY` as before; their flags arrive by the sync. Dialogue lines in such a scene still show; the letterbox may flash for a frame. If any of the 20 slots does not match its expected handler, the skip stays off.
+
 **Notes.** When the host has seen a token held for 60 frames it sends `M_EVENTNOTE` BUSY to every other player (toast "Player N is in an event."; the host's own player gets the same through its table) and FREE when it is released. `events_busy_text()` gives the same text to the overlay. Toasts go through `hud_toast` (a `/alternatename` falls back to `Toast_SpawnInstantMessage`); `RF4MP_EVENTTOAST=0` silences them.
 
 **Rewards applied once.** Script items (423/424/460/462, reward popups) go to the bag of the PC that runs the scene, and every scene with such an op is gated. Gold, materials, prince points and fodder are SUM regions (the runner's delta is added once). Flags and the request word are idempotent. Town-event start/finish (536/549: em.bin INIT, `REG_SUBEV_*`, WAIT_DAY roll) hold `EVK_SUBEV(bank)`. Festival prizes and rankings: the contest start holds `EVK_FESTIVAL` until `g_currentScene` drops at the contest's teardown (one contestant per festival). Type 62 morning scenes run on the host only; type 8 DailyMorningReset runs on every PC (it only clears daily flags). Residual races double nothing: two ungated scenes raising the same host-wins field in one window lose one increment; a kill-count request (type 37, global, ungated) advanced on two PCs can lag.
@@ -820,6 +848,9 @@ All drawing goes to ImGui's background draw list from the `SDL_GL_SwapWindow` ho
 | Ctrl+F7 / Ctrl+F8 | echo mode: the authority leaves (mirrors adopt) / a pause handoff in place and back after 60 ticks |
 | `RF4MP_TEST_WARP=room,x,y[,area]` + Ctrl+F6 | warp the player with the game's hole-fall warp (`Actor_BeginHoleFallWarp` +0xAAB40); with an area ≥ 0, `Dungeon_BeginArea` (+0x17AED0) first, so room 442 starts a fresh run of that dungeon area |
 | `RF4MP_TEST_BOSS=<char 200..253>` + Ctrl+F5 | spawn that boss 64 units right of the player into a free kill-list slot with its AI script (as ProcDungeon spawns maze bosses), to test boss sharing without its event |
+| `RF4MP_TEST_BOSS_HP=<n>` | the Ctrl+F5 test boss spawns with HP n (capped at its max) and its invulnerability bits (status 0x20, control 0x20) cleared, so a few hits kill it |
+| Ctrl+F4 | authority: the first tracked boss dies through the game's own defeat (HP 0, `Boss_BeginDefeatSequence` through `defeat_hook`, killer = this player, `MEF_FORCED`); every PC on the place runs its defeat |
+| `RF4MP_TEST_INTRO_SKIP=1` | every map-entry scene (type 6 / 15) that spawns event actors runs without its cutscene, also alone (one-game test of §13 boss rooms) |
 | `RF4MP_MON_FORCE_MIRROR` | never simulate monsters while another player is on the map (the bot as fake authority) |
 | `RF4MP_TEST_MODEL=<char>` | apply that character model without storing it (§9) |
 | `RF4MP_TEST_SWAP_GENDER` | `mode=local`: when the world becomes ready, re-apply this PC's own character as the other gender (tests the Frey/Lest switch, §6) |
@@ -860,7 +891,7 @@ All drawing goes to ImGui's background draw list from the `SDL_GL_SwapWindow` ho
 | S10 | World refresh, guest day-work gates, town-event repair, host-arbitrated allocation | done; crop refresh and allocation verified with the bot |
 | S11 | HUD: name tags, player list, toasts, names and vitals | done; tag y offset open |
 | S12 | Story-event tokens | done; refusal and restart verified locally (QA 1) |
-| S13 | Shared monsters v3 (sticky authority, adoption, handoff, solid mirrors, taming, maze, bosses) | done; verified with the echo (QA 1, QA 2) except boss kill and taming |
+| S13 | Shared monsters v4 (sticky authority, adoption, handoff, solid mirrors, taming incl. thrown food, maze with numbered runs, bosses incl. defeat routing, grabs, species visuals, boss-room intro skip) | done; v3 verified with the echo (QA 1, QA 2) except boss kill and taming; v4 not yet run |
 | S14 | Companion and mount puppets, barn suspension | done; copies and suspension verified |
 | S15 | Character models | done; verified locally |
 | S16 | Two-PC test | todo |
@@ -870,12 +901,12 @@ All drawing goes to ImGui's background draw list from the `SDL_GL_SwapWindow` ho
 
 1. **Two-PC test**: two real games on two PCs (the VM cannot run two RF4S instances).
 2. **Wardrobe in costume:** while a character model is on, actor +488 = 0 and +0x22C is locked to 933, so the wardrobe (and the swimsuit festival, script ops 25/26) does nothing until the model is set back to Default.
-3. **Boss kill path:** the KILL of a shared boss and every PC's own defeat sequence are not verified (the echo's hits were rejected in QA 2).
-4. **Thrown-food taming of mirrors:** the roll call in `Combat_IsImmuneToHit` is hooked, but a thrown item never reaches a mirror's hit path (mirror_hit accepts only `Combat_ResolveHit` attack volumes owned by slot 0 or a companion).
-5. **Boss grabs on remote players** land as ordinary hits (no grab).
-6. **Story defeats** (ops 239/236) and **force-defeat** (ops 240/248) are not routed through the map authority.
-7. **Mirror visuals for boss post-ticks:** species-specific post-tick visuals (auras, flashes) are absent on mirrors and demoted bosses.
-8. **Same maze all day per area:** a run is keyed by (host daily seed, area), so a dungeon area keeps one layout for the whole day.
+3. **Boss kill path:** event bosses (+486 ≥ 0) took no forwarded hit (the puppet attacker was not player-side); fixed with the 0x8000 owner redirect (§10). The QA 2 test boss (207, +486 = −1) was most likely invulnerable (status 0x20) without its event; rejected hits now log their rule, and `RF4MP_TEST_BOSS_HP` / Ctrl+F4 make the kill reachable in one game. Not verified in game.
+4. **Thrown-food taming of mirrors:** routed (`MK_TAME`, §10 Taming); not verified in game.
+5. **Boss grabs on remote players:** grab-slam forwarded as damage + knockdown + release, Marionetta's carry plays on the victim (§10 Grabs); no grab animation; effect grabs open. Not verified in game.
+6. **Story defeats and force-defeat chains:** routed through `defeat_hook` (§10 Defeats); the story defeat scene stays token-gated (one PC, flags synced). Not verified in game.
+7. **Mirror visuals for species post-ticks:** 205/206, 222, 237, 246..248, 164/165/249 shown (§10 Species visuals); 241 spike flash, AI-action auras and status effects open.
+8. **Maze runs:** numbered per (day, area); entering joins a run another player is on, else a new run (§10 Maze floors). Joining needs two PCs to verify.
 9. **Dedicated server** (§19).
 10. **The guest's save menu is not blocked;** it writes into the redirected copy (discarded next join) and uploads the character.
 11. **Held item at actor +496 (+0x1F0):** the payload saves it as the held item, but `Actor_PreTickFrameCleanupAndDecay`'s food-buff timer clears it, so it is likely the eaten-food record (`puppet.c` uses +0x108 for the carried item). Check before relying on it.
@@ -886,6 +917,7 @@ All drawing goes to ImGui's background draw list from the `SDL_GL_SwapWindow` ho
 16. Lock checks: deny path ends the interaction cleanly; several frames of op 375 returning 1; GSF 0x800 held for the whole screen.
 17. One unexplained game close during a room change (QA 2, first run, not reproduced).
 18. `rf4_sys.sav` data (Rune Medals, achievements, slot names) is not covered.
+19. **Boss-room intro skip** for late joiners (§13 Boss rooms): not verified in game; the action-table wrapping touches 20 op slots for every scene (pass-through unless skipping).
 
 ## 19. Future: dedicated server (after everything runs)
 
@@ -957,7 +989,7 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | `g_sceneActionHandlerTable` | +0x4DB790 | slots 204 (+0x4DBDF0), 375 (+0x4DC348), 376 (+0x4DC350), 428 (+0x4DC4F0) | sleep.c, locks.c |
 | **Structures** | | | |
 | `Task_t` | via the globals | +0x18 → pool (+112/+116 paused), +0x20 flags (0x100 kill, 0x5000000/0x2000000 spawn class), +0x30 pre-tick, +0x38 tick, +0x40 post-tick, +0x48, +0x50 destroy, +0x58 parent, +0x60 first child, +0x70 next child, +0xB0 work | puppet.c, pvp.c, world.c, monsters.c, companions.c, charmodel.c |
-| `Actor_t` (600 B) | via `g_playerActor`, puppets, mirrors | +0x08 char, +0x0C appearance char, +0x10 status flags (0x1 player, 0x2 NPC, 0x4 wild, 0x10 item, 0x100 projectile, 0x200 party/companion, 0x800 boss/chest, 0x4000 riding, 0x8000 ridden, 0x10000 event defeat, 0x10000000 hidden), +0x18 node, +0x20 model, +0x30 hit-stop (2 × u16), +0x38 u16 timer, +0x48 anim-end cb, +0x50 height, +0x54 room, +0x58/+0x5C x/y, +0x60 depth, +0x64 prev x/y/z, +0x70 velocity, +0x7C push drift, +0x88..+0x90 scale, +0x9C facing, +0x9E, +0xA2 tilt, +0xB0, +0xCC/+0xD0 render offsets, +0xE8/+0xF0/+0xF8 hit volumes, +0x108 carried/mount/rider, +0x118 (280) last victim, +0x120 (288) last attacker, +0x128 AI ctx, +0x130 stats, +0x138 skills, +0x1A8 ActorInner, +0x1CC action state / clip ordinal, +0x1D0 clip, +0x1D8 model, +0x1E8 (488) outfit, +0x1F0 (496) held item, +0x220/+0x222/+0x22C bases, +0x238 (568) control flags (0x4 char change pending, 0x20 untouchable, 0x40 skip range cull, 0x80, 0x8000000 Lest, 0x20000000 outside camera range, 0x40000000 dying), +0x23C misc combat flags (0x4 culled, 0x10000 boost), +0x250 signal slot (+160 seat matrix, +196 seat position, +224/+232/+240 models), +486 farm slot | mp.c, puppet.c, pvp.c, world.c, monsters.c, companions.c, charmodel.c |
+| `Actor_t` (600 B) | via `g_playerActor`, puppets, mirrors | +0x08 char, +0x0C appearance char, +0x10 status flags (0x1 player, 0x2 NPC, 0x4 wild, 0x10 item, 0x100 projectile, 0x200 party/companion, 0x800 boss/chest, 0x4000 riding, 0x8000 ridden, 0x10000 event defeat, 0x10000000 hidden), +0x18 node, +0x20 model, +0x30 hit-stop (2 × u16), +0x38 u16 timer, +0x48 anim-end cb, +0x50 height, +0x54 room, +0x58/+0x5C x/y, +0x60 depth, +0x64 prev x/y/z, +0x70 velocity, +0x7C push drift, +0x88..+0x90 scale, +0x9C facing, +0x9E, +0xA2 tilt, +0xB0, +0xCC/+0xD0 render offsets, +0xE8/+0xF0/+0xF8 hit volumes, +0x108 (264) carried/mount/rider, grabbed actor (grab-slam), owner of a 0x8000 attacker, thrower of an item, +0x110 (272) carrier (carried victim), +0x118 (280) last victim, +0x120 (288) last attacker, +0x128 AI ctx, +0x130 stats, +0x138 skills, +0x1A8 ActorInner, +0x1CC action state / clip ordinal (13 defeat, 14..16 grab-slam, 17/18 carry), +0x17C (380) a thrown item's record, +0x1D0 clip, +0x1D8 model, +0x1E8 (488) outfit, +0x1F0 (496) held item, +0x220/+0x222/+0x22C bases, +0x238 (568) control flags (0x4 char change pending, 0x20 untouchable, 0x40 skip range cull, 0x80, 0x8000000 Lest, 0x20000000 outside camera range, 0x40000000 dying), +0x23C misc combat flags (0x4 culled, 0x10000 boost), +0x250 signal slot (+160 seat matrix, +196 seat position, +224/+232/+240 models), +0xA4 (164) hit frames, +0x1E6 (486) i16 `Actor_SpawnByCharId` a3 (≥ 0 event-spawned: player-side hits only, event defeat) / farm slot | mp.c, puppet.c, pvp.c, world.c, monsters.c, companions.c, charmodel.c |
 | stats block (608 B, actor +0x130) | | +0..+27 live (HP +0, RP +4 Q12, HP max +8, RP max +12), +72 crit, +84 AI script id, +172 status, +178 carried id, +180/+182/+184 held-model ids, +220 sight, +222 FOV, +248/+256/+264 equip tasks, +288..+303 drop ids, +408 accessory record, +416..+515 record (level +440, kill XP / xp +444, equip flags +448) | mp.c, puppet.c, pvp.c, world.c, monsters.c, companions.c, charmodel.c, hud.cpp |
 | `ActorInner_t` (0x7D0 B) | actor +0x1A8 | +0x08 slot index, +0x758 action flags (0x40108 input locked), +1280 give/brush target, +1855 watering can | mp.c, puppet.c, hud.cpp |
 | scene node / model `GfxCtrNode_t` (actor +0x18 = +0x20 for players) | | +8 flags (bit 0 hidden, bit 1 paused, bit 2 loop, 0x2000 mounted), +80 translation, +96 scale, +128 anchor cb, +136/+144 cbs, +152 owner, +168 clip data, +352 attached, +368 anim object, +376 second anim, +384 rate, +388 previous time, +392 time | puppet.c, monsters.c, companions.c, charmodel.c, hud.cpp |
@@ -1021,6 +1053,18 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | `Player_HitCb_TrackNearestInteractTarget` (compared) | +0x1675B0 | interaction volume handler | monsters.c |
 | `Dungeon_GenerateLayoutAndSelectBoss` | +0x17B750 | `4C 8B DC 53 41 54 48 81 EC 88`; wrapped | monsters.c |
 | `Boss_BeginDefeatSequence` | +0xA8020 | `40 53 56 57 48 83 EC 20 48 8B` | monsters.c |
+| `Monster_TickBossDefeatExplosionSequence` (compared) | +0xA8790 | `40 56 48 83 EC 50 8B 51 08 48`; explosion vs story path | monsters.c |
+| `Actor_TickGrabSlamAndThrow` (compared) | +0x161E10 | `48 89 6C 24 20 56 48 81 EC A0`; grabber tick (victim +264) | monsters.c |
+| `Actor_TickWhileCarriedByMount` (compared) | +0xAA1C0 | `48 83 EC 38 48 8B 91 10 01 00`; carried victim's tick (carrier +272) | monsters.c |
+| `Boss_TickProgressiveDamageOrDeathSequenceWithSfx` (compared) | +0x162750 | `48 89 5C 24 08 57 48 83 EC 20`; 205/206 post-tick | monsters.c |
+| 222 post-tick (compared) | +0x8EB50 | `48 89 5C 24 08 57 48 83 EC 20`; bone parts | monsters.c |
+| `Actor_TickMultiPartCreature_EaseFour4PartRgbTowardTargetsAndWriteToSprite` (compared) | +0x94DC0 | `48 89 5C 24 10 57 48 81 EC E0`; 246..248 tints | monsters.c |
+| `Actor_TickFlyingCreature_AltitudeTintAndTiltCollisionAndWingflapSfx` (compared) | +0x92520 | `48 89 5C 24 08 57 48 83 EC 20`; 237 | monsters.c |
+| `Actor_PostTickEnvAndSetSpriteMotionFlagFromVelocityX` (compared) | +0x162B50 | `40 53 48 83 EC 20 48 8B D9 E8`; 164/165/249 | monsters.c |
+| `N3DAnimationObject_RefreshCurrentTimeFromVtable` | +0x3C5F40 | `40 53 48 83 EC 20 F3 0F 10 51`; 205/206 phase on a mirror | monsters.c |
+| `InventorySlot_ShiftAndDecChargesU5` | +0x46170 | `48 89 5C 24 08 0F B6 DA 4C 8B`; thrown food at a mirror | monsters.c |
+| 222 part table | +0x4BB790 | u8[14] mesh indices (data, read) | monsters.c |
+| script op handlers 2, 4, 110, 125, 129, 142, 145, 149, 152, 160, 162, 164, 169, 190, 195, 197, 387, 496, 498, 502 | +0x1FAB50, +0x1FABC0, +0x1FCF20, +0x1FBFA0, +0x1FC6D0, +0x204510, +0x204A00, +0x204C50, +0x204F70, +0x214390, +0x214960, +0x214BC0, +0x215930, +0x20B830, +0x20BE50, +0x20BF20, +0x21A680, +0x201F50, +0x2024E0, +0x202EE0 | the originals the boss-intro wrappers call | events.c |
 | `Dungeon_BeginArea` / `Actor_BeginHoleFallWarp` | +0x17AED0 / +0xAAB40 | test warp only | monsters.c |
 | `Player_TransformToCharacterById` | +0x165EB0 | `48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 0F` | charmodel.c |
 | `Player_PostTick_StatusDamageAndFloatingWidget` | +0x165D10 | `48 89 5C 24 18 57 48 83 EC 20 48 8B B9 A8 01 00`; wrapped by pointer | charmodel.c |
@@ -1069,6 +1113,8 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | tame roll | +0x166E0F (`Player_TickFieldInteraction`), +0xA43DB (`Combat_IsImmuneToHit`) (E8 → +0x96F30) | a mirror's tame goes to the authority | monsters.c |
 | petting | +0x174EBD (E8 → +0x1E3FC0 in `Player_TickBrushOrShearPet`) | same | monsters.c |
 | maze generator | +0x17B4A5 (`Dungeon_SpawnTaskAndInitForArea`), +0x1409D0 (`Scene_FinalizeMajorTransition`) (E8 → +0x17B750) | agreed run, deterministic generator | monsters.c |
+| boss defeat | +0xA76F6 (`Actor_OnHitDispatchKnockbackOrDefeat`), +0xA7F01 (`Actor_TickKnockdownRecover`) (E9 tail jumps → `Boss_BeginDefeatSequence` +0xA8020) | `defeat_hook`: KILL at the defeat, story and chain defeats; returns the original's value | monsters.c |
+| script op slots 2, 4, 110, 125, 129, 142, 145, 149, 152, 160, 162, 164, 169, 190, 195, 197, 387, 496, 498, 502 | action table +0x4DB790 + 8 · op (8-byte pointers, each checked against the handler above) | boss-room intro skip (pass-through unless skipping) | events.c |
 | scene kick-off | +0x1EEFAF, +0x1F211B, +0x1F2DBB, +0x1F32BD, +0x1F372D, +0x1F3950, +0x1F512D, +0x1F6186, +0x1F7541 (E8 → +0x23FAB0) | `kick_hook` | events.c |
 | scene start | +0x1F05F6, +0x1F08E2, +0x1F1C7F, +0x1F1F82, +0x1F23C0, +0x1F26CD, +0x1F2873, +0x1F2927, +0x1F2A45, +0x1F2B16, +0x1F2BE8, +0x1F2ED2, +0x1F30B4, +0x1F33A4, +0x1F3417, +0x1F34D6, +0x1F3570, +0x1F37C6, +0x1F3B5D, +0x1F3D53, +0x1F6BE4, +0x1F6CD7, +0x1F702E, +0x1F7143, +0x1F7250, +0x1F735E, +0x1F73DE, +0x1F744F (E8 → +0x1F60C0) | `start_hook` | events.c |
 | frame limiter | +0x1A7C0 `FF 15` call → cave (loop +0x1A794, 94 B checked) | every mode | fixes.c |
