@@ -7,8 +7,20 @@
  * host's full snapshot to a fake memory image, and then:
  *   - echoes the host's player state back as its own, 48 units to the left (the host sees a puppet);
  *   - after 15 s adds 500 G through a wallet delta (the host's gold must rise by 500);
- *   - after 25 s reports "in bed" (a host that is waiting in bed then sleeps);
- *   - logs every world delta it receives (region names and sizes). */
+ *   - after BOT_BED_AT seconds (default 25, 0 = never) reports "in bed" (a host that is waiting in
+ *     bed then sleeps); once the host's PF_NIGHT shows while it is in bed it runs its "night"
+ *     (PF_NIGHT up) until the host's morning snapshot arrives, as a real guest does (mp.c nights);
+ *   - logs every world delta it receives (region names and sizes);
+ *   - polls a command file (BOT_CMD, default bot_cmd.txt in the current folder; read, then deleted),
+ *     one command per line:
+ *       bed 1 | bed 0          report / stop reporting PF_IN_BED
+ *       gold N                 add N G through a wallet delta
+ *       dump F                 log field F's used crop tiles (slot, kind, x, y, raw words)
+ *       tile F S W0 W1 W2      set the 12 saved bytes of tile S on field F (three hex u32 words)
+ *       till F X Y             first free tile of field F becomes tilled soil (kind 88) at X, Y
+ *       clear F S              empty tile S on field F
+ *       quit
+ *     Tile edits go out as a crop_tiles delta (docs/35 section 7 has the 12-byte layout). */
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
@@ -21,6 +33,11 @@
 #include "proto.h"
 
 #define IMAGE_BYTES (16u << 20)
+/* crop tiles in the fake image: *(image + 0xE95D50) = map work, +72 + 8f = field f's 76 x 64 B tiles */
+#define RVA_MAP_TILES 0xE95D50
+#define FIELDS 9
+#define FIELD_TILES 76
+static uint8_t *s_tiles[FIELDS];
 
 static void logf_(const char *fmt, ...)
 {
@@ -32,6 +49,81 @@ static void logf_(const char *fmt, ...)
 }
 
 static int ready(void *ctx) { (void)ctx; return 1; }
+
+static void send_delta(const char *what)
+{
+    static uint8_t out[65536];
+    int n;
+    out[0] = M_DELTA;
+    n = ss_collect(out + 1, sizeof out - 1);
+    logf_("sent %s (%d B delta)", what, n);
+    if (n > 0) net_send(0, 1, out, n + 1);
+}
+
+static void dump_field(int f)
+{
+    int t, n = 0;
+    if (f < 0 || f >= FIELDS) return;
+    for (t = 0; t < FIELD_TILES; t++) {
+        uint32_t *w = (uint32_t *)(s_tiles[f] + 64 * t);
+        if (!(w[0] & 0x7F)) continue;
+        n++;
+        logf_("field %d tile %2d: kind %3u x %4u y %4u  %08X %08X %08X", f, t, w[0] & 0x7F,
+              w[2] >> 8 & 0x7FF, w[2] >> 19 & 0x3FF, w[0], w[1], w[2]);
+    }
+    logf_("field %d: %d tiles used", f, n);
+}
+
+/* Returns 0 to quit. */
+static int run_command(char *line, int *bed, int wallet, uint8_t *image)
+{
+    char cmd[16] = "";
+    int f = -1, a = -1, b = -1;
+    unsigned w0, w1, w2;
+    if (sscanf(line, "%15s", cmd) != 1) return 1;
+    if (!strcmp(cmd, "quit")) return 0;
+    if (!strcmp(cmd, "bed") && sscanf(line, "%*s %d", &a) == 1) { *bed = a != 0; logf_("bed %d", *bed); }
+    else if (!strcmp(cmd, "gold") && sscanf(line, "%*s %d", &a) == 1 && wallet >= 0) {
+        *(uint32_t *)(image + g_state_regions[wallet].base_rva) += (uint32_t)a;
+        send_delta("gold");
+    } else if (!strcmp(cmd, "dump") && sscanf(line, "%*s %d", &f) == 1) dump_field(f);
+    else if (!strcmp(cmd, "tile") && sscanf(line, "%*s %d %d %x %x %x", &f, &a, &w0, &w1, &w2) == 5
+             && f >= 0 && f < FIELDS && a >= 0 && a < FIELD_TILES) {
+        uint32_t *w = (uint32_t *)(s_tiles[f] + 64 * a);
+        w[0] = w0; w[1] = w1; w[2] = w2;
+        send_delta("tile");
+    } else if (!strcmp(cmd, "clear") && sscanf(line, "%*s %d %d", &f, &a) == 2 && f >= 0 && f < FIELDS && a >= 0 && a < FIELD_TILES) {
+        memset(s_tiles[f] + 64 * a, 0, 12);
+        send_delta("clear");
+    } else if (!strcmp(cmd, "till") && sscanf(line, "%*s %d %d %d", &f, &a, &b) == 3 && f >= 0 && f < FIELDS) {
+        int t;
+        for (t = 0; t < FIELD_TILES && (s_tiles[f][64 * t] & 0x7F); t++) {}
+        if (t == FIELD_TILES) logf_("field %d is full", f);
+        else {
+            uint32_t *w = (uint32_t *)(s_tiles[f] + 64 * t);
+            w[0] = 88; w[1] = 0; w[2] = ((uint32_t)a & 0x7FF) << 8 | ((uint32_t)b & 0x3FF) << 19;
+            logf_("till: field %d tile %d at %d,%d", f, t, a, b);
+            send_delta("till");
+        }
+    } else logf_("unknown command: %s", line);
+    return 1;
+}
+
+/* every 250 ms: run and delete the command file */
+static int poll_commands(const char *path, int *bed, int wallet, uint8_t *image)
+{
+    static DWORD last;
+    char line[256];
+    FILE *f;
+    int go = 1;
+    if (GetTickCount() - last < 250) return 1;
+    last = GetTickCount();
+    if (!(f = fopen(path, "r"))) return 1;
+    while (go && fgets(line, sizeof line, f)) go = run_command(line, bed, wallet, image);
+    fclose(f);
+    DeleteFileA(path);
+    return go;
+}
 
 static int exe_identity(const char *path, uint32_t *stamp, uint32_t *size)
 {
@@ -73,8 +165,9 @@ int main(int argc, char **argv)
     JoinBlob b;
     JoinReply r;
     int rl = sizeof r, me, slot, port, secs, wallet = -1, i, sentGold = 0;
-    const char *host;
-    uint8_t *image, out[65536];
+    int bed = 0, bedAt, night = 0, hostFlags = 0;
+    const char *host, *cmdPath = getenv("BOT_CMD") ? getenv("BOT_CMD") : "bot_cmd.txt";
+    uint8_t *image;
     DWORD start;
     MsgLoaded ml;
     if (argc < 3) { printf("usage: bot_guest <RF4S.exe> <slot file> [host] [port] [seconds]\n"); return 2; }
@@ -84,7 +177,14 @@ int main(int argc, char **argv)
     secs = argc > 5 ? atoi(argv[5]) : 60;
     b.proto = PROTO; b.guestId = 0xB07B07B07ull;
     if (!exe_identity(argv[1], &b.exeStamp, &b.exeSize)) { printf("cannot read %s\n", argv[1]); return 2; }
+    bedAt = getenv("BOT_BED_AT") ? atoi(getenv("BOT_BED_AT")) : 25;
     image = (uint8_t *)VirtualAlloc(NULL, IMAGE_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    {   /* the crop tiles exist before the full snapshot arrives, so it fills them */
+        uint8_t *work = (uint8_t *)calloc(1, 256);
+        for (i = 0; i < FIELDS; i++) *(uint8_t **)(work + 72 + 8 * i) = s_tiles[i] = (uint8_t *)calloc(FIELD_TILES, 64);
+        *(uint8_t **)(image + RVA_MAP_TILES) = work;
+    }
+    DeleteFileA(cmdPath);
     ss_init(0, image, NULL, 0, ready, NULL);
     for (i = 0; i < STATE_REGION_COUNT; i++) if (!strcmp(g_state_regions[i].name, "gold")) wallet = i;
 
@@ -104,11 +204,10 @@ int main(int argc, char **argv)
             if (!sentGold && t > 15000 && wallet >= 0) {
                 *(uint32_t *)(image + g_state_regions[wallet].base_rva) += 500;
                 sentGold = 1;
-                out[0] = M_DELTA;
-                i = ss_collect(out + 1, sizeof out - 1);
-                logf_("sent +500 G (%d B delta); host gold should rise", i);
-                if (i > 0) net_send(0, 1, out, i + 1);
+                send_delta("+500 G; host gold should rise");
             }
+            if (bedAt > 0 && t > (DWORD)bedAt * 1000) { bedAt = 0; bed = 1; logf_("bed 1 (BOT_BED_AT)"); }
+            if (!poll_commands(cmdPath, &bed, wallet, image)) break;
             Sleep(2);
             continue;
         }
@@ -123,6 +222,7 @@ int main(int argc, char **argv)
             i = ss_apply_full(ev.data + sizeof(MsgFull), ev.len - (int)sizeof(MsgFull));
             logf_("full snapshot %d bytes (apply %d), night %u; host gold %u", ev.len, i,
                   ((MsgFull *)ev.data)->night, wallet >= 0 ? *(uint32_t *)(image + g_state_regions[wallet].base_rva) : 0);
+            if (night) { night = 0; bed = 0; logf_("the host's morning arrived (night %u); out of bed", ((MsgFull *)ev.data)->night); }
             break;
         case M_DELTA:
             describe_delta(ev.data + 1, ev.len - 1);
@@ -131,9 +231,13 @@ int main(int argc, char **argv)
         case M_PLAYER:
             if (ev.len >= (int)sizeof(MsgPlayer)) {
                 MsgPlayer *m = (MsgPlayer *)ev.data;
+                if ((m->flags ^ hostFlags) & (PF_IN_BED | PF_NIGHT))
+                    logf_("host flags %02X -> %02X", hostFlags, m->flags);
+                hostFlags = m->flags;
+                if (bed && !night && (hostFlags & PF_NIGHT)) { night = 1; logf_("the host's night started; sleeping (PF_NIGHT)"); }
                 m->from = (uint8_t)me;
                 m->st.x -= 48 << 12;
-                m->flags = PF_IN_WORLD | (t > 25000 ? PF_IN_BED : 0);
+                m->flags = (uint8_t)(PF_IN_WORLD | (bed ? PF_IN_BED : 0) | (night ? PF_NIGHT : 0));
                 net_send(0, 0, m, sizeof *m);
             }
             break;
