@@ -4,8 +4,10 @@
 mode=off
 ; guest only: the host's IP address or name
 host=127.0.0.1
-; UDP port (the host forwards this port for internet play)
+; UDP port (forwarded automatically when upnp=1; otherwise forward it by hand)
 port=47774
+; host only: ask the router to forward the port (UPnP, then NAT-PMP); 0 = forward it by hand
+upnp=1
 ; frames between shared-world updates (1 frame = 16.7 ms)
 sync_every=6
 

@@ -139,7 +139,7 @@ Datagram (little-endian, at most 1,200 bytes):
 | PING 7 / PONG 8 | both | u64 sender clock (µs), every 250 ms; PONG echoes it (RTT) |
 | BYE 9 | both | arg = reason; the host also sends it to unknown addresses |
 
-Reliable channel: one fragment sequence per direction and peer, a window of 512 fragments (~600 KB), selective acks, resend after the RTO (RFC 6298 estimate, 300 ms initial, 40 ms..3 s, per-packet backoff) or once three later fragments are acked, AIMD congestion window (initial 32, minimum 16, slow start, halved once per RTT on loss). Reliable messages up to 64 MB, delivered once and in order. A peer silent for 30 s is dropped. Internet play needs the host's UDP port forwarded; relay or hole punching is future work.
+Reliable channel: one fragment sequence per direction and peer, a window of 512 fragments (~600 KB), selective acks, resend after the RTO (RFC 6298 estimate, 300 ms initial, 40 ms..3 s, per-packet backoff) or once three later fragments are acked, AIMD congestion window (initial 32, minimum 16, slow start, halved once per RTT on loss). Reliable messages up to 64 MB, delivered once and in order. A peer silent for 30 s is dropped. Internet play needs the host's UDP port reachable (see Port forwarding); relay or hole punching is future work.
 
 ### Session messages (`proto.h`, `PROTO` 6)
 
@@ -165,6 +165,16 @@ The first byte of every message is its type. All little-endian, packed.
 | `M_DEPOSITBACK` 19 | h→g | rel | same: the part that did not fit |
 
 `M_LOCK`..`M_DEPOSITBACK` are defined in `locks.h`; the rest in `proto.h`. On the host, `from` is replaced by the actual sender before a relay.
+
+### Port forwarding (`upnp.c`, host only, `[mp] upnp=1`)
+
+After `net_host` succeeds the host calls `upnp_start(port, cfg.upnp, mp_log)`; it returns at once and a background thread asks the router, so the first frame never waits. The guest never maps anything (only the host receives unsolicited packets).
+
+1. **UPnP IGD.** SSDP M-SEARCH from the default-route interface to 239.255.255.250:1900 (TTL 2, two rounds 800 ms apart, ≤ 2.5 s) for `InternetGatewayDevice:1/2`, `WANIPConnection:1/2`, `WANPPPConnection:1`. Each LOCATION's device description is fetched over plain HTTP/1.1 (connect 2 s, read 4 s, chunked bodies, stops at Content-Length). The first `WANIPConnection` / `WANPPPConnection` service whose `GetExternalIPAddress` returns an address is used. `AddPortMapping` UDP port→port to the LAN address of the interface that reaches the control URL, description "RF4S multiplayer", lease 3600 s renewed every 1800 s; on 725 (permanent leases only) lease 0; on 718 the entry is read back and accepted if it already points at this PC.
+2. **NAT-PMP** (RFC 6886) when UPnP gives no mapping: UDP 5351 to the default gateway; external address, then a 3600 s mapping renewed at half its lifetime. The router may pick another external port; the join address uses it.
+3. **Stop.** `mp_shutdown` → `upnp_stop`: signals the thread (≤ 2.5 s) and deletes the mapping from the calling thread; an interlocked state makes whichever side finishes last delete it. A mapping that could not be deleted expires with its lease.
+
+The F9 panel shows `upnp_join_address` (the address to give guests), `upnp_status` (mapped / not available / failed with the router's reason, e.g. 606 = UPnP off, 718 = port taken by another device) and `upnp_hint` (what to forward by hand; for a private external address, i.e. carrier-grade or double NAT, it says forwarding on this router cannot help). `upnp=0` skips the router but keeps the join address and hint. `tests/upnp_probe.exe [port] [hold_s]` runs the sequence against the real router; `--selftest` runs the parsers and a fake IGD on 127.0.0.1 (44 checks). On this development VM (VMware NAT) no router answers: "not available", as expected.
 
 ## 5. Shared world
 

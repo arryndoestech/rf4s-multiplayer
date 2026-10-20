@@ -18,7 +18,8 @@ lower CPU use) and the fix for the intermittent crash on Return to Title.
     python install.py "C:\path\to\game folder"
 
 Then edit `rf4mp.ini` next to RF4S.exe: `mode=host` on one PC, and on the others `mode=guest` with
-`host=<host ip>`. The host forwards UDP 47774.
+`host=<host ip>`. The host's router is asked to forward UDP 47774 automatically (UPnP / NAT-PMP); the F9 panel shows
+the join address to give the guests, or what to forward by hand if the router refuses.
 
 - The host plays normally and can be joined at any time.
 - A guest's game downloads the host's saves at startup. Load the save the host is playing.

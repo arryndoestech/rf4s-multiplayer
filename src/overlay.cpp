@@ -26,6 +26,9 @@ void mp_log(const char *fmt, ...);
 void *mp_hook_import(const char *dll, const char *func, void *dest);
 int  mp_status(char *buf, int n);                 /* session summary for the panel */
 int  mp_player_row(int i, char *buf, int n);      /* 0 = no such player */
+int  mp_join_line(char *buf, int n);              /* host: join address */
+int  mp_forward_line(char *buf, int n);           /* host: port forwarding result */
+int  mp_hint_line(char *buf, int n);              /* host: what to forward by hand */
 }
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -107,6 +110,9 @@ static void draw_panel(void)
     if (!ImGui::Begin("Multiplayer (F9)", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) { ImGui::End(); return; }
     guest = mp_status(line, sizeof line);
     ImGui::TextUnformatted(line);
+    if (mp_join_line(line, sizeof line)) ImGui::TextUnformatted(line);
+    if (mp_forward_line(line, sizeof line)) ImGui::TextDisabled("%s", line);
+    if (mp_hint_line(line, sizeof line)) { ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30); ImGui::TextDisabled("%s", line); ImGui::PopTextWrapPos(); }
     for (i = 0; i < 4; i++) if (mp_player_row(i, line, sizeof line)) ImGui::BulletText("%s", line);
     ImGui::Separator();
     ImGui::TextDisabled(guest ? "Session (set by the host)" : "Session (sent to every player)");
