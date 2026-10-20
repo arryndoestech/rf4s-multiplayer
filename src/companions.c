@@ -291,7 +291,7 @@ static void __fastcall comp_posttick(void *actor)
     Act *e;
     if (AT(uint32_t, a, A_MISC) & 4) return;   /* culled this frame */
     if (!node) return;
-    ((ActorFn)RF4(CMP_RVA_Actor_SyncSceneNodeTransformAndAnim))(actor);
+    puppet_sync_node(actor, 1);   /* = Actor_SyncSceneNodeTransformAndAnim, one shadow at most (puppet.h) */
     e = act_of(a);
     if (e && (e->hide || e->dying)) AT(uint32_t, node, N_FLAGS) |= 1;   /* the sync cleared it; drawing runs after the tick */
 }
@@ -301,6 +301,7 @@ static void __fastcall comp_destroy(void *actor, void *arg)
     Act *e = act_of(actor);
     DestroyFn orig = (e && e->origDestroy) ? e->origDestroy : (DestroyFn)RF4(CMP_RVA_Actor_DestroyAndFreeResources);
     puppet_mount_gone(actor);   /* a rider's node must not read this actor's signal slot after this */
+    puppet_shadow_forget(actor);
     if (e) {
         int i;
         Peer *p = (e->peer >= 1 && e->peer <= PUPPET_MAX_PEERS) ? &s_peer[e->peer] : NULL;

@@ -78,6 +78,14 @@ void puppet_set_mount(int peer, void *mount);
 /* The mount actor is being destroyed: unseat every body that sits on it (call from its destroy). */
 void puppet_mount_gone(void *mount);
 
+/* Blob shadows (DESIGN.md section 7, "Shadows"). puppet_sync_node = Actor_SyncSceneNodeTransformAndAnim for
+ * an actor we tick ourselves, keeping at most one entry in the game's shadow list (shadow = 1) or none
+ * (shadow = 0): while the pool's pause level is >= 3 (quick menu) the list is not emptied each frame and
+ * a ticking actor would stack up to 32 blobs. puppet_shadow_forget clears the actor's entries; call it
+ * from the destroy of any actor whose post-tick used puppet_sync_node. */
+void puppet_sync_node(void *actor, int shadow);
+void puppet_shadow_forget(void *actor);
+
 /* mode=local test helper: capture this PC's player, delay it `delay` ticks (0..60) and feed it to
  * peer 1 with x shifted by dx_q12. Call once per tick before puppet_tick(). */
 void puppet_local_echo(int delay, int32_t dx_q12);

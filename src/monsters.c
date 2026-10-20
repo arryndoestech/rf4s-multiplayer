@@ -1690,6 +1690,7 @@ static void __fastcall mir_destroy(void *actor, void *arg)
     Mir *m = mir_by_actor((uint8_t *)actor);
     /* an entry reclaimed by mir_free (or lost) falls back to the default actor destroy */
     DestroyFn orig = (m && m->origDestroy) ? m->origDestroy : (DestroyFn)RF4(MON_RVA_Actor_DestroyAndFreeResources);
+    puppet_shadow_forget(actor);   /* the shadow list is not emptied while the pool is paused (puppet.h) */
     if (m) {
         int i;
         uint8_t *gm = gate_mng();

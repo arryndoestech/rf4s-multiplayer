@@ -49,6 +49,18 @@
 /* mount seating (Player_BeginMountTransitionAndInstallTickAndAnchor +0xA4B70 installs it on the rider's node) */
 #define PUP_RVA_Sprite_RecomputeBillboardBasisFromAnchorMatrix 0xA4FC0 /* node +128 callback (stored, not called): node
                                                      transform = (node+152)->+0x108 mount's signal slot +160 matrix / +196 pos */
+/* blob shadows (DESIGN.md section 7, "Shadows"): Actor_SyncSceneNodeTransformAndAnim calls
+ * Actor_ShouldDrawShadowThisTick, which appends the actor to the "shadow" task's list; that task's tick
+ * (ShadowTask_Tick +0x17D2D0, task class 2) empties it each frame and ShadowTask_PerSpriteCallback
+ * (+0x17D2E0) draws one blob per entry. While the pool's pause level is >= 3 (the quick menu sets 3)
+ * the list is not emptied, so an actor that keeps ticking adds itself again every frame (up to 32 stacked
+ * blobs = a dark shadow). The game's own class-3 actor, the player, skips its whole post-tick then. */
+#define PUP_RVA_g_shadowTaskWorkBuf      0xE95D00  /* work* of the "shadow" task (Game_BootMainWorld; NULLed by its
+                                                     destroy ShadowTask_Render +0x17D220): u16 count, Actor_t*[32] at +0x20 */
+#define PUP_RVA_Actor_ShouldDrawShadowThisTick 0x17D1C0
+#define SH_COUNT            0x00   /* u16 */
+#define SH_LIST             0x20   /* Actor_t*[SH_MAX]; a NULL entry is skipped by the draw */
+#define SH_MAX              32
 
 /* minimap markers (DESIGN.md section 7, "Minimap"): an icon widget per puppet, built like
  * MiniMap_BuildInitialIcons (+0x139160) builds the party icons and placed like Minimap_UpdateNpcIcons
@@ -84,6 +96,16 @@ static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; 
     { PUP_RVA_Sprite_RetargetToItemId, 16, {0x48,0x85,0xC9,0x0F,0x84,0x4A,0x04,0x00,0x00,0x55,0x57,0x41,0x54,0x41,0x56,0x48}, "Sprite_RetargetToItemId" },
     { PUP_RVA_Sprite_ResyncZOrder,     12, {0x40,0x53,0x48,0x83,0xEC,0x20,0x83,0x39,0x01,0x48,0x8B,0xD9}, "Sprite_ResyncZOrder" },
 };
+
+/* the shadow list layout, read from Actor_ShouldDrawShadowThisTick: the global load (rel32 -> +0xE95D00),
+ * the 32-entry cap and the append at +0x20; a mismatch only turns the shadow handling off */
+static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; } s_shSig[] = {
+    { PUP_RVA_Actor_ShouldDrawShadowThisTick,        10, {0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x20}, "Actor_ShouldDrawShadowThisTick" },
+    { PUP_RVA_Actor_ShouldDrawShadowThisTick + 0x0A,  7, {0x48,0x8B,0x1D,0x2F,0x8B,0xD1,0x00}, "Actor_ShouldDrawShadowThisTick (list load)" },
+    { PUP_RVA_Actor_ShouldDrawShadowThisTick + 0x19,  6, {0x66,0x83,0x3B,0x20,0x73,0x31}, "Actor_ShouldDrawShadowThisTick (cap)" },
+    { PUP_RVA_Actor_ShouldDrawShadowThisTick + 0x45, 11, {0x0F,0xB7,0x03,0x48,0x89,0x7C,0xC3,0x20,0x66,0xFF,0x03}, "Actor_ShouldDrawShadowThisTick (append)" },
+};
+static int s_shOk;   /* s_shSig matched */
 
 /* ---------------------------------------------------------------- struct offsets */
 #define P_TASK_FLAGS        0x20   /* Task_t: 0x100 kill */
@@ -323,6 +345,40 @@ static void keep_clip(Body *b, uint16_t id)
     b->keep[b->nkeep++] = id;
 }
 
+/* ---------------------------------------------------------------- shadows */
+
+static uint8_t *shadow_list(void)
+{
+    return s_shOk ? RF4V(uint8_t *, PUP_RVA_g_shadowTaskWorkBuf) : NULL;
+}
+
+void puppet_sync_node(void *actor, int shadow)
+{
+    uint8_t *sh = shadow_list();
+    unsigned before = sh ? AT(uint16_t, sh, SH_COUNT) : 0, n, i;
+    ((ActorFn)RF4(PUP_RVA_Actor_SyncSceneNodeTransformAndAnim))(actor);
+    if (!sh || sh != shadow_list()) return;
+    n = AT(uint16_t, sh, SH_COUNT);
+    if (n != before + 1 || n > SH_MAX || AT(void *, sh, SH_LIST + 8 * (n - 1)) != actor) return;   /* nothing added */
+    if (shadow) {                        /* keep it unless the actor is already listed (list not emptied) */
+        for (i = 0; i + 1 < n; i++) if (AT(void *, sh, SH_LIST + 8 * i) == actor) break;
+        if (i + 1 >= n) return;
+    }
+    AT(void *, sh, SH_LIST + 8 * (n - 1)) = NULL;
+    AT(uint16_t, sh, SH_COUNT) = (uint16_t)(n - 1);
+}
+
+void puppet_shadow_forget(void *actor)
+{
+    uint8_t *sh = shadow_list();
+    unsigned n, i;
+    if (!sh || !actor) return;
+    n = AT(uint16_t, sh, SH_COUNT);
+    if (n > SH_MAX) n = SH_MAX;
+    for (i = 0; i < n; i++)
+        if (AT(void *, sh, SH_LIST + 8 * i) == actor) AT(void *, sh, SH_LIST + 8 * i) = NULL;
+}
+
 /* ---------------------------------------------------------------- puppet task hooks */
 
 static void __fastcall puppet_noop(void *actor) { (void)actor; }
@@ -345,7 +401,7 @@ static void __fastcall puppet_posttick(void *actor)
     if (AT(uint32_t, a, A_MISC_FLAGS) & 4) return;          /* culled this frame */
     if (!node) return;
     if (AT(uint32_t, a, A_CONTROL_FLAGS) & CF_DYING) { AT(uint32_t, node, N_FLAGS) |= 1; return; }
-    ((ActorFn)RF4(PUP_RVA_Actor_SyncSceneNodeTransformAndAnim))(actor);
+    puppet_sync_node(actor, 1);   /* one shadow even while the shadow list is frozen (quick menu) */
     {
         int i;
         for (i = 1; i <= PUPPET_MAX_PEERS; i++)
@@ -383,7 +439,9 @@ static void __fastcall item_tick(void *actor)
 static void __fastcall item_posttick(void *actor)
 {
     if (AT(uint32_t, actor, A_MISC_FLAGS) & 4) return;
-    if (AT(void *, actor, A_NODE)) ((ActorFn)RF4(PUP_RVA_Actor_SyncSceneNodeTransformAndAnim))(actor);
+    /* no shadow: Actor_ShouldDrawShadowThisTick skips a carried item by its tick
+     * (Actor_IsCurrentTickHeldItem), which this item does not run */
+    if (AT(void *, actor, A_NODE)) puppet_sync_node(actor, 0);
 }
 
 /* the item task's destroy: forget it, then the original (Actor_DestroyAndFreeResources) */
@@ -391,6 +449,7 @@ static void __fastcall item_destroy(void *actor, void *arg)
 {
     int i;
     for (i = 0; i < MAX_BODIES; i++) if (s_body[i].item == actor) { s_body[i].item = NULL; s_body[i].itemWord = 0; }
+    puppet_shadow_forget(actor);
     if (s_itemDestroyOrig) s_itemDestroyOrig(actor, arg);
 }
 
@@ -426,6 +485,7 @@ static void __fastcall puppet_destroy(void *actor, void *arg)
     Body *b = body_of(actor);
     int i;
     if (b) { drop_item(b); unseat(b); }
+    puppet_shadow_forget(actor);   /* a frozen list would draw from the freed actor */
     memcpy(pa, party(), sizeof pa);
     memcpy(pi, partyInner(), sizeof pi);
     memcpy(rec, RF4(PUP_RVA_g_playerEquipmentBonus), sizeof rec);
@@ -943,6 +1003,13 @@ int puppet_install(void)
     }
     for (i = 0; i <= PUPPET_MAX_PEERS; i++) { memset(&s_peer[i], 0, sizeof s_peer[i]); s_peer[i].body = -1; }
     memset(s_body, 0, sizeof s_body);
+    s_shOk = 1;
+    for (i = 0; i < (int)(sizeof s_shSig / sizeof s_shSig[0]); i++)
+        if (memcmp(RF4(s_shSig[i].rva), s_shSig[i].b, s_shSig[i].n)) {
+            mp_log("puppet: %s at +%X has unexpected bytes; shadows not de-duplicated", s_shSig[i].name, s_shSig[i].rva);
+            s_shOk = 0;
+            break;
+        }
     s_mmOk = 1;
     for (i = 0; i < (int)(sizeof s_mmSig / sizeof s_mmSig[0]); i++)
         if (memcmp(RF4(s_mmSig[i].rva), s_mmSig[i].b, s_mmSig[i].n)) {
