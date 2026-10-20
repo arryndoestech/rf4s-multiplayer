@@ -82,6 +82,7 @@
 #define RVA_Player_OpenMenuByKind       0x16CEB0  /* (actor, kind): 1 quest, 2 action 9, 3 calendar (29), 4 SAVE menu, 5+ bag/camp (30) */
 #define MENU_KIND_BAG                   5          /* the IDB comment says 4; the code maps 4 to Trigger_SaveMenu */
 #define RVA_Trigger_ScriptAction_30     0x89C00
+#define RVA_Trigger_SaveMenu            0x89B40
 #define RVA_TransitionSpawnCallSite     0x87B13   /* E8 Task_Spawn(parent, trigger, ...) in the transition's phase C */
 #define RVA_Task_Spawn                  0x1C3660
 #define RVA_MenuReturnCallSite          0x87C5E   /* E8 Game_OnReturnFromCutsceneOrLoad_RelinkAndDispatch */
@@ -89,7 +90,10 @@
 #define RVA_Player_PostLoadRefreshEquippedSlots 0x16DB40  /* (actor) */
 #define PAD_HELD_LO                     (0xE98D48 - RVA_PadBlock)  /* block offset: held key bits (menus read this) */
 #define PAD_PRESSED_HI                  (0xE98D4C - RVA_PadBlock)  /* block offset: pressed key bits */
-#define BTN_CANCEL                      0x2
+#define PAD_ABSTRACT_PRESSED            (0xE98D14 - RVA_PadBlock)
+#define PAD_ABSTRACT_HELD               (0xE98D18 - RVA_PadBlock)
+#define BTN_CONFIRM                     0x200   /* measured: Return */
+#define BTN_CANCEL                      0x800   /* measured: Escape */
 #define BTN_JOURNAL                     0x1000
 #define BTN_BAG                         0x2000
 

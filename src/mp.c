@@ -18,6 +18,9 @@
 #include "rf4s.h"
 #include "patch.h"
 #include "sidecar.h"
+#include "guest_tools.h"
+#include "guest_world.h"
+#include "guest_sleep.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -575,6 +578,8 @@ static uint64_t __fastcall serialize_equipment_hook(void *actor)
 static char s_realStorage[MAX_PATH];     /* <storage base>\Rune Factory 4 Special */
 static char s_effStorage[MAX_PATH];      /* the folder the game really uses (guest: the redirected copy) */
 static float    s_viewOff[2];        /* per-PC render view offset (camera section) */
+static float    s_viewCentre[2];     /* eased absolute centre of this PC's view (world units) */
+static int      s_viewCentreValid;
 static int      s_guestMenu;          /* guest menu: 1 requested, 2 swapped (open) */
 static int      s_curSlotFile = -1;   /* save file number (1..40) of the world being played */
 static GuestPayloadV1 s_pendingGuest; /* loaded from the sidecar, applied when the body spawns */
@@ -1265,10 +1270,15 @@ static void __fastcall build_view_hook(void *cam)
 {
     uint8_t *c = (uint8_t *)cam, *look, *me;
     uint8_t *st = (uint8_t *)RF4(RVA_CameraState);
-    float want[2] = { 0, 0 }, saved[4];
+    float saved[4], camc[2];
     int blocked = !clock_running() || overlay_open();
     int active = cfg.view_follow && s_state == S_RUNNING && s_guestBody && in_field() && c && !blocked;
     me = active ? (s_me ? (uint8_t *)s_guestBody : (uint8_t *)party()[0]) : NULL;
+    camc[0] = (float)*(int32_t *)(st + CAM_POS) / 4096.0f;
+    camc[1] = (float)*(int32_t *)(st + CAM_POS + 4) / 4096.0f;
+    /* Ease the drawn CENTRE (absolute, world units), not the offset from the shared camera: that camera
+     * follows the players' midpoint, so it moves whenever the other player moves; recomputing the offset
+     * from it every frame keeps this PC's view still unless its own player moves. */
     if (me) {
         int32_t x = *(int32_t *)(me + ACTOR_X), y = *(int32_t *)(me + ACTOR_Y);
         if (*(uint32_t *)st & 1) {     /* clamp like the game clamps its own target */
@@ -1277,13 +1287,15 @@ static void __fastcall build_view_hook(void *cam)
             if (x < x0) x = x0; if (x > x1) x = x1;
             if (y < y0) y = y0; if (y > y1) y = y1;
         }
-        want[0] = (float)(x - *(int32_t *)(st + CAM_POS)) / 4096.0f;
-        want[1] = (float)(y - *(int32_t *)(st + CAM_POS + 4)) / 4096.0f;
-    }
-    if (blocked) { s_viewOff[0] = s_viewOff[1] = 0; }      /* menus / dialogue: never draw them shifted */
-    else {
-        s_viewOff[0] += (want[0] - s_viewOff[0]) * 0.25f;
-        s_viewOff[1] += (want[1] - s_viewOff[1]) * 0.25f;
+        if (!s_viewCentreValid) { s_viewCentre[0] = camc[0]; s_viewCentre[1] = camc[1]; s_viewCentreValid = 1; }
+        s_viewCentre[0] += ((float)x / 4096.0f - s_viewCentre[0]) * 0.25f;
+        s_viewCentre[1] += ((float)y / 4096.0f - s_viewCentre[1]) * 0.25f;
+        s_viewOff[0] = s_viewCentre[0] - camc[0];
+        s_viewOff[1] = s_viewCentre[1] - camc[1];
+    } else {                            /* menus / dialogue / no guest: draw the shared camera */
+        s_viewOff[0] = s_viewOff[1] = 0;
+        s_viewCentre[0] = camc[0]; s_viewCentre[1] = camc[1];
+        s_viewCentreValid = !blocked;
     }
     if (!c || (s_viewOff[0] * s_viewOff[0] + s_viewOff[1] * s_viewOff[1]) < 0.01f) {
         ((BuildViewFn)RF4(RVA_Camera_BuildViewMatrices))(cam);
@@ -1477,7 +1489,7 @@ static void maybe_open_guest_menu(const uint8_t *p0, const uint8_t *p1)
         mp_log("tick %u: guest menu did not open; cancelled", s_tick);
         s_guestMenu = 0;
     }
-    if (s_guestMenu || !g || !in_field() || overlay_open()) return;
+    if (s_guestMenu || !g || !in_field() || overlay_open() || guest_world_guest_is_down()) return;
     if (!(*(const uint32_t *)(p1 + PAD_PRESSED_HI) & BTN_BAG)) return;
     if (*(const uint32_t *)(p0 + PAD_PRESSED_HI) & (BTN_BAG | BTN_JOURNAL)) return;   /* host opens one this tick */
     gi = *(uint8_t **)(g + ACTOR_INNER);
@@ -1494,6 +1506,8 @@ static void maybe_open_guest_menu(const uint8_t *p0, const uint8_t *p1)
 typedef void *(__fastcall *TaskSpawnFn)(void *parent, void *init, uint64_t mode, uint64_t prio);
 static void *__fastcall transition_spawn_hook(void *parent, void *init, uint64_t mode, uint64_t prio)
 {
+    if (s_guestMenu == 2 && init == RF4(RVA_Trigger_SaveMenu))
+        mp_log("tick %u: save menu while the guest owns a menu (unexpected)", s_tick);
     if (s_guestMenu == 1 && init == RF4(RVA_Trigger_ScriptAction_30)) {
         guest_menu_swap(1);
         s_guestMenu = 2;
@@ -1542,21 +1556,31 @@ static void local_guest_input(uint8_t *out)
     }
     *(int16_t *)(out + (0xE98D58 - RVA_PadBlock)) = (int16_t)x;
     *(int16_t *)(out + (0xE98D5A - RVA_PadBlock)) = (int16_t)y;
-    {   /* numpad 0 = bag button; numpad . = cancel (held); RF4MP_LOCAL_MENU_AT_TICK scripts both */
+    {   /* numpad 0 = bag button; numpad . = cancel (held); RF4MP_LOCAL_MENU_AFTER_SPAWN scripts both */
         uint32_t held = 0, pressed = 0;
         static int prevKey;
         int key = key_down(VK_NUMPAD0) != 0;
         if (key && !prevKey) pressed |= BTN_BAG;
         prevKey = key;
         if (key_down(VK_DECIMAL)) held |= BTN_CANCEL;
-        if (getenv("RF4MP_LOCAL_MENU_AT_TICK")) {
-            uint32_t at = (uint32_t)atoi(getenv("RF4MP_LOCAL_MENU_AT_TICK"));
+        if (key_down(VK_NUMPAD5)) held |= BTN_CONFIRM;
+        {
+            static int prev5;
+            int k5 = key_down(VK_NUMPAD5) != 0;
+            if (k5 && !prev5) pressed |= BTN_CONFIRM;
+            prev5 = k5;
+        }
+        if (getenv("RF4MP_LOCAL_MENU_AFTER_SPAWN") && s_guestBody) {   /* ticks after the guest body spawned */
+            uint32_t at = s_localSpawnTick + (uint32_t)atoi(getenv("RF4MP_LOCAL_MENU_AFTER_SPAWN"));
             if (s_tick == at) pressed |= BTN_BAG;
-            if (s_tick >= at + 400 && s_tick < at + 410) held |= BTN_CANCEL;
-            if (s_tick >= at + 500 && s_tick < at + 510) held |= BTN_CANCEL;
+            if (s_tick == at + 400 || s_tick == at + 460 || s_tick == at + 520) pressed |= BTN_CANCEL;
+            if ((s_tick >= at + 400 && s_tick < at + 406) || (s_tick >= at + 460 && s_tick < at + 466)
+                || (s_tick >= at + 520 && s_tick < at + 526)) held |= BTN_CANCEL;
         }
         *(uint32_t *)(out + PAD_HELD_LO) = held;
         *(uint32_t *)(out + PAD_PRESSED_HI) = pressed;
+        *(uint32_t *)(out + PAD_ABSTRACT_HELD) = held;        /* the abstract button words, too */
+        *(uint32_t *)(out + PAD_ABSTRACT_PRESSED) = pressed;
     }
 }
 
@@ -1584,12 +1608,27 @@ static void __fastcall tick_hook(void *block)
     }
     if (cfg.mode == MODE_LOCAL) {   /* one game: the host plays from the keyboard/pad, the guest is synthetic */
         void *before = s_guestBody;
+        if (getenv("RF4MP_TRACE_PAD")) {
+            static uint32_t prevA, prevB;
+            uint32_t a = *(uint32_t *)(pad + PAD_ABSTRACT_HELD), b = *(uint32_t *)(pad + PAD_HELD_LO);
+            if (a != prevA || b != prevB)
+                mp_log("  P%u held abstract %08X keybits %08X pressed %08X/%08X gsf %08X", s_tick, a, b,
+                       *(uint32_t *)(pad + PAD_ABSTRACT_PRESSED), *(uint32_t *)(pad + PAD_PRESSED_HI),
+                       RF4V(uint32_t, RVA_g_globalGameStateFlags));
+            prevA = a; prevB = b;
+        }
         local_guest_input(s_curP1);
         maybe_open_guest_menu(pad, s_curP1);
         if (s_guestMenu == 2) memcpy(pad, s_curP1, PAD_BLOCK_SIZE);   /* the guest drives its menu */
+        if (guest_world_guest_owns_dialogue()) {
+            memcpy(pad, s_curP1, PAD_BLOCK_SIZE);   /* the guest drives the dialogue and choice menus */
+            guest_world_neutral_pad(s_curP1);       /* its body stands still meanwhile */
+        }
         maybe_spawn_guest();
         if (s_guestBody && s_guestBody != before) s_localSpawnTick = s_tick;
         wrap_guest_pretick();
+        guest_world_tick();
+        guest_sleep_tick();
         if (s_guestBody && getenv("RF4MP_LOCAL_SAVE_AT_TICK") && s_tick == (uint32_t)atoi(getenv("RF4MP_LOCAL_SAVE_AT_TICK"))
             && s_curSlotFile > 0) {   /* test hook: the save path's capture + store, without the save menu */
             GuestPayloadV1 g;
@@ -1673,9 +1712,15 @@ static void __fastcall tick_hook(void *block)
     s_inHave[0][slot] = s_inHave[1][slot] = 0;
     maybe_open_guest_menu(pad, s_curP1);
     if (s_guestMenu == 2) memcpy(pad, s_curP1, PAD_BLOCK_SIZE);   /* the guest drives its menu, on both PCs */
+    if (guest_world_guest_owns_dialogue()) {
+        memcpy(pad, s_curP1, PAD_BLOCK_SIZE);
+        guest_world_neutral_pad(s_curP1);
+    }
 
     maybe_spawn_guest();
     wrap_guest_pretick();
+    guest_world_tick();
+    guest_sleep_tick();
 
     send_inputs();
     if (s_tick % (getenv("RF4MP_TRACE") ? 120 : 3600) == 0)
@@ -1772,6 +1817,9 @@ void mp_init(void)
         for (i = 0; i < 7; i++) ok += hook_call(serSites[i], RVA_Save_SerializePlayerEquipment, (void *)serialize_equipment_hook);
         if (ok != 11) mp_log("player-record hooks: only %d/11 (the guest may overwrite the host's HP/RP record)", ok);
     }
+    guest_tools_install();
+    guest_world_install();
+    guest_sleep_install();
     if (!hook_call(RVA_TransitionSpawnCallSite, RVA_Task_Spawn, (void *)transition_spawn_hook)
         || !hook_call(RVA_MenuReturnCallSite, RVA_Game_OnReturnRelinkAndDispatch, (void *)menu_return_hook))
         mp_log("guest menu hooks failed; the guest cannot open menus");
