@@ -16,6 +16,9 @@
  *      room/x/y from its own position every frame, so a new record needs a visual
  *      (TileObject_SpawnFurnitureVisualTask), a moved one needs its actor moved, and a record that
  *      left this room or changed item needs its actor removed.
+ *    - tilling: a guest fills a field's free tiles from the end, the host from the start.
+ *    - field work: on a guest in a session, barn monsters' tool hits and the weather's field effects
+ *      (rain watering, storm debris, ore erosion) do nothing; the host's do the work.
  * 2. Loaded villagers and monsters carry their 100-byte record in stats+416 and write it back on
  *    despawn (Save_SerializePlayerEquipment, called by Task_MarkForDestruction). A synced record for
  *    an actor that is loaded here is copied into that actor, so the write-back carries it.
@@ -70,6 +73,11 @@
 #define RVA_Map_ForceSpawnAtFirstFreeSlot 0x1878A0 /* (field, sub_id, x, y) -> 1 spawned */
 #define RVA_Map_PopulateEntitySlot     0x1876F0   /* (tile, field, sub_id, x, y) */
 #define RVA_Tile_GetAttrAt             0x1933D0   /* (tile_x, tile_y) -> map ATTR cell */
+#define RVA_TileObject_ApplyToolHit    0x18A7D0   /* (tile, actor, tool, effect, hitter, field, seed) */
+#define RVA_MonsterSweep_ToolHitSite   0x1807EB   /* E8 TileObject_ApplyToolHit in FarmMonster_TickFieldSweepToolUse */
+#define RVA_Weather_TickFieldEffects   0x19E780   /* Weather_TickFieldEffects_RainWaterStormDebris(weather, tick) */
+#define RVA_WeatherSite_TimeAndWind    0x19D9C5   /* E8 in Weather_TimeAndWindTick */
+#define RVA_WeatherSite_TaskTick       0x19E015   /* E8 in WeatherTask_Tick */
 
 #define GF_REG_SUBEV_NOW   162
 #define GSF_NO_PLAYER      0x401000u
@@ -120,6 +128,9 @@ typedef void     (__fastcall *CalCbFn)(void *ctx);
 typedef uint64_t (__fastcall *TillSpawnFn)(int16_t field, int16_t sub, int16_t x, int16_t y);
 typedef uint64_t (__fastcall *PopulateFn)(void *tile, int field, int16_t sub, int16_t x, int16_t y);
 typedef uint32_t (__fastcall *AttrFn)(int x, int y);
+typedef uint64_t (__fastcall *ToolHitFn)(int *tile, void *actor, int16_t tool, int16_t effect, void *hitter,
+                                         int field, uint16_t seed);
+typedef void     (__fastcall *WeatherFieldFn)(void *weather, int tick);
 
 static int s_rgCrop = -1, s_rgObj = -1, s_rgReg = -1, s_rgNpcRec = -1, s_rgMonRec = -1;
 static int s_installed, s_furnOk;
@@ -281,6 +292,32 @@ static uint64_t __fastcall till_spawn_hook(int16_t field, int16_t sub, int16_t x
             return 1;
         }
     return 0;
+}
+
+/* ------------------------------------------------------------------ 1d. field work by monsters and weather */
+
+/* Barn monsters (and anything else on the farm-work roster) work the fields through ONE call:
+ * FarmMonster_TickFieldSweepToolUse -> TileObject_ApplyToolHit (clear tools 7/8/9, plant 2, water 3,
+ * harvest 5; the harvest ships into the bin inside the non-player branch of
+ * Tile_ResolvePickupAndAwardItem_FishingAndGeneric, and the seed price is paid only when the call
+ * returns nonzero). On a guest in a session the call reports "nothing done": the monster still walks
+ * to each tile, plays its tool animation and moves its cursor on, but no tile, bin or gold changes;
+ * the host's monsters do the work and it arrives through the region sync. The player's own tool
+ * hits use other call sites and are untouched. */
+static uint64_t __fastcall monster_toolhit_hook(int *tile, void *actor, int16_t tool, int16_t effect,
+                                                void *hitter, int field, uint16_t seed)
+{
+    if (guest_in_session()) return 0;
+    return ((ToolHitFn)RF4(RVA_TileObject_ApplyToolHit))(tile, actor, tool, effect, hitter, field, seed);
+}
+
+/* Weather_TickFieldEffects_RainWaterStormDebris: rain waters random farm tiles, storms scatter debris
+ * and erode ore, all on the gameplay RNG. Every PC would do it with its own rolls (twice the storm
+ * debris); on a guest in a session only the host's weather works the fields. */
+static void __fastcall weather_field_hook(void *weather, int tick)
+{
+    if (guest_in_session()) return;
+    ((WeatherFieldFn)RF4(RVA_Weather_TickFieldEffects))(weather, tick);
 }
 
 /* ------------------------------------------------------------------ 1b. map objects (non-field maps) */
@@ -590,7 +627,10 @@ void world_install(void)
     ok += patch_cal_call(RVA_CalCall_6am, "6:00 calendar callbacks");
     ok += patch_cal_call(RVA_CalCall_Hourly, "hourly calendar callbacks");
     ok += hook_call(RVA_TillSite_ForceSpawn, RVA_Map_ForceSpawnAtFirstFreeSlot, (void *)till_spawn_hook);
+    ok += hook_call(RVA_MonsterSweep_ToolHitSite, RVA_TileObject_ApplyToolHit, (void *)monster_toolhit_hook);
+    ok += hook_call(RVA_WeatherSite_TimeAndWind, RVA_Weather_TickFieldEffects, (void *)weather_field_hook);
+    ok += hook_call(RVA_WeatherSite_TaskTick, RVA_Weather_TickFieldEffects, (void *)weather_field_hook);
     s_installed = 1;
-    mp_log("world: %d/6 hooks; regions crop %d objects %d furniture %d npc %d monster %d",
+    mp_log("world: %d/9 hooks; regions crop %d objects %d furniture %d npc %d monster %d",
            ok, s_rgCrop, s_rgObj, s_rgReg, s_rgNpcRec, s_rgMonRec);
 }

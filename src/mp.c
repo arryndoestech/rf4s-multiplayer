@@ -28,6 +28,7 @@
 #include "options.h"
 #include "overlay.h"
 #include "pvp.h"
+#include "locks.h"
 
 uint8_t *g_base;
 
@@ -857,9 +858,12 @@ static void release_held(void)
     for (; h; h = n) { n = h->next; handle_msg(0, h->msg, h->len); free(h->msg); free(h); }
 }
 
+void mp_lock_send(int peer, const void *msg, int len) { send_to(peer, 1, msg, len); }
+
 static void handle_msg(int peer, uint8_t *msg, int len)
 {
     if (len < 1 || peer < 0 || peer >= MAX_PEERS) return;
+    if (locks_on_message(peer, msg, len)) return;
     switch (msg[0]) {
     case M_PLAYER:
         if (len >= (int)sizeof(MsgPlayer)) {
@@ -880,6 +884,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
         if (cfg.mode == MODE_HOST && len >= (int)sizeof(MsgLoaded)) {
             s_peer[peer].slotFile = ((MsgLoaded *)msg)->slotFile;
             s_peer[peer].synced = 0;
+            locks_player_left(peer);
             ss_peer_leave(peer - 1);
             ss_peer_join(peer - 1);
             mp_log("player %d %s", peer + 1, s_peer[peer].slotFile < 0 ? "is at the title" : "loaded a save");
@@ -979,7 +984,8 @@ static void pump_network(void)
         } else if (ev.type == NET_EV_DISCONNECT) {
             s_peer[i].connected = 0;
             s_peer[i].synced = 0;
-            if (cfg.mode == MODE_HOST && i > 0) ss_peer_leave(i - 1);
+            if (cfg.mode == MODE_HOST && i > 0) { ss_peer_leave(i - 1); locks_player_left(i); }
+            if (i == 0) locks_reset();
             puppet_forget_peer(puppet_slot(i));
             mp_log("player %d left (reason %d)", i + 1, ev.code);
             if (i == 0 && cfg.mode == MODE_GUEST) { s_guestSynced = 0; s_netUp = 0; mp_log("the host left; you continue alone (saves stay on the host)"); }
@@ -998,12 +1004,14 @@ static void session_frame(void)
     int ready = world_ready();
 
     pump_network();
+    locks_tick();
     apply_options();
     if (cfg.mode == MODE_HOST) host_morning();
     if (ready != wasReady) {
         wasReady = ready;
         if (!ready) {   /* back at the title (or reloading) */
             puppet_world_unloading();
+            locks_reset();
             ss_reset();
             s_guestSynced = 0;
             for (i = 0; i < MAX_PEERS; i++) s_peer[i].synced = 0;
@@ -1205,6 +1213,7 @@ static void local_frame(void)
         if (n > 0 && getenv("RF4MP_TRACE")) mp_log("frame %u: local world changes: %d bytes", s_tick, n);
     }
     apply_options();
+    locks_tick();
     if (ready && options_get(OPT_SHOW_PLAYERS)) puppet_local_echo(30, 32 << 12);
     else puppet_world_unloading();
     puppet_tick();
@@ -1341,6 +1350,7 @@ void mp_init(void)
         || !hook_call(RVA_ShipSite_Sleep, RVA_ShippingBin_ProcessOvernight, (void *)shipping_hook))
         mp_log("shipping hooks failed; a guest's PC would add shipping income again");
     overlay_install();
+    locks_install();
     if (!pvp_install()) mp_log("friendly fire unavailable (unexpected code bytes)");
     if (!puppet_install()) mp_log("puppets disabled (unexpected code bytes)");
     sleep_install();
