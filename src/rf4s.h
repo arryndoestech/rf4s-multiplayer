@@ -53,6 +53,8 @@
 #define RVA_Player_SetCharacterVariantLestOrFrey 0x166060  /* (actor, int16 lest, char skip_rebuild) */
 
 /* shared world */
+#define RVA_g_farmMonsterMng            0xE9ABE0  /* -> farm monster manager; +252 u16 fodder bin */
+#define FARM_FODDER                     252
 #define RVA_ShippingBin_ProcessOvernight 0x5F000  /* (page) -> gold; empties the bin, records sales */
 #define RVA_ShipSite_HourTick           0x85710   /* E8 in Calendar_TimeAdvance (clock passes 8:00) */
 #define RVA_ShipSite_Sleep              0x1EF780  /* E8 in Player_SleepInBed */

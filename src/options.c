@@ -16,13 +16,14 @@ typedef struct { const char *key, *label; int session, def; } OptDesc;
 
 static const OptDesc s_desc[OPT_COUNT] = {
     { "shared_gold",      "Shared gold",                              1, 1 },
-    { "shared_materials", "Shared lumber, stone and compost",         1, 1 },
+    { "shared_materials", "Shared lumber and stone",                  1, 1 },
     { "friendly_fire",    "Friendly fire (players can hurt each other)", 1, 0 },
     { "sleep_together",   "The night needs everyone in bed",          1, 1 },
     { "show_players",     "Show the other players on my map",         0, 1 },
     { "show_names",       "Show names above the other players",       0, 1 },
     { "show_player_list", "Show player list",                         0, 1 },
     { "killer_loot",      "Monster drops only for the player who lands the kill", 1, 0 },
+    { "shared_supplies",  "Shared compost and fodder",                1, 1 },
 };
 
 static volatile LONG s_val[OPT_COUNT];

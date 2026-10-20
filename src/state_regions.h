@@ -110,9 +110,11 @@ static const ss_region_t g_state_regions[] = {
      * +0xE94FB0 has no reference). Save file +0x4C / +0x3C / +0x40 / +0x44. Both players spend and
      * earn at once: per-element deltas; the host clamps at 0 (the loader clamps gold 0..2e9,
      * materials 0..50000). */
-    /* split so each can be made per-player at runtime (options "shared gold" / "shared materials") */
-    SSR_DIRECT("gold",      0xE94FA0, 4,  SS_SUM, 4, SSF_CLAMP0),
-    SSR_DIRECT("materials", 0xE94FA4, 12, SS_SUM, 4, SSF_CLAMP0),
+    /* split so each can be made per-player at runtime (options "shared gold", "shared lumber and
+     * stone", "shared compost and fodder"; the fodder bin is its own row below) */
+    SSR_DIRECT("gold",         0xE94FA0, 4, SS_SUM, 4, SSF_CLAMP0),
+    SSR_DIRECT("lumber_stone", 0xE94FA4, 8, SS_SUM, 4, SSF_CLAMP0),
+    SSR_DIRECT("compost",      0xE94FAC, 4, SS_SUM, 4, SSF_CLAMP0),
 
     /* ---- shared storage (all item containers except the bag/equipment/rune pages) ---- */
     /* page index (ItemDatabase_t field, offset): fridge 3 +0x18 (990), storage chest 4 +0x20

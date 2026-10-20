@@ -4,13 +4,14 @@
 
 enum {
     OPT_SHARED_GOLD,       /* session: gold is one shared purse (off: per player, kept in the sidecar) */
-    OPT_SHARED_MATERIALS,  /* session: lumber, stone and compost shared (off: per player) */
+    OPT_SHARED_MATERIALS,  /* session: lumber and stone shared (off: per player) */
     OPT_FRIENDLY_FIRE,     /* session: player attacks hurt other players */
     OPT_SLEEP_TOGETHER,    /* session: the night needs everyone in bed (off: the host's bed decides) */
     OPT_SHOW_PLAYERS,      /* this PC: show the other players' puppets */
     OPT_SHOW_NAMES,        /* this PC: name tags (and HP) above the other players (hud.cpp) */
     OPT_SHOW_PLAYER_LIST,  /* this PC: the small player list under the HP panel (hud.cpp) */
     OPT_KILLER_LOOT,       /* session: a shared monster's drops and XP go only to the player who lands the kill */
+    OPT_SHARED_SUPPLIES,   /* session: compost (fertilizer) and the barn's fodder shared (off: per player) */
     OPT_COUNT
 };
 

@@ -314,7 +314,7 @@ static void track_arrival(void)
  * The item in hand is equipment slot 0 (Player_TickConsumeHeldItemAndApplyEffect reads it there).
  * v2 (3,312 B) = v3 without the wallet; v3 (3,328 B) = v4 without the timer and medals. In v2/v3 the
  * 28 bytes at +452 were called "held item"; they are the food buff, restored only with its timer. */
-#define GUEST_PAYLOAD_VERSION 4
+#define GUEST_PAYLOAD_VERSION 5   /* v5 = v4 with the spare word carrying the barn's fodder */
 #define PAYLOAD_V2_BYTES 3312
 #define PAYLOAD_V3_BYTES 3328
 #define ITEM_REC   28                  /* the 28-byte item record at the start of every 48-byte slot */
@@ -339,7 +339,7 @@ typedef struct {
     uint32_t wallet[4];                      /* v3: gold, lumber, stone, compost (used when not shared) */
     uint32_t food_timer;                     /* v4: actor +528 */
     uint32_t rune_medals;                    /* v4: rf4_sys.sav +0x2C, this player's own */
-    uint32_t reserved;                       /* v4: 0 */
+    uint32_t fodder;                         /* v5: the barn's fodder bin (*(+0xE9ABE0) +252, u16); v4: 0 */
 } GuestPayload;
 typedef char guest_payload_size_check[(sizeof(GuestPayload) == 3340) ? 1 : -1];
 #pragma pack(pop)
@@ -364,6 +364,10 @@ static int capture_self(GuestPayload *g)
     memcpy(g->food_buff, actor + ACTOR_FOOD_BUFF, 28);
     g->food_timer = *(uint32_t *)(actor + ACTOR_FOOD_TIMER);
     g->rune_medals = RF4V(uint32_t, RVA_g_runeMedals);
+    {
+        uint8_t *mng = RF4V(uint8_t *, RVA_g_farmMonsterMng);
+        g->fodder = mng ? *(uint16_t *)(mng + FARM_FODDER) : 0;
+    }
     g->outfit = (uint16_t)charmodel_real_outfit(*(uint16_t *)(actor + ACTOR_OUTFIT));
     g->is_frey = (*(uint32_t *)(actor + ACTOR_CONTROL_FLAGS) & 0x8000000) == 0;
     if (inner) g->watering_can = inner[INNER_WATERING_CAN];
@@ -382,7 +386,12 @@ static void apply_own_wallet(const GuestPayload *g)
 {
     uint32_t *w = (uint32_t *)RF4(RVA_g_goldAndMaterials);
     if (!options_get(OPT_SHARED_GOLD)) w[0] = g->wallet[0];
-    if (!options_get(OPT_SHARED_MATERIALS)) memcpy(w + 1, g->wallet + 1, 12);
+    if (!options_get(OPT_SHARED_MATERIALS)) { w[1] = g->wallet[1]; w[2] = g->wallet[2]; }   /* lumber, stone */
+    if (!options_get(OPT_SHARED_SUPPLIES)) {
+        uint8_t *mng = RF4V(uint8_t *, RVA_g_farmMonsterMng);
+        w[3] = g->wallet[3];                                                     /* compost */
+        if (mng && g->version >= 5) *(uint16_t *)(mng + FARM_FODDER) = (uint16_t)(g->fodder > 9999 ? 9999 : g->fodder);
+    }
 }
 
 static void apply_self(const GuestPayload *g)
@@ -719,7 +728,7 @@ static void note_loaded_region(unsigned region)
     sidecar_path(path, sizeof path, n);
     memset(&s_filePayload, 0, sizeof s_filePayload);
     if (sidecar_load(path, cfg.guest_id, (uint8_t *)&s_filePayload, sizeof s_filePayload, &len)
-        && ((len == sizeof s_filePayload && s_filePayload.version == 4) || (len == PAYLOAD_V3_BYTES && s_filePayload.version == 3)
+        && ((len == sizeof s_filePayload && (s_filePayload.version == 4 || s_filePayload.version == 5)) || (len == PAYLOAD_V3_BYTES && s_filePayload.version == 3)
             || (len == PAYLOAD_V2_BYTES && s_filePayload.version == 2))) {
         s_haveFilePayload = 1;
         mp_log("slot file %d: your character was found in the sidecar (level %u)", n,
@@ -927,11 +936,19 @@ static void apply_options(void)
     static int applied = -1, wasGold = -1, wasMat = -1, wasShow = -1;
     static uint32_t sentBits = 0xFFFFFFFF;
     int gold = options_get(OPT_SHARED_GOLD), mat = options_get(OPT_SHARED_MATERIALS), show = options_get(OPT_SHOW_PLAYERS), i;
+    int sup = options_get(OPT_SHARED_SUPPLIES);
+    static int wasSup = -1;
     int resync = 0;
     if (options_version() == applied) return;
     applied = options_version();
     if (gold != wasGold) { ss_set_region_enabled(ss_region_index("gold"), gold); resync |= gold && wasGold == 0; }
-    if (mat != wasMat) { ss_set_region_enabled(ss_region_index("materials"), mat); resync |= mat && wasMat == 0; }
+    if (mat != wasMat) { ss_set_region_enabled(ss_region_index("lumber_stone"), mat); resync |= mat && wasMat == 0; }
+    if (sup != wasSup) {
+        ss_set_region_enabled(ss_region_index("compost"), sup);
+        ss_set_region_enabled(ss_region_index("fodder"), sup);
+        resync |= sup && wasSup == 0;
+        wasSup = sup;
+    }
     if (show != wasShow && !show) for (i = 1; i <= PUPPET_MAX_PEERS; i++) { puppet_forget_peer(i); companions_forget_peer(i); }
     wasGold = gold; wasMat = mat; wasShow = show;
     pvp_set_enabled(options_get(OPT_FRIENDLY_FIRE));
@@ -941,8 +958,8 @@ static void apply_options(void)
         m.type = M_OPTIONS;
         m.bits = sentBits = options_session_bits();
         for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].connected) send_to(i, 1, &m, sizeof m);
-        mp_log("options: gold %s, materials %s, friendly fire %s, sleep together %s", gold ? "shared" : "own",
-               mat ? "shared" : "own", options_get(OPT_FRIENDLY_FIRE) ? "on" : "off", options_get(OPT_SLEEP_TOGETHER) ? "on" : "off");
+        mp_log("options: gold %s, lumber/stone %s, compost/fodder %s, friendly fire %s, sleep together %s", gold ? "shared" : "own",
+               mat ? "shared" : "own", sup ? "shared" : "own", options_get(OPT_FRIENDLY_FIRE) ? "on" : "off", options_get(OPT_SLEEP_TOGETHER) ? "on" : "off");
         if (resync && world_ready()) for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_full(i);   /* sharing again: the host's amount */
     }
 }
@@ -1062,7 +1079,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
     case M_PAYLOAD:
         if (len >= (int)sizeof(MsgPayload)) {
             MsgPayload *m = (MsgPayload *)msg;
-            if (m->p.version != GUEST_PAYLOAD_VERSION) break;
+            if (m->p.version != GUEST_PAYLOAD_VERSION) break;   /* M_PAYLOAD: the current version only */
             if (cfg.mode == MODE_HOST) {
                 GuestPayload *k = known_payload(s_peer[peer].guestId, 1);
                 if (k) *k = m->p;
