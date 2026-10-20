@@ -254,6 +254,98 @@ static void on_puppet_hit(uint8_t *a, uint8_t *b)
            victim, h.base_atk, h.atk_flags, proj ? "projectile" : "melee", h.serial);
 }
 
+/* ---------------------------------------------------------------- thrown items (dishes, any item)
+ * The player's throws (Item_ApplyThrowVelocity +0xEA960 at five call sites) are wrapped: an item this
+ * player threw also tests channel 7, so it meets the puppets' bodies. When it touches one, the item
+ * goes to that player (PVPF_ITEM with its 28-byte record and status word) and is spent here as the
+ * game spends it on a player it hits (InventorySlot_ShiftAndDecChargesU5 for a multi-use record); the
+ * pair counts as a hit, so the item ends its flight as on a real target. The victim's PC uses it on
+ * its player as Combat_IsImmuneToHit's player branch does (+0xA4100: unless the player is busy,
+ * Item_UseOnActor +0xB4150 -- food heals and buffs, harmful items hurt -- then the "caught it" voice
+ * line). Items 1102/1103/1106/1107 (the prank path) are left out, as the game treats them apart. */
+#define RVA_Item_ApplyThrowVelocity  0xEA960
+#define RVA_Item_UseOnActor          0xB4150    /* (actor, item actor) -> 0 nothing, 1 / 2 used */
+#define RVA_Player_PlayVoiceLine     0x16C6B0   /* Player_PlayVoiceLine_VariantRemapped(actor, id) */
+#define RVA_InventorySlot_DecCharges 0x46170    /* (u16 *record, 1) */
+#define RVA_Npc_IsBusy_pvp           0xA6AB0
+static const uint32_t s_throwSites[] = { 0x172E3D, 0x172FD9, 0x178947, 0x178BF8, 0x178ECC };
+#define A_ITEM_REC_PVP   380
+#define A_ITEM_STATUS    180
+#define A_THROWER        0x108   /* +264: a thrown item's thrower */
+typedef void (__fastcall *ThrowFn)(void *item, void *vel, char status20);
+static uint8_t *s_lastItem; static uint32_t s_lastItemSerial;
+static void push_result(int attacker, uint8_t flags, int damage, uint32_t serial);
+static __declspec(align(16)) uint8_t s_fakeItem[608];   /* victim side: the stand-in item actor */
+
+static void __fastcall throw_hook(void *item, void *vel, char status20)
+{
+    uint8_t *it = (uint8_t *)item, *me = local_actor();
+    ((ThrowFn)RF4(RVA_Item_ApplyThrowVelocity))(item, vel, status20);
+    __try {
+        if (s_ok && s_on && it && me && (AT(uint32_t, it, A_FLAGS) & 0x10) && AT(uint8_t *, it, A_THROWER) == me) {
+            uint8_t *v = AT(uint8_t *, it, A_ATTACK_VOL), *bv = AT(uint8_t *, it, A_BODY_VOL);
+            if (v) AT(uint8_t, v, HV_TESTMASK) |= CH_PVP;
+            if (bv) AT(uint8_t, bv, HV_TESTMASK) |= CH_PVP;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+/* attacker: my thrown item a's owner touched puppet volume b. 1 = handled */
+static int item_hit(uint8_t *a, uint8_t *b)
+{
+    uint8_t *it = AT(uint8_t *, a, HV_OWNER), *me = local_actor(), *puppet = AT(uint8_t *, b, HV_OWNER);
+    uint16_t *rec;
+    int victim;
+    PvpHit h;
+    if (!it || !me || !puppet || !(AT(uint32_t, it, A_FLAGS) & 0x10) || (AT(uint32_t, it, A_FLAGS) & 0x100)) return 0;
+    if (AT(uint8_t *, it, A_THROWER) != me) return 0;
+    rec = (uint16_t *)(it + A_ITEM_REC_PVP);
+    if (!((uint16_t)((rec[0] & 0x7FF) - 1102) & 0xFFFA)) return 0;     /* the prank path */
+    if (it == s_lastItem && AT(uint32_t, a, HV_SERIAL) == s_lastItemSerial) return 1;   /* its other volume, same frame */
+    victim = puppet_player_of(puppet);
+    if (victim < 1) return 0;
+    s_lastItem = it; s_lastItemSerial = AT(uint32_t, a, HV_SERIAL);
+    memset(&h, 0, sizeof h);
+    h.victim = (uint8_t)victim;
+    h.version = PVP_VER;
+    h.room = RF4V(uint16_t, PVP_RVA_g_currentRoomId);
+    h.flags = PVPF_ITEM;
+    h.att_x = AT(int32_t, me, A_X);
+    h.att_y = AT(int32_t, me, A_Y);
+    memcpy(h.item, rec, sizeof h.item);
+    h.item_status = AT(uint16_t, it, A_ITEM_STATUS);
+    h.serial = ++s_serial;
+    push_out(&h);
+    ((SfxFn)RF4(PVP_RVA_Sfx_PlayAtWorldPos))(0x100224Bu, AT(int32_t, puppet, A_X), AT(int32_t, puppet, A_Y), 1.0f);
+    if (rec[0] >= 0x800) ((void (__fastcall *)(uint16_t *, int))RF4(RVA_InventorySlot_DecCharges))(rec, 1);
+    mp_log("pvp: threw item %u at player %d", rec[0] & 0x7FF, victim);
+    return 1;
+}
+
+/* victim: an item another player threw at me */
+static int item_incoming(const InHit *e, uint8_t *me, uint8_t *p)
+{
+    const PvpHit *h = &e->h;
+    uint8_t *st = AT(uint8_t *, me, A_STATS);
+    int32_t hp0 = st ? AT(int32_t, st, S_HP) : 0, hp1;
+    int16_t used = 0;
+    if (!((char (__fastcall *)(void *))RF4(RVA_Npc_IsBusy_pvp))(me)) {
+        memset(s_fakeItem, 0, sizeof s_fakeItem);
+        AT(uint32_t, s_fakeItem, A_FLAGS) = 0x10;
+        AT(uint16_t, s_fakeItem, A_ITEM_STATUS) = h->item_status;
+        memcpy(s_fakeItem + A_ITEM_REC_PVP, h->item, sizeof h->item);
+        AT(uint8_t *, s_fakeItem, A_THROWER) = p;
+        used = ((int16_t (__fastcall *)(void *, void *))RF4(RVA_Item_UseOnActor))(me, s_fakeItem);
+        if (used && !AT(uint32_t, me, 0x08))   /* the player character: its voice, as the game does */
+            ((void (__fastcall *)(void *, uint32_t))RF4(RVA_Player_PlayVoiceLine))(me, used == 1 ? 16777563u : 16777671u);
+    }
+    hp1 = st ? AT(int32_t, st, S_HP) : 0;
+    push_result(e->attacker, used ? PVPR_APPLIED : PVPR_DROPPED, hp0 - hp1, h->serial);
+    mp_log("pvp: player %d threw item %u at me: %s (HP %d -> %d)", e->attacker, h->item[0] | ((h->item[1] & 7) << 8),
+           used ? "used" : "nothing (busy or no effect)", hp0, hp1);
+    return 1;
+}
+
 /* Replaces "call [a+98h]" in Hit_InvokePairHandlersAndRecordRecentHitId. a = attacker volume,
  * b = target volume. Returns what the handler returns (0 = hit counted). */
 static PvpMonsterHitCb s_monCb;
@@ -266,7 +358,7 @@ static int16_t __fastcall pvp_pair_cb(uint8_t *a, uint8_t *b)
      * the channel (not on this tick's list) also covers a stale pool entry left from a tick in which
      * HitTask_Tick did not run, even after PvP was switched off: Combat_ResolveHit never sees a puppet. */
     if (AT(uint8_t, b, HV_CHANNEL) == CH_PVP) {
-        if (s_on) on_puppet_hit(a, b);
+        if (s_on && !item_hit(a, b)) on_puppet_hit(a, b);
         return 0;       /* counted: the target's ring records this hit window, the attacker gets 0x408 */
     }
     if (s_monCb) {      /* shared monsters (monsters.c): 0 not a shared-monster pair, 1 counted, 2 rejected */
@@ -347,6 +439,7 @@ static int apply_one(const InHit *e)
         return 1;
     }
     if (h->flags & (PVPF_GRAB | PVPF_THROW)) return grab_incoming(e, me, p);
+    if (h->flags & PVPF_ITEM) return item_incoming(e, me, p);
 
     /* AttackInfo as Attack_PopulateAttackInfoFromWeaponAndStatus / Combat_FillAttackInfoFromEffectKind
      * leave it, owned by the attacker's puppet */
@@ -426,6 +519,12 @@ int pvp_install(void)
     memcpy(with + 11, nop6, 6);
     if (!patch_bytes(PVP_RVA_PairCallSite, s_siteOld, with, 17, "pvp pair handler call")) return 0;
     s_ok = 1;
+    {   /* thrown items meet the puppets (throw_hook) */
+        int k, n = 0;
+        for (k = 0; k < (int)(sizeof s_throwSites / sizeof s_throwSites[0]); k++)
+            n += hook_call(s_throwSites[k], RVA_Item_ApplyThrowVelocity, (void *)throw_hook);
+        mp_log("pvp: %d/%d throw sites hooked (thrown items hit players)", n, (int)(sizeof s_throwSites / sizeof s_throwSites[0]));
+    }
     mp_log("pvp: installed (off until enabled)");
     return 1;
 }

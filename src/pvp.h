@@ -12,11 +12,13 @@
 #pragma once
 #include <stdint.h>
 
-#define PVP_VER 1
+#define PVP_VER 2   /* v2: + item[28], item_status (thrown items) */
 
 /* PvpHit.flags */
 #define PVPF_PROJECTILE  0x0001   /* the attack volume belonged to a spell/projectile actor (owner flag 0x100) */
 #define PVPF_OWNER_BOOST 0x0002   /* attacker misc_combat_flags 0x10000 (Combat_ComputeDamage step 12) */
+#define PVPF_ITEM        0x0010   /* a thrown item touched the victim: item[] / item_status are its record and
+                                     status word; the victim's PC uses it on its player (Item_UseOnActor) */
 #define PVPF_GRAB        0x0004   /* gloves: grab the stunned victim (no damage); the victim's PC attaches
                                      its player to the attacker's puppet (Actor_OnGrabbedByMount) */
 #define PVPF_THROW       0x0008   /* gloves: throw the held victim (Actor_TickWhileCarriedByMount throws) */
@@ -45,6 +47,9 @@ typedef struct {
     uint32_t acc_bits;      /* attacker accessory special bits (Player_CheckStatusFlag), e.g. 0x4000000 pierce */
     uint32_t serial;        /* attack volume serial (+4): one per armed hit window */
     uint8_t  reserved[4];
+    uint8_t  item[28];      /* PVPF_ITEM: the thrown item actor's record (+380) */
+    uint16_t item_status;   /* PVPF_ITEM: its status word (+180) */
+    uint16_t item_pad;
 } PvpHit;
 
 /* victim -> attacker: what the hit did (optional, for the attacker's damage number) */
@@ -62,7 +67,7 @@ typedef struct {
 #define PVPR_GRABBED 0x08   /* a PVPF_GRAB took: the victim is held */
 #define PVPR_DROPPED 0x04   /* not applied (PvP off here, other room, no attacker puppet, timed out) */
 
-typedef char pvp_hit_size_check[(sizeof(PvpHit) == 80) ? 1 : -1];
+typedef char pvp_hit_size_check[(sizeof(PvpHit) == 112) ? 1 : -1];
 
 /* monsters.c: hits between players and shared monsters (0 not mine, 1 counted, 2 rejected) */
 typedef int (__fastcall *PvpMonsterHitCb)(void *atk_vol, void *target_vol);
