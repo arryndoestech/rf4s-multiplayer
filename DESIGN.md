@@ -10,7 +10,81 @@ Two players on two PCs share one world over the internet. The host's save is the
 The guest gets a real second player body: it can walk, fight, use tools and be targeted by monsters.
 The engine has 3 party slots, so the practical ceiling is 3 players (§9).
 
-## 2. Architecture: deterministic input lockstep, guest = replica from boot
+## 2. Architecture: host-authoritative state sync (rebuild in progress, branch `state-sync`)
+
+The lockstep design (§2-old below) needs one shared simulation, so both players are always on the same
+map and any menu pauses both games. The rebuild drops lockstep: **every PC runs its own game freely**,
+and only the state that must agree is replicated.
+
+### Principles
+
+1. **You are slot 0 on your own PC.** Each player's own character is the game's normal player
+   (`g_playerActor[0]`, the global item pages, the global 100-byte record). Menus, HUD, camera,
+   dialogue, tools, fishing, KO and map exits then work natively and only on that PC. No pad swaps,
+   page swaps or camera hacks.
+2. **Maps are independent.** Each PC loads whatever map its player is on. When two players are on the
+   same map, each PC shows the other as a **puppet**: a second player actor driven only by received
+   position, facing and animation, with input, AI, collision triggers, pickups and damage disabled.
+3. **The host owns the shared world.** Story and event flags, the calendar and clock, weather, gold,
+   shared storage and the shipping bin, farm fields, NPC friendship and records, the barn, requests and
+   orders are replicated as **memory-region deltas**:
+   - every region in the catalogue (`state_regions.h`: base pointer RVA, offset, size, merge rule) is
+     snapshotted every few ticks; bytes that changed since the last snapshot are local changes;
+   - a guest sends its local changes to the host; the host applies them and sends its own changes plus
+     the accepted guest changes to every guest (the host is the single ordering point, so >2 players
+     work the same way);
+   - received bytes are written into memory and into the snapshot, so they are never echoed back;
+   - conflicts in one window: the host's value wins. Per-region merge rules cover the exceptions
+     (bit fields OR-merged where clearing never happens, counters such as gold summed as deltas, the
+     clock takes the later time).
+4. **Per-player state is never replicated:** the record, skills, bag/equipment/rune pages, held item,
+   outfit, position and map. The guest's copy lives on its own PC and is persisted on the host in the
+   sidecar `rf4_sNN_mp.sav` (§6): the guest uploads its payload every 10 s and on change; the host
+   writes the latest one when it saves.
+
+### Session flow
+
+1. **Join.** As today, the guest's storage is redirected and it receives the host's save folder at
+   startup (XFER). The guest picks the host's slot on its own title screen.
+2. **After the guest's load:** the host sends a full snapshot of every shared region (the live world
+   may be ahead of the file on disk, so drop-in joins work), and the guest applies its own payload from
+   the sidecar to slot 0 (a new guest keeps the host's character as its starting point, minus the bag).
+3. **Play.** Each PC ticks freely. Every tick each PC sends its player state (map id, position, facing,
+   motion id and frame, held item) unreliably; every 6 ticks the region deltas go out reliably.
+4. **Time.** Each PC's clock runs while its own player is in the field. The shared time is the later of
+   the reported times within a day, so a player in a menu never holds back the others, and the clock
+   never runs backwards.
+5. **Night.** Getting into bed asks "wait for the others?". The day ends when every player is in bed:
+   all PCs run the day change, then the host sends a full region snapshot so any RNG difference in the
+   day change converges to the host's result. Only the host saves (the guest's Save options are
+   disabled; its payload goes into the sidecar).
+6. **Events.** An event or cutscene plays only for the player who triggers it. Its flag changes reach
+   everyone through the region sync. While a story event runs on one PC, story triggers on the others
+   are held (v1: a "busy" bit in the player state).
+7. **Monsters, NPC positions, drops and effects are local** to each PC (v1). NPC schedules follow the
+   shared clock, so NPCs stand in the same places.
+
+### Pieces
+
+| File | Role |
+|---|---|
+| `net.c` | reliable ordered + unreliable channels over one UDP socket, fragmentation, acks, ping, up to 3 peers; game-independent, unit-tested |
+| `state_regions.h`, `state_sync.c` | the shared-state catalogue (verified against the save serializer) and the snapshot/delta/apply engine |
+| `puppet.c` | the remote player's actor: spawn/despawn on map match, apply received transforms and motions, inert to the world |
+| `mp.c` | session: join, XFER, slot-0 payload apply/upload, player-state messages, time rule, sleep barrier, guest save block |
+
+Removed with lockstep: the input exchange, tick barrier, determinism fences, movie sync, shared camera,
+leash, per-PC view, guest menu swap, guest tool/talk/warp/KO patches and the guest record swap.
+Kept: storage redirect + XFER, sidecar, frame limiter and Return-to-Title fix.
+
+### Testing without two instances on this VM
+
+- `net.c` and `state_sync.c`'s delta engine have host-only unit tests (two sockets / two buffers).
+- `mode=local` loops the session back inside one game: the local player's state is echoed as a puppet
+  with an offset, and region deltas go through the full encode → decode → apply path.
+- Two-PC tests later.
+
+## 2-old. Architecture being replaced: deterministic input lockstep, guest = replica from boot
 
 Both PCs run the full game. Each frame they exchange only controller input, and both apply the same
 input to the same tick, so both compute the same world. Nothing is serialised.
