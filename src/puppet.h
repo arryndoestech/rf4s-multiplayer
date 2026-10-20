@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 #define PUPPET_MAX_PEERS   3        /* peer index 1..3 (0 = this PC, never a puppet) */
-#define PUPPET_STATE_VER   1
+#define PUPPET_STATE_VER   2        /* 2: carried item, primary/secondary/tertiary held models, riding */
 
 /* PuppetState.flags */
 #define PST_IN_FIELD   0x01   /* sender is in the field on `map` (not loading, no fade): show a body */
@@ -14,6 +14,13 @@
 #define PST_LEST       0x04   /* control_flags 0x8000000 (clear = Frey) */
 #define PST_ANIM_LOOP  0x08   /* model flags bit 0x4: current clip loops */
 #define PST_BUSY       0x10   /* sender runs a scene/event (g_currentScene != NULL) */
+#define PST_RIDING     0x20   /* actor +0x10 bit 0x4000: sender rides a monster (the puppet is hidden) */
+
+/* PuppetState.equip_hide: the sender's held-item model is hidden this tick (MCModel +8 bit 0), so the
+ * puppet's matching model is forced hidden too (Invisible Stone, or any game rule that hides it) */
+#define PEQ_HIDE_PRIMARY   0x01   /* signal slot +232 (stats +248 task, item stats +180) */
+#define PEQ_HIDE_SECONDARY 0x02   /* signal slot +224 (stats +256 task: shield or 2nd dual blade) */
+#define PEQ_HIDE_TERTIARY  0x04   /* signal slot +240 (stats +264 task, item stats +184) */
 
 #pragma pack(push, 1)
 typedef struct {
@@ -38,9 +45,13 @@ typedef struct {
     uint16_t outfit_base;  /* actor +0x22C (= base model + 1) */
     uint16_t outfit;       /* actor +0x1E8 outfit variant */
     uint16_t scale;        /* actor +0x88 scale_x, Q12 (4096 Lest, 3904 Frey) */
-    uint16_t held_item;    /* reserved for the item in hand (v2; always 0 now) */
-    uint16_t weapon;       /* stats +180 equipped weapon item id (not rendered yet) */
-    uint8_t  reserved[10];
+    uint16_t carried;      /* item id held up / carried (carried entity +380 & 0x7FF; 0 = none). Sent only
+                              while stats +178 != 0, not riding, and actor +0x108 is an item (+0x10 bit 0x10) */
+    uint16_t weapon;       /* stats +180 primary held-model item id (weapon / tool; dual blades spawn 2 models) */
+    uint16_t shield;       /* stats +182 secondary held-model item id; bit 15 = suppressed by dual blades */
+    uint16_t accessory;    /* stats +184 tertiary held-model item id (category 0x23, head-bone model) */
+    uint8_t  equip_hide;   /* PEQ_* */
+    uint8_t  reserved[5];  /* zero */
 } PuppetState;
 #pragma pack(pop)
 
@@ -52,6 +63,8 @@ void puppet_update(int peer, const PuppetState *s);  /* newest received state fo
 void puppet_tick(void);                              /* once per game tick, before Task_RunTickChain (mp.c's tick hook) */
 void puppet_world_unloading(void);                   /* title / world teardown: forget bodies, touch nothing */
 void puppet_forget_peer(int peer);                   /* peer left: despawn its body */
+void *puppet_actor(int peer);                        /* peer 1..3 -> its live body (Actor_t*), or NULL */
+int  puppet_player_of(void *actor);                  /* Actor_t* -> peer index 1..3 whose body it is, or 0 */
 
 /* mode=local test helper: capture this PC's player, delay it `delay` ticks (0..60) and feed it to
  * peer 1 with x shifted by dx_q12. Call once per tick before puppet_tick(). */

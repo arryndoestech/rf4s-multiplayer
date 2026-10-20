@@ -19,4 +19,4 @@ int  options_is_session(int id);
 const char *options_key(int id);
 uint32_t options_session_bits(void);
 void options_apply_session_bits(uint32_t bits);
-void options_toggle_window(void);    /* F9 */
+const char *options_label(int id);

@@ -210,3 +210,161 @@ forward.
 - No minimap icon or name tag for the puppet.
 - Riding (`status_equip_flags` 0x4000 mounts the rider on the monster): the puppet would show the
   riding clip without the mount.
+
+## 11. Held models, carried item, riding (state v2)
+
+> **Verified** 2026-10-20 by reading the RF4S.exe IDB (read-only). Compiles (`cl /W4`, no warnings);
+> **not run in the game yet**. This section replaces the "Held item / weapon model" bullet of §3, the
+> field list of §7 and the first two bullets of §10.
+
+### 11.1 How the game draws what a player holds
+
+- **Held models** (weapon, tool, shield, second dual blade, visible accessory) are separate MCModels,
+  each owned by a small `"equip"` task that is a **child of the actor's task**.
+  `Actor_EquipStartingItemByNpcParam` (+0xD4630, `(actor, item id, 0.0f, slot*, 0.0f)`) picks the role
+  from the item category and calls `Actor_SpawnHeldItemSprite` (+0xD4B60):
+
+  | Category | Role | stats id | stats task | signal slot model | bone |
+  |---|---|---|---|---|---|
+  | 15..19, 24, 27..32 | primary | +180 | +248 | +232 | R hand |
+  | 25, 26 (dual blades) | primary **and** secondary | +180 | +248, +256 | +232, +224 | R, L hand |
+  | 33 (shield) | secondary (skipped while the primary is dual) | +182 | +256 | +224 | L hand |
+  | 35 | tertiary | +184 | +264 | +240 | head |
+  | 34, 36, 37 | nothing | | | | |
+  | 40, 41, 45..47 | kills the primary model, writes +180, no model | | | | |
+  | other (incl. id 0) | kills all three, zeroes +180/+182/+184 | | | | |
+
+  (stats = actor +0x130.) The "signal slot" is the `rf3CharNodeCallBackSignalSlot` at actor +0x250,
+  made by `Resource_ResolveBoneNames` (+0xA5F00) whenever a model is attached. Its CalculateWorld
+  callback (+0x9E4A0) copies the hand/head bone matrices into the slot (+0x10 L hand, +0x40 R hand,
+  +0x70 head; translation at +36 of each) and pushes them into the three registered models. Each
+  equip task's tick (`HeldItemSpriteTask_TickMain` +0xD5250) re-registers its model in the current
+  signal slot every tick (so a model re-attach keeps the gear), hides the model when the actor's node
+  is hidden or when its work +32 has bit **0x20000** (Invisible Stone, material 930, via
+  `Item_ComputeStats`), and removes itself when the stats id it points at (+180/+182/+184) changes.
+  There is no draw/sheathe state: the weapon is shown whenever it is equipped and the body is shown.
+- **`Player_OnEquipChanged`** (+0xB2570) = `Actor_RecomputeStats` + `Actor_EquipStartingItemByNpcParam`
+  + tool-charge fields (stats +92/+96) + dual-blade shield suppression (stats +182 |= 0x8000, and the
+  shield re-spawned when a non-dual weapon comes back) + `Player_LoadEquippedToolSprites` /
+  `Player_ClearEquippedToolSprites` (the HUD's tool icons). **Not used**: the puppet's item pages are
+  the local player's (the stats recompute would read them), and the HUD calls would show the remote
+  player's tool on the local HUD. So no cloned equipment page is needed either: the record (`slot*`)
+  only feeds `Item_ComputeStats` for the 0x20000 bit, and that bit is mirrored from the sender.
+- **Carried item** (crops, items held up, gifts): `Player_AttachHeldItem` (+0x172170) sets stats +178
+  = item id (1108 for a non-item), actor +0x108 = the carried entity, copies the record into equipment
+  page slot 0, and `Actor_BeginCarryingHeldEntityWithCloth` (+0xEBBC0) links the item actor
+  (`Item_SpawnVisualTask` +0xE9A20, an icon sprite): item +0x108 = carrier, node +136 =
+  `CarriedItem_TickSpriteFollowCarrier` (+0xEC520), node +144 = `Cloth_RenderSegmented` (+0xEC8E0),
+  node +152 = the item, velocity and height zeroed, control flags `& ~0x125 | 0x120` (| 0x40), task
+  tick = `Actor_TickHeldItem_FollowOrThrowOrDrop` (+0xEBD90). The node callback places the icon
+  between the carrier's two hand bones (signal slot +52 and +100, minus 8) and hides it when the
+  carrier's node is hidden or its `action_state` is 24/25. The follow tick is **not safe for a
+  puppet**: it rolls `g_mmixRandomState` for "slipped from the hand", calls
+  `Player_DecrementItemStackAfterUse` on the carrier (the puppet's page = the local player's page),
+  handles throws, and the item's default post-tick registers its hit volume (the local player could
+  pick it up).
+- **Riding**: `Player_BeginMountTransitionAndInstallTickAndAnchor` (+0xA4B70) sets actor +0x10 bit
+  0x4000, actor +0x108 = the mount, `action_state` 33 and positions the rider's node from the mount's
+  RIDE bone (node +128 callback).
+
+### 11.2 What the puppet does
+
+- **Capture** (sender, before the tick chain): stats +180/+182/+184 into `weapon` / `shield` /
+  `accessory`; the hidden bit (MCModel +8 bit 0) of the signal slot's three models into
+  `equip_hide`; `carried` = the carried item's record id (actor +0x108 +380 & 0x7FF) when stats +178
+  is non-zero, the entity is an item (+0x10 bit 0x10) and the sender is not riding; `PST_RIDING`
+  from actor +0x10 bit 0x4000.
+- **Held models** (`apply_equipment`): when the received triple differs from the one built, kill the
+  three equip tasks (task +0x20 |= 0x100), clear stats +248/+256/+264, the signal slot's
+  +224/+232/+240 and stats +180/+182/+184 (the default case of the game function), then call
+  `Actor_EquipStartingItemByNpcParam(body, id, 0, NULL, 0)` for the weapon, the shield (or just store
+  it when bit 15 says it is suppressed) and the accessory: the order
+  `Actor_ReapplyEquipmentAndRecomputeStats` uses. Every tick, set or clear bit 0x20000 in each
+  equip task's work +32 from `equip_hide` (only while stats +248/+256/+264 still holds the task this
+  code got back). The models are children of the body's task and are destroyed with it.
+- **Carried item** (`apply_carried`): when `carried` changes, kill the old item and spawn
+  `Item_SpawnVisualTask(body task, record{id})` as a **child of the body's task**, then do what the
+  carry link does (above) except the sound (`ItemFx_PlayDeliveredToContainerById`, played by the
+  attach for items), the carrier's state change and the equipment page write. Its task hooks are
+  replaced: tick = copy x, y, depth, room (+0x54), facing (+0x9E) and control flag 0x4 from the body
+  (the safe part of the follow tick); post-tick = `Actor_SyncSceneNodeTransformAndAnim` only (no hit
+  volume, no physics); destroy = a wrapper that forgets the pointer and runs the original
+  (`Actor_DestroyAndFreeResources`); +0x48 = empty. `Item_SpawnVisualTask` marks ids 1025..1082 as
+  discovered in the save buffer (`g_saveBuffer_itemDiscoveredBitset` +0xE94110); that word is saved
+  and restored around the call. Ids >= 0x454 have no icon: the task is killed and the id is not
+  retried. The body's destroy wrapper unlinks the item first (item +0x108, node callbacks).
+- **Riding**: the puppet is **hidden** while `PST_RIDING` is set (the mount is not replicated; the
+  rider would float in the riding pose). It reappears with the next state without the flag.
+- **API**: `puppet_actor(peer)` = the live body of peer 1..3 or NULL (also NULL while despawning);
+  `puppet_player_of(actor)` = 1..3 for a live body, **0** otherwise.
+
+### 11.3 PuppetState v2 (64 bytes, `PUPPET_STATE_VER` 2)
+
+| Offset | Field | Source |
+|---|---|---|
+| 0 | `seq` u16 | capture counter |
+| 2 | `map` u16 | `g_currentRoomId` |
+| 4 | `flags` u8 | `PST_IN_FIELD` 1, `PST_HIDDEN` 2, `PST_LEST` 4, `PST_ANIM_LOOP` 8, `PST_BUSY` 0x10, `PST_RIDING` 0x20 |
+| 5 | `version` u8 | 2 |
+| 6 / 7 | `tile_x` / `tile_y` i8 | actor +0xCC / +0xD0 |
+| 8 / 12 | `x` / `y` i32 | actor +0x58 / +0x5C |
+| 16 | `z` i32 | actor +0x50 |
+| 20 | `depth` i32 | actor +0x60 |
+| 24 | `facing` u16 | actor +0x9C |
+| 26 | `model_yaw` u16 | actor +0xA2 |
+| 28 | `anim` u16 | actor +0x1D0 |
+| 30 | `action_state` u16 | actor +0x1CC |
+| 32 | `anim_time` f32 | model +392 |
+| 36 | `anim_rate_q8` i16 | model +384 × 256 |
+| 38 | `model_res` u16 | actor +0x1D8 |
+| 40 | `model_base` u16 | actor +0x220 |
+| 42 | `anim_base` u16 | actor +0x222 |
+| 44 | `outfit_base` u16 | actor +0x22C |
+| 46 | `outfit` u16 | actor +0x1E8 |
+| 48 | `scale` u16 | actor +0x88 |
+| 50 | `carried` u16 | carried item id (was `held_item`, always 0 in v1) |
+| 52 | `weapon` u16 | stats +180 |
+| 54 | `shield` u16 | stats +182 (bit 15 = suppressed by dual blades) |
+| 56 | `accessory` u16 | stats +184 |
+| 58 | `equip_hide` u8 | `PEQ_HIDE_PRIMARY` 1, `PEQ_HIDE_SECONDARY` 2, `PEQ_HIDE_TERTIARY` 4 |
+| 59 | `reserved` u8[5] | zero |
+
+A v1 sender and a v2 receiver ignore each other's states (version check in `puppet_update`).
+
+### 11.4 Expected bytes (added to `puppet_install`)
+
+| Function | RVA | First bytes |
+|---|---|---|
+| `Actor_EquipStartingItemByNpcParam` | +0xD4630 | `48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57` |
+| `Item_SpawnVisualTask` | +0xE9A20 | `40 56 41 56 48 83 EC 28 4C 8B` |
+| `CarriedItem_TickSpriteFollowCarrier` (stored only) | +0xEC520 | `48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 70 48` |
+| `Cloth_RenderSegmented` (stored only) | +0xEC8E0 | `41 54 41 56 41 57 48 81 EC 00` |
+
+### 11.5 Minimap marker / name tag: skipped
+
+`Minimap_UpdateNpcIcons` (+0x13C680) positions one pre-built icon widget per NPC (minimap work +168 +
+8 × char id for ids < 50, the player icon is char 0) and three party-monster widgets (+544/+552/+560),
+every tick, from `g_playerActor[]` and the NPC table; unused widgets are hidden every tick. A puppet
+marker needs its own widget (built like the player icon in `MiniMap_BuildInitialIcons` +0x139160)
+and a hook that runs after `MiniMap_Tick` to place it, i.e. new UI construction plus an mp.c hook. Not
+cheap, so not done. No name-tag mechanism for actors was found.
+
+### 11.6 Test first
+
+1. **Held weapon** (mode=local): equip a sword; the echo should hold it in the right hand 30 ticks
+   later. Log: `held models -> weapon N shield 0 accessory 0 (tasks 100)`. Then a hoe, an axe, a
+   watering can, a fishing rod, a staff, dual blades (`tasks 110`, two blades), a sword + shield
+   (`tasks 110`), dual blades with a shield equipped (`shield N (suppressed)`). Check the local HUD
+   tool icon and the local stats do not change on each switch.
+2. **Model follows the hand** while the echo walks and attacks. A floating weapon at the body origin
+   means the signal slot was not linked (the equip tasks did not tick).
+3. **Gender/outfit change** with a weapon equipped: the weapon must stay in the hand after the
+   re-attach (one frame without bones is expected).
+4. **Carried item**: pick up a crop/item and hold it up: `carrying item N`, the icon above the echo's
+   head; throw/ship/put it down: icon gone. The local player must not be able to pick up the echo's
+   item, the item count must not change, and nothing may drop on the ground. Then carry a recipe
+   bread (id 1025..1082) and check the recipe list is unchanged.
+5. **Riding**: mount a monster; the echo disappears 30 ticks later and comes back after dismount.
+6. **Despawn with gear**: walk through a map exit while holding a weapon and carrying an item; no
+   crash, `body destroyed` logged, no stray icon or weapon left behind on the new map.
+7. **Invisible Stone** (if available): a weapon upgraded with it must be invisible on the echo too.

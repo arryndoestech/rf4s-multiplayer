@@ -1,0 +1,499 @@
+/* pvp.c: optional friendly fire (PvP) between players. See pvp.h and docs_pvp.md.
+ *
+ * Hit system recap (HitTask_Tick +0x243260): every frame, actors register hit volumes (448-byte
+ * records: actor +0xE8 body, +0xF0 AttackInfo, +0xF8) with HitTask_RegisterChildTaskInChannels
+ * (+0x243000). Volume +0x8A is its channel bit, +0x8B the channels it tests as an attacker.
+ * Players/companions: body ch0 (tests 0,2), weapon ch1 (tests ch2). Monsters/NPC bodies: ch2.
+ * Monster weapons: ch3 (tests ch0). Channel 7 is never used by the game.
+ *
+ * Here: the puppet's (otherwise unregistered) body volume goes into ch7 only, testing nothing, and
+ * only slot 0's AttackInfo gets test bit 7 - so monsters, companions, NPCs, thrown items and other
+ * players' things never touch it. Spells copy the caster's +0x8A/+0x8B at spawn
+ * (EffectTask_BindDescriptorAndApply +0xED450), so slot 0's spells hit puppets too.
+ * The attacker's handler call (call [a+0x98] = Combat_ResolveHit) is patched to go through
+ * pvp_pair_cb, which keeps Combat_ResolveHit away from the puppet. */
+#include <windows.h>
+#include <string.h>
+#include "rf4s.h"
+#include "patch.h"
+#include "pvp.h"
+
+/* puppet.c accessors (declared in puppet.h; repeated here so pvp.c does not depend on its other contents) */
+extern void *puppet_actor(int peer);          /* live body of peer 1..3, NULL if none or despawning */
+extern int   puppet_player_of(void *actor);   /* peer index 1..3 of a puppet body, 0 if not a puppet */
+
+/* ---------------------------------------------------------------- RF4S.exe RVAs */
+#define PVP_RVA_g_playerActor           0xE15078
+#define PVP_RVA_g_currentMapTask        0xE15188
+#define PVP_RVA_g_currentScene          0xE98FA8
+#define PVP_RVA_g_globalGameStateFlags  0xE94F6C
+#define PVP_RVA_g_currentRoomId         0x9EC578
+#define PVP_RVA_g_hitTaskScratchState   0xE9E778   /* -> HitScratch: +0 pool (256 ptrs), +0x30 u16 count */
+
+#define PVP_RVA_PairCallSite            0x2440BC   /* in Hit_InvokePairHandlersAndRecordRecentHitId: mov rax,[rbx+98h] .. call rax */
+#define PVP_RVA_Combat_ResolveHit       0xA2A50    /* (attack_vol, target_vol) -> 0 applied, 1 rejected */
+#define PVP_RVA_HitTask_Register        0x243000   /* HitTask_RegisterChildTaskInChannels(vol) */
+#define PVP_RVA_Action_TriggerAttacker  0xB55B0    /* (task, kind, payload[112]) hit spark (2) / flash (3) */
+#define PVP_RVA_DamageNumber_Spawn      0xB57F0    /* (actor, value, x_q12, y_q12, kind, 24, 0) */
+#define PVP_RVA_Player_CheckStatusFlag  0xB24C0    /* (actor, mask) -> accessory special bits & mask */
+#define PVP_RVA_Sfx_PlayAtWorldPos      0xA4770    /* (id, x_q12, y_q12, volume) */
+
+static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sig[] = {
+    { PVP_RVA_Combat_ResolveHit,      {0x48,0x89,0x5C,0x24,0x18,0x55,0x56,0x57,0x41,0x54}, "Combat_ResolveHit" },
+    { PVP_RVA_HitTask_Register,       {0x4C,0x8B,0x05,0x71,0xB7,0xC5,0x00,0x4C,0x8B,0xD1}, "HitTask_RegisterChildTaskInChannels" },
+    { PVP_RVA_Action_TriggerAttacker, {0x48,0x89,0x6C,0x24,0x10,0x48,0x89,0x74,0x24,0x20}, "Action_TriggerAttacker" },
+    { PVP_RVA_DamageNumber_Spawn,     {0x85,0xD2,0x0F,0x84,0x1A,0x03,0x00,0x00,0x53,0x55}, "DamageNumber_Spawn" },
+    { PVP_RVA_Player_CheckStatusFlag, {0x40,0x53,0x48,0x83,0xEC,0x20,0x8B,0xDA,0x48,0x85}, "Player_CheckStatusFlag" },
+    { PVP_RVA_Sfx_PlayAtWorldPos,     {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x6C,0x24,0x18}, "Sfx_PlayAtWorldPos" },
+};
+
+/* the 17 bytes at the pair-call site and what replaces them */
+static const uint8_t s_siteOld[17] = {
+    0x48,0x8B,0x83,0x98,0x00,0x00,0x00,   /* mov  rax, [rbx+98h]   attacker volume's handler */
+    0x48,0x85,0xC0,                       /* test rax, rax */
+    0x74,0x0D,                            /* jz   +0D (-> +0x2440D5) */
+    0x48,0x8B,0xCB,                       /* mov  rcx, rbx */
+    0xFF,0xD0                             /* call rax */
+};
+/* mov rcx,rbx ; mov rdx,rdi ; call rel32 <thunk -> pvp_pair_cb> ; nop6.  rdi = target volume
+ * (copied from rdx at +0x24403A). A NULL handler returns 0, which takes the same path as the jz. */
+
+/* ---------------------------------------------------------------- struct offsets */
+/* hit volume / AttackInfo (448 bytes) */
+#define HV_SERIAL      0x04
+#define HV_CHANNEL     0x8A   /* u8 channel bit */
+#define HV_TESTMASK    0x8B   /* u8 channels tested as attacker */
+#define HV_FLAGS       0x8C   /* u32: 1 collidable, 2 inactive, 0x40000000 done this frame */
+#define HV_OWNER       0x90
+#define HV_CB_ATTACKER 0x98   /* called as (self, other) when self is the attacker */
+#define HV_X           0xB0   /* i16 whole units */
+#define HV_Y           0xB2
+#define HV_Z           0xB4
+#define HV_OFS_X       0x150  /* i16 body offset added to the actor position (Actor_PostTick...) */
+#define HV_OFS_Y       0x152
+#define AI_KB_X        0x130  /* +304 */
+#define AI_KB_SPEED    0x134  /* +308 */
+#define AI_LAUNCH      0x138  /* +312 */
+#define AI_LAUNCH_ADD  0x13C  /* +316 */
+#define AI_FLAGS       0x140  /* +320 */
+#define AI_BASE        0x144  /* +324 */
+#define AI_MULT        0x148  /* +328 */
+#define AI_KB_STRENGTH 0x14C  /* +332 i16 */
+#define AI_HUNGER      0x14E  /* +334 */
+#define AI_PROC        0x154  /* +340 u16[7] */
+#define AI_HP_DRAIN    0x162  /* +354 */
+#define VOL_BYTES      0x1C0
+
+/* Actor_t (600 bytes) */
+#define A_TASK         0x000
+#define A_FLAGS        0x010  /* status_equip_flags: 1 player, 8 human, 0x100 projectile */
+#define A_NODE         0x018
+#define A_HITSTOP      0x030  /* u16 +48 / +50 hit-stop words */
+#define A_Z            0x050
+#define A_X            0x058
+#define A_Y            0x05C
+#define A_BODY_VOL     0x0E8
+#define A_ATTACK_VOL   0x0F0
+#define A_STATS        0x130
+#define A_LAST_ATTACKER 0x120 /* +288, written by Combat_ResolveHit */
+#define A_CONTROL      0x238  /* 0x20 = untouchable, 0x40000000 dying */
+#define A_MISC         0x23C  /* 0x10000 = damage boost (Combat_ComputeDamage step 12) */
+#define ACTOR_BYTES    600
+/* PlayerStats_t (608 bytes) */
+#define S_HP           0
+#define S_CRIT         72     /* crit_chance_q12 */
+#define S_ACCESSORY    408    /* EquipItemStats_t* : Player_CheckStatusFlag reads its +8 special_bits */
+#define STATS_BYTES    608
+/* Task_t */
+#define T_FLAGS        0x20   /* 0x100 kill */
+#define T_POOL         0x18   /* -> pool: +112 / +116 pause words */
+#define T_PARENT       0x58
+#define T_WORK         0xB0
+
+#define CH_PVP         0x80   /* channel 7 */
+#define GSF_FADE_      0x8000000u
+#define GSF_ARRIVING_  0x800000u
+#define GSF_NOT_GAME   0x401000u
+#define SE_ATTACK_01   0x1002279u   /* the "player was hit" sound Combat_PlayHitSfx... uses */
+
+#define AT(T, p, off) (*(T *)((uint8_t *)(p) + (off)))
+
+typedef int16_t (__fastcall *PairFn)(void *a, void *b);
+typedef int64_t (__fastcall *ResolveFn)(void *atk, void *target);
+typedef void    (__fastcall *RegisterFn)(void *vol);
+typedef int64_t (__fastcall *TriggerFn)(void *task, uint16_t kind, void *payload);
+typedef void    (__fastcall *DmgNumFn)(void *actor, int value, int x, int y, char kind, char a6, uint8_t a7);
+typedef uint32_t(__fastcall *CheckFlagFn)(void *actor, uint32_t mask);
+typedef void   *(__fastcall *SfxFn)(uint32_t id, int x, int y, float vol);
+
+/* ---------------------------------------------------------------- state */
+#define OUT_Q   16
+#define IN_Q    16
+#define RES_Q   16
+#define IN_TIMEOUT 90          /* ticks an incoming hit may wait for a puppet / an unpaused game */
+#define MAX_REG 4
+
+typedef struct { PvpHit h; int attacker; uint32_t t; } InHit;
+
+static int       s_ok, s_on;
+static PvpHit    s_out[OUT_Q];  static int s_outHead, s_outN;
+static InHit     s_in[IN_Q];    static int s_inHead, s_inN;
+static PvpResult s_res[RES_Q];  static int s_resHead, s_resN;
+static uint8_t  *s_reg[MAX_REG];             /* puppet volumes registered for the coming HitTask_Tick */
+static int       s_nreg;
+static __declspec(align(16)) uint8_t s_atk[VOL_BYTES];   /* victim side: the reconstructed AttackInfo */
+static __declspec(align(16)) uint8_t s_acc[272];         /* victim side: attacker's accessory stand-in */
+static uint32_t  s_serial = 0x50565000;
+
+static uint8_t *local_actor(void) { return RF4V(uint8_t *, PVP_RVA_g_playerActor); }
+static uint32_t gsf(void)         { return RF4V(uint32_t, PVP_RVA_g_globalGameStateFlags); }
+static int field_ok(void)
+{
+    return local_actor() && RF4V(void *, PVP_RVA_g_currentMapTask)
+        && !(gsf() & (GSF_ARRIVING_ | GSF_NOT_GAME | GSF_FADE_))
+        && !RF4V(void *, PVP_RVA_g_currentScene);
+}
+static int actor_paused(uint8_t *a)
+{
+    uint8_t *task = AT(uint8_t *, a, A_TASK), *pool = task ? AT(uint8_t *, task, T_POOL) : NULL;
+    return !pool || AT(uint32_t, pool, 112) || AT(uint32_t, pool, 116);
+}
+static int task_dying(uint8_t *a)
+{
+    uint8_t *task = AT(uint8_t *, a, A_TASK);
+    return !task || (AT(uint32_t, task, T_FLAGS) & 0x100);
+}
+
+/* the actor that owns an attack: a projectile/spell (flag 0x100) resolves to its parent task's
+ * actor, twice, as Combat_ResolveHit does (+0xA2A50, friendly-fire filter) */
+static uint8_t *resolve_owner(uint8_t *a, int *projectile)
+{
+    int i;
+    *projectile = 0;
+    for (i = 0; i < 2 && a && (AT(uint32_t, a, A_FLAGS) & 0x100); i++) {
+        uint8_t *task = AT(uint8_t *, a, A_TASK), *parent = task ? AT(uint8_t *, task, T_PARENT) : NULL;
+        *projectile = 1;
+        a = parent ? AT(uint8_t *, parent, T_WORK) : NULL;
+    }
+    return a;
+}
+
+/* ---------------------------------------------------------------- attacker side */
+
+static void push_out(const PvpHit *h)
+{
+    if (s_outN == OUT_Q) { s_outHead = (s_outHead + 1) % OUT_Q; s_outN--; }   /* drop the oldest */
+    s_out[(s_outHead + s_outN) % OUT_Q] = *h;
+    s_outN++;
+}
+
+/* local attack volume `a` touched puppet volume `b` (inside HitTask_Tick) */
+static void on_puppet_hit(uint8_t *a, uint8_t *b)
+{
+    uint8_t *me = local_actor(), *src = AT(uint8_t *, a, HV_OWNER), *owner, *puppet = AT(uint8_t *, b, HV_OWNER);
+    uint8_t *stats;
+    int proj, victim, i;
+    PvpHit h;
+    int payload[28];
+
+    owner = resolve_owner(src, &proj);
+    if (!me || owner != me || !puppet) return;              /* only slot 0's own attacks */
+    victim = puppet_player_of(puppet);
+    if (victim < 1) return;
+    if (AT(int32_t, a, AI_BASE) == 0) return;   /* Combat_ComputeDamage returns 0 for base 0 (negative = heal) */
+
+    memset(&h, 0, sizeof h);
+    h.victim = (uint8_t)victim;
+    h.version = PVP_VER;
+    h.room = RF4V(uint16_t, PVP_RVA_g_currentRoomId);
+    h.flags = (uint16_t)((proj ? PVPF_PROJECTILE : 0) | ((AT(uint32_t, me, A_MISC) & 0x10000) ? PVPF_OWNER_BOOST : 0));
+    stats = AT(uint8_t *, me, A_STATS);
+    /* Combat_ResolveHit takes the crit chance from the attack's actor: a projectile has no stats -> no crit */
+    if (stats && !proj) { int32_t c = AT(int32_t, stats, S_CRIT); h.crit_q12 = (uint16_t)(c < 0 ? 0 : c > 0xFFFF ? 0xFFFF : c); }
+    h.att_x = AT(int32_t, me, A_X);
+    h.att_y = AT(int32_t, me, A_Y);
+    h.anchor_x = AT(int16_t, a, HV_X);
+    h.anchor_y = AT(int16_t, a, HV_Y);
+    h.atk_flags = AT(uint32_t, a, AI_FLAGS);
+    h.base_atk = AT(int32_t, a, AI_BASE);
+    /* Combat_ComputeDamage step 5 raises a non-projectile fire attack by 4352/4096. The victim side
+     * replays every hit as non-projectile (the owner is the attacker's puppet), so undo it here. */
+    if (proj && (h.atk_flags & 1)) h.base_atk = (int32_t)(((int64_t)h.base_atk * 4096 + 2176) / 4352);
+    h.mult_q12 = AT(int32_t, a, AI_MULT);
+    h.kb_x = AT(int32_t, a, AI_KB_X);
+    h.kb_speed = AT(int32_t, a, AI_KB_SPEED);
+    h.launch = AT(int32_t, a, AI_LAUNCH);
+    h.launch_add = AT(int32_t, a, AI_LAUNCH_ADD);
+    h.kb_strength = AT(int16_t, a, AI_KB_STRENGTH);
+    h.hunger = AT(uint16_t, a, AI_HUNGER);
+    for (i = 0; i < 7; i++) h.proc[i] = AT(uint16_t, a, AI_PROC + 2 * i);
+    h.hp_drain = AT(uint16_t, a, AI_HP_DRAIN);
+    h.acc_bits = ((CheckFlagFn)RF4(PVP_RVA_Player_CheckStatusFlag))(me, 0xFFFFFFFFu);
+    h.serial = AT(uint32_t, a, HV_SERIAL);
+    push_out(&h);
+
+    /* local feedback only: hit-stop on the attacking actor (as Combat_ResolveHit), spark, flash, sound */
+    if (src) { AT(uint16_t, src, A_HITSTOP) = 5; AT(uint16_t, src, A_HITSTOP + 2) = 5; }
+    memset(payload, 0, sizeof payload);
+    payload[0] = ((h.anchor_x + AT(int16_t, b, HV_X)) << 11) & 0xFFFFF000;
+    payload[1] = ((h.anchor_y + AT(int16_t, b, HV_Y)) << 11) & 0xFFFFF000;
+    payload[17] = (int)(h.atk_flags & 0x7F);
+    if (AT(void *, puppet, A_TASK)) {
+        ((TriggerFn)RF4(PVP_RVA_Action_TriggerAttacker))(AT(void *, puppet, A_TASK), 2, payload);
+        ((TriggerFn)RF4(PVP_RVA_Action_TriggerAttacker))(AT(void *, puppet, A_TASK), 3, payload);
+    }
+    ((SfxFn)RF4(PVP_RVA_Sfx_PlayAtWorldPos))(SE_ATTACK_01, AT(int32_t, puppet, A_X), AT(int32_t, puppet, A_Y), 1.0f);
+    mp_log("pvp: hit puppet of player %d (base %d, flags %X, %s, serial %X)",
+           victim, h.base_atk, h.atk_flags, proj ? "projectile" : "melee", h.serial);
+}
+
+/* Replaces "call [a+98h]" in Hit_InvokePairHandlersAndRecordRecentHitId. a = attacker volume,
+ * b = target volume. Returns what the handler returns (0 = hit counted). */
+static int16_t __fastcall pvp_pair_cb(uint8_t *a, uint8_t *b)
+{
+    PairFn fn;
+    /* channel 7 is only ever set by register_puppet_volume, so this is a puppet body. Matching on
+     * the channel (not on this tick's list) also covers a stale pool entry left from a tick in which
+     * HitTask_Tick did not run, even after PvP was switched off: Combat_ResolveHit never sees a puppet. */
+    if (AT(uint8_t, b, HV_CHANNEL) == CH_PVP) {
+        if (s_on) on_puppet_hit(a, b);
+        return 0;       /* counted: the target's ring records this hit window, the attacker gets 0x408 */
+    }
+    fn = AT(PairFn, a, HV_CB_ATTACKER);
+    return fn ? fn(a, b) : 0;
+}
+
+/* Put the puppet's body volume into channel 7 for this frame's HitTask_Tick. */
+static void register_puppet_volume(uint8_t *puppet)
+{
+    uint8_t *vol = AT(uint8_t *, puppet, A_BODY_VOL), *node = AT(uint8_t *, puppet, A_NODE);
+    uint8_t *hs = RF4V(uint8_t *, PVP_RVA_g_hitTaskScratchState);
+    uint16_t n;
+    int i;
+    if (!vol || !hs || s_nreg >= MAX_REG) return;
+    if (task_dying(puppet) || (AT(uint32_t, puppet, A_CONTROL) & 0x40000020)) return;
+    if (node && (AT(uint32_t, node, 8) & 1)) return;                 /* hidden (scene here, or sender hidden) */
+    AT(uint8_t, vol, HV_CHANNEL) = CH_PVP;
+    AT(uint8_t, vol, HV_TESTMASK) = 0;                               /* never an attacker */
+    AT(uint8_t *, vol, HV_OWNER) = puppet;
+    AT(void *, vol, HV_CB_ATTACKER) = NULL;
+    AT(void *, vol, HV_CB_ATTACKER + 8) = NULL;                      /* +0xA0 target-side handler */
+    AT(uint32_t, vol, HV_FLAGS) = (AT(uint32_t, vol, HV_FLAGS) | 1) & ~0x40000002u;
+    /* what Actor_PostTickEnvironmentalAndStatusDamage (+0xA0A02..) does for the body volumes */
+    AT(int16_t, vol, HV_X) = (int16_t)(AT(int16_t, vol, HV_OFS_X) + (AT(int32_t, puppet, A_X) >> 12));
+    AT(int16_t, vol, HV_Y) = (int16_t)(AT(int16_t, vol, HV_OFS_Y) + (AT(int32_t, puppet, A_Y) >> 12));
+    AT(int16_t, vol, HV_Z) = 0;
+    s_reg[s_nreg++] = vol;
+    /* never twice in the pool: if HitTask_Tick did not run since the last tick the pool still holds
+     * it, and re-adding every tick would fill the 256-entry pool */
+    n = AT(uint16_t, hs, 0x30);
+    for (i = 0; i < n; i++) if (AT(uint8_t **, hs, 0)[i] == vol) return;
+    ((RegisterFn)RF4(PVP_RVA_HitTask_Register))(vol);
+}
+
+/* ---------------------------------------------------------------- victim side */
+
+static void push_result(int attacker, uint8_t flags, int damage, uint32_t serial)
+{
+    PvpResult *r;
+    if (s_resN == RES_Q) { s_resHead = (s_resHead + 1) % RES_Q; s_resN--; }
+    r = &s_res[(s_resHead + s_resN) % RES_Q];
+    memset(r, 0, sizeof *r);
+    r->attacker = (uint8_t)attacker;
+    r->flags = flags;
+    r->damage = damage;
+    r->serial = serial;
+    s_resN++;
+}
+
+/* Returns 1 when the entry is finished (applied or dropped), 0 to keep waiting. */
+static int apply_one(const InHit *e)
+{
+    const PvpHit *h = &e->h;
+    uint8_t *me = local_actor(), *mystats, *body, *p, *pstats;
+    uint8_t snapA[ACTOR_BYTES], snapS[STATS_BYTES];
+    void *myLastAttacker;
+    int32_t hp0, hp1, dx, dy;
+    int64_t rc;
+    int i;
+
+    if (!s_on || h->version != PVP_VER) { push_result(e->attacker, PVPR_DROPPED, 0, h->serial); return 1; }
+    if (!field_ok() || actor_paused(me)) return 0;                   /* menu/fade/scene here: wait */
+    if (h->room != RF4V(uint16_t, PVP_RVA_g_currentRoomId)) { push_result(e->attacker, PVPR_DROPPED, 0, h->serial); return 1; }
+    mystats = AT(uint8_t *, me, A_STATS);
+    body = AT(uint8_t *, me, A_BODY_VOL);
+    p = (uint8_t *)puppet_actor(e->attacker);
+    if (!mystats || !body || !p || task_dying(p)) return 0;          /* attacker's puppet not here (yet) */
+    dx = (h->att_x - AT(int32_t, me, A_X)) >> 12;
+    dy = (h->att_y - AT(int32_t, me, A_Y)) >> 12;
+    if (dx < -400 || dx > 400 || dy < -400 || dy > 400) {           /* stale / warped: not a real hit */
+        push_result(e->attacker, PVPR_DROPPED, 0, h->serial);
+        return 1;
+    }
+
+    /* AttackInfo as Attack_PopulateAttackInfoFromWeaponAndStatus / Combat_FillAttackInfoFromEffectKind
+     * leave it, owned by the attacker's puppet */
+    memset(s_atk, 0, sizeof s_atk);
+    AT(uint16_t, s_atk, 0) = 1;                                      /* shape 1 (unused by the resolver) */
+    AT(uint32_t, s_atk, HV_SERIAL) = ++s_serial;
+    memset(s_atk + 8, 0xFF, 0x80);
+    AT(uint32_t, s_atk, HV_FLAGS) = 0x201;
+    AT(uint8_t *, s_atk, HV_OWNER) = p;
+    AT(void *, s_atk, HV_CB_ATTACKER) = RF4(PVP_RVA_Combat_ResolveHit);
+    AT(int16_t, s_atk, HV_X) = h->anchor_x;
+    AT(int16_t, s_atk, HV_Y) = h->anchor_y;
+    AT(int32_t, s_atk, AI_KB_X) = h->kb_x;
+    AT(int32_t, s_atk, AI_KB_SPEED) = h->kb_speed;
+    AT(int32_t, s_atk, AI_LAUNCH) = h->launch;
+    AT(int32_t, s_atk, AI_LAUNCH_ADD) = h->launch_add;
+    AT(uint32_t, s_atk, AI_FLAGS) = h->atk_flags;
+    AT(int32_t, s_atk, AI_BASE) = h->base_atk;
+    AT(int32_t, s_atk, AI_MULT) = h->mult_q12;
+    AT(int16_t, s_atk, AI_KB_STRENGTH) = h->kb_strength;
+    AT(uint16_t, s_atk, AI_HUNGER) = h->hunger;
+    for (i = 0; i < 7; i++) AT(uint16_t, s_atk, AI_PROC + 2 * i) = h->proc[i];
+    AT(uint16_t, s_atk, AI_HP_DRAIN) = h->hp_drain;
+
+    /* dress the puppet as the attacker for the duration of the call; everything is restored */
+    pstats = AT(uint8_t *, p, A_STATS);
+    memcpy(snapA, p, sizeof snapA);
+    if (pstats) memcpy(snapS, pstats, sizeof snapS);
+    myLastAttacker = AT(void *, me, A_LAST_ATTACKER);
+    AT(uint32_t, p, A_FLAGS) = 8;            /* human, not "player" (no XP awards / attacker-side status
+                                                entries / player-only branches), not projectile/item */
+    AT(uint32_t, p, A_CONTROL) &= ~0x40000020u;
+    if (h->flags & PVPF_OWNER_BOOST) AT(uint32_t, p, A_MISC) |= 0x10000; else AT(uint32_t, p, A_MISC) &= ~0x10000u;
+    AT(int32_t, p, A_Z) = 0;                 /* Combat_ResolveHit refuses attackers above -180224 */
+    if (pstats) {
+        memset(s_acc, 0, sizeof s_acc);
+        AT(uint32_t, s_acc, 8) = h->acc_bits;    /* EquipItemStats_t.special_bits */
+        AT(int32_t, pstats, S_CRIT) = h->crit_q12;
+        AT(void *, pstats, S_ACCESSORY) = s_acc;
+    }
+    hp0 = AT(int32_t, mystats, S_HP);
+    rc = ((ResolveFn)RF4(PVP_RVA_Combat_ResolveHit))(s_atk, body);
+    hp1 = AT(int32_t, mystats, S_HP);
+    memcpy(p, snapA, sizeof snapA);
+    if (pstats) memcpy(pstats, snapS, sizeof snapS);
+    AT(void *, me, A_LAST_ATTACKER) = myLastAttacker;   /* no pointer to a puppet left in slot 0 */
+
+    push_result(e->attacker, (uint8_t)(PVPR_APPLIED | (hp1 <= 0 ? PVPR_KO : 0)), hp0 - hp1, h->serial);
+    mp_log("pvp: hit from player %d: %s, HP %d -> %d (base %d, flags %X)",
+           e->attacker, rc ? "rejected by Combat_ResolveHit" : "applied", hp0, hp1, h->base_atk, h->atk_flags);
+    return 1;
+}
+
+/* ---------------------------------------------------------------- API */
+
+int pvp_install(void)
+{
+    static const uint8_t nop6[6] = {0x66,0x0F,0x1F,0x44,0x00,0x00};
+    uint8_t with[17], *thunk;
+    int32_t rel;
+    int i;
+    s_ok = 0;
+    for (i = 0; i < (int)(sizeof s_sig / sizeof s_sig[0]); i++) {
+        if (memcmp(RF4(s_sig[i].rva), s_sig[i].b, sizeof s_sig[i].b)) {
+            mp_log("pvp: %s at +%X has unexpected bytes; PvP disabled", s_sig[i].name, s_sig[i].rva);
+            return 0;
+        }
+    }
+    if (!(thunk = exec_alloc(16))) { mp_log("pvp: no thunk memory"); return 0; }
+    thunk[0] = 0xFF; thunk[1] = 0x25; *(uint32_t *)(thunk + 2) = 0;    /* jmp [rip+0] */
+    *(uint64_t *)(thunk + 6) = (uint64_t)(uintptr_t)pvp_pair_cb;
+    with[0] = 0x48; with[1] = 0x8B; with[2] = 0xCB;                   /* mov rcx, rbx */
+    with[3] = 0x48; with[4] = 0x8B; with[5] = 0xD7;                   /* mov rdx, rdi */
+    with[6] = 0xE8;                                                   /* call thunk */
+    rel = (int32_t)(thunk - ((uint8_t *)RF4(PVP_RVA_PairCallSite) + 11));
+    memcpy(with + 7, &rel, 4);
+    memcpy(with + 11, nop6, 6);
+    if (!patch_bytes(PVP_RVA_PairCallSite, s_siteOld, with, 17, "pvp pair handler call")) return 0;
+    s_ok = 1;
+    mp_log("pvp: installed (off until enabled)");
+    return 1;
+}
+
+void pvp_set_enabled(int on)
+{
+    on = on ? 1 : 0;
+    if (on != s_on) mp_log("pvp: friendly fire %s", on ? "ON" : "off");
+    s_on = s_ok && on;
+    if (!s_on) {
+        uint8_t *me = local_actor(), *atk = me ? AT(uint8_t *, me, A_ATTACK_VOL) : NULL;
+        if (atk) AT(uint8_t, atk, HV_TESTMASK) &= (uint8_t)~CH_PVP;
+        s_inN = 0;
+    }
+}
+
+int pvp_enabled(void) { return s_on; }
+
+void pvp_tick(void)
+{
+    uint8_t *me, *atk;
+    int i, n;
+    s_nreg = 0;                      /* volumes from the last tick were tested by the last HitTask_Tick */
+    if (!s_ok || !s_on) return;
+    me = local_actor();
+    if (field_ok()) {
+        /* slot 0's weapon (and every spell cast from now on, which copies these masks) tests ch7 */
+        atk = AT(uint8_t *, me, A_ATTACK_VOL);
+        if (atk) AT(uint8_t, atk, HV_TESTMASK) |= CH_PVP;
+        for (i = 1; i <= 3; i++) {
+            uint8_t *p = (uint8_t *)puppet_actor(i);
+            if (p) register_puppet_volume(p);
+        }
+    }
+    /* incoming hits, oldest first; an entry that cannot be applied yet waits up to IN_TIMEOUT ticks */
+    n = s_inN;
+    for (i = 0; i < n; i++) {
+        InHit e = s_in[s_inHead];
+        s_inHead = (s_inHead + 1) % IN_Q;
+        s_inN--;
+        if (apply_one(&e)) continue;
+        if (mp_tick() - e.t > IN_TIMEOUT) { push_result(e.attacker, PVPR_DROPPED, 0, e.h.serial); continue; }
+        s_in[(s_inHead + s_inN) % IN_Q] = e;   /* back of the queue */
+        s_inN++;
+    }
+}
+
+int pvp_take_outgoing(PvpHit *out)
+{
+    if (!s_outN) return 0;
+    *out = s_out[s_outHead];
+    s_outHead = (s_outHead + 1) % OUT_Q;
+    s_outN--;
+    return 1;
+}
+
+void pvp_apply_incoming(const PvpHit *h, int attacker_player)
+{
+    InHit *e;
+    if (!h) return;
+    if (!s_on) { push_result(attacker_player, PVPR_DROPPED, 0, h->serial); return; }
+    if (s_inN == IN_Q) { s_inHead = (s_inHead + 1) % IN_Q; s_inN--; }
+    e = &s_in[(s_inHead + s_inN) % IN_Q];
+    e->h = *h;
+    e->attacker = attacker_player;
+    e->t = mp_tick();
+    s_inN++;
+}
+
+int pvp_take_result(PvpResult *out)
+{
+    if (!s_resN) return 0;
+    *out = s_res[s_resHead];
+    s_resHead = (s_resHead + 1) % RES_Q;
+    s_resN--;
+    return 1;
+}
+
+void pvp_show_result(int victim_player, const PvpResult *r)
+{
+    uint8_t *p;
+    if (!s_ok || !r || !(r->flags & PVPR_APPLIED) || r->damage <= 0) return;
+    p = (uint8_t *)puppet_actor(victim_player);
+    if (!p || !field_ok()) return;
+    /* kind 0 = the colour a monster's damage number uses (Combat_ApplyDamageAndEffects: kind 1 is a
+     * player-side defender, +4 crit); (24, 0) as that caller passes */
+    ((DmgNumFn)RF4(PVP_RVA_DamageNumber_Spawn))(p, r->damage, AT(int32_t, p, A_X), AT(int32_t, p, A_Y), 0, 24, 0);
+}

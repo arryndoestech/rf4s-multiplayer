@@ -38,17 +38,27 @@
 #define PUP_RVA_nsFileArchive_Load                0x241A50  /* (file index, flags 0x40, -, -) -> data, refcounted */
 #define PUP_RVA_nsFileArchive_Release             0x241B80  /* (file index, 0) */
 #define PUP_RVA_Resource_AttachToTask             0x9F100   /* (actor, file index, 1 = skinned model) */
+/* held models and the carried item (docs_puppet.md section 11) */
+#define PUP_RVA_Actor_EquipStartingItemByNpcParam 0xD4630   /* (actor, item id, 0.0f, slot or NULL, 0.0f) -> equip task; the visual half of Player_OnEquipChanged */
+#define PUP_RVA_Item_SpawnVisualTask              0xE9A20   /* (parent task, 28-byte item record) -> "item" task (icon sprite actor) */
+#define PUP_RVA_CarriedItem_TickSpriteFollowCarrier 0xEC520 /* node +136 callback of a carried item (stored, not called) */
+#define PUP_RVA_Cloth_RenderSegmented             0xEC8E0   /* node +144 callback of a carried item (stored, not called) */
+#define PUP_RVA_g_itemDiscoveredBitset            0xE94110  /* u32[]; Item_SpawnVisualTask sets the bit of ids 1025..1082 (save data) */
 
-/* first bytes of each function we call (checked once by puppet_install) */
-static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sig[] = {
-    { PUP_RVA_Player_CreatePlayerActorTask,       {0x41,0x56,0x48,0x83,0xEC,0x40,0xB2,0x3E,0xE8,0x43}, "Player_CreatePlayerActorTask" },
-    { PUP_RVA_Player_DestroyPlayerActorTask,      {0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x20}, "Player_DestroyPlayerActorTask" },
-    { PUP_RVA_Actor_PreTickFrameCleanupAndDecay,  {0x48,0x89,0x5C,0x24,0x18,0x48,0x89,0x74,0x24,0x20}, "Actor_PreTickFrameCleanupAndDecay" },
-    { PUP_RVA_Actor_SyncSceneNodeTransformAndAnim,{0x40,0x55,0x56,0x57,0x48,0x8D,0x6C,0x24,0xE0,0x48}, "Actor_SyncSceneNodeTransformAndAnim" },
-    { PUP_RVA_Actor_ApplyAnimArchiveToWidget,     {0x48,0x85,0xC9,0x0F,0x84,0x6B,0x03,0x00,0x00,0x55}, "Actor_ApplyAnimArchiveToWidget" },
-    { PUP_RVA_nsFileArchive_Load,                 {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C,0x24,0x10}, "nsFileArchive_Load" },
-    { PUP_RVA_nsFileArchive_Release,              {0x40,0x53,0x57,0x41,0x56,0x48,0x83,0xEC,0x40,0x48}, "nsFileArchive_Release" },
-    { PUP_RVA_Resource_AttachToTask,              {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10}, "Resource_AttachToTask" },
+/* first bytes of each function we call or store (checked once by puppet_install) */
+static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; } s_sig[] = {
+    { PUP_RVA_Player_CreatePlayerActorTask,       10, {0x41,0x56,0x48,0x83,0xEC,0x40,0xB2,0x3E,0xE8,0x43}, "Player_CreatePlayerActorTask" },
+    { PUP_RVA_Player_DestroyPlayerActorTask,      10, {0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x20}, "Player_DestroyPlayerActorTask" },
+    { PUP_RVA_Actor_PreTickFrameCleanupAndDecay,  10, {0x48,0x89,0x5C,0x24,0x18,0x48,0x89,0x74,0x24,0x20}, "Actor_PreTickFrameCleanupAndDecay" },
+    { PUP_RVA_Actor_SyncSceneNodeTransformAndAnim,10, {0x40,0x55,0x56,0x57,0x48,0x8D,0x6C,0x24,0xE0,0x48}, "Actor_SyncSceneNodeTransformAndAnim" },
+    { PUP_RVA_Actor_ApplyAnimArchiveToWidget,     10, {0x48,0x85,0xC9,0x0F,0x84,0x6B,0x03,0x00,0x00,0x55}, "Actor_ApplyAnimArchiveToWidget" },
+    { PUP_RVA_nsFileArchive_Load,                 10, {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C,0x24,0x10}, "nsFileArchive_Load" },
+    { PUP_RVA_nsFileArchive_Release,              10, {0x40,0x53,0x57,0x41,0x56,0x48,0x83,0xEC,0x40,0x48}, "nsFileArchive_Release" },
+    { PUP_RVA_Resource_AttachToTask,              10, {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10}, "Resource_AttachToTask" },
+    { PUP_RVA_Actor_EquipStartingItemByNpcParam,  16, {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x57}, "Actor_EquipStartingItemByNpcParam" },
+    { PUP_RVA_Item_SpawnVisualTask,               10, {0x40,0x56,0x41,0x56,0x48,0x83,0xEC,0x28,0x4C,0x8B}, "Item_SpawnVisualTask" },
+    { PUP_RVA_CarriedItem_TickSpriteFollowCarrier,16, {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xEC,0x70,0x48}, "CarriedItem_TickSpriteFollowCarrier" },
+    { PUP_RVA_Cloth_RenderSegmented,              10, {0x41,0x54,0x41,0x56,0x41,0x57,0x48,0x81,0xEC,0x00}, "Cloth_RenderSegmented" },
 };
 
 /* ---------------------------------------------------------------- struct offsets */
@@ -93,7 +103,33 @@ static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sig[] =
 #define M_TIME              392    /* float, current clip time */
 #define M_FLAG_LOOP         0x4
 
-#define STATS_WEAPON        180    /* u16 equipped weapon item id */
+#define A_ROOM              0x054  /* copied carrier -> carried item (Actor_TickHeldItem_FollowOrThrowOrDrop) */
+#define A_PREV_POS          0x064  /* x, y, depth of the previous tick */
+#define A_FACING2           0x09E  /* u16, copied carrier -> carried item while held */
+#define A_HELD_ENTITY       0x108  /* carrier: the carried entity / the mount; carried item: its carrier */
+#define A_SIGNAL_SLOT       0x250  /* rf3CharNodeCallBackSignalSlot (Resource_ResolveBoneNames) */
+#define I_ITEM_RECORD       380    /* item actor: its 28-byte record (u16 low 11 bits = id) */
+
+#define SF_ITEM             0x10   /* actor +0x10: entity is an item (Item_SpawnVisualTask sets 16) */
+#define SF_RIDING           0x4000 /* actor +0x10: mounted (Player_BeginMountTransitionAndInstallTickAndAnchor) */
+
+#define SS_MODEL_SECONDARY  224    /* signal slot: MCModel of held role 0 / 1 / 2 */
+#define SS_MODEL_PRIMARY    232
+#define SS_MODEL_TERTIARY   240
+
+#define STATS_HELD          178    /* u16 carried item id (1108 = carrying a non-item); Player_AttachHeldItem */
+#define STATS_WEAPON        180    /* u16 primary held-model id   (Actor_EquipStartingItemByNpcParam) */
+#define STATS_SHIELD        182    /* u16 secondary id, bit 15 = suppressed by dual blades (Player_OnEquipChanged) */
+#define STATS_ACCESSORY     184    /* u16 tertiary id */
+#define STATS_TASK_PRIMARY  248    /* "equip" Task_t* of each role (Actor_EquipStartingItemByNpcParam) */
+#define STATS_TASK_SECONDARY 256
+#define STATS_TASK_TERTIARY 264
+#define TASK_WORK           0xB0   /* Task_t +176: work buffer */
+#define EQW_ABILITY         32     /* equip task work +32: bit 0x20000 = model forced hidden (HeldItemSpriteTask_TickMain) */
+#define EQW_FORCE_HIDE      0x20000u
+#define NODE_CB_TICK        136    /* scene node callbacks used by a carried item */
+#define NODE_CB_RENDER      144
+#define NODE_CB_OWNER       152
 
 #define CF_LEST             0x8000000u
 #define CF_DYING            0x40000000u
@@ -116,13 +152,26 @@ typedef void  (__fastcall *ApplyAnimFn)(void *model, void *archive);
 typedef void *(__fastcall *LoadFn)(int index, int flags, int64_t a3, int64_t a4);
 typedef void  (__fastcall *ReleaseFn)(int index, int a2);
 typedef void  (__fastcall *AttachFn)(void *actor, int index, int mode);
+typedef void *(__fastcall *EquipFn)(void *actor, int16_t item, float spawnTime, void *slot, float flourish);
+typedef void *(__fastcall *SpawnItemFn)(void *parentTask, const void *record);
 
 typedef struct {
     uint8_t *actor;            /* NULL = free entry */
     int      dying;            /* kill flag set, destroy not seen yet */
     uint16_t keep[KEEP_CLIPS]; /* clip ids we hold an extra reference to (released in the destroy) */
     int      nkeep;
+    /* held models: what apply_equipment last built, and the three "equip" tasks it got back
+     * (each stays valid while stats +248/+256/+264 still holds it: only apply_equipment changes them) */
+    uint16_t eqId[3];          /* weapon, shield, accessory as received; eqValid = 0 forces a rebuild */
+    int      eqValid;
+    uint8_t *eqTask[3];        /* primary (+248), secondary (+256), tertiary (+264) */
+    /* carried item: an "item" task (child of the body's task) linked to the body as its carrier */
+    uint8_t *item;             /* its Actor_t, NULL = none (cleared by item_destroy) */
+    uint16_t itemId;
+    uint16_t itemFail;         /* id whose spawn failed (no icon); not retried */
 } Body;
+
+static DestroyFn s_itemDestroyOrig;   /* the item task's original +0x50 (j_Actor_DestroyAndFreeResources) */
 
 typedef struct {
     PuppetState ring[RING];
@@ -217,16 +266,72 @@ static void __fastcall puppet_posttick(void *actor)
     }
 }
 
+/* ---------------------------------------------------------------- carried item hooks
+ * The game's carried item is an "item" actor (Item_SpawnVisualTask) whose tick is
+ * Actor_TickHeldItem_FollowOrThrowOrDrop: it follows the carrier but also rolls the MMIX RNG for
+ * "slipped from the hand", calls Player_DecrementItemStackAfterUse on the carrier (= the LOCAL
+ * equipment page for a puppet), throws, and its default post-tick registers hit volumes (pickup).
+ * The puppet's item gets only the follow part; the hand position comes from the node callback
+ * CarriedItem_TickSpriteFollowCarrier (reads the carrier's signal-slot hand bones and hides the
+ * item unless the carrier's action_state is 14/16). */
+
+static void __fastcall item_tick(void *actor)
+{
+    uint8_t *a = (uint8_t *)actor, *c = AT(uint8_t *, a, A_HELD_ENTITY);
+    if (!c) return;
+    memcpy(a + A_PREV_POS, a + A_X, 12);
+    AT(int32_t, a, A_X) = AT(int32_t, c, A_X);
+    AT(int32_t, a, A_Y) = AT(int32_t, c, A_Y);
+    AT(int32_t, a, A_DEPTH) = AT(int32_t, c, A_DEPTH);
+    AT(int32_t, a, A_ROOM) = AT(int32_t, c, A_ROOM);
+    AT(uint16_t, a, A_FACING2) = AT(uint16_t, c, A_FACING2);
+    AT(uint32_t, a, A_CONTROL_FLAGS) = (AT(uint32_t, a, A_CONTROL_FLAGS) & ~4u) | (AT(uint32_t, c, A_CONTROL_FLAGS) & 4u);
+}
+
+static void __fastcall item_posttick(void *actor)
+{
+    if (AT(uint32_t, actor, A_MISC_FLAGS) & 4) return;
+    if (AT(void *, actor, A_NODE)) ((ActorFn)RF4(PUP_RVA_Actor_SyncSceneNodeTransformAndAnim))(actor);
+}
+
+/* the item task's destroy: forget it, then the original (Actor_DestroyAndFreeResources) */
+static void __fastcall item_destroy(void *actor, void *arg)
+{
+    int i;
+    for (i = 0; i < MAX_BODIES; i++) if (s_body[i].item == actor) { s_body[i].item = NULL; s_body[i].itemId = 0; }
+    if (s_itemDestroyOrig) s_itemDestroyOrig(actor, arg);
+}
+
+/* unlink and kill the body's carried item (it is destroyed in the next destroy phase) */
+static void drop_item(Body *b)
+{
+    uint8_t *it = b->item, *task, *node;
+    if (!it) return;
+    AT(void *, it, A_HELD_ENTITY) = NULL;
+    node = AT(uint8_t *, it, A_NODE);
+    if (node) {
+        AT(void *, node, NODE_CB_TICK) = NULL;
+        AT(void *, node, NODE_CB_RENDER) = NULL;
+        AT(uint32_t, node, N_FLAGS) |= 1;
+    }
+    task = AT(uint8_t *, it, A_TASK);
+    if (task) AT(uint32_t, task, P_TASK_FLAGS) |= 0x100;
+    b->item = NULL;
+    b->itemId = 0;
+}
+
 /* destroy: Player_DestroyPlayerActorTask zeroes g_playerActor[inner+8] (a companion's slot, or
  * nothing), Actor_DestroyAndFreeResources runs Save_SerializePlayerEquipment (writes the puppet's
  * stats into the LOCAL player's 100-byte record) and Player_ClearEquippedToolSprites marks the
- * HUD's tool sprites. Snapshot and restore all three around the original. */
+ * HUD's tool sprites. Snapshot and restore all three around the original. The held-model "equip"
+ * tasks and the carried item are children of the body's task and go with it. */
 static void __fastcall puppet_destroy(void *actor, void *arg)
 {
     void *pa[3], *pi[3], *menu;
     uint8_t rec[100];
     Body *b = body_of(actor);
     int i;
+    if (b) drop_item(b);
     memcpy(pa, party(), sizeof pa);
     memcpy(pi, partyInner(), sizeof pi);
     memcpy(rec, RF4(PUP_RVA_g_playerEquipmentBonus), sizeof rec);
@@ -355,6 +460,116 @@ static void apply_anim(Peer *p, Body *b, uint8_t *a, const PuppetState *s, float
     AT(float, model, M_TIME) = t - rate;
 }
 
+/* ---------------------------------------------------------------- held models + carried item */
+
+static const int s_taskOff[3]  = { STATS_TASK_PRIMARY, STATS_TASK_SECONDARY, STATS_TASK_TERTIARY };
+static const int s_slotOff[3]  = { SS_MODEL_PRIMARY, SS_MODEL_SECONDARY, SS_MODEL_TERTIARY };
+static const uint8_t s_hideBit[3] = { PEQ_HIDE_PRIMARY, PEQ_HIDE_SECONDARY, PEQ_HIDE_TERTIARY };
+
+/* Rebuild the body's held models from (weapon, shield, accessory) = the sender's stats +180/+182/+184.
+ * Player_OnEquipChanged is not used: it also runs Actor_RecomputeStats (the puppet's item pages are
+ * the LOCAL player's), sets tool charge fields and calls Player_LoadEquippedToolSprites /
+ * Player_ClearEquippedToolSprites (the HUD's tool icons). Its visual half is
+ * Actor_EquipStartingItemByNpcParam, which spawns each model as an "equip" child task of the body's
+ * task, linked to the body's signal slot (hand / head bones). The slot argument is NULL: it only
+ * feeds Item_ComputeStats -> work +32, and the one visible bit of that (0x20000, hidden) is mirrored
+ * from the sender each tick instead. */
+static void apply_equipment(Body *b, uint8_t *a, const PuppetState *s)
+{
+    uint8_t *stats = AT(uint8_t *, a, A_STATS), *slot = AT(uint8_t *, a, A_SIGNAL_SLOT);
+    EquipFn equip = (EquipFn)RF4(PUP_RVA_Actor_EquipStartingItemByNpcParam);
+    uint16_t want[3];
+    int k;
+    if (!stats || !slot) return;
+    want[0] = s->weapon & 0x7FFF; want[1] = s->shield; want[2] = s->accessory & 0x7FFF;
+    if (!b->eqValid || memcmp(want, b->eqId, sizeof want)) {
+        /* what the default case of Actor_EquipStartingItemByNpcParam does: kill all three models */
+        for (k = 0; k < 3; k++) {
+            uint8_t *t = AT(uint8_t *, stats, s_taskOff[k]);
+            if (t) AT(uint32_t, t, P_TASK_FLAGS) |= 0x100;
+            AT(void *, stats, s_taskOff[k]) = NULL;
+            AT(void *, slot, s_slotOff[k]) = NULL;
+        }
+        AT(uint16_t, stats, STATS_WEAPON) = AT(uint16_t, stats, STATS_SHIELD) = AT(uint16_t, stats, STATS_ACCESSORY) = 0;
+        /* the order Actor_ReapplyEquipmentAndRecomputeStats uses: weapon, shield, accessory */
+        if (want[0]) equip(a, (int16_t)want[0], 0.0f, NULL, 0.0f);   /* dual blades (25/26) spawn primary + secondary */
+        if (want[1] & 0x8000) AT(uint16_t, stats, STATS_SHIELD) = want[1];   /* suppressed by dual blades: no model */
+        else if (want[1]) equip(a, (int16_t)want[1], 0.0f, NULL, 0.0f);
+        if (want[2]) equip(a, (int16_t)want[2], 0.0f, NULL, 0.0f);
+        for (k = 0; k < 3; k++) b->eqTask[k] = AT(uint8_t *, stats, s_taskOff[k]);
+        memcpy(b->eqId, want, sizeof want);
+        b->eqValid = 1;
+        mp_log("puppet: held models -> weapon %u shield %u%s accessory %u (tasks %d%d%d)",
+               want[0], want[1] & 0x7FFF, (want[1] & 0x8000) ? " (suppressed)" : "", want[2],
+               b->eqTask[0] != NULL, b->eqTask[1] != NULL, b->eqTask[2] != NULL);
+    }
+    /* mirror the sender's per-model hidden bit (HeldItemSpriteTask_TickMain hides a model whose work
+     * +32 has 0x20000, every tick) */
+    for (k = 0; k < 3; k++) {
+        uint8_t *t = b->eqTask[k], *w;
+        if (!t || AT(uint8_t *, stats, s_taskOff[k]) != t) continue;
+        w = AT(uint8_t *, t, TASK_WORK);
+        if (!w) continue;
+        if (s->equip_hide & s_hideBit[k]) AT(uint32_t, w, EQW_ABILITY) |= EQW_FORCE_HIDE;
+        else AT(uint32_t, w, EQW_ABILITY) &= ~EQW_FORCE_HIDE;
+    }
+}
+
+/* What Player_AttachHeldItem + Actor_BeginCarryingHeldEntityWithCloth do to link an item to a
+ * carrier, minus: the carrier's state change, the old item being dropped into the world, the equipment
+ * page slot 0 write, the pickup sound (ItemFx_PlayDeliveredToContainerById) and the follow tick. */
+static void apply_carried(Body *b, uint8_t *a, uint16_t id)
+{
+    uint8_t rec[32], *task, *it, *node, *ptask = AT(uint8_t *, a, A_TASK);
+    uint32_t *disc, discSave = 0;
+    id &= 0x7FF;
+    if (id == b->itemId && (id == 0 || b->item)) return;
+    if (b->item) drop_item(b);
+    b->itemId = 0;
+    if (!id || id == b->itemFail || !ptask) return;
+    memset(rec, 0, sizeof rec);
+    *(uint16_t *)rec = id;
+    /* Item_SpawnVisualTask marks ids 1025..1082 as discovered in the save buffer: undo that */
+    disc = (uint32_t *)RF4(PUP_RVA_g_itemDiscoveredBitset) + (id >> 5);
+    discSave = *disc;
+    task = (uint8_t *)((SpawnItemFn)RF4(PUP_RVA_Item_SpawnVisualTask))(ptask, rec);
+    *disc = discSave;
+    if (!task) { b->itemFail = id; return; }
+    it = AT(uint8_t *, task, TASK_WORK);
+    node = it ? AT(uint8_t *, it, A_NODE) : NULL;
+    if (!it || !node) {   /* ids >= 0x454 have no icon */
+        AT(uint32_t, task, P_TASK_FLAGS) |= 0x100;
+        b->itemFail = id;
+        mp_log("puppet: carried item %u has no icon; not shown", id);
+        return;
+    }
+    if (!s_itemDestroyOrig) s_itemDestroyOrig = AT(DestroyFn, task, P_TASK_DESTROY);
+    AT(void *, task, P_TASK_TICK)      = (void *)item_tick;
+    AT(void *, task, P_TASK_POST_TICK) = (void *)item_posttick;
+    AT(void *, task, P_TASK_DESTROY)   = (void *)item_destroy;
+    AT(void *, it, A_CB_ANIM_END)      = (void *)puppet_noop;   /* was Actor_ReleaseHeldEntityAsProjectile */
+    /* Actor_BeginCarryingHeldEntityWithCloth */
+    AT(uint32_t, it, A_STATUS_FLAGS) &= ~0x100000u;
+    AT(void *, it, A_HELD_ENTITY) = a;
+    AT(int32_t, it, A_X) = AT(int32_t, a, A_X);
+    AT(int32_t, it, A_Y) = AT(int32_t, a, A_Y);
+    AT(int32_t, it, A_DEPTH) = AT(int32_t, a, A_DEPTH);
+    memcpy(it + A_PREV_POS, it + A_X, 12);
+    AT(void *, node, NODE_CB_TICK)   = RF4(PUP_RVA_CarriedItem_TickSpriteFollowCarrier);
+    AT(void *, node, NODE_CB_RENDER) = RF4(PUP_RVA_Cloth_RenderSegmented);
+    AT(void *, node, NODE_CB_OWNER)  = it;
+    memset(it + 0x70, 0, 12);       /* velocity +112/+116/+120 */
+    AT(int32_t, it, A_Z) = 0;
+    {
+        uint32_t cf = AT(uint32_t, it, A_CONTROL_FLAGS);
+        if (AT(uint32_t, it, A_STATUS_FLAGS) & SF_ITEM) { AT(void *, it, 0x198) = NULL; cf |= 0x40; }
+        AT(uint32_t, it, A_CONTROL_FLAGS) = (cf & 0xFFFFFEDBu) | 0x120u;
+    }
+    b->item = it;
+    b->itemId = id;
+    mp_log("puppet: carrying item %u", id);
+}
+
 /* ---------------------------------------------------------------- interpolation */
 
 static const PuppetState *ring_get(const Peer *p, uint32_t su)
@@ -418,7 +633,7 @@ int puppet_install(void)
     int i;
     s_ok = 0;
     for (i = 0; i < (int)(sizeof s_sig / sizeof s_sig[0]); i++) {
-        if (memcmp(RF4(s_sig[i].rva), s_sig[i].b, sizeof s_sig[i].b)) {
+        if (memcmp(RF4(s_sig[i].rva), s_sig[i].b, s_sig[i].n)) {
             mp_log("puppet: %s at +%X has unexpected bytes; puppets disabled", s_sig[i].name, s_sig[i].rva);
             return 0;
         }
@@ -468,10 +683,26 @@ int puppet_capture(PuppetState *o)
     o->outfit_base = (uint16_t)AT(int32_t, a, A_OUTFIT_BASE);
     o->outfit = AT(uint16_t, a, A_OUTFIT);
     o->scale = (uint16_t)AT(int32_t, a, A_SCALE_X);
-    /* held_item: not captured yet (actor +0x1F0, DESIGN's "held item", is cleared by the food-buff
-     * timer in Actor_PreTickFrameCleanupAndDecay, so it looks like the eaten-food record) */
+    if (AT(uint32_t, a, A_STATUS_FLAGS) & SF_RIDING) o->flags |= PST_RIDING;
     stats = AT(uint8_t *, a, A_STATS);
-    if (stats) o->weapon = AT(uint16_t, stats, STATS_WEAPON);
+    if (stats) {
+        uint8_t *slot = AT(uint8_t *, a, A_SIGNAL_SLOT), *ent = AT(uint8_t *, a, A_HELD_ENTITY);
+        int k;
+        o->weapon = AT(uint16_t, stats, STATS_WEAPON);
+        o->shield = AT(uint16_t, stats, STATS_SHIELD);
+        o->accessory = AT(uint16_t, stats, STATS_ACCESSORY);
+        /* the held-model hidden bits as last drawn (this runs before the tick chain) */
+        if (slot)
+            for (k = 0; k < 3; k++) {
+                uint8_t *m = AT(uint8_t *, slot, s_slotOff[k]);
+                if (m && (AT(uint32_t, m, N_FLAGS) & 1)) o->equip_hide |= s_hideBit[k];
+            }
+        /* the carried item (actor +0x1F0, DESIGN's "held item", is the eaten-food record, not this):
+         * Player_AttachHeldItem sets stats +178 and actor +0x108 = the item actor (+0x10 bit 0x10);
+         * while riding +0x108 is the mount */
+        if (AT(uint16_t, stats, STATS_HELD) && ent && !(o->flags & PST_RIDING) && (AT(uint32_t, ent, A_STATUS_FLAGS) & SF_ITEM))
+            o->carried = AT(uint16_t, ent, I_ITEM_RECORD) & 0x7FF;
+    }
     return o->map;
 }
 
@@ -505,6 +736,23 @@ void puppet_forget_peer(int peer)
     memset(p->have, 0, sizeof p->have);
     p->any = 0;
     p->playValid = 0;
+}
+
+void *puppet_actor(int peer)
+{
+    const Body *b;
+    if (!s_ok || peer < 1 || peer > PUPPET_MAX_PEERS || s_peer[peer].body < 0) return NULL;
+    b = &s_body[s_peer[peer].body];
+    return (b->actor && !b->dying) ? b->actor : NULL;
+}
+
+int puppet_player_of(void *actor)
+{
+    int i;
+    if (!s_ok || !actor) return 0;
+    for (i = 1; i <= PUPPET_MAX_PEERS; i++)
+        if (s_peer[i].body >= 0 && s_body[s_peer[i].body].actor == actor && !s_body[s_peer[i].body].dying) return i;
+    return 0;
 }
 
 void puppet_tick(void)
@@ -548,7 +796,10 @@ void puppet_tick(void)
         AT(uint16_t, a, A_FACING) = c.facing;
         AT(uint16_t, a, A_MODEL_YAW) = c.model_yaw;
         apply_anim(p, &s_body[p->body], a, &c, animTime);
-        p->hide = (c.flags & PST_HIDDEN) || RF4V(void *, PUP_RVA_g_currentScene) != NULL;
+        apply_equipment(&s_body[p->body], a, &c);
+        apply_carried(&s_body[p->body], a, (c.flags & PST_RIDING) ? 0 : c.carried);
+        /* riding: the mount is not replicated, so the rider (riding clip, floating) is hidden */
+        p->hide = (c.flags & (PST_HIDDEN | PST_RIDING)) || RF4V(void *, PUP_RVA_g_currentScene) != NULL;
     }
 }
 

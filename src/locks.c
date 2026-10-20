@@ -1,0 +1,628 @@
+/* Per-container locks against item duplication (docs_locks.md).
+ *
+ * Every hook here runs on the game thread. RVAs were read from the RF4S.exe IDB (2026-10-20);
+ * every site is byte-checked before it is written (hook_call / patch_bytes refuse otherwise). */
+#include <windows.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "patch.h"
+#include "rf4s.h"
+#include "locks.h"
+
+/* ------------------------------------------------------------------ RF4S.exe addresses */
+
+/* g_sceneActionHandlerTable: 702 x ScriptVMOpFn, indexed by the full opcode. The dispatcher
+ * (SceneAction_DispatchTableWithCleanup +0x1F4AC0) tail-jumps to the slot with rcx =
+ * &g_currentSceneContext, rdx = vm. A handler returns 1 = "not done, run me again next frame",
+ * 0 = done (the script moves on). */
+#define RVA_SceneActionTable            0x4DB790
+#define OP_OPEN_MENU                    375   /* Script_VMOp_TriggerWorldInteractionAction */
+#define OP_CAL_MENU                     376   /* Script_VMOp_BeginCalendarContextualInteraction */
+#define OP_TAKE_ANY                     428   /* Script_VMOp_TakeItemFromAnyContainer */
+#define RVA_Op_OpenMenu                 0x211AF0
+#define RVA_Op_CalMenu                  0x211C20
+#define RVA_Op_TakeAny                  0x20FEC0
+#define CTX_MENU_ID                     25    /* g_currentSceneContext +25: pending OpenMenu id (u8) */
+#define CTX_OP_STATE                    56    /* +56 low 3 bits: 0 = op 375/376 not yet dispatched */
+
+#define RVA_Inventory_CollectAllPages   0x48900
+#define RVA_Inventory_AddItemToPage     0x46640
+#define RVA_Item_PackSlotFields         0x41C10
+#define RVA_Toast_SpawnInstantMessage   0x4BF20
+
+/* every E8 call of Inventory_CollectAllPages (all 13 in the exe) */
+static const uint32_t k_collectSites[] = {
+    0x47521,   /* Inventory_TrySwapOrMoveSlot: bag-full fallback when unequipping */
+    0x477A5,   /* Crafting_OnExit_ReturnGridSlotsToInventory */
+    0x54AC3,   /* CookingMenu_TickFrame_HandleModeCycleAndDevAutoIngredients */
+    0x55382,   /* Recipe_RefreshIngredientCheck */
+    0x702CF,   /* craft station list builder (sub +0x6FF70) */
+    0x72B36,   /* CraftStationMenu_Tick */
+    0x73CC1,   /* CraftMenu_IngredientCellCursorHitTest_cb */
+    0x73DCB,   /* CraftMenu_BuildIngredientGridPage (the container tabs) */
+    0x757D3,   /* CraftStationMenu_scriptfn_9 */
+    0x77E90,   /* rf4SynthesisPaletteBy6_Step11_AutoFillIngredientSlots */
+    0x78342, 0x78835, 0x79350,   /* rf4SynthesisPaletteBy6_Step27_TickIngredientsAndRpCost */
+};
+/* Item_UseOrGiveToActor (+0x1F9BD0): the held item thrown at a container object */
+static const uint32_t k_depositSites[] = {
+    0x1F9E2D,  /* shipping bin (char 2430) */
+    0x1FA06A,  /* shop box (2428) */
+    0x1FA117,  /* storage chest (2429) */
+    0x1FA177,  /* fridge (2414/2415) */
+    0x1FA22A,  /* tool box / wardrobe / bookshelf / weapon rack (0x96D/0x955/0x94F/0x945), page in rdx */
+};
+
+typedef char     (__fastcall *OpFn)(void *ctx, void *vm);
+typedef uint64_t (__fastcall *CollectFn)(void **pages);
+typedef char     (__fastcall *AddItemFn)(uint8_t *slot, void *page);
+typedef void     (__fastcall *PackSlotFn)(uint8_t *slot, uint32_t itemId, uint32_t level, uint32_t flags5);
+typedef void    *(__fastcall *ToastFn)(void *parent, char altVtbl, float x, float y, int color,
+                                       const char *msg, int p7, int numA, int numB);
+
+/* ------------------------------------------------------------------ tuning */
+
+#define LOCK_TIMEOUT        180   /* frames without a reply: refuse (host unreachable) */
+#define RELEASE_DELAY       10    /* frames between the last write and the release (> the 6-frame delta period) */
+#define GRANT_DELAY         10    /* host: frames before a grant goes out (its latest deltas go first) */
+#define MENU_CLOSED_FRAMES  10    /* field-menu flag clear this long = the container screen is gone */
+#define OPEN_GIVEUP         600   /* a granted open that never reached the menu */
+#define REPLY_UNUSED        120   /* a grant nobody picked up (the script went away) */
+#define TAKE_RETRY          30    /* op 428 re-asks this often while refused */
+#define MAX_DEPOSITS        128
+
+#define CRAFT_MASK  (LK_BIT(LK_FRIDGE) | LK_BIT(LK_STORAGE) | LK_BIT(LK_WEAPONS) | LK_BIT(LK_WARDROBE) | LK_BIT(LK_TOOLS))
+#define TAKE_MASK   ((uint16_t)(LK_ALL & ~LK_BIT(LK_SHOPBOX)))   /* what op 428 scans */
+
+/* ------------------------------------------------------------------ state */
+
+enum { AQ_WAIT, AQ_GRANTED, AQ_DENIED };
+enum { RQ_IDLE, RQ_WAIT, RQ_DONE };
+enum { MS_NONE, MS_OPENING, MS_MENU };
+
+static int      s_installed;
+static int      s_toastOn;
+static uint32_t s_lastToast;
+
+/* this PC (host and guest) */
+static uint16_t s_held;                  /* granted to this PC and not yet released */
+static uint16_t s_relMask;               /* release scheduled ... */
+static uint32_t s_relAt;                 /* ... at this frame */
+static struct { int state; uint8_t seq; uint8_t op; uint16_t mask, granted; uint32_t t; } s_req;
+static struct { int phase; int id; uint16_t mask; uint32_t t; int saw; int clear; } s_menu;
+static uint32_t s_takeRetryAt;
+static int      s_takeNoticed;
+
+/* host only */
+static int8_t   s_owner[16];             /* page index -> player (0 = host, 1..3 guests), -1 free */
+static struct { int peer; MsgLockReply r; uint32_t at; int used; } s_replies[8];
+static struct { uint8_t c, from; uint8_t item[28]; } s_dep[MAX_DEPOSITS];
+static int      s_depN;
+
+/* test knobs (RF4MP_LOCKTEST="busy=0x10,frames=900,delay=20"), for mode=local */
+static uint16_t s_testBusy;
+static uint32_t s_testFrames, s_testDelay, s_testStart;
+static int      s_testArmed;
+static struct { uint8_t seq; uint16_t mask, granted; uint32_t at; int used; } s_selfReply;
+
+static OpFn      s_origOpen, s_origCal, s_origTake;
+static CollectFn s_origCollect;
+static AddItemFn s_origAdd;
+
+/* ------------------------------------------------------------------ helpers */
+
+static uint32_t now(void) { return mp_tick(); }
+static int      elapsed(uint32_t since, uint32_t n) { return (uint32_t)(now() - since) >= n; }
+static int      due(uint32_t at) { return (int32_t)(now() - at) >= 0; }
+/* someone else shares the world (the busy= test knob pretends so in mode=local) */
+static int      others(void) { return mp_session_running() || (s_testBusy && mp_is_host()); }
+static int      active(void) { return mp_is_host() || others(); }   /* the host keeps its table even alone */
+
+static uint8_t *item_db(void) { return RF4V(uint8_t *, RVA_g_itemDatabase); }
+static void    *page_of(int c)
+{
+    uint8_t *db = item_db();
+    return db ? *(void **)(db + 8 * c) : NULL;
+}
+static int container_of(const void *page)
+{
+    int c;
+    if (!page) return -1;
+    for (c = LK_FRIDGE; c <= LK_SHOPBOX; c++) if (page_of(c) == page) return c;
+    return -1;
+}
+static int item_count(const uint8_t *slot) { return *(const uint16_t *)slot >> 11; }
+
+static void toast(const char *msg)
+{
+    void *parent;
+    mp_log("locks: %s", msg);
+    if (!s_toastOn || (s_lastToast && !elapsed(s_lastToast, 90))) return;
+    if (!(parent = RF4V(void *, RVA_g_gameMainTask))) return;
+    s_lastToast = now() | 1;
+    /* same arguments as the game's own call in rf4ShipmentReport_Tick: alt vtable, x 0, y 64 */
+    ((ToastFn)RF4(RVA_Toast_SpawnInstantMessage))(parent, 1, 0.0f, 64.0f, 0, msg, 0, 0, 0);
+}
+
+/* Read script argument k (1 = the token at idx-3, 2 = idx-5), exactly like ops 375/376 do. */
+static int vm_arg(const uint8_t *vm, int k, int *out)
+{
+    uint32_t n, cnt;
+    const uint32_t *arr;
+    if (!vm || !(n = *(const uint32_t *)(vm + 52))) return 0;
+    if (!(arr = *(const uint32_t *const *)(vm + 40))) return 0;
+    cnt = arr[n - 1];
+    if (cnt < (uint32_t)k || n < 2 * cnt + 1) return 0;
+    *out = (int)arr[n - 1 - 2 * k];
+    return 1;
+}
+
+/* OpenMenu id (docs/21 table, cross-checked with World_DispatchInteractionEvent +0x1F75B0) -> boxes */
+static uint16_t mask_for_menu(int id, int *any)
+{
+    *any = 0;
+    switch (id) {
+    case 23: return LK_BIT(LK_FRIDGE);      /* Trigger_ScriptAction_01 -> rf4Storage, right page 3 */
+    case 12: return LK_BIT(LK_STORAGE);     /* _02 -> page 4 */
+    case 45: return LK_BIT(LK_BOOKSHELF);   /* _03 -> page 5 (rune page on the left) */
+    case 54: return LK_BIT(LK_WEAPONS);     /* _04 -> page 6 */
+    case 55: return LK_BIT(LK_WARDROBE);    /* _05 -> page 7 */
+    case 56: return LK_BIT(LK_TOOLS);       /* _06 -> page 8 */
+    case 53: return LK_BIT(LK_SHIPPING);    /* _07 -> page 9 */
+    case 74: return LK_BIT(LK_SHOPBOX);     /* _08 -> page 10 */
+    }
+    /* craft stations (actions 32..55, CraftStationMenuTask): ingredients come from every box
+     * Inventory_CollectAllPages lists. Take whichever are free; the rest are hidden. */
+    if (id == 14 || (id >= 16 && id <= 22) || (id >= 58 && id <= 73)) { *any = 1; return CRAFT_MASK; }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ host: the table */
+
+static void send_reply(int peer, uint8_t seq, uint16_t mask, uint16_t granted, uint32_t delay)
+{
+    int i;
+    MsgLockReply r;
+    r.type = M_LOCKREPLY; r.seq = seq; r.mask = mask; r.granted = granted;
+    if (delay) for (i = 0; i < 8; i++) if (!s_replies[i].used) {
+        s_replies[i].used = 1; s_replies[i].peer = peer; s_replies[i].r = r; s_replies[i].at = now() + delay;
+        return;
+    }
+    mp_lock_send(peer, &r, sizeof r);
+}
+
+static void host_release(int player, uint16_t mask)
+{
+    int c;
+    for (c = LK_FRIDGE; c <= LK_SHOPBOX; c++)
+        if ((mask & LK_BIT(c)) && s_owner[c] == player) s_owner[c] = -1;
+}
+
+void locks_host_handle(int player, uint16_t mask, int op, uint16_t *granted)
+{
+    uint16_t ok = 0;
+    int c;
+    mask &= LK_ALL;
+    if (granted) *granted = 0;
+    if (op == LK_RELEASE) { host_release(player, mask); return; }
+    for (c = LK_FRIDGE; c <= LK_SHOPBOX; c++)
+        if ((mask & LK_BIT(c)) && (s_owner[c] < 0 || s_owner[c] == player)) ok |= LK_BIT(c);
+    if (op == LK_ACQUIRE && ok != mask) ok = 0;
+    for (c = LK_FRIDGE; c <= LK_SHOPBOX; c++) if (ok & LK_BIT(c)) s_owner[c] = (int8_t)player;
+    if (granted) *granted = ok;
+}
+
+/* ------------------------------------------------------------------ this PC: requests */
+
+static void send_release(uint16_t mask)
+{
+    mask &= s_held;
+    if (!mask) return;
+    s_held &= (uint16_t)~mask;
+    if (mp_is_host()) host_release(0, mask);
+    else {   /* also while resyncing: the host still has us in its table (send_to drops it if the net is down) */
+        MsgLock m;
+        m.type = M_LOCK; m.seq = 0; m.op = LK_RELEASE; m.mask = mask;
+        mp_lock_send(0, &m, sizeof m);
+    }
+}
+
+static void schedule_release(uint16_t mask)
+{
+    if (!mask) return;
+    s_relMask |= mask;
+    s_relAt = now() + RELEASE_DELAY;
+}
+
+void locks_on_reply(uint8_t seq, uint16_t granted)
+{
+    if (s_req.state == RQ_WAIT && seq == s_req.seq) {
+        s_req.granted = granted;
+        s_req.state = RQ_DONE;
+        s_req.t = now();
+        return;
+    }
+    /* answer to a request this PC gave up on: hand back what it does not use */
+    granted &= (uint16_t)~s_held;
+    if (granted) {
+        s_held |= granted;
+        send_release(granted);
+    }
+}
+
+/* One step of "get these boxes". Called every frame by the waiting op until it is not AQ_WAIT. */
+static int acquire_step(uint16_t need, int op, uint16_t *granted)
+{
+    *granted = 0;
+    if (s_req.state == RQ_DONE && s_req.mask != need) {   /* someone else's result: drop it */
+        uint16_t g = (uint16_t)(s_req.granted & ~s_held);
+        s_req.state = RQ_IDLE;
+        if (g) { s_held |= g; send_release(g); }
+    }
+    if (s_req.state == RQ_IDLE) {
+        MsgLock m;
+        s_relMask &= (uint16_t)~need;          /* a lingering release of these is cancelled */
+        if ((s_held & need) == need) { *granted = need; return AQ_GRANTED; }
+        s_req.state = RQ_WAIT;
+        s_req.seq++;
+        s_req.op = (uint8_t)op;
+        s_req.mask = need;
+        s_req.t = now();
+        m.type = M_LOCK; m.seq = s_req.seq; m.op = (uint8_t)op; m.mask = need;
+        if (mp_is_host()) {
+            uint16_t g;
+            locks_host_handle(0, need, op, &g);
+            if (s_testDelay) {   /* pretend to be a guest: the answer arrives later */
+                s_selfReply.used = 1; s_selfReply.seq = m.seq; s_selfReply.mask = need;
+                s_selfReply.granted = g; s_selfReply.at = now() + s_testDelay;
+            } else locks_on_reply(m.seq, g);
+        } else {
+            mp_lock_send(0, &m, sizeof m);
+        }
+    }
+    if (s_req.state == RQ_WAIT) {
+        if (!elapsed(s_req.t, LOCK_TIMEOUT)) return AQ_WAIT;
+        mp_log("locks: no answer from the host for boxes %03X", need);
+        s_req.state = RQ_IDLE;   /* a late grant is released by locks_on_reply */
+        return AQ_DENIED;
+    }
+    /* RQ_DONE for this mask */
+    s_req.state = RQ_IDLE;
+    s_held |= s_req.granted;
+    if (op == LK_ACQUIRE && s_req.granted != need) {
+        send_release(s_req.granted);
+        return AQ_DENIED;
+    }
+    *granted = s_req.granted;
+    return AQ_GRANTED;
+}
+
+/* ------------------------------------------------------------------ op 375 / 376: container screens */
+
+static char open_now(OpFn orig, void *ctx, void *vm)
+{
+    char r = orig(ctx, vm);
+    if (((uint8_t *)ctx)[CTX_OP_STATE] & 7) {   /* World_DispatchInteractionEvent fired the trigger */
+        s_menu.phase = MS_MENU;
+        s_menu.t = now();
+        s_menu.saw = 0;
+        s_menu.clear = 0;
+    }
+    return r;
+}
+
+static char menu_op(OpFn orig, void *ctx, void *vm, int argk)
+{
+    int id, any, res;
+    uint16_t need, got;
+    if (!active() || (((uint8_t *)ctx)[CTX_OP_STATE] & 7)) return orig(ctx, vm);
+    if (!vm_arg((const uint8_t *)vm, argk, &id)) return orig(ctx, vm);
+    id &= 0xFF;
+    if (!(need = mask_for_menu(id, &any))) return orig(ctx, vm);
+    if (s_menu.phase == MS_OPENING && s_menu.id == id) return open_now(orig, ctx, vm);
+    if (s_menu.phase != MS_NONE) {   /* an older screen never reported closing: hand it back first */
+        schedule_release(s_menu.mask);
+        s_menu.phase = MS_NONE;
+    }
+    res = acquire_step(need, any ? LK_ACQUIRE_ANY : LK_ACQUIRE, &got);
+    if (res == AQ_WAIT) return 1;                  /* the script waits; the game keeps running */
+    if (res == AQ_DENIED) {
+        toast("Someone else is using this.");
+        return 0;                                   /* op done, nothing opened */
+    }
+    if (any && got != need) toast("Some storage is in use by someone else.");
+    s_menu.phase = MS_OPENING;
+    s_menu.id = id;
+    s_menu.mask = got;
+    s_menu.t = now();
+    return open_now(orig, ctx, vm);
+}
+
+static char __fastcall open_menu_hook(void *ctx, void *vm) { return menu_op(s_origOpen, ctx, vm, 1); }
+static char __fastcall cal_menu_hook(void *ctx, void *vm)  { return menu_op(s_origCal, ctx, vm, 2); }
+
+/* ------------------------------------------------------------------ op 428: quest item takes */
+
+static char __fastcall take_any_hook(void *ctx, void *vm)
+{
+    int res;
+    uint16_t got;
+    char r;
+    if (!others()) return s_origTake(ctx, vm);
+    if (s_takeRetryAt && !due(s_takeRetryAt)) return 1;
+    res = acquire_step(TAKE_MASK, LK_ACQUIRE, &got);
+    if (res == AQ_WAIT) return 1;
+    if (res == AQ_DENIED) {   /* the op cannot be skipped (the quest would pay without taking): wait */
+        if (!s_takeNoticed) { toast("Waiting for someone to close their storage."); s_takeNoticed = 1; }
+        s_takeRetryAt = now() + TAKE_RETRY;
+        return 1;
+    }
+    s_takeRetryAt = 0;
+    s_takeNoticed = 0;
+    r = s_origTake(ctx, vm);
+    schedule_release(got);
+    return r;
+}
+
+/* ------------------------------------------------------------------ CollectAllPages: hide boxes we do not hold */
+
+static uint64_t __fastcall collect_hook(void **pages)
+{
+    uint64_t r = s_origCollect(pages);
+    int n = (int)(r & 0xFFFF), i, k = 0;
+    if (!others() || n > 16) return r;
+    for (i = 0; i < n; i++) {
+        int c = container_of(pages[i]);
+        if (c >= LK_FRIDGE && !(s_held & LK_BIT(c))) continue;
+        pages[k++] = pages[i];
+    }
+    for (i = k; i < n && i < 16; i++) pages[i] = NULL;
+    return (r & ~(uint64_t)0xFFFF) | (uint64_t)k;
+}
+
+/* ------------------------------------------------------------------ deposits (thrown into a box) */
+
+static void accept_all(uint8_t *slot)   /* what Inventory_AddItemToPage leaves on full success */
+{
+    uint32_t keep = *(uint32_t *)(slot + 24);
+    ((PackSlotFn)RF4(RVA_Item_PackSlotFields))(slot, 0, 0, 0);
+    *(uint32_t *)(slot + 24) = keep;
+}
+
+static void into_own_bag(uint8_t *item, const char *why)
+{
+    void *bag = page_of(1);
+    if (bag && item_count(item)) s_origAdd(item, bag);
+    if (item_count(item))
+        mp_log("locks: %s: %d x item %u did not fit anywhere and is lost", why, item_count(item),
+               *(uint16_t *)item & 0x7FF);
+}
+
+/* host: run one deposit now; what does not fit goes back to the depositor */
+static void host_apply_deposit(int c, int from, const uint8_t *item)
+{
+    uint8_t slot[28];
+    void *page = page_of(c);
+    memcpy(slot, item, sizeof slot);
+    if (!page) return;
+    s_origAdd(slot, page);
+    if (!item_count(slot)) return;
+    if (from == 0) into_own_bag(slot, "box full");
+    else {
+        MsgDeposit m;
+        m.type = M_DEPOSITBACK; m.container = (uint8_t)c;
+        memcpy(m.item, slot, sizeof m.item);
+        mp_lock_send(from, &m, sizeof m);
+    }
+}
+
+static void host_deposit(int c, int from, const uint8_t *item)
+{
+    if (s_owner[c] < 0) { host_apply_deposit(c, from, item); return; }
+    if (s_depN < MAX_DEPOSITS) {   /* someone has the box open: apply when they close it */
+        s_dep[s_depN].c = (uint8_t)c;
+        s_dep[s_depN].from = (uint8_t)from;
+        memcpy(s_dep[s_depN].item, item, 28);
+        s_depN++;
+        return;
+    }
+    mp_log("locks: deposit queue full; box %d gets the item now", c);
+    host_apply_deposit(c, from, item);
+}
+
+static char __fastcall deposit_hook(uint8_t *slot, void *page)
+{
+    int c;
+    if (!slot || !others() || (c = container_of(page)) < LK_FRIDGE || !item_count(slot))
+        return s_origAdd(slot, page);
+    if (mp_is_host()) {
+        if (s_owner[c] < 0 || s_owner[c] == 0) return s_origAdd(slot, page);
+        host_deposit(c, 0, slot);
+    } else {
+        MsgDeposit m;
+        m.type = M_DEPOSIT; m.container = (uint8_t)c;
+        memcpy(m.item, slot, sizeof m.item);
+        mp_lock_send(0, &m, sizeof m);
+    }
+    accept_all(slot);   /* the item leaves the hand; the box contents come back through the region sync */
+    return 1;
+}
+
+/* ------------------------------------------------------------------ messages, tick, lifecycle */
+
+int locks_on_message(int peer, const uint8_t *msg, int len)
+{
+    if (len < 1) return 0;
+    switch (msg[0]) {
+    case M_LOCK:
+        if (mp_is_host() && peer > 0 && len >= (int)sizeof(MsgLock)) {
+            const MsgLock *m = (const MsgLock *)msg;
+            uint16_t g;
+            locks_host_handle(peer, m->mask, m->op, &g);
+            if (m->op != LK_RELEASE) send_reply(peer, m->seq, m->mask, g, g ? GRANT_DELAY : 0);
+        }
+        return 1;
+    case M_LOCKREPLY:
+        if (!mp_is_host() && len >= (int)sizeof(MsgLockReply))
+            locks_on_reply(((const MsgLockReply *)msg)->seq, ((const MsgLockReply *)msg)->granted);
+        return 1;
+    case M_DEPOSIT:
+        if (mp_is_host() && peer > 0 && len >= (int)sizeof(MsgDeposit)) {
+            const MsgDeposit *m = (const MsgDeposit *)msg;
+            if (m->container >= LK_FRIDGE && m->container <= LK_SHOPBOX && item_count(m->item))
+                host_deposit(m->container, peer, m->item);
+        }
+        return 1;
+    case M_DEPOSITBACK:
+        if (!mp_is_host() && len >= (int)sizeof(MsgDeposit)) {
+            uint8_t slot[28];
+            memcpy(slot, ((const MsgDeposit *)msg)->item, sizeof slot);
+            mp_log("locks: box %d was full; %d item(s) back to the bag", msg[1], item_count(slot));
+            into_own_bag(slot, "box full");
+        }
+        return 1;
+    }
+    return 0;
+}
+
+void locks_tick(void)
+{
+    int i;
+    if (!s_installed) return;
+
+    /* test knob: a pretend player 3 holds s_testBusy for s_testFrames once a world is loaded */
+    if (s_testBusy && mp_is_host() && item_db()) {
+        if (!s_testArmed) {
+            s_testArmed = 1; s_testStart = now();
+            locks_host_handle(3, s_testBusy, LK_ACQUIRE_ANY, NULL);
+            mp_log("locks test: player 3 holds boxes %03X for %u frames", s_testBusy, s_testFrames);
+        } else if (s_testArmed == 1 && s_testFrames && elapsed(s_testStart, s_testFrames)) {
+            s_testArmed = 2;
+            host_release(3, s_testBusy);
+            mp_log("locks test: player 3 released boxes %03X", s_testBusy);
+        }
+    }
+    if (s_selfReply.used && due(s_selfReply.at)) {
+        s_selfReply.used = 0;
+        locks_on_reply(s_selfReply.seq, s_selfReply.granted);
+    }
+
+    /* the container screen: GSF 0x800 is set by World_FireTrigger and cleared by
+     * Game_TickAfterFadeOutInitTwinFadeInAndInterrupt after the screen's return fade */
+    if (s_menu.phase == MS_MENU) {
+        if (RF4V(uint32_t, RVA_g_globalGameStateFlags) & GSF_FIELD_MENU) { s_menu.saw = 1; s_menu.clear = 0; }
+        else if (++s_menu.clear >= MENU_CLOSED_FRAMES && (s_menu.saw || elapsed(s_menu.t, OPEN_GIVEUP))) {
+            schedule_release(s_menu.mask);
+            s_menu.phase = MS_NONE;
+        }
+    } else if (s_menu.phase == MS_OPENING && elapsed(s_menu.t, OPEN_GIVEUP)) {
+        mp_log("locks: box screen %d never opened; releasing", s_menu.id);
+        schedule_release(s_menu.mask);
+        s_menu.phase = MS_NONE;
+    }
+    if (s_req.state == RQ_DONE && elapsed(s_req.t, REPLY_UNUSED)) {   /* the script went away */
+        uint16_t g = (uint16_t)(s_req.granted & ~s_held);
+        s_req.state = RQ_IDLE;
+        if (g) { s_held |= g; send_release(g); }
+    }
+    if (s_relMask && due(s_relAt)) {
+        uint16_t m = s_relMask;
+        s_relMask = 0;
+        send_release(m);
+    }
+
+    if (mp_is_host()) {
+        for (i = 0; i < 8; i++)
+            if (s_replies[i].used && due(s_replies[i].at)) {
+                s_replies[i].used = 0;
+                mp_lock_send(s_replies[i].peer, &s_replies[i].r, sizeof s_replies[i].r);
+            }
+        for (i = 0; i < s_depN; ) {
+            if (s_owner[s_dep[i].c] < 0 && item_db()) {
+                host_apply_deposit(s_dep[i].c, s_dep[i].from, s_dep[i].item);
+                s_dep[i] = s_dep[--s_depN];
+            } else i++;
+        }
+    }
+}
+
+void locks_player_left(int peer)
+{
+    int i;
+    if (!mp_is_host() || peer <= 0) return;
+    host_release(peer, LK_ALL);
+    for (i = 0; i < 8; i++) if (s_replies[i].used && s_replies[i].peer == peer) s_replies[i].used = 0;
+    /* its queued deposits stay: the items already left that player's hand */
+}
+
+void locks_reset(void)
+{
+    int i;
+    if (s_depN) mp_log("locks: %d queued deposit(s) dropped with the world", s_depN);
+    s_held = s_relMask = 0;
+    memset(&s_req, 0, sizeof s_req);
+    memset(&s_menu, 0, sizeof s_menu);
+    memset(s_replies, 0, sizeof s_replies);
+    memset(&s_selfReply, 0, sizeof s_selfReply);
+    s_takeRetryAt = 0;
+    s_takeNoticed = 0;
+    s_depN = 0;
+    for (i = 0; i < 16; i++) s_owner[i] = -1;
+    if (s_testArmed == 1) s_testArmed = 0;   /* re-arm the pretend holder for the next world */
+}
+
+uint16_t locks_held(void) { return s_held; }
+
+/* ------------------------------------------------------------------ install */
+
+static int patch_slot(int op, uint32_t expectRva, void *hook)
+{
+    uint64_t expect = (uint64_t)(g_base + expectRva), with = (uint64_t)hook;
+    char what[48];
+    snprintf(what, sizeof what, "script op %d handler", op);
+    return patch_bytes(RVA_SceneActionTable + 8u * (uint32_t)op, (const uint8_t *)&expect,
+                       (const uint8_t *)&with, 8, what);
+}
+
+static void read_test_knobs(void)
+{
+    const char *e = getenv("RF4MP_LOCKTEST"), *p;
+    const char *t = getenv("RF4MP_LOCKTOAST");
+    s_toastOn = t ? atoi(t) != 0 : 0;
+    if (!e) return;
+    if ((p = strstr(e, "busy="))) s_testBusy = (uint16_t)(strtoul(p + 5, NULL, 0) & LK_ALL);
+    if ((p = strstr(e, "frames="))) s_testFrames = (uint32_t)strtoul(p + 7, NULL, 0);
+    if ((p = strstr(e, "delay="))) s_testDelay = (uint32_t)strtoul(p + 6, NULL, 0);
+    mp_log("locks test knobs: busy %03X frames %u delay %u", s_testBusy, s_testFrames, s_testDelay);
+}
+
+void locks_install(void)
+{
+    int i, ok;
+    if (s_installed) return;
+    read_test_knobs();
+    locks_reset();
+    s_origOpen    = (OpFn)RF4(RVA_Op_OpenMenu);
+    s_origCal     = (OpFn)RF4(RVA_Op_CalMenu);
+    s_origTake    = (OpFn)RF4(RVA_Op_TakeAny);
+    s_origCollect = (CollectFn)RF4(RVA_Inventory_CollectAllPages);
+    s_origAdd     = (AddItemFn)RF4(RVA_Inventory_AddItemToPage);
+
+    if (!patch_slot(OP_OPEN_MENU, RVA_Op_OpenMenu, (void *)open_menu_hook))
+        mp_log("locks: OpenMenu (op 375) not hooked; container screens are NOT locked");
+    if (!patch_slot(OP_CAL_MENU, RVA_Op_CalMenu, (void *)cal_menu_hook))
+        mp_log("locks: op 376 not hooked");
+    if (!patch_slot(OP_TAKE_ANY, RVA_Op_TakeAny, (void *)take_any_hook))
+        mp_log("locks: op 428 not hooked; quest item takes do not wait for open boxes");
+    for (i = 0, ok = 0; i < (int)(sizeof k_collectSites / sizeof k_collectSites[0]); i++)
+        ok += hook_call(k_collectSites[i], RVA_Inventory_CollectAllPages, (void *)collect_hook);
+    if (ok != (int)(sizeof k_collectSites / sizeof k_collectSites[0]))
+        mp_log("locks: CollectAllPages hooks %d/%d", ok, (int)(sizeof k_collectSites / sizeof k_collectSites[0]));
+    for (i = 0, ok = 0; i < (int)(sizeof k_depositSites / sizeof k_depositSites[0]); i++)
+        ok += hook_call(k_depositSites[i], RVA_Inventory_AddItemToPage, (void *)deposit_hook);
+    if (ok != (int)(sizeof k_depositSites / sizeof k_depositSites[0]))
+        mp_log("locks: deposit hooks %d/%d", ok, (int)(sizeof k_depositSites / sizeof k_depositSites[0]));
+    s_installed = 1;
+    mp_log("locks installed (toast %s)", s_toastOn ? "on" : "off");
+}

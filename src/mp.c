@@ -26,9 +26,8 @@
 #include "sleep.h"
 #include "proto.h"
 #include "options.h"
-#ifdef MP_PVP
+#include "overlay.h"
 #include "pvp.h"
-#endif
 
 uint8_t *g_base;
 
@@ -809,9 +808,7 @@ static void apply_options(void)
     if (mat != wasMat) { ss_set_region_enabled(ss_region_index("materials"), mat); resync |= mat && wasMat == 0; }
     if (show != wasShow && !show) for (i = 1; i <= PUPPET_MAX_PEERS; i++) puppet_forget_peer(i);
     wasGold = gold; wasMat = mat; wasShow = show;
-#ifdef MP_PVP
     pvp_set_enabled(options_get(OPT_FRIENDLY_FIRE));
-#endif
     if (cfg.mode == MODE_HOST && options_session_bits() != sentBits) {
         MsgOptions m;
         m.type = M_OPTIONS;
@@ -826,6 +823,32 @@ static void apply_options(void)
 /* puppet.c numbers remote players 1..3. On a guest the host (player index 0) takes this guest's own
  * index, which no other player uses. */
 static int puppet_slot(int player) { return player == 0 ? s_me : player; }
+static int player_of_slot(int slot) { return cfg.mode == MODE_GUEST && slot == s_me ? 0 : slot; }
+
+/* Friendly fire: a message for player `to` goes straight there from the host, through the host from
+ * a guest. */
+static void route(int to, const void *msg, int len)
+{
+    if (cfg.mode == MODE_HOST) send_to(to, 1, msg, len);
+    else send_to(0, 1, msg, len);
+}
+
+static void pvp_frame(void)
+{
+    PvpHit h;
+    PvpResult r;
+    pvp_tick();
+    while (pvp_take_outgoing(&h)) {
+        MsgPvpHit m;
+        m.type = M_PVP_HIT; m.from = (uint8_t)s_me; m.to = (uint8_t)player_of_slot(h.victim); m.h = h;
+        route(m.to, &m, sizeof m);
+    }
+    while (pvp_take_result(&r)) {
+        MsgPvpResult m;
+        m.type = M_PVP_RESULT; m.from = (uint8_t)s_me; m.to = (uint8_t)player_of_slot(r.attacker); m.r = r;
+        route(m.to, &m, sizeof m);
+    }
+}
 
 static void release_held(void)
 {
@@ -903,6 +926,18 @@ static void handle_msg(int peer, uint8_t *msg, int len)
                 mp_log("player %d sent a malformed world update", peer + 1);
         } else if (s_guestSynced && world_ready()) {
             ss_apply(msg + 1, len - 1, 1);
+        }
+        break;
+    case M_PVP_HIT:
+    case M_PVP_RESULT:
+        if (len >= (int)(msg[0] == M_PVP_HIT ? sizeof(MsgPvpHit) : sizeof(MsgPvpResult))) {
+            uint8_t from = cfg.mode == MODE_HOST ? (uint8_t)peer : msg[1], to = msg[2];
+            if (to != s_me) {   /* host: pass it on */
+                if (cfg.mode == MODE_HOST && to < MAX_PEERS && s_peer[to].synced) { msg[1] = from; send_to(to, 1, msg, len); }
+                break;
+            }
+            if (msg[0] == M_PVP_HIT) pvp_apply_incoming(&((MsgPvpHit *)msg)->h, puppet_slot(from));
+            else pvp_show_result(puppet_slot(from), &((MsgPvpResult *)msg)->r);
         }
         break;
     case M_OPTIONS:
@@ -997,6 +1032,7 @@ static void session_frame(void)
         else if (s_guestSynced) send_to(0, 0, &m, sizeof m);
     }
     puppet_tick();
+    pvp_frame();
 
     /* shared world deltas */
     if (ready && synced && !s_inNight && s_tick % (uint32_t)cfg.sync_every == 0) {
@@ -1132,6 +1168,29 @@ int      mp_session_running(void) { return mp_others_present(); }
 int      mp_is_host(void)         { return cfg.mode != MODE_GUEST; }
 uint32_t mp_tick(void)            { return s_tick; }
 
+/* overlay.cpp: hooks an RF4S.exe import, and reads the session for its panel */
+void *mp_hook_import(const char *dll, const char *func, void *dest) { return hook_import(dll, func, dest); }
+
+/* Returns 1 on a guest (session options are read-only there). */
+int mp_status(char *buf, int n)
+{
+    const char *m = cfg.mode == MODE_HOST ? "Hosting" : cfg.mode == MODE_GUEST ? "Guest" : "Local test";
+    if (cfg.mode == MODE_GUEST)
+        snprintf(buf, n, "%s - player %d, %s", m, s_me + 1, !s_netUp ? "not connected" : s_guestSynced ? "in the host's world" : "connected, not in the world yet");
+    else
+        snprintf(buf, n, "%s on UDP %d - %s", m, cfg.port, mp_others_present() ? "players in the world" : "nobody else in the world yet");
+    return cfg.mode == MODE_GUEST;
+}
+
+int mp_player_row(int i, char *buf, int n)
+{
+    if (i < 0 || i >= MAX_PEERS || i == s_me || !s_peer[i].connected) return 0;
+    snprintf(buf, n, "Player %d%s: %s, ping %d ms%s", i + 1, i == 0 ? " (host)" : "",
+             (cfg.mode == MODE_HOST ? s_peer[i].synced : s_guestSynced) ? "in the world" : "joining",
+             s_netUp ? net_rtt_ms(i) : -1, (s_peer[i].flags & PF_IN_BED) ? ", in bed" : "");
+    return 1;
+}
+
 /* ------------------------------------------------------------------ local test mode */
 
 /* One game: my own state comes back as a puppet 30 frames late and 32 units to the right
@@ -1149,6 +1208,13 @@ static void local_frame(void)
     if (ready && options_get(OPT_SHOW_PLAYERS)) puppet_local_echo(30, 32 << 12);
     else puppet_world_unloading();
     puppet_tick();
+    {   /* friendly fire on the echo: my hits on it come back to me */
+        PvpHit h;
+        PvpResult r;
+        pvp_tick();
+        while (pvp_take_outgoing(&h)) pvp_apply_incoming(&h, h.victim);
+        while (pvp_take_result(&r)) pvp_show_result(1, &r);
+    }
 }
 
 /* ------------------------------------------------------------------ the tick hook */
@@ -1160,6 +1226,12 @@ static void __fastcall tick_hook(void *block)
     static int firstFrame = 1;
     s_origInputTick(block);
     if (block || cfg.mode == MODE_OFF) return;   /* explicit-block calls are not the frame poll */
+    if (overlay_is_open()) {   /* the panel has the keyboard and mouse: the game sees no input */
+        uint8_t *pad = (uint8_t *)RF4(RVA_PadBlock);
+        memset(pad, 0, 0x0C);          /* released / pressed / held edges */
+        memset(pad + 0x28, 0, 4);      /* high bits */
+        memset(pad + 0x38, 0, 0x14);   /* key bits, analog bits, sticks */
+    }
     if (firstFrame) {
         firstFrame = 0;
         if (cfg.mode == MODE_HOST) {
@@ -1172,7 +1244,7 @@ static void __fastcall tick_hook(void *block)
     {
         static int f9;
         int k = key_down(VK_F9) != 0;
-        if (k && !f9) options_toggle_window();
+        if (k && !f9) overlay_toggle();
         f9 = k;
     }
     if (cfg.mode == MODE_LOCAL) local_frame();
@@ -1268,6 +1340,8 @@ void mp_init(void)
     if (!hook_call(RVA_ShipSite_HourTick, RVA_ShippingBin_ProcessOvernight, (void *)shipping_hook)
         || !hook_call(RVA_ShipSite_Sleep, RVA_ShippingBin_ProcessOvernight, (void *)shipping_hook))
         mp_log("shipping hooks failed; a guest's PC would add shipping income again");
+    overlay_install();
+    if (!pvp_install()) mp_log("friendly fire unavailable (unexpected code bytes)");
     if (!puppet_install()) mp_log("puppets disabled (unexpected code bytes)");
     sleep_install();
     mp_log("hooks installed");

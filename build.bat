@@ -3,6 +3,8 @@ rem Builds build\emotedriver.dll (the proxy). Run from Bash as: cmd //c "C:\abs\
 cd /d "%~dp0"
 call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 if not exist build mkdir build
-cl /nologo /W4 /O2 /GS- /LD /MT src\proxy.c src\mp.c src\fixes.c src\sidecar.c src\net.c src\state_sync.c src\puppet.c src\sleep.c src\options.c /Fobuild\ /Fe:build\emotedriver.dll /link /NOLOGO user32.lib gdi32.lib ws2_32.lib
+if not exist build\imgui mkdir build\imgui
+cl /nologo /c /W0 /O2 /GS- /MT /EHsc /Ithird_party\imgui third_party\imgui\imgui.cpp third_party\imgui\imgui_draw.cpp third_party\imgui\imgui_tables.cpp third_party\imgui\imgui_widgets.cpp third_party\imgui\backends\imgui_impl_opengl3.cpp third_party\imgui\backends\imgui_impl_win32.cpp /Fobuild\imgui\ || (echo BUILD FAILED & exit /b 1)
+cl /nologo /W4 /O2 /GS- /LD /MT /EHsc /Ithird_party\imgui src\proxy.c src\mp.c src\fixes.c src\sidecar.c src\net.c src\state_sync.c src\puppet.c src\sleep.c src\options.c src\pvp.c src\overlay.cpp build\imgui\*.obj /Fobuild\ /Fe:build\emotedriver.dll /link /NOLOGO user32.lib gdi32.lib ws2_32.lib
 if errorlevel 1 (echo BUILD FAILED & exit /b 1)
 echo BUILT build\emotedriver.dll

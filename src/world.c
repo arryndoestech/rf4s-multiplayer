@@ -1,0 +1,596 @@
+/* world.c - live refresh of the shared world. docs_world.md has the evidence for every address.
+ *
+ * 1. Map objects. The region engine writes received bytes into memory; the game's live objects on
+ *    the current map are built from those bytes only when the map loads. world_write_hook notes
+ *    which elements changed (it runs before the engine's memcpy, so it sees old and new bytes);
+ *    world_tick then does what the game's own code does after it changes the same bytes:
+ *    - crop_tiles: Crop_FinalizeTickResolve (runtime fields: stage, water, flags, soil link) for every
+ *      changed tile, and on the displayed field the sprite and hit link: MapEntity_RecomputeTileLink
+ *      (creates them) or Crop_FinalizeWriteState (re-resolves the sprite); FarmTile_DestroyAndClear
+ *      for a tile that became empty. Rocks, stumps, weeds and branches on the farm fields are tiles.
+ *    - field_objects: the per-map object records (u16: bit 0 used, bits 1..10 room, bits 11..15 hits
+ *      left) behind the dynamic tiles of non-field maps (g_currentMapTiles +224, count +9, tile +16
+ *      -> record). A record destroyed elsewhere destroys the local tile; fewer hits left lowers it.
+ *    - entity_registry: placed furniture (64 x {u16 room|0x8000, u16 item, u16 x, u16 y}). Each
+ *      "furniture" actor despawns itself when its record loses 0x8000 and rewrites the record's
+ *      room/x/y from its own position every frame, so a new record needs a visual
+ *      (TileObject_SpawnFurnitureVisualTask), a moved one needs its actor moved, and a record that
+ *      left this room or changed item needs its actor removed.
+ * 2. Loaded villagers and monsters carry their 100-byte record in stats+416 and write it back on
+ *    despawn (Save_SerializePlayerEquipment, called by Task_MarkForDestruction). A synced record for
+ *    an actor that is loaded here is copied into that actor, so the write-back carries it.
+ * 3. Day change. On a guest in a session the world part of a day change does not run on its own:
+ *    the three Day_OnAdvance call sites run only the per-player part (Sleep_RestPlayerAndVillagers)
+ *    and the guest's NPC schedules are refreshed once the host's snapshot arrives; the calendar's
+ *    callback dispatch skips crop growth, the farm-monster day and the hourly farm debris roll. On
+ *    the host, a day change during play (not in a bed) calls mp_host_day_advanced().
+ * 4. Town events. Request word bit 0x4 ("a town event was started") must equal REG_SUBEV_NOW != 0;
+ *    the host repairs a disagreement that persists for 3 s while no scene runs. */
+#include <windows.h>
+#include <stdint.h>
+#include <string.h>
+#include "rf4s.h"
+#include "patch.h"
+#include "state_sync.h"
+#include "world.h"
+
+/* ---- RF4S.exe (RVAs) ---- */
+#define RVA_g_currentMapTiles          0xE95D50   /* "ffarm" task work */
+#define RVA_g_mapEntityRegistry        0xE95D60   /* 64 x 8 B */
+#define RVA_g_inputSuppressedFlag      0xE94FD3   /* u8 */
+#define RVA_g_villagerTable            0xE9C490   /* g_gameGlobalsSlotTable.entries[0] -> NpcFriendshipEntry_t*[48] */
+#define RVA_g_farmMonsterMng           0xE9ABE0   /* ptr; +256: 11 x slot work*, slot +0 = Actor_t* */
+#define RVA_g_npcBonusRecords          0xE729B0   /* 27 x 100 B (npc_bonus) */
+#define RVA_g_monsterBonusRecords      0xE7343C   /* 200 x 100 B (monster_bonus) */
+#define RVA_g_requestWord              0xE9AC50   /* u16, slot 0 of g_npcDailyRequestArray */
+#define RVA_str_furniture              0x4E5528   /* "furniture", the furniture actor's task name */
+
+#define RVA_FarmTile_DestroyAndClear   0x190BD0   /* (tile) */
+#define RVA_FarmTile_QueueSpriteRelease 0x1905A0  /* FarmTile_QueueSpriteForDeferredRelease(tile) */
+#define RVA_Crop_FinalizeTickResolve   0x190C00   /* (tile) */
+#define RVA_Crop_FinalizeWriteState    0x1908C0   /* (tile) */
+#define RVA_MapEntity_RecomputeTileLink 0x190190  /* (tile): creates the sprite (+32) and hit link (+56) */
+#define RVA_SpawnFurnitureVisualTask   0x191670   /* TileObject_SpawnFurnitureVisualTask(slot, item, x, y) -> actor */
+#define RVA_Effect_DirtClouds          0x191F30   /* Effect_SpawnSixRandomScatteredDirtCloudsAroundActor(actor) */
+#define RVA_Task_MarkForDestruction    0xA17A0    /* (actor) */
+#define RVA_Actor_TickPendingDestroy   0xA1850    /* the tick a dying actor's task runs */
+#define RVA_Day_OnAdvance              0x85A60
+#define RVA_DaySite_TimeAdvance        0x85815    /* E8 in Calendar_TimeAdvance: the clock passed 6:00 in play */
+#define RVA_DaySite_Sleep1             0x85D54    /* E8 in Save_SnapshotCalendarAndFriendship (Player_SleepInBed) */
+#define RVA_DaySite_Sleep2             0x85D6C    /* E8, same function, no-bottom-HUD branch */
+#define RVA_Day_RefreshNpcSchedules    0x226B40
+#define RVA_Sleep_RestPlayerAndVillagers 0x1679F0
+#define RVA_GameFlags_ReadField        0x1D74B0   /* (int *out, char buf_sel, int bit, int width) */
+#define RVA_CalCall_6am                0x19BF28   /* mov rcx,[rdi+8]; call rax - 6:00 table (work +0xC8) */
+#define RVA_CalCall_Hourly             0x19BF49   /* same, hourly table (work +0x48) */
+#define RVA_Crop_AdvanceAllTilesForSleep 0x185F50 /* 6:00 callback: crop growth */
+#define RVA_Calendar_DayRefreshMonsterFarm 0x1808D0 /* 6:00 callback: farm-monster day of chores */
+#define RVA_Map_RollAndRespawnDaily    0x184DF0   /* hourly callback: farm debris roll */
+#define RVA_TillSite_ForceSpawn        0x189FEB   /* E8 Map_ForceSpawnAtFirstFreeSlot in Tool_TillGroundAndSpawnSoilTile88 */
+#define RVA_Map_ForceSpawnAtFirstFreeSlot 0x1878A0 /* (field, sub_id, x, y) -> 1 spawned */
+#define RVA_Map_PopulateEntitySlot     0x1876F0   /* (tile, field, sub_id, x, y) */
+#define RVA_Tile_GetAttrAt             0x1933D0   /* (tile_x, tile_y) -> map ATTR cell */
+
+#define GF_REG_SUBEV_NOW   162
+#define GSF_NO_PLAYER      0x401000u
+
+/* g_currentMapTiles work */
+#define MT_FIELD_INDEX     4      /* i16 displayed field, -1 none */
+#define MT_FLAGS           6      /* u16 bit 0: tiles on display */
+#define MT_DYN_COUNT       9      /* u8 dynamic tiles in use */
+#define MT_FIELD_TILES     72     /* 9 x ptr -> 76 x 64 B */
+#define MT_OBJ_RECORDS     216    /* ptr -> 512 x u16 */
+#define MT_DYN_TILES       224    /* ptr -> 32 x 64 B */
+#define FIELDS             9
+#define FIELD_TILES        76
+#define TILE_SIZE          64
+#define TILE_SYNCED        12
+#define TILE_RECORD        16     /* dynamic tile: -> object record */
+#define TILE_SPRITE        32
+#define TILE_HITLINK       56
+#define TILE_FIELD         47
+#define SPRITE_FADE        964    /* u32, bits 16..20 alpha level (Map_PopulateEntitySlot starts it at 1) */
+#define OBJ_RECORDS        512
+
+/* furniture actor */
+#define FURN_SLOT          560    /* u16 registry slot */
+#define FURN_CHAR          8      /* item + 2048 */
+#define ACTOR_HELD_ENTITY  0x108  /* the player's carried actor */
+#define ACTOR_FLAGS16      16     /* bit 0x200000: carriable object */
+
+/* loaded NPCs / monsters */
+#define ACTOR_CHAR_ID      8
+#define ACTOR_FARM_SLOT    486    /* i16, >= 0 for a barn monster */
+#define ACTOR_FLAGS572     572    /* bit 0x8000: no record write-back */
+#define REC_BYTES          100
+#define NPC_RECORDS        27
+#define MON_RECORDS        200
+
+#define TILES_PER_FRAME    24
+
+typedef void     (__fastcall *TileFn)(void *tile);
+typedef char     (__fastcall *TileResolveFn)(void *tile);
+typedef uint8_t *(__fastcall *SpawnFurnFn)(int16_t slot, uint16_t item, int16_t x, int16_t y);
+typedef void     (__fastcall *ActorFn)(void *actor);
+typedef void     (__fastcall *Fn4)(uint64_t a, uint64_t b, uint64_t c, uint64_t d);
+typedef void     (__fastcall *Fn2)(uint64_t a, void *b);
+typedef uint64_t (__fastcall *Fn0)(void);
+typedef char     (__fastcall *ReadFieldFn)(int *out, char sel, int bit, int width);
+typedef void     (__fastcall *CalCbFn)(void *ctx);
+typedef uint64_t (__fastcall *TillSpawnFn)(int16_t field, int16_t sub, int16_t x, int16_t y);
+typedef uint64_t (__fastcall *PopulateFn)(void *tile, int field, int16_t sub, int16_t x, int16_t y);
+typedef uint32_t (__fastcall *AttrFn)(int x, int y);
+
+static int s_rgCrop = -1, s_rgObj = -1, s_rgReg = -1, s_rgNpcRec = -1, s_rgMonRec = -1;
+static int s_installed, s_furnOk;
+
+static uint8_t  s_cropDirty[FIELDS][FIELD_TILES];   /* 1 changed, 2 kind or place changed (new sprite) */
+static int      s_cropPending;
+static uint8_t  s_objDirty[OBJ_RECORDS];
+static int      s_objPending;
+static uint8_t  s_regDirty[64];
+static int      s_regPending;
+static uint8_t  s_npcDirty[NPC_RECORDS], s_monDirty[MON_RECORDS];
+static int      s_recPending;
+
+static int      s_dayPending;          /* guest: a day change waits for the host's snapshot */
+static uint32_t s_dayPendingSince;
+static int      s_hostDayPending;      /* host: tell mp.c once the day's callbacks have run */
+static uint32_t s_hostDaySince;
+static int      s_sessionSeen;
+static uint32_t s_eventBadSince;
+static int      s_eventBad;
+
+/* ------------------------------------------------------------------ helpers */
+
+static int guest_in_session(void) { return !mp_is_host() && mp_session_running(); }
+
+static uint8_t *map_tiles(void) { return RF4V(uint8_t *, RVA_g_currentMapTiles); }
+
+static int map_settled(void)
+{
+    uint32_t gsf = RF4V(uint32_t, RVA_g_globalGameStateFlags);
+    return RF4V(void *, RVA_g_gameMainTask) && RF4V(void *, RVA_g_currentMapTask) && map_tiles()
+        && !(gsf & (GSF_ARRIVING | GSF_FADE));
+}
+
+/* The room the game files objects under right now (TileObject_AddToActiveTableAtTile's rule). */
+static int context_room(void)
+{
+    uint8_t *mt = RF4V(uint8_t *, RVA_g_gameMainTask), *w;
+    if (RF4V(uint8_t, RVA_g_inputSuppressedFlag)) return -1;
+    if (mt && (w = *(uint8_t **)(mt + TASK_WORK_BUFFER)) && (*(uint32_t *)(w + 8) & 2)) return -1;
+    return RF4V(uint16_t, RVA_g_currentRoomId);
+}
+
+static int task_alive(uint8_t *task)
+{
+    return task && !(*(uint32_t *)(task + TASK_FLAGS) & 0x100)
+        && *(void **)(task + 0x38) != RF4(RVA_Actor_TickPendingDestroy);
+}
+
+static int actor_alive(uint8_t *actor)
+{
+    return actor && task_alive(*(uint8_t **)(actor + ACTOR_TASK)) && *(void **)(actor + ACTOR_STATS);
+}
+
+static uint8_t *player_actor(void)
+{
+    if (RF4V(uint32_t, RVA_g_globalGameStateFlags) & GSF_NO_PLAYER) return NULL;
+    return ((uint8_t **)RF4(RVA_g_playerActor))[0];
+}
+
+/* ------------------------------------------------------------------ write hook */
+
+static int differs(const void *a, const void *b, uint32_t n) { return memcmp(a, b, n) != 0; }
+
+static void note_crop(uint32_t off, const uint8_t *dst, const uint8_t *src, uint32_t len)
+{
+    uint32_t f = off / (FIELD_TILES * TILE_SYNCED), t = off % (FIELD_TILES * TILE_SYNCED) / TILE_SYNCED;
+    uint32_t eo = off % TILE_SYNCED, i;
+    uint8_t mark = 1;
+    if (f >= FIELDS || !differs(dst, src, len)) return;
+    for (i = 0; i < len; i++) {
+        uint32_t b = eo + i;
+        if (dst[i] == src[i]) continue;
+        if ((b == 0 && ((dst[i] ^ src[i]) & 0x7F)) || (b >= 9 && b <= 11)) mark = 2;   /* kind, place */
+    }
+    if (mark > s_cropDirty[f][t]) s_cropDirty[f][t] = mark;
+    s_cropPending = 1;
+}
+
+static void note_units(uint8_t *dirty, uint32_t count, uint32_t unit, int *pending,
+                       uint32_t off, const uint8_t *dst, const uint8_t *src, uint32_t len)
+{
+    uint32_t i;
+    for (i = 0; i < len; i++)
+        if (dst[i] != src[i] && (off + i) / unit < count) { dirty[(off + i) / unit] = 1; *pending = 1; }
+}
+
+int world_write_hook(void *ctx, int region, uint32_t off, void *dst, const void *src, uint32_t len)
+{
+    const uint8_t *d = (const uint8_t *)dst, *s = (const uint8_t *)src;
+    (void)ctx;
+    if (!s_installed || !dst || !src || !len) return 0;
+    if (region == s_rgCrop) note_crop(off, d, s, len);
+    else if (region == s_rgObj) note_units(s_objDirty, OBJ_RECORDS, 2, &s_objPending, off, d, s, len);
+    else if (region == s_rgReg) note_units(s_regDirty, 64, 8, &s_regPending, off, d, s, len);
+    else if (region == s_rgNpcRec) note_units(s_npcDirty, NPC_RECORDS, REC_BYTES, &s_recPending, off, d, s, len);
+    else if (region == s_rgMonRec) note_units(s_monDirty, MON_RECORDS, REC_BYTES, &s_recPending, off, d, s, len);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ 1a. crop / debris tiles */
+
+static void refresh_tile(uint8_t *hdr, int f, uint8_t *tile, int mark)
+{
+    int shown = (*(uint16_t *)(hdr + MT_FLAGS) & 1) && *(int16_t *)(hdr + MT_FIELD_INDEX) == f;
+    if (!(tile[0] & 0x7F)) {                 /* emptied (harvested, destroyed) */
+        ((TileFn)RF4(RVA_FarmTile_DestroyAndClear))(tile);
+        return;
+    }
+    tile[TILE_FIELD] = (uint8_t)f;           /* what the loader sets before its resolve */
+    if (mark == 2 && shown) ((TileFn)RF4(RVA_FarmTile_QueueSpriteRelease))(tile);
+    ((TileResolveFn)RF4(RVA_Crop_FinalizeTickResolve))(tile);
+    if (!shown) return;                      /* Scene_RebuildFarmTileDisplay builds it on entry */
+    if (!*(void **)(tile + TILE_SPRITE) || !*(void **)(tile + TILE_HITLINK)) {
+        uint8_t *spr;
+        ((TileFn)RF4(RVA_MapEntity_RecomputeTileLink))(tile);
+        if ((spr = *(uint8_t **)(tile + TILE_SPRITE)) != NULL)   /* fade in, as Map_PopulateEntitySlot */
+            *(uint32_t *)(spr + SPRITE_FADE) = (*(uint32_t *)(spr + SPRITE_FADE) & 0xFFE1FFFF) | 0x10000;
+    } else {
+        ((TileFn)RF4(RVA_Crop_FinalizeWriteState))(tile);
+    }
+}
+
+static void tick_crops(void)
+{
+    uint8_t *hdr = map_tiles();
+    int f, t, done = 0, left = 0;
+    if (!s_cropPending || !hdr) return;
+    for (f = 0; f < FIELDS; f++) {
+        uint8_t *tiles = *(uint8_t **)(hdr + MT_FIELD_TILES + 8 * f);
+        for (t = 0; t < FIELD_TILES; t++) {
+            if (!s_cropDirty[f][t]) continue;
+            if (done >= TILES_PER_FRAME) { left = 1; break; }
+            if (tiles) refresh_tile(hdr, f, tiles + TILE_SIZE * t, s_cropDirty[f][t]);
+            s_cropDirty[f][t] = 0;
+            done++;
+        }
+        if (left) break;
+    }
+    s_cropPending = left;
+}
+
+/* Tilling takes the FIRST free tile of the field (Map_ForceSpawnAtFirstFreeSlot). Two players tilling
+ * in the same window then fill the same tile with different places and host_wins keeps one. A guest
+ * in a session takes the LAST free tile instead, so host and guest fill the field from opposite ends.
+ * Same gate as the original: the field shown here needs map ATTR bit 0x20 at the spot. */
+static uint64_t __fastcall till_spawn_hook(int16_t field, int16_t sub, int16_t x, int16_t y)
+{
+    uint8_t *hdr = map_tiles(), *tiles;
+    int i;
+    if (!guest_in_session()) return ((TillSpawnFn)RF4(RVA_Map_ForceSpawnAtFirstFreeSlot))(field, sub, x, y);
+    if (!hdr || field < 0 || field >= FIELDS) return 0;
+    if (*(int16_t *)(hdr + MT_FIELD_INDEX) == field && !(((AttrFn)RF4(RVA_Tile_GetAttrAt))(x >> 3, y >> 3) & 0x20))
+        return 0;
+    if (!(tiles = *(uint8_t **)(hdr + MT_FIELD_TILES + 8 * field))) return 0;
+    for (i = FIELD_TILES - 1; i >= 0; i--)
+        if (!(tiles[TILE_SIZE * i] & 0x7F)) {
+            ((PopulateFn)RF4(RVA_Map_PopulateEntitySlot))(tiles + TILE_SIZE * i, field, sub, x, y);
+            return 1;
+        }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ 1b. map objects (non-field maps) */
+
+static void tick_objects(void)
+{
+    uint8_t *hdr = map_tiles(), *dyn;
+    uint16_t *rec;
+    int i, n, room = RF4V(uint16_t, RVA_g_currentRoomId);
+    if (!s_objPending || !hdr) return;
+    s_objPending = 0;
+    rec = *(uint16_t **)(hdr + MT_OBJ_RECORDS);
+    dyn = *(uint8_t **)(hdr + MT_DYN_TILES);
+    n = hdr[MT_DYN_COUNT];
+    if (!rec || !dyn) { memset(s_objDirty, 0, sizeof s_objDirty); return; }
+    for (i = 0; i < n && i < 32; i++) {
+        uint8_t *tile = dyn + TILE_SIZE * i;
+        uint16_t *r = *(uint16_t **)(tile + TILE_RECORD), v;
+        int k;
+        if (!(tile[0] & 0x7F) || !r || r < rec || r >= rec + OBJ_RECORDS) continue;
+        k = (int)(r - rec);
+        if (!s_objDirty[k]) continue;
+        v = *r;
+        if (!(v & 1)) continue;                              /* cleared (the night's reset) */
+        if (((v >> 1) & 0x3FF) != room) {                    /* the record now belongs to another map */
+            *(uint16_t **)(tile + TILE_RECORD) = NULL;       /* stop this tile writing into it */
+            mp_log("world: object record %d was reused for room %d; local object detached", k, (v >> 1) & 0x3FF);
+        } else if (v < 0x800) {                              /* destroyed elsewhere */
+            ((TileFn)RF4(RVA_FarmTile_DestroyAndClear))(tile);
+        } else if ((v >> 11) < tile[8]) {                    /* hit elsewhere: fewer hits left */
+            tile[8] = (uint8_t)(v >> 11);
+        }
+    }
+    memset(s_objDirty, 0, sizeof s_objDirty);
+}
+
+/* ------------------------------------------------------------------ 1c. placed furniture */
+
+/* The live "furniture" actors of registry slot k (direct children of the game main task). */
+static int find_furniture(int k, uint8_t **out, int max)
+{
+    uint8_t *root = RF4V(uint8_t *, RVA_g_gameMainTask), *first, *t;
+    int n = 0, guard = 0;
+    if (!root || !(first = *(uint8_t **)(root + TASK_FIRST_CHILD))) return 0;
+    t = first;
+    do {
+        uint8_t *w = *(uint8_t **)(t + TASK_WORK_BUFFER);
+        if (*(const char **)t == (const char *)RF4(RVA_str_furniture) && w && task_alive(t)
+            && *(uint16_t *)(w + FURN_SLOT) == k) {
+            if (n < max) out[n] = w;
+            n++;
+        }
+        t = *(uint8_t **)(t + TASK_CHILD_NEXT);
+    } while (t && t != first && ++guard < 8192);
+    return n;
+}
+
+static void remove_furniture(uint8_t *actor)
+{
+    ((ActorFn)RF4(RVA_Effect_DirtClouds))(actor);
+    ((ActorFn)RF4(RVA_Task_MarkForDestruction))(actor);
+}
+
+static void tick_furniture(void)
+{
+    uint32_t *reg = (uint32_t *)RF4(RVA_g_mapEntityRegistry);
+    uint8_t *pl = player_actor(), *held = pl ? *(uint8_t **)(pl + ACTOR_HELD_ENTITY) : NULL;
+    int k, room = context_room();
+    if (!s_regPending || !s_furnOk) return;
+    s_regPending = 0;
+    for (k = 0; k < 64; k++) {
+        uint8_t *a[4];
+        int n, i, active, want;
+        uint16_t lo, item, x, y;
+        if (!s_regDirty[k]) continue;
+        s_regDirty[k] = 0;
+        if (held && (*(uint32_t *)(held + ACTOR_FLAGS16) & 0x200000) && *(uint16_t *)(held + FURN_SLOT) == k)
+            continue;                                        /* this player is carrying it */
+        lo = (uint16_t)reg[2 * k]; item = (uint16_t)(reg[2 * k] >> 16);
+        x = (uint16_t)reg[2 * k + 1]; y = (uint16_t)(reg[2 * k + 1] >> 16);
+        active = (lo & 0x8000) != 0;
+        want = active && room >= 0 && (lo & 0x7FFF) == room;
+        n = find_furniture(k, a, 4);
+        for (i = 1; i < n && i < 4; i++) remove_furniture(a[i]);   /* never more than one */
+        if (n && (!want || *(uint32_t *)(a[0] + FURN_CHAR) != (uint32_t)item + 2048u)) {
+            remove_furniture(a[0]);
+            n = 0;
+        }
+        if (!want) continue;
+        if (!n) {
+            uint8_t *w = ((SpawnFurnFn)RF4(RVA_SpawnFurnitureVisualTask))((int16_t)k, item, (int16_t)x, (int16_t)y);
+            if (w) ((ActorFn)RF4(RVA_Effect_DirtClouds))(w);
+        } else if ((*(int32_t *)(a[0] + ACTOR_X) >> 12) != x || (*(int32_t *)(a[0] + ACTOR_Y) >> 12) != y) {
+            *(int32_t *)(a[0] + ACTOR_X) = (int32_t)x << 12;
+            *(int32_t *)(a[0] + ACTOR_Y) = (int32_t)y << 12;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ 2. loaded villagers / monsters */
+
+/* Equipment_ApplyBonuses (+0xAE150) without the equipment pass: the record into stats+416, and
+ * the three live values Save_SerializePlayerEquipment takes back from stats+0/+4 (HP, RP) plus
+ * the HP cap that ApplyBonuses copies plainly. Derived stats are left as they are until the actor
+ * respawns. */
+static void push_record(uint8_t *actor, const uint8_t *rec)
+{
+    uint8_t *st = *(uint8_t **)(actor + ACTOR_STATS);
+    if (!st) return;
+    memcpy(st + STATS_RECORD, rec, REC_BYTES);
+    *(uint32_t *)(st + 0) = *(const uint32_t *)(rec + 0);
+    *(uint32_t *)(st + 8) = *(const uint32_t *)(rec + 4);
+    *(uint32_t *)(st + 4) = (uint32_t)*(const uint16_t *)(rec + 8) << 12;
+}
+
+static int writes_back(uint8_t *actor)
+{
+    return !(*(uint32_t *)(actor + ACTOR_FLAGS16) & 1) && !(*(uint32_t *)(actor + ACTOR_FLAGS572) & 0x8000);
+}
+
+static void tick_records(void)
+{
+    uint8_t **vt = RF4V(uint8_t **, RVA_g_villagerTable), *mng = RF4V(uint8_t *, RVA_g_farmMonsterMng);
+    uint8_t **party = (uint8_t **)RF4(RVA_g_playerActor);
+    int i, j;
+    if (!s_recPending) return;
+    s_recPending = 0;
+    for (i = 1; i < NPC_RECORDS; i++) {
+        uint8_t *e, *a;
+        if (!s_npcDirty[i]) continue;
+        s_npcDirty[i] = 0;
+        if (!vt || !(e = vt[i]) || !(a = *(uint8_t **)(e + 64)) || !actor_alive(a)) continue;
+        if (*(int32_t *)(a + ACTOR_CHAR_ID) != i || !(*(uint32_t *)(a + ACTOR_FLAGS16) & 2)
+            || *(int16_t *)(a + ACTOR_FARM_SLOT) >= 0 || !writes_back(a)) continue;
+        push_record(a, (const uint8_t *)RF4(RVA_g_npcBonusRecords) + REC_BYTES * i);
+    }
+    for (i = 0; i < MON_RECORDS; i++) {
+        uint8_t *cand[13];
+        int nc = 0;
+        if (!s_monDirty[i]) continue;
+        s_monDirty[i] = 0;
+        if (mng)
+            for (j = 0; j < 11; j++) {
+                uint8_t *slot = *(uint8_t **)(mng + 256 + 8 * j);
+                if (slot && *(uint8_t **)slot) cand[nc++] = *(uint8_t **)slot;
+            }
+        if (party[1]) cand[nc++] = party[1];
+        if (party[2]) cand[nc++] = party[2];
+        for (j = 0; j < nc; j++) {
+            uint8_t *a = cand[j];
+            if (actor_alive(a) && *(int16_t *)(a + ACTOR_FARM_SLOT) == i && writes_back(a))
+                push_record(a, (const uint8_t *)RF4(RVA_g_monsterBonusRecords) + REC_BYTES * i);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ 3. day change */
+
+static void refresh_schedules(const char *why)
+{
+    ((Fn2)RF4(RVA_Day_RefreshNpcSchedules))(0, NULL);
+    mp_log("world: NPC schedules refreshed for the new day (%s)", why);
+}
+
+/* The guest's part of Day_OnAdvance (+0x85A60) when the host's day is the world's: only the
+ * per-player overnight work (all-nighter counter, cold/fatigue rolls, the sleeping XP); villager
+ * healing in it is the same on every PC. Everything else arrives with the host's snapshot. */
+static void guest_day(const char *where)
+{
+    uint8_t *mt = RF4V(uint8_t *, RVA_g_gameMainTask), *w;
+    if (!(RF4V(uint32_t, RVA_g_globalGameStateFlags) & 0x40000)) {
+        ((Fn0)RF4(RVA_Sleep_RestPlayerAndVillagers))();
+        if (mt && (w = *(uint8_t **)(mt + TASK_WORK_BUFFER))) *(uint32_t *)(w + 8) &= ~1u;   /* Day_OnAdvance's tail */
+    }
+    s_dayPending = 1;
+    s_dayPendingSince = mp_tick();
+    mp_log("world: day change (%s) left to the host; waiting for its world", where);
+}
+
+static void __fastcall day_hook_play(uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    if (guest_in_session()) { guest_day("clock"); return; }
+    ((Fn4)RF4(RVA_Day_OnAdvance))(a, b, c, d);
+    if (mp_is_host() && mp_session_running()) {
+        s_hostDayPending = 1;
+        s_hostDaySince = mp_tick();
+        mp_log("world: the host's day changed during play; the new day goes out shortly");
+    }
+}
+
+static void __fastcall day_hook_sleep(uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    if (guest_in_session()) { guest_day("night"); return; }   /* the host's morning brings the world */
+    ((Fn4)RF4(RVA_Day_OnAdvance))(a, b, c, d);
+}
+
+/* Calendar_FastForwardForSleep's two callback loops (6:00 and hourly) go through here. */
+static void __fastcall cal_dispatch(void *ctx, void *fn)
+{
+    if (guest_in_session() && (fn == RF4(RVA_Crop_AdvanceAllTilesForSleep)
+                               || fn == RF4(RVA_Calendar_DayRefreshMonsterFarm)
+                               || fn == RF4(RVA_Map_RollAndRespawnDaily))) {
+        static void *lastFn;
+        static uint32_t lastAt;
+        if (fn != lastFn || mp_tick() - lastAt > 600)
+            mp_log("world: calendar callback +%X left to the host", (unsigned)((uint8_t *)fn - g_base));
+        lastFn = fn; lastAt = mp_tick();
+        return;
+    }
+    ((CalCbFn)fn)(ctx);
+}
+
+/* mov rcx,[rdi+8]; call rax  ->  call thunk; nop.  thunk: mov rcx,[rdi+8]; mov rdx,rax; mov rax,imm64; jmp rax */
+static int patch_cal_call(uint32_t rva, const char *what)
+{
+    static const uint8_t expect[6] = { 0x48, 0x8B, 0x4F, 0x08, 0xFF, 0xD0 };
+    uint8_t with[6], *t;
+    int32_t rel;
+    if (memcmp(g_base + rva, expect, 6)) { mp_log("world: %s at +%X: unexpected bytes; skipped", what, rva); return 0; }
+    if (!(t = exec_alloc(32))) return 0;
+    t[0] = 0x48; t[1] = 0x8B; t[2] = 0x4F; t[3] = 0x08;          /* mov rcx,[rdi+8] */
+    t[4] = 0x48; t[5] = 0x89; t[6] = 0xC2;                       /* mov rdx,rax */
+    t[7] = 0x48; t[8] = 0xB8; *(uint64_t *)(t + 9) = (uint64_t)(uintptr_t)cal_dispatch;
+    t[17] = 0xFF; t[18] = 0xE0;                                  /* jmp rax */
+    rel = (int32_t)(t - (g_base + rva + 5));
+    with[0] = 0xE8; memcpy(with + 1, &rel, 4); with[5] = 0x90;
+    return patch_bytes(rva, expect, with, 6, what);
+}
+
+static void tick_day(void)
+{
+    if (s_hostDayPending && mp_tick() - s_hostDaySince >= 30) {
+        s_hostDayPending = 0;
+        if (mp_is_host() && mp_session_running()) mp_host_day_advanced();
+    }
+    if (s_dayPending) {
+        if (!guest_in_session()) { s_dayPending = 0; refresh_schedules("session ended"); }
+        else if (mp_tick() - s_dayPendingSince > 1800) { s_dayPending = 0; refresh_schedules("no host snapshot in 30 s"); }
+    }
+}
+
+void world_on_full_applied(void)
+{
+    if (s_dayPending) { s_dayPending = 0; refresh_schedules("host snapshot"); }
+}
+
+/* ------------------------------------------------------------------ 4. town-event bit */
+
+static void tick_event_bit(void)
+{
+    uint16_t *word = (uint16_t *)RF4(RVA_g_requestWord);
+    int now = 0, started, running;
+    if (mp_session_running()) s_sessionSeen = 1;
+    if (!mp_is_host() || !s_sessionSeen || mp_tick() % 30) return;
+    if (!RF4V(void *, RVA_g_gameFlagsBuffer) || RF4V(void *, RVA_g_currentScene)
+        || (RF4V(uint32_t, RVA_g_globalGameStateFlags) & GSF_NO_PLAYER)) { s_eventBad = 0; return; }
+    if (!((ReadFieldFn)RF4(RVA_GameFlags_ReadField))(&now, 0, GF_REG_SUBEV_NOW, 9)) return;
+    started = (*word & 4) != 0;
+    running = now != 0;
+    if (started == running) { s_eventBad = 0; return; }
+    if (!s_eventBad) { s_eventBad = 1; s_eventBadSince = mp_tick(); return; }
+    if (mp_tick() - s_eventBadSince < 180) return;
+    s_eventBad = 0;
+    if (running) *word |= 4; else *word &= (uint16_t)~4;
+    mp_log("world: town-event bit repaired (REG_SUBEV_NOW %d, bit 0x4 now %s)", now, running ? "set" : "clear");
+}
+
+/* ------------------------------------------------------------------ frame / lifecycle */
+
+void world_tick(void)
+{
+    if (!s_installed) return;
+    tick_day();
+    tick_event_bit();
+    tick_records();
+    if (!map_settled()) return;      /* map objects wait until the map is in place */
+    tick_furniture();
+    tick_objects();
+    tick_crops();
+}
+
+void world_reset(void)
+{
+    memset(s_cropDirty, 0, sizeof s_cropDirty);
+    memset(s_objDirty, 0, sizeof s_objDirty);
+    memset(s_regDirty, 0, sizeof s_regDirty);
+    memset(s_npcDirty, 0, sizeof s_npcDirty);
+    memset(s_monDirty, 0, sizeof s_monDirty);
+    s_cropPending = s_objPending = s_regPending = s_recPending = 0;
+    s_hostDayPending = 0;
+    s_eventBad = 0;
+}
+
+void world_install(void)
+{
+    int ok = 0;
+    s_rgCrop = ss_region_index("crop_tiles");
+    s_rgObj = ss_region_index("field_objects");
+    s_rgReg = ss_region_index("entity_registry");
+    s_rgNpcRec = ss_region_index("npc_bonus");
+    s_rgMonRec = ss_region_index("monster_bonus");
+    s_furnOk = !memcmp(RF4(RVA_str_furniture), "furniture", 10);
+    if (!s_furnOk) mp_log("world: furniture task name not found; furniture refresh off");
+    ok += hook_call(RVA_DaySite_TimeAdvance, RVA_Day_OnAdvance, (void *)day_hook_play);
+    ok += hook_call(RVA_DaySite_Sleep1, RVA_Day_OnAdvance, (void *)day_hook_sleep);
+    ok += hook_call(RVA_DaySite_Sleep2, RVA_Day_OnAdvance, (void *)day_hook_sleep);
+    ok += patch_cal_call(RVA_CalCall_6am, "6:00 calendar callbacks");
+    ok += patch_cal_call(RVA_CalCall_Hourly, "hourly calendar callbacks");
+    ok += hook_call(RVA_TillSite_ForceSpawn, RVA_Map_ForceSpawnAtFirstFreeSlot, (void *)till_spawn_hook);
+    s_installed = 1;
+    mp_log("world: %d/6 hooks; regions crop %d objects %d furniture %d npc %d monster %d",
+           ok, s_rgCrop, s_rgObj, s_rgReg, s_rgNpcRec, s_rgMonRec);
+}
