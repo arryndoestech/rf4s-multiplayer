@@ -40,6 +40,8 @@
 #include "joinwin.h"
 #include "scriptsync.h"
 #include "grounditems.h"
+int  chests_install(void);   /* chests.c */
+void chests_tick(void);
 #include "version.h"
 
 uint8_t *g_base;
@@ -1682,6 +1684,7 @@ static void session_frame(void)
     GUARDED("monsters", monsters_tick());
     GUARDED("npcs", npcs_tick());
     GUARDED("grounditems", grounditems_tick(0));
+    GUARDED("chests", chests_tick());
     {   /* maze places (monsters.c) */
         MsgPlace pm;
         int k;
@@ -2164,6 +2167,7 @@ void mp_init(void)
     if (!companions_install()) mp_log("companion puppets disabled (unexpected code bytes)");
     if (!npcs_install(M_NPC)) mp_log("villager sync disabled (unexpected code bytes)");
     if (!grounditems_install()) mp_log("shared ground items disabled");
+    chests_install();
     charmodel_install();
     sleep_install();
     mp_log("hooks installed");

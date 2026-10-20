@@ -395,6 +395,16 @@ The write hook sees the old and new bytes of the `SSF_CUSTOM` regions, records w
 - **Settled map** = map task, map tiles, no `GSF_FADE` / `GSF_ARRIVING`, and main-task work +16 = 0. `MapTransition_TickFadeOutWait2_SpawnChildAndFadeIn` (+0x87AA0) clears `GSF_FADE`, sets work +16 = 1 and spawns the next scene; `MapTransition_TickChildWait_RecreateFadeAndContinue` (+0x87B60) waits for +16 = 0 and sets `GSF_FADE` again. In between, neither flag is up while the next map or screen loads (a box screen too, so map objects wait until it closes). If +16 stays set for 30 s in the field, it is ignored (logged once). Verified safe: `MapEntity_RecomputeTileLink` only creates a missing sprite or hit link (no duplicates); `FarmTile_QueueSpriteForDeferredRelease` nulls +32/+56 and queues into a 2,048-entry ring that `RenderResource_DrainDeferredReleaseRings` empties one frame later, every frame, which 24 tiles per frame cannot fill.
 - **Town-event bit.** Invariant: request word bit 0x4 ⇔ `REG_SUBEV_NOW` (game-flags bit 162, width 9) ≠ 0 (set by op 536, cleared by op 549). On the host, after a session was seen, every 30 frames with no local scene: if the invariant failed for 180 frames, set or clear 0x4 to match and log it. `request_word` being BITS already avoids most losses.
 
+### Chests and crates (`chests.c`)
+
+A map chest (MOBJ type 44, `Actor_InitFlagGatedTreasure` +0x14B130) and a breakable crate (type 53, `MapEntity_SpawnTreasure` +0x14B680) are char 143 with their MOBJ f13 (a zone-2 game flag) at stats +320. No chest or crate stays on screen opened: opening a chest (`WorldObject_OnBreakDropLoot` +0x1662C0: puff, the four drops of row f8 of +0x9EFA60, the flag, the f10 scene 1024 + f10, destroy) or breaking a thrown crate (`Actor_OnDefeatedCleanup` +0xA8E00, chars 141..143: its drops, the flag, destroy) removes it, and at room load an object whose flag is set is destroyed before it shows. Hidden reward chests (f9 ≠ 0) poll flag f13 + f9 every frame (`Actor_TickTreasureSparkleAndOpen` +0x14B450) and appear by themselves once it arrives. The flags are shared, so only an object already on screen needed handling:
+
+- `g_mapObjTypeInitTable` (+0x4CF530, 8 B per MOBJ type) slots 44 and 53 are wrapped: each chest and crate that spawns is remembered with its flag, its task's destroy pointer wrapped so a freed actor is forgotten.
+- Every 6 frames while a session runs, a remembered object whose flag is now set is removed as at room load (`Task_MarkForDestruction` +0xA17A0), unless this PC's player carries it (+0x108).
+- The interaction call (+0x1669DC in `Player_TickFieldInteraction`) goes through `open_hook`: a chest or crate whose flag is already set is removed instead of opened or picked up, so its loot never drops twice.
+
+Limits: two players opening the same chest inside one sync window (well under a second) both get its loot; a crate carried when the other player breaks its copy can still be thrown for a second roll (crate items are rolled per PC). Maze chests (chars 141/142, maps 442..453, no flag) are not covered. Not verified in game.
+
 ### Allocation (`world.c`)
 
 Lists every PC fills "first free" collide when two PCs allocate in one sync window.
