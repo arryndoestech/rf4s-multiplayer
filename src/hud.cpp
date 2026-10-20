@@ -1,0 +1,631 @@
+/* hud.cpp - name tags over the other players' puppets, a small player list, and toast lines.
+ * Drawn by overlay.cpp just before SDL_GL_SwapWindow with ImGui's BACKGROUND draw list (no ImGui
+ * windows, so nothing here takes input). See docs_hud.md for the evidence behind each number.
+ *
+ * World -> screen uses the game's own camera matrices, the same path as the game's debug
+ * readout at RF4S.exe+0x8BB20 (it projects the player's model node through them):
+ *   g_currentCameraSettings (+0xE6E8E8) +752: view, 4 rows of 3 floats (x axis, y axis, z axis,
+ *     translation): v = p.x*V[0..2] + p.y*V[3..5] + p.z*V[6..8] + V[9..11]
+ *   +848: projection, 16 floats, row-vector convention: clip = v.x*P[0..3] + v.y*P[4..7] +
+ *     v.z*P[8..11] + P[12..15] (GfxCTR::FrustumProjectionUpdater: perspective, near 1, far 320000,
+ *     frustum 0.12 high at the near plane, aspect 5:3 = 400x240 at distance 2000; up vector -y).
+ *   The point is the actor's scene node translation (node = actor +0x18, trans +80): what
+ *   Actor_SyncSceneNodeTransformAndAnim (+0xA0F60) writes, = (actor x + tile, actor y + height +
+ *   tile, depth + 307200) / 4096 minus the map origin tile. Screen y grows downward (-y is up).
+ * NDC -> window: the game image is the frustum's aspect (P[5]/P[0]) fitted into the client area,
+ * centred (hud_fit=stretch fills it instead). */
+#define WIN32_LEAN_AND_MEAN
+#define _CRT_SECURE_NO_WARNINGS
+#include <windows.h>
+#include <stdio.h>
+#include <stdarg.h>
+#include <string.h>
+#include <math.h>
+#include "imgui.h"
+
+extern "C" {
+#include "rf4s.h"
+#include "options.h"
+#include "puppet.h"
+#include "hud.h"
+void mp_log(const char *fmt, ...);
+}
+
+/* ---- RF4S.exe (RVAs; not in rf4s.h yet - see docs_hud.md "rf4s.h additions") ---- */
+#define HUD_RVA_g_playerNameBuffer          0xE94E60  /* char[19] UTF-8, Save_GetPlayerNameOrDefault (+0x89A30) */
+#define HUD_PLAYER_NAME_BUF                 19
+#define HUD_RVA_Text_LoadStringFromArchive  0x232290  /* (TextBuffer_t*, archive id, entry, unused) -> ok */
+#define HUD_RVA_Memory_Free                 0x1B1410  /* (pool 0, ptr): deferred free (end of render frame) */
+#define HUD_ARCHIVE_LOCATION_NAMES          0x3B51    /* 15185: location names, entry = room id + 1 (Minimap_BuildLocationNameLabel) */
+#define HUD_RVA_g_currentCameraSettings     0xE6E8E8  /* GfxCTR camera (top screen), built per frame by +0x1AD910 */
+#define HUD_CAM3D_VIEW                      752       /* view 4x3 (48 B) */
+#define HUD_CAM3D_PROJ                      848       /* 4x4 projection (64 B) */
+#define HUD_INNER_ACTION_FLAGS              0x758     /* ActorInner u32 */
+#define HUD_NODE_FLAGS                      8         /* bit 0 = not drawn */
+#define HUD_NODE_TRANS                      80        /* float x, y, z (render units) */
+#define HUD_NODE_SCALE                      96        /* float x, y, z */
+#define HUD_STATS_HP                        0
+#define HUD_STATS_RP_Q12                    4
+#define HUD_STATS_HP_MAX                    8
+#define HUD_STATS_RP_MAX                    12
+#define HUD_GSF_NO_WORLD                    0x401000u /* the game nulls g_playerActor while any is set */
+#define HUD_INPUT_LOCK                      0x40108u  /* ActorInner +0x758: menu, talk, event */
+#define HUD_MAX_ROOMS                       1024
+
+typedef struct { char *ptr; uint32_t len; uint32_t pad; } TextBuffer;
+typedef char (__fastcall *LoadStrFn)(TextBuffer *out, unsigned int archive, int64_t entry, int64_t unused);
+typedef void (__fastcall *MemFreeFn)(int64_t pool, void *p);
+
+/* ---- state ---- */
+typedef struct {
+    int       known;            /* name or vitals seen */
+    int       slot;             /* puppet slot 1..3 (0 = unknown) */
+    char      name[HUD_NAME_BYTES];
+    HudVitals v;
+    int       haveVitals;
+    ULONGLONG vitalsAt;
+} HudPlayer;
+
+#define TOASTS      4
+#define TOAST_MS    4000
+#define TOAST_FADE  600
+typedef struct { char text[128]; ULONGLONG at; } Toast;
+
+static CRITICAL_SECTION s_lock;
+static volatile LONG s_lockInit;
+static HudPlayer s_pl[4];
+static Toast     s_toast[TOASTS];
+static int       s_toastCount;
+static char      s_cfgName[HUD_NAME_BYTES];      /* name= (guest's own name; host fallback) */
+static char      s_applyName[HUD_PLAYER_NAME_BUF];/* guest: what the game buffer must hold ("" = off) */
+static char      s_polled[HUD_NAME_BYTES];
+static int       s_polledOnce;
+static int       s_isGuest, s_debug, s_stretch;
+static float     s_tagHeight = 42.0f;             /* render units above the feet */
+static float     s_listX = 6.0f, s_listY = 62.0f; /* logical px (240 high) */
+static char     *s_mapName[HUD_MAX_ROOMS];
+static uint8_t   s_mapTried[HUD_MAX_ROOMS];
+static int       s_mapNamesOk = -1;               /* -1 unchecked, 0 off (unexpected bytes), 1 on */
+
+static const ImU32 s_color[4] = {
+    IM_COL32(255, 214, 102, 255),   /* player 1 (host) */
+    IM_COL32(110, 205, 255, 255),   /* player 2 */
+    IM_COL32(140, 230, 120, 255),   /* player 3 */
+    IM_COL32(255, 140, 200, 255),   /* player 4 */
+};
+
+static void lock_init(void)
+{
+    if (InterlockedCompareExchange(&s_lockInit, 1, 0) == 0) { InitializeCriticalSection(&s_lock); s_lockInit = 2; }
+    while (s_lockInit != 2) Sleep(0);
+}
+static void lock(void)   { lock_init(); EnterCriticalSection(&s_lock); }
+static void unlock(void) { LeaveCriticalSection(&s_lock); }
+
+/* copy UTF-8, cut at a character boundary, drop control characters */
+static void utf8_copy(char *dst, int n, const char *src)
+{
+    int o = 0;
+    if (!src) src = "";
+    while (*src && o < n - 1) {
+        unsigned char c = (unsigned char)*src;
+        int len = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 0;
+        int i;
+        if (!len) { src++; continue; }                      /* stray continuation byte */
+        for (i = 1; i < len; i++) if (((unsigned char)src[i] & 0xC0) != 0x80) break;
+        if (i < len) { src += i; continue; }                /* truncated sequence */
+        if (o + len > n - 1) break;
+        if (len == 1 && c < 0x20) { src++; continue; }
+        memcpy(dst + o, src, len); o += len; src += len;
+    }
+    dst[o] = 0;
+    while (o > 0 && dst[o - 1] == ' ') dst[--o] = 0;
+}
+
+/* what the game's own name buffer may hold: printable ASCII without the text escape '@' or '%' */
+static void game_safe_name(char *dst, int n, const char *src)
+{
+    int o = 0;
+    for (; src && *src && o < n - 1; src++) {
+        unsigned char c = (unsigned char)*src;
+        if (c < 0x20 || c > 0x7E || c == '@' || c == '%' || c == '\\') continue;
+        if (o == 0 && c == ' ') continue;
+        dst[o++] = (char)c;
+    }
+    dst[o] = 0;
+    while (o > 0 && dst[o - 1] == ' ') dst[--o] = 0;
+}
+
+static uint8_t *player0(void)
+{
+    if (RF4V(uint32_t, RVA_g_globalGameStateFlags) & HUD_GSF_NO_WORLD) return NULL;
+    return RF4V(uint8_t *, RVA_g_playerActor);
+}
+
+/* in the field: a map, no scene, no fade, no world teardown */
+static int in_field(void)
+{
+    uint32_t f = RF4V(uint32_t, RVA_g_globalGameStateFlags);
+    return !(f & (HUD_GSF_NO_WORLD | GSF_FADE | GSF_ARRIVING)) && RF4V(void *, RVA_g_currentMapTask)
+        && !RF4V(void *, RVA_g_currentScene) && RF4V(void *, RVA_g_playerActor);
+}
+
+/* world-anchored HUD may show: in the field, no field menu, no menu/talk/event input lock */
+static int world_visible(void)
+{
+    uint8_t *me, *in;
+    if (!in_field() || (RF4V(uint32_t, RVA_g_globalGameStateFlags) & GSF_FIELD_MENU)) return 0;
+    if (!RF4V(void *, HUD_RVA_g_currentCameraSettings)) return 0;
+    me = RF4V(uint8_t *, RVA_g_playerActor);
+    in = me ? *(uint8_t **)(me + ACTOR_INNER) : NULL;
+    if (in && (*(uint32_t *)(in + HUD_INNER_ACTION_FLAGS) & HUD_INPUT_LOCK)) return 0;
+    return 1;
+}
+
+/* ------------------------------------------------------------------ config and names */
+
+static void windows_user_name(char *out, int n)
+{
+    wchar_t w[128];
+    DWORD k = GetEnvironmentVariableW(L"USERNAME", w, 128);
+    out[0] = 0;
+    if (k > 0 && k < 128) {
+        char tmp[256];
+        if (WideCharToMultiByte(CP_UTF8, 0, w, -1, tmp, sizeof tmp, NULL, NULL) > 0) utf8_copy(out, n, tmp);
+    }
+    if (!out[0]) utf8_copy(out, n, "Player");
+}
+
+extern "C" void hud_init(const char *ini, int isGuest)
+{
+    char buf[128], name[128];
+    wchar_t wname[64];
+    lock_init();
+    s_isGuest = isGuest;
+    /* name= is read as UTF-16 so a non-ASCII name survives the ANSI code page */
+    {
+        wchar_t wini[MAX_PATH];
+        name[0] = 0;
+        if (MultiByteToWideChar(CP_ACP, 0, ini, -1, wini, MAX_PATH) > 0
+            && GetPrivateProfileStringW(L"mp", L"name", L"", wname, 64, wini) > 0)
+            WideCharToMultiByte(CP_UTF8, 0, wname, -1, name, sizeof name, NULL, NULL);
+    }
+    if (GetEnvironmentVariableA("RF4MP_NAME", buf, sizeof buf) > 0) strcpy(name, buf);
+    utf8_copy(s_cfgName, sizeof s_cfgName, name);
+    if (!s_cfgName[0]) windows_user_name(s_cfgName, sizeof s_cfgName);
+    s_debug = GetPrivateProfileIntA("mp", "hud_debug", 0, ini) != 0
+           || (GetEnvironmentVariableA("RF4MP_HUD_DEBUG", buf, sizeof buf) > 0 && buf[0] != '0');
+    GetPrivateProfileStringA("mp", "hud_fit", "fit", buf, sizeof buf, ini);
+    s_stretch = !_stricmp(buf, "stretch");
+    GetPrivateProfileStringA("mp", "tag_height", "42", buf, sizeof buf, ini);
+    s_tagHeight = (float)atof(buf);
+    if (s_tagHeight < 0 || s_tagHeight > 200) s_tagHeight = 42.0f;
+    GetPrivateProfileStringA("mp", "hud_list_x", "6", buf, sizeof buf, ini);  s_listX = (float)atof(buf);
+    GetPrivateProfileStringA("mp", "hud_list_y", "62", buf, sizeof buf, ini); s_listY = (float)atof(buf);
+    mp_log("hud: name \"%s\"%s, fit %s, tag height %.0f%s", s_cfgName, isGuest ? " (guest)" : "",
+           s_stretch ? "stretch" : "aspect", s_tagHeight, s_debug ? ", debug on" : "");
+}
+
+extern "C" const char *hud_local_name(void)
+{
+    static char live[HUD_NAME_BYTES];
+    const char *b;
+    if (s_isGuest) return s_cfgName;
+    b = (const char *)RF4(HUD_RVA_g_playerNameBuffer);
+    if (player0() && b[0]) {
+        char tmp[HUD_PLAYER_NAME_BUF + 1];
+        memcpy(tmp, b, HUD_PLAYER_NAME_BUF); tmp[HUD_PLAYER_NAME_BUF] = 0;
+        utf8_copy(live, sizeof live, tmp);
+        if (live[0]) return live;
+    }
+    return s_cfgName;
+}
+
+extern "C" int hud_poll_local_name(char out[HUD_NAME_BYTES])
+{
+    const char *n = hud_local_name();
+    int changed = !s_polledOnce || strcmp(n, s_polled) != 0;
+    if (changed) { utf8_copy(s_polled, sizeof s_polled, n); s_polledOnce = 1; }
+    utf8_copy(out, HUD_NAME_BYTES, s_polled);
+    return changed;
+}
+
+extern "C" void hud_apply_local_name(const char *utf8)
+{
+    game_safe_name(s_applyName, sizeof s_applyName, utf8);
+    if (utf8 && utf8[0] && !s_applyName[0]) mp_log("hud: \"%s\" has no printable ASCII; the game keeps its own name", utf8);
+    else if (s_applyName[0]) mp_log("hud: this PC's dialogue will say \"%s\"", s_applyName);
+}
+
+/* guest: keep the game's live name buffer on our own name (a slot load restores the host's) */
+static void enforce_local_name(void)
+{
+    char *b = (char *)RF4(HUD_RVA_g_playerNameBuffer);
+    size_t n = strlen(s_applyName);
+    if (!n || !player0()) return;
+    if (!strncmp(b, s_applyName, HUD_PLAYER_NAME_BUF) ) return;
+    {
+        char old[HUD_PLAYER_NAME_BUF + 1];
+        memcpy(old, b, HUD_PLAYER_NAME_BUF); old[HUD_PLAYER_NAME_BUF] = 0;
+        memset(b, 0, HUD_PLAYER_NAME_BUF);
+        memcpy(b, s_applyName, n);
+        mp_log("hud: player name buffer \"%s\" -> \"%s\"", old, s_applyName);
+    }
+}
+
+/* ------------------------------------------------------------------ players */
+
+extern "C" void hud_set_player(int player, int slot, const char *utf8Name)
+{
+    if (player < 0 || player > 3) return;
+    lock();
+    s_pl[player].known = 1;
+    if (slot >= 1 && slot <= PUPPET_MAX_PEERS) s_pl[player].slot = slot;
+    if (utf8Name && utf8Name[0]) utf8_copy(s_pl[player].name, sizeof s_pl[player].name, utf8Name);
+    unlock();
+}
+
+extern "C" void hud_set_vitals(int player, const HudVitals *v)
+{
+    if (player < 0 || player > 3 || !v) return;
+    lock();
+    s_pl[player].known = 1;
+    s_pl[player].v = *v;
+    s_pl[player].haveVitals = 1;
+    s_pl[player].vitalsAt = GetTickCount64();
+    unlock();
+}
+
+extern "C" void hud_player_left(int player)
+{
+    if (player < 0 || player > 3) return;
+    lock();
+    memset(&s_pl[player], 0, sizeof s_pl[player]);
+    unlock();
+}
+
+extern "C" const char *hud_player_name(int player)
+{
+    return player >= 0 && player <= 3 ? s_pl[player].name : "";
+}
+
+extern "C" int hud_capture_vitals(HudVitals *out)
+{
+    uint8_t *me = player0(), *st;
+    memset(out, 0, sizeof *out);
+    out->room = 0xFFFF;
+    if (!me || !(st = *(uint8_t **)(me + ACTOR_STATS))) return 0;
+    out->hp     = *(int32_t *)(st + HUD_STATS_HP);
+    out->hp_max = *(int32_t *)(st + HUD_STATS_HP_MAX);
+    out->rp     = *(int32_t *)(st + HUD_STATS_RP_Q12) >> 12;
+    out->rp_max = *(int32_t *)(st + HUD_STATS_RP_MAX);
+    out->room   = RF4V(uint16_t, RVA_g_currentRoomId);
+    out->in_field = (uint8_t)in_field();
+    return 1;
+}
+
+/* ------------------------------------------------------------------ toasts */
+
+extern "C" void hud_toast(const char *utf8)
+{
+    Toast *t;
+    if (!utf8 || !utf8[0]) return;
+    lock();
+    if (s_toastCount == TOASTS) { memmove(&s_toast[0], &s_toast[1], sizeof(Toast) * (TOASTS - 1)); s_toastCount--; }
+    t = &s_toast[s_toastCount++];
+    utf8_copy(t->text, sizeof t->text, utf8);
+    t->at = GetTickCount64();
+    unlock();
+    mp_log("toast: %s", utf8);
+}
+
+extern "C" void hud_toastf(const char *fmt, ...)
+{
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    buf[sizeof buf - 1] = 0;
+    hud_toast(buf);
+}
+
+static void expire_toasts(ULONGLONG now)
+{
+    int i = 0;
+    lock();
+    while (i < s_toastCount && now - s_toast[i].at > TOAST_MS) i++;
+    if (i) { memmove(&s_toast[0], &s_toast[i], sizeof(Toast) * (s_toastCount - i)); s_toastCount -= i; }
+    unlock();
+}
+
+/* ------------------------------------------------------------------ map names */
+
+static int map_names_ok(void)
+{
+    static const uint8_t loadStr[12] = { 0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x6C,0x24,0x18,0x57,0x48 };
+    static const uint8_t memFree[12] = { 0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x54,0x24,0x10,0x57,0x48 };
+    if (s_mapNamesOk < 0) {
+        s_mapNamesOk = !memcmp(RF4(HUD_RVA_Text_LoadStringFromArchive), loadStr, 12)
+                    && !memcmp(RF4(HUD_RVA_Memory_Free), memFree, 12);
+        if (!s_mapNamesOk) mp_log("hud: unexpected code bytes; map names off (\"same map\"/\"elsewhere\")");
+    }
+    return s_mapNamesOk;
+}
+
+/* one location name through the game's own loader (same call as the minimap), game thread only */
+static void load_map_name(int room)
+{
+    TextBuffer tb = { NULL, 0, 0 };
+    char tmp[96], *at;
+    s_mapTried[room] = 1;
+    ((LoadStrFn)RF4(HUD_RVA_Text_LoadStringFromArchive))(&tb, HUD_ARCHIVE_LOCATION_NAMES, room + 1, 0);
+    tmp[0] = 0;
+    if (tb.ptr) {
+        utf8_copy(tmp, sizeof tmp, tb.ptr);
+        ((MemFreeFn)RF4(HUD_RVA_Memory_Free))(0, tb.ptr);
+    }
+    if ((at = strstr(tmp, "\xEF\xBC\xA0")) != NULL) *at = 0;   /* a fullwidth @ control token: keep the text before it */
+    {
+        size_t n = strlen(tmp);
+        while (n && tmp[n - 1] == ' ') tmp[--n] = 0;
+    }
+    if (!tmp[0] || tmp[0] == '_') return;                       /* '_' = the minimap hides this name */
+    s_mapName[room] = _strdup(tmp);
+}
+
+static const char *map_name(int room, char *fallback, int n)
+{
+    if (room >= 0 && room < HUD_MAX_ROOMS && s_mapName[room]) return s_mapName[room];
+    snprintf(fallback, n, "map %d", room);
+    return fallback;
+}
+
+/* ------------------------------------------------------------------ tick */
+
+extern "C" void hud_tick(void)
+{
+    int i;
+    expire_toasts(GetTickCount64());
+    if (s_isGuest) enforce_local_name();
+    /* at most one name lookup per tick, only in the field (where the minimap loads them too) */
+    if (options_get(OPT_SHOW_PLAYER_LIST) && map_names_ok() && in_field()) {
+        for (i = 0; i < 4; i++) {
+            int r = s_pl[i].haveVitals ? s_pl[i].v.room : -1;
+            if (r >= 0 && r < HUD_MAX_ROOMS && !s_mapTried[r]) {
+                __try { load_map_name(r); }
+                __except (EXCEPTION_EXECUTE_HANDLER) { s_mapNamesOk = 0; mp_log("hud: map name lookup faulted; map names off"); }
+                break;
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ projection */
+
+typedef struct { float x, y, w, h; float aspect; } GameRect;
+
+static int camera_matrices(float V[12], float P[16])
+{
+    uint8_t *cam = RF4V(uint8_t *, HUD_RVA_g_currentCameraSettings);
+    if (!cam) return 0;
+    __try {
+        memcpy(V, cam + HUD_CAM3D_VIEW, 48);
+        memcpy(P, cam + HUD_CAM3D_PROJ, 64);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+    return 1;
+}
+
+static GameRect game_rect(const float P[16])
+{
+    ImGuiIO &io = ImGui::GetIO();
+    GameRect r;
+    float a = (P && P[0] > 0 && P[5] > 0) ? P[5] / P[0] : 5.0f / 3.0f;
+    if (!(a >= 1.0f && a <= 3.0f)) a = 5.0f / 3.0f;
+    r.aspect = a;
+    r.x = r.y = 0; r.w = io.DisplaySize.x; r.h = io.DisplaySize.y;
+    if (!s_stretch && r.w > 0 && r.h > 0) {
+        if (r.w / r.h > a) { float w = r.h * a; r.x = (r.w - w) * 0.5f; r.w = w; }
+        else               { float h = r.w / a; r.y = (r.h - h) * 0.5f; r.h = h; }
+    }
+    return r;
+}
+
+/* render-space point -> window pixels; 0 = behind the camera */
+static int project(const float V[12], const float P[16], const GameRect &r, const float p[3], float *sx, float *sy)
+{
+    float vx = p[0] * V[0] + p[1] * V[3] + p[2] * V[6] + V[9];
+    float vy = p[0] * V[1] + p[1] * V[4] + p[2] * V[7] + V[10];
+    float vz = p[0] * V[2] + p[1] * V[5] + p[2] * V[8] + V[11];
+    float cx = vx * P[0] + vy * P[4] + vz * P[8]  + P[12];
+    float cy = vx * P[1] + vy * P[5] + vz * P[9]  + P[13];
+    float cw = vx * P[3] + vy * P[7] + vz * P[11] + P[15];
+    if (!(cw > 1e-6f)) return 0;
+    *sx = r.x + (cx / cw * 0.5f + 0.5f) * r.w;
+    *sy = r.y + (0.5f - cy / cw * 0.5f) * r.h;
+    return 1;
+}
+
+/* actor -> its scene node translation and height scale; 0 = no node or not drawn */
+static int actor_point(void *actor, float out[3], float *scaleY)
+{
+    __try {
+        uint8_t *node = actor ? *(uint8_t **)((uint8_t *)actor + 0x18) : NULL;
+        float s;
+        if (!node || (*(uint32_t *)(node + HUD_NODE_FLAGS) & 1)) return 0;
+        memcpy(out, node + HUD_NODE_TRANS, 12);
+        s = *(float *)(node + HUD_NODE_SCALE + 4);
+        *scaleY = (s > 0.3f && s < 3.0f) ? s : 1.0f;
+        return _finite(out[0]) && _finite(out[1]) && _finite(out[2]);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+
+/* ------------------------------------------------------------------ drawing */
+
+static ImU32 hp_color(float f)
+{
+    return f > 0.5f ? IM_COL32(90, 220, 90, 255) : f > 0.25f ? IM_COL32(240, 200, 60, 255) : IM_COL32(235, 70, 60, 255);
+}
+
+static void text_outlined(ImDrawList *dl, float size, ImVec2 pos, ImU32 col, const char *s)
+{
+    ImFont *f = ImGui::GetFont();
+    ImU32 sh = IM_COL32(0, 0, 0, (col >> IM_COL32_A_SHIFT) * 200 / 255);
+    dl->AddText(f, size, ImVec2(pos.x + 1, pos.y + 1), sh, s);
+    dl->AddText(f, size, ImVec2(pos.x - 1, pos.y + 1), sh, s);
+    dl->AddText(f, size, ImVec2(pos.x + 1, pos.y - 1), sh, s);
+    dl->AddText(f, size, ImVec2(pos.x - 1, pos.y - 1), sh, s);
+    dl->AddText(f, size, pos, col, s);
+}
+
+static void bar(ImDrawList *dl, float x, float y, float w, float h, float f, ImU32 col)
+{
+    if (f < 0) f = 0;
+    if (f > 1) f = 1;
+    dl->AddRectFilled(ImVec2(x - 1, y - 1), ImVec2(x + w + 1, y + h + 1), IM_COL32(0, 0, 0, 170), 2.0f);
+    if (f > 0) dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w * f, y + h), col, 2.0f);
+}
+
+static const char *label_of(int i, char *buf, int n)
+{
+    if (s_pl[i].name[0]) return s_pl[i].name;
+    snprintf(buf, n, "Player %d", i + 1);
+    return buf;
+}
+
+static void draw_tags(ImDrawList *dl, const float V[12], const float P[16], const GameRect &r)
+{
+    float size = ImGui::GetFontSize() * 0.85f, k = r.h / 240.0f;
+    int i;
+    for (i = 0; i < 4; i++) {
+        char lb[32];
+        const char *name;
+        float p[3], sy = 1, x, y;
+        ImVec2 ts;
+        void *a;
+        if (!s_pl[i].known || !s_pl[i].slot) continue;
+        a = puppet_actor(s_pl[i].slot);
+        if (!a || !actor_point(a, p, &sy)) continue;
+        p[1] -= s_tagHeight * sy;                          /* -y is up on screen */
+        if (!project(V, P, r, p, &x, &y)) continue;
+        if (x < r.x - 40 || x > r.x + r.w + 40 || y < r.y - 40 || y > r.y + r.h + 40) continue;
+        name = label_of(i, lb, sizeof lb);
+        ts = ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, name);
+        if (s_pl[i].haveVitals && s_pl[i].v.hp_max > 0) {
+            float bw = 30.0f * k, bh = k > 2.0f ? 1.5f * k : 3.0f;
+            bar(dl, x - bw * 0.5f, y - bh, bw, bh, (float)s_pl[i].v.hp / (float)s_pl[i].v.hp_max,
+                hp_color((float)s_pl[i].v.hp / (float)s_pl[i].v.hp_max));
+            y -= bh + 2.0f;
+        }
+        text_outlined(dl, size, ImVec2(floorf(x - ts.x * 0.5f), floorf(y - ts.y)), s_color[i], name);
+    }
+}
+
+static void draw_list(ImDrawList *dl, const GameRect &r)
+{
+    float k = r.h / 240.0f, size = ImGui::GetFontSize() * 0.8f;
+    float x = r.x + s_listX * k, y = r.y + s_listY * k, lineH = size + 4.0f;
+    uint16_t myRoom = RF4V(uint16_t, RVA_g_currentRoomId);
+    int i, rows = 0;
+    ULONGLONG now = GetTickCount64();
+    for (i = 0; i < 4; i++) if (s_pl[i].known) rows++;
+    if (!rows) return;
+    dl->AddRectFilled(ImVec2(x - 4, y - 3), ImVec2(x + 130.0f * k, y + rows * lineH * 1.6f + 2),
+                      IM_COL32(0, 0, 0, 90), 6.0f);
+    for (i = 0; i < 4; i++) {
+        char lb[32], where[96], fb[24];
+        const char *name;
+        if (!s_pl[i].known) continue;
+        name = label_of(i, lb, sizeof lb);
+        dl->AddCircleFilled(ImVec2(x + size * 0.3f, y + size * 0.55f), size * 0.28f, s_color[i]);
+        text_outlined(dl, size, ImVec2(x + size * 0.8f, y), s_color[i], name);
+        if (!s_pl[i].haveVitals || now - s_pl[i].vitalsAt > 5000) snprintf(where, sizeof where, "...");
+        else if (s_pl[i].v.room == 0xFFFF) snprintf(where, sizeof where, "at the title");
+        else if (s_pl[i].v.room == myRoom) snprintf(where, sizeof where, "here");
+        else if (s_mapNamesOk == 1) snprintf(where, sizeof where, "%s", map_name(s_pl[i].v.room, fb, sizeof fb));
+        else snprintf(where, sizeof where, "elsewhere");
+        {
+            float nx = x + size * 0.8f + ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, name).x + size * 0.5f;
+            text_outlined(dl, size * 0.85f, ImVec2(nx, y + size * 0.1f), IM_COL32(230, 230, 230, 230), where);
+        }
+        y += lineH;
+        if (s_pl[i].haveVitals && s_pl[i].v.hp_max > 0) {
+            float f = (float)s_pl[i].v.hp / (float)s_pl[i].v.hp_max, bw = 55.0f * k;
+            bar(dl, x + size * 0.8f, y, bw, 4.0f, f, hp_color(f));
+            if (s_pl[i].v.rp_max > 0)
+                bar(dl, x + size * 0.8f + bw + 6, y, bw * 0.6f, 4.0f, (float)s_pl[i].v.rp / (float)s_pl[i].v.rp_max,
+                    IM_COL32(80, 160, 255, 255));
+            y += lineH * 0.6f;
+        }
+    }
+}
+
+static void draw_toasts(ImDrawList *dl, const GameRect &r)
+{
+    float size = ImGui::GetFontSize(), y = r.y + r.h * 0.18f;
+    ULONGLONG now = GetTickCount64();
+    int i;
+    lock();
+    for (i = 0; i < s_toastCount; i++) {
+        ULONGLONG age = now - s_toast[i].at;
+        float a = age > TOAST_MS - TOAST_FADE ? (float)(TOAST_MS - age) / TOAST_FADE : 1.0f;
+        ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, s_toast[i].text);
+        float x = r.x + (r.w - ts.x) * 0.5f;
+        if (a <= 0) continue;
+        dl->AddRectFilled(ImVec2(x - 12, y - 4), ImVec2(x + ts.x + 12, y + ts.y + 4), IM_COL32(0, 0, 0, (int)(150 * a)), 8.0f);
+        text_outlined(dl, size, ImVec2(floorf(x), floorf(y)), IM_COL32(255, 255, 255, (int)(255 * a)), s_toast[i].text);
+        y += ts.y + 12;
+    }
+    unlock();
+}
+
+static void draw_debug(ImDrawList *dl, const float V[12], const float P[16], const GameRect &r)
+{
+    static ULONGLONG lastLog;
+    float p[3], sy = 1, x = 0, y = 0, hx = 0, hy = 0;
+    uint8_t *me = player0();
+    int ok = me && actor_point(me, p, &sy) && project(V, P, r, p, &x, &y);
+    dl->AddRect(ImVec2(r.x, r.y), ImVec2(r.x + r.w, r.y + r.h), IM_COL32(255, 0, 255, 200));
+    if (ok) {
+        float h[3] = { p[0], p[1] - s_tagHeight * sy, p[2] };
+        dl->AddLine(ImVec2(x - 8, y), ImVec2(x + 8, y), IM_COL32(255, 0, 0, 255), 2);
+        dl->AddLine(ImVec2(x, y - 8), ImVec2(x, y + 8), IM_COL32(255, 0, 0, 255), 2);
+        if (project(V, P, r, h, &hx, &hy)) dl->AddCircle(ImVec2(hx, hy), 6, IM_COL32(255, 255, 0, 255), 0, 2);
+    }
+    if (GetTickCount64() - lastLog > 5000) {
+        lastLog = GetTickCount64();
+        if (me) {
+            mp_log("hud debug: actor x %.2f y %.2f h %.2f | node %s %.2f %.2f %.2f -> win %.1f %.1f | rect %.0f,%.0f %.0fx%.0f aspect %.4f",
+                   *(int32_t *)(me + ACTOR_X) / 4096.0, *(int32_t *)(me + ACTOR_Y) / 4096.0, *(int32_t *)(me + 0x50) / 4096.0,
+                   ok ? "" : "(none)", ok ? p[0] : 0, ok ? p[1] : 0, ok ? p[2] : 0, x, y, r.x, r.y, r.w, r.h, r.aspect);
+            mp_log("hud debug: V %.4f %.4f %.4f | %.4f %.4f %.4f | %.4f %.4f %.4f | t %.2f %.2f %.2f",
+                   V[0], V[1], V[2], V[3], V[4], V[5], V[6], V[7], V[8], V[9], V[10], V[11]);
+            mp_log("hud debug: P %.5f %.5f %.5f %.5f | %.5f %.5f %.5f %.5f | %.5f %.5f %.5f %.5f | %.5f %.5f %.5f %.5f",
+                   P[0], P[1], P[2], P[3], P[4], P[5], P[6], P[7], P[8], P[9], P[10], P[11], P[12], P[13], P[14], P[15]);
+        }
+    }
+}
+
+extern "C" int hud_wants_frame(void)
+{
+    int i, any = 0;
+    if (s_toastCount) return 1;
+    if (s_debug && player0()) return 1;
+    for (i = 0; i < 4; i++) any |= s_pl[i].known;
+    if (!any || !(options_get(OPT_SHOW_NAMES) || options_get(OPT_SHOW_PLAYER_LIST))) return 0;
+    return world_visible();
+}
+
+extern "C" void hud_draw(void)
+{
+    ImDrawList *dl = ImGui::GetBackgroundDrawList();
+    float V[12], P[16];
+    int cam = camera_matrices(V, P);
+    GameRect r = game_rect(cam ? P : NULL);
+    if (world_visible()) {
+        if (cam && options_get(OPT_SHOW_NAMES) && options_get(OPT_SHOW_PLAYERS)) draw_tags(dl, V, P, r);
+        if (options_get(OPT_SHOW_PLAYER_LIST)) draw_list(dl, r);
+        if (cam && s_debug) draw_debug(dl, V, P, r);
+    }
+    draw_toasts(dl, r);
+}

@@ -8,6 +8,8 @@ enum {
     OPT_FRIENDLY_FIRE,     /* session: player attacks hurt other players */
     OPT_SLEEP_TOGETHER,    /* session: the night needs everyone in bed (off: the host's bed decides) */
     OPT_SHOW_PLAYERS,      /* this PC: show the other players' puppets */
+    OPT_SHOW_NAMES,        /* this PC: name tags (and HP) above the other players (hud.cpp) */
+    OPT_SHOW_PLAYER_LIST,  /* this PC: the small player list under the HP panel (hud.cpp) */
     OPT_COUNT
 };
 

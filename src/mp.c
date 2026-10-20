@@ -30,6 +30,7 @@
 #include "pvp.h"
 #include "locks.h"
 #include "world.h"
+#include "hud.h"
 
 uint8_t *g_base;
 
@@ -855,6 +856,42 @@ static void route(int to, const void *msg, int len)
     else send_to(0, 1, msg, len);
 }
 
+/* Names (on change and every 5 s; the host also forwards the other guests' names, so a late joiner
+ * learns everyone) and vitals (every 30 frames) for the name tags and the player list. */
+static void hud_frame(void)
+{
+    static uint32_t lastName;
+    char nm[HUD_NAME_BYTES];
+    int i, j, changed = hud_poll_local_name(nm);
+    if (!s_netUp) return;
+    if (changed || s_tick - lastName >= 300) {
+        MsgName m;
+        memset(&m, 0, sizeof m);
+        m.type = M_NAME; m.from = (uint8_t)s_me; memcpy(m.name, nm, sizeof m.name);
+        lastName = s_tick;
+        if (cfg.mode == MODE_HOST) {
+            for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].connected) send_to(i, 1, &m, sizeof m);
+            for (j = 1; j < MAX_PEERS; j++) if (s_peer[j].connected && hud_player_name(j)[0]) {
+                MsgName o;
+                memset(&o, 0, sizeof o);
+                o.type = M_NAME; o.from = (uint8_t)j;
+                strncpy(o.name, hud_player_name(j), sizeof o.name - 1);
+                for (i = 1; i < MAX_PEERS; i++) if (i != j && s_peer[i].connected) send_to(i, 1, &o, sizeof o);
+            }
+        } else send_to(0, 1, &m, sizeof m);
+    }
+    if (s_tick % 30 == 0) {
+        HudVitals v;
+        MsgVitals m;
+        memset(&m, 0, sizeof m);
+        if (!hud_capture_vitals(&v)) return;
+        m.type = M_VITALS; m.from = (uint8_t)s_me; m.room = v.room;
+        m.hp = v.hp; m.hp_max = v.hp_max; m.rp = v.rp; m.rp_max = v.rp_max; m.in_field = v.in_field;
+        if (cfg.mode == MODE_HOST) { for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].connected) send_to(i, 0, &m, sizeof m); }
+        else send_to(0, 0, &m, sizeof m);
+    }
+}
+
 static void pvp_frame(void)
 {
     PvpHit h;
@@ -968,6 +1005,29 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             else pvp_show_result(puppet_slot(from), &((MsgPvpResult *)msg)->r);
         }
         break;
+    case M_NAME:
+        if (len >= (int)sizeof(MsgName)) {
+            MsgName *m = (MsgName *)msg;
+            int from = cfg.mode == MODE_HOST ? peer : m->from, i;
+            if (from < 0 || from >= MAX_PEERS || from == s_me) break;
+            m->name[sizeof m->name - 1] = 0;
+            if (strcmp(hud_player_name(from), m->name)) hud_toastf("%s is Player %d", m->name, from + 1);
+            hud_set_player(from, puppet_slot(from), m->name);
+            if (cfg.mode == MODE_HOST) { m->from = (uint8_t)peer; for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].connected) send_to(i, 1, m, len); }
+        }
+        break;
+    case M_VITALS:
+        if (len >= (int)sizeof(MsgVitals)) {
+            MsgVitals *m = (MsgVitals *)msg;
+            int from = cfg.mode == MODE_HOST ? peer : m->from, i;
+            HudVitals v;
+            if (from < 0 || from >= MAX_PEERS || from == s_me) break;
+            v.hp = m->hp; v.hp_max = m->hp_max; v.rp = m->rp; v.rp_max = m->rp_max; v.room = m->room; v.in_field = m->in_field;
+            hud_set_player(from, puppet_slot(from), NULL);
+            hud_set_vitals(from, &v);
+            if (cfg.mode == MODE_HOST) { m->from = (uint8_t)peer; for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].connected) send_to(i, 0, m, len); }
+        }
+        break;
     case M_OPTIONS:
         if (cfg.mode == MODE_GUEST && len >= (int)sizeof(MsgOptions)) {
             options_apply_session_bits(((MsgOptions *)msg)->bits);
@@ -998,6 +1058,7 @@ static void pump_network(void)
             s_peer[i].slotFile = -1;
             ss_peer_join(i - 1);
             mp_log("player %d joined (id %016llX)", i + 1, (unsigned long long)s_peer[i].guestId);
+            hud_toastf("Player %d joined", i + 1);
             {
                 MsgOptions mo;
                 mo.type = M_OPTIONS; mo.bits = options_session_bits();
@@ -1011,7 +1072,11 @@ static void pump_network(void)
             if (i == 0) locks_reset();
             puppet_forget_peer(puppet_slot(i));
             mp_log("player %d left (reason %d)", i + 1, ev.code);
-            if (i == 0 && cfg.mode == MODE_GUEST) { s_guestSynced = 0; s_netUp = 0; mp_log("the host left; you continue alone (saves stay on the host)"); }
+            if (hud_player_name(i)[0]) hud_toastf("%s left", hud_player_name(i)); else hud_toastf("Player %d left", i + 1);
+            hud_player_left(i);
+            if (i == 0 && cfg.mode == MODE_GUEST) { s_guestSynced = 0; s_netUp = 0; mp_log("the host left; you continue alone (saves stay on the host)");
+                {   int j; for (j = 0; j < MAX_PEERS; j++) hud_player_left(j); }
+                hud_toast("The host left - you continue alone"); }
         } else if (ev.type == NET_EV_MSG) {
             handle_msg(i, ev.data, ev.len);
         }
@@ -1065,6 +1130,7 @@ static void session_frame(void)
     }
     puppet_tick();
     pvp_frame();
+    hud_frame();
 
     /* shared world deltas */
     if (ready && synced && !s_inNight && s_tick % (uint32_t)cfg.sync_every == 0) {
@@ -1284,6 +1350,11 @@ static void local_frame(void)
         while (pvp_take_outgoing(&h)) pvp_apply_incoming(&h, h.victim);
         while (pvp_take_result(&r)) pvp_show_result(1, &r);
     }
+    if (ready && options_get(OPT_SHOW_PLAYERS)) {   /* the echo gets a name and vitals like a real player */
+        static int named;
+        if (!named) { hud_set_player(1, 1, "Echo"); hud_toast("Local test: your echo is Player 2"); named = 1; }
+        if (s_tick % 30 == 0) { HudVitals v; if (hud_capture_vitals(&v)) hud_set_vitals(1, &v); }
+    }
 }
 
 /* ------------------------------------------------------------------ the tick hook */
@@ -1310,6 +1381,7 @@ static void __fastcall tick_hook(void *block)
         }
     }
     track_arrival();
+    hud_tick();
     {
         static int f9;
         int k = key_down(VK_F9) != 0;
@@ -1325,6 +1397,8 @@ static void __fastcall tick_hook(void *block)
         s_netUp = 0;
         puppet_world_unloading();
         locks_reset();
+        {   int j; for (j = 0; j < MAX_PEERS; j++) hud_player_left(j); }
+        hud_toast("You left the session");
         memset(s_peer, 0, sizeof s_peer);
         s_guestSynced = 0;
         set_title("Rune Factory 4 Special");
@@ -1374,6 +1448,8 @@ void mp_init(void)
         snprintf(path, sizeof path, "%s\\rf4mp.ini", s_dir);
         fixes_apply(path);
         options_load(path, cfg.mode == MODE_GUEST);
+        hud_init(path, cfg.mode == MODE_GUEST);
+        if (cfg.mode == MODE_GUEST) hud_apply_local_name(hud_local_name());
     }
     if (cfg.mode == MODE_OFF) { mp_log("multiplayer off"); return; }
     nt = (IMAGE_NT_HEADERS *)(g_base + ((IMAGE_DOS_HEADER *)g_base)->e_lfanew);

@@ -9,6 +9,7 @@
 #include "patch.h"
 #include "rf4s.h"
 #include "locks.h"
+#include "hud.h"
 
 /* ------------------------------------------------------------------ RF4S.exe addresses */
 
@@ -138,6 +139,7 @@ static void toast(const char *msg)
 {
     void *parent;
     mp_log("locks: %s", msg);
+    hud_toast(msg);   /* the overlay's toast line; the game's own pop-up below is opt-in */
     if (!s_toastOn || (s_lastToast && !elapsed(s_lastToast, 90))) return;
     if (!(parent = RF4V(void *, RVA_g_gameMainTask))) return;
     s_lastToast = now() | 1;

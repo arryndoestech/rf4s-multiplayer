@@ -4,8 +4,8 @@
 #include "puppet.h"
 #include "pvp.h"
 
-#define PROTO 6
-enum { M_SAVES = 1, M_PLAYER, M_LOADED, M_DELTA, M_FULL, M_PAYLOAD, M_TEXT, M_OPTIONS, M_PVP_HIT, M_PVP_RESULT };
+#define PROTO 7
+enum { M_SAVES = 1, M_PLAYER, M_LOADED, M_DELTA, M_FULL, M_PAYLOAD, M_TEXT, M_OPTIONS, M_PVP_HIT, M_PVP_RESULT, M_NAME, M_VITALS };
 #define PF_IN_WORLD 0x01   /* arrived in the field of a loaded world */
 #define PF_IN_BED   0x02   /* waiting in bed for the night (sleep.c) */
 #define PF_NIGHT    0x04   /* the night is being processed */
@@ -20,4 +20,7 @@ typedef struct { uint8_t type; uint8_t hasPayload; uint32_t night; } MsgFull;   
 typedef struct { uint8_t type; uint32_t bits; } MsgOptions;                  /* host's session options */
 typedef struct { uint8_t type, from, to; PvpHit h; } MsgPvpHit;             /* attacker -> victim (the host relays) */
 typedef struct { uint8_t type, from, to; PvpResult r; } MsgPvpResult;       /* victim -> attacker */
+typedef struct { uint8_t type, from; char name[24]; } MsgName;                /* reliable, UTF-8 */
+typedef struct { uint8_t type, from; uint16_t room; int32_t hp, hp_max, rp, rp_max;
+                 uint8_t in_field, reserved[3]; } MsgVitals;                  /* unreliable, every 30 frames */
 #pragma pack(pop)

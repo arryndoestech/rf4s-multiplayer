@@ -1,0 +1,65 @@
+/* events.c: one PC at a time per story / one-shot event (see docs_events.md).
+ *
+ * Every scene the script VM starts goes through one of two funnels in RF4S.exe:
+ *   - a "kick-off" call NpcAi_StepScriptActionStateMachine(vm, 0) right after the caller set
+ *     vm->state = 4 (9 call sites), or
+ *   - NpcAi_StartEventScriptAtPc(ctx, bank_slot, pc, step_now = 0): the scene is started but its
+ *     first step runs in the next NpcAi_PerFrameTick (handled by wrapping all 28 call sites).
+ * At that moment no statement of the scene has run yet. events.c names the scene
+ * (bank slot kind, bank index, pc), classifies it, and for a gated scene makes sure this PC holds
+ * the event token from the host (the arbiter, like locks.c):
+ *   - token held (or granted at once on the host): the scene runs;
+ *   - guest, answer pending: the scene is parked (vm state 2 with a long wait) until the reply;
+ *   - refused: the scene ends before its first statement (vm replay flag -> the VM runs END),
+ *     and a toast says who has the event. Map-entry setup scenes (map bank types 6 / 15) are
+ *     restarted later through game event 14 once the token is free and this PC is still on the map.
+ * Tokens: one global STORY token (story banks 211..224, the engagement-ring reaction), one per
+ * town-event / quest bank (48..210), one per gated map-bank scene. The host frees a token when its
+ * holder's scene has been over for RELEASE_DELAY frames, and every token of a player who leaves.
+ * All entry points run on the game thread (mp.c's tick hook / the game's own tick). */
+#pragma once
+#include <stdint.h>
+
+/* Message types. Clear of proto.h (1..10) and locks.h (16..19). Move them into proto.h if you like. */
+enum { M_EVENT = 20, M_EVENTREPLY, M_EVENTNOTE };
+
+/* MsgEvent.op */
+enum { EV_RELEASE = 0, EV_ACQUIRE = 1 };
+/* MsgEventNote.op */
+enum { EVN_FREE = 0, EVN_BUSY = 1 };
+
+/* Token keys (MsgEvent.key). A per-scene key is the scene id itself: kind << 28 | bank << 16 | pc,
+ * kind 0 global bank, 1 primary bank, 2 map (tail) bank. */
+#define EVK_STORY         0x70000000u
+#define EVK_FESTIVAL      0x71000000u   /* a scene that starts a festival contest (op 559) */
+#define EVK_SUBEV(bank)   (0x60000000u | (uint32_t)(bank))
+#define EV_SCENE_ID(kind, bank, pc) (((uint32_t)(kind) << 28) | (((uint32_t)(bank) & 0xFFF) << 16) | ((uint32_t)(pc) & 0xFFFF))
+
+#pragma pack(push, 1)
+/* guest -> host, reliable. RELEASE gets no reply. id = the scene that asked (for the log / notes). */
+typedef struct { uint8_t type; uint8_t seq; uint8_t op; uint32_t key; uint32_t id; } MsgEvent;
+/* host -> guest, reliable: the answer to one acquire (seq echoes MsgEvent.seq). holder = the player
+ * index (0 host, 1..3 guests) that has the token when granted = 0. */
+typedef struct { uint8_t type; uint8_t seq; uint8_t granted; uint8_t holder; uint32_t key; } MsgEventReply;
+/* host -> every other player, reliable: player `player` has been in event `key` for a while (BUSY)
+ * or left it (FREE). Shown as a toast; never needed for correctness. */
+typedef struct { uint8_t type; uint8_t op; uint8_t player; uint32_t key; uint32_t id; } MsgEventNote;
+#pragma pack(pop)
+
+void events_install(void);      /* once, from mp_init (any mode but off); logs what it could not hook */
+void events_tick(void);         /* every frame from the tick hook, after pump_network (also mode=local) */
+/* Feed M_EVENT / M_EVENTREPLY / M_EVENTNOTE here. Returns 1 if it was one of them. */
+int  events_on_message(int peer, const uint8_t *msg, int len);
+void events_player_left(int peer);  /* host: peer disconnected or went back to the title (frees its tokens) */
+void events_reset(void);            /* this PC's world unloaded, or the session ended (guest: host left) */
+
+/* For the overlay: "Player 2 is in an event" while another player holds a token for long enough
+ * to be noted; returns 0 (and buf = "") when nobody is. */
+int  events_busy_text(char *buf, int n);
+
+/* Provided elsewhere (hud). If nothing defines it, events.c falls back to the game's instant
+ * message (Toast_SpawnInstantMessage) through a linker alternate name. */
+void hud_toast(const char *utf8);
+
+/* Provided by mp.c (already there for locks.c): queue a reliable, ordered message. */
+void mp_lock_send(int peer, const void *msg, int len);

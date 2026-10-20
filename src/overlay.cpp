@@ -7,7 +7,9 @@
  * window's WNDPROC is subclassed to feed ImGui (Win32 backend); while the panel is open, the
  * game's keyboard and mouse events are dropped in a hooked SDL_PollEvent and mp.c clears the pad
  * block, so the player does not move while you click. F9 opens and closes it (mp.c).
- * When the panel is closed, the hook does nothing but call the original. */
+ * When the panel is closed, the hook draws only the HUD (hud.cpp: name tags, player list, toasts),
+ * and only when hud_wants_frame() says there is something to show; otherwise it just calls the
+ * original. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
@@ -19,6 +21,7 @@
 extern "C" {
 #include "options.h"
 #include "overlay.h"
+#include "hud.h"
 void mp_log(const char *fmt, ...);
 void *mp_hook_import(const char *dll, const char *func, void *dest);
 int  mp_status(char *buf, int n);                 /* session summary for the panel */
@@ -130,12 +133,16 @@ static void draw_panel(void)
 
 static void swap_hook(void *window)
 {
-    if (s_open && init_once()) {
+    /* the panel, or the HUD (name tags, player list, toasts; hud.cpp). hud_wants_frame() is a few
+     * memory reads, so with nothing to show the hook still does nothing but call the original. */
+    int panel = s_open != 0;
+    if ((panel || (!s_failed && hud_wants_frame())) && init_once()) {
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplWin32_NewFrame();
-        ImGui::GetIO().MouseDrawCursor = true;   /* the game hides the OS cursor */
+        ImGui::GetIO().MouseDrawCursor = panel;  /* the game hides the OS cursor; only the panel needs one */
         ImGui::NewFrame();
-        draw_panel();
+        hud_draw();                              /* background draw list: under the panel */
+        if (panel) draw_panel();
 
         ImGui::Render();
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());

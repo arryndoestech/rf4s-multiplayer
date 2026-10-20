@@ -18,6 +18,7 @@
 #include "rf4s.h"
 #include "patch.h"
 #include "sleep.h"
+#include "hud.h"
 
 #define RVA_Player_SleepInBed     0x1EF6E0   /* the overnight handler */
 #define RVA_SleepSite_Immediate   0x205E58   /* E8 in Bed_TickSleepSequence, SleepInBed(0) path */
@@ -64,6 +65,7 @@ static uint64_t __fastcall bed_op_hook(void *ctx, void *vm)
             s_armed = 0;
             mp_set_in_bed(1);
             mp_log("frame %u: in bed, waiting for the others (cancel leaves the bed)", mp_tick());
+            hud_toast("Waiting for everyone to go to bed (cancel to get up)");
         }
         if (!mp_all_in_bed()) {
             if (!cancel) s_armed = 1;

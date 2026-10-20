@@ -19,6 +19,8 @@ static const OptDesc s_desc[OPT_COUNT] = {
     { "friendly_fire",    "Friendly fire (players can hurt each other)", 1, 0 },
     { "sleep_together",   "The night needs everyone in bed",          1, 1 },
     { "show_players",     "Show the other players on my map",         0, 1 },
+    { "show_names",       "Show names above the other players",       0, 1 },
+    { "show_player_list", "Show player list",                         0, 1 },
 };
 
 static volatile LONG s_val[OPT_COUNT];
