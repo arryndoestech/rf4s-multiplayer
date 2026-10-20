@@ -955,11 +955,29 @@ static void mm_tick(void)
     for (i = 1; i <= PUPPET_MAX_PEERS; i++) {
         Peer *p = &s_peer[i];
         uint8_t *a = (uint8_t *)puppet_actor(i), *w, *sp, *rec;
-        uint16_t icon;
-        int32_t px, py;
-        int ix, iy;
-        if (hideAll || !a || p->hide || !p->any) { mm_hide(s_mark[i].w); continue; }
-        icon = (p->ring[p->newestU % RING].flags & PST_LEST) ? MM_ICON_LEST : MM_ICON_FREY;
+        const PuppetState *nw = p->any ? &p->ring[p->newestU % RING] : NULL;
+        uint16_t icon, proom;
+        int32_t px, py, wx, wy;
+        int ix, iy, door = 0;
+        float pivot = 0.5f;
+        if (hideAll || !nw || (s_tick - p->rxTick) >= STALE_TICKS || !(nw->flags & PST_IN_FIELD)) { mm_hide(s_mark[i].w); continue; }
+        /* where the player is: its body here, else its newest state on another map. Shown the way
+         * Minimap_UpdateNpcIcons shows a villager in another room: that room's record uses the same
+         * minimap image (+0) as this room -> placed with that room's transform; that room's parent
+         * image (+40, a building of this map) is this room's -> at the building's door spot (+44/+48,
+         * pivot 0.25); otherwise not on this minimap */
+        proom = a ? room : nw->map;
+        if (a && p->hide) { mm_hide(s_mark[i].w); continue; }
+        if (!a && (proom >= 872 || (uint16_t)(proom - 442) <= 11)) { mm_hide(s_mark[i].w); continue; }
+        if (!a && proom != room) {
+            const uint8_t *mine = recs + 52u * room, *theirs = recs + 52u * proom;
+            if (AT(int32_t, theirs, 0) == AT(int32_t, mine, 0)) door = 0;
+            else if (AT(int32_t, theirs, 40) == AT(int32_t, mine, 0)) door = 1;
+            else { mm_hide(s_mark[i].w); continue; }
+        }
+        wx = a ? AT(int32_t, a, A_X) : nw->x;
+        wy = a ? AT(int32_t, a, A_Y) : nw->y;
+        icon = (nw->flags & PST_LEST) ? MM_ICON_LEST : MM_ICON_FREY;
         if (!s_mark[i].w) {
             if (s_mmFails > 3) continue;
             s_mark[i].w = mm_create(work, icon);
@@ -973,16 +991,22 @@ static void mm_tick(void)
         w = s_mark[i].w;
         sp = AT(uint8_t *, w, WG_SPRITE);
         if (!sp) continue;
-        /* Minimap_UpdateNpcIcons, party branch: record of this room, actor x/y >> 12 */
-        rec = recs + 52u * room;
-        px = AT(int32_t, rec, 4) + (int32_t)(((int64_t)AT(int32_t, rec, 28) * ((int64_t)AT(int32_t, a, A_X) >> 12)) >> 12);
-        py = AT(int32_t, rec, 8) + (int32_t)(((int64_t)AT(int32_t, rec, 32) * ((int64_t)AT(int32_t, a, A_Y) >> 12)) >> 12);
+        /* Minimap_UpdateNpcIcons: record of the player's room, x/y >> 12 (door: the record's spot) */
+        rec = recs + 52u * proom;
+        if (door) {
+            px = AT(int32_t, rec, 44) + 2 * (i - 1);   /* a few units apart, as the game stacks villagers */
+            py = AT(int32_t, rec, 48);
+            pivot = 0.25f;
+        } else {
+            px = AT(int32_t, rec, 4) + (int32_t)(((int64_t)AT(int32_t, rec, 28) * ((int64_t)wx >> 12)) >> 12);
+            py = AT(int32_t, rec, 8) + (int32_t)(((int64_t)AT(int32_t, rec, 32) * ((int64_t)wy >> 12)) >> 12);
+        }
         ix = (int)((float)px * L + (float)px * L);
         iy = (int)((float)py * L + (float)py * L);
         ((SetPosFn)RF4(PUP_RVA_UI_SetWidgetPosition))(w, (int)((float)ix - (L * 12.0f + 634.0f)),
                                                       (int)(((1.0f - L) * 432.0f - (L * 64.0f + 78.0f)) + (float)iy));
-        AT(float, sp, SP_PIVOT) = 0.5f;
-        AT(float, sp, SP_PIVOT + 4) = 0.5f;
+        AT(float, sp, SP_PIVOT) = pivot;
+        AT(float, sp, SP_PIVOT + 4) = pivot;
         AT(float, sp, SP_SCALE) = AT(float, pis, SP_SCALE);
         AT(float, sp, SP_SCALE + 4) = AT(float, pis, SP_SCALE + 4);
         AT(uint32_t, sp, SP_FLAGS) &= ~1u;
