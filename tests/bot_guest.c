@@ -137,6 +137,18 @@ static int run_command(char *line, int *bed, int wallet, uint8_t *image)
     if (!strcmp(cmd, "quit")) return 0;
     if (!strcmp(cmd, "bed") && sscanf(line, "%*s %d", &a) == 1) { *bed = a != 0; logf_("bed %d", *bed); }
     else if (!strcmp(cmd, "saved")) { uint8_t t = M_SAVED; net_send(0, 1, &t, 1); logf_("M_SAVED sent"); }
+    else if (!strcmp(cmd, "pvp") && s_haveHostSt) {   /* friendly fire: "my" puppet hits the host for <base> */
+        static uint32_t serial;
+        MsgPvpHit m;
+        if (sscanf(line, "%*s %d", &a) != 1) a = 40;
+        memset(&m, 0, sizeof m);
+        m.type = M_PVP_HIT; m.from = 1; m.to = 0;
+        m.h.victim = 1; m.h.version = PVP_VER; m.h.room = s_hostSt.map;
+        m.h.att_x = s_hostSt.x - (48 << 12); m.h.att_y = s_hostSt.y;
+        m.h.base_atk = a; m.h.kb_speed = 20480; m.h.kb_strength = 1; m.h.serial = ++serial;
+        net_send(0, 1, &m, sizeof m);
+        logf_("pvp hit %d sent (room %u)", a, s_hostSt.map);
+    }
     else if (!strcmp(cmd, "gold") && sscanf(line, "%*s %d", &a) == 1 && wallet >= 0) {
         *(uint32_t *)(image + g_state_regions[wallet].base_rva) += (uint32_t)a;
         send_delta("gold");
@@ -314,6 +326,12 @@ int main(int argc, char **argv)
         case M_DELTA:
             describe_delta(ev.data + 1, ev.len - 1);
             ss_apply(ev.data + 1, ev.len - 1, 1);
+            break;
+        case M_PVP_RESULT:
+            if (ev.len >= (int)sizeof(MsgPvpResult)) {
+                MsgPvpResult *m = (MsgPvpResult *)ev.data;
+                logf_("pvp result: flags %02X damage %d serial %u", m->r.flags, m->r.damage, m->r.serial);
+            }
             break;
         case M_PLAYER:
             if (ev.len >= (int)sizeof(MsgPlayer)) {

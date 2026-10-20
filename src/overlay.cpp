@@ -125,6 +125,21 @@ static int in_ranges(int c, const ImWchar *r)
 
 /* upload = the GL objects exist (a rebuild between frames); the first build is uploaded by the
  * backend's first NewFrame (ImGui_ImplOpenGL3_CreateDeviceObjects) and freed after that frame */
+/* Free the font files after the atlas is built. ImFontAtlas::ClearInputData also drops the custom
+ * rects (the mouse-cursor and line shapes, which stay valid in the uploaded texture), and the panel's
+ * own cursor then asserts in ImFontAtlasGetMouseCursorTexData: keep them across the call. */
+static void free_font_inputs(void)
+{
+    ImFontAtlas *a = ImGui::GetIO().Fonts;
+    ImVector<ImFontAtlasCustomRect> rects = a->CustomRects;
+    int cursors = a->PackIdMouseCursors, lines = a->PackIdLines;
+    a->ClearInputData();
+    a->CustomRects = rects;
+    a->PackIdMouseCursors = cursors;
+    a->PackIdLines = lines;
+    a->ClearTexData();
+}
+
 static void build_fonts(int upload)
 {
     static const ImWchar baseExtra[] = { 0x0100, 0x024F, 0x0370, 0x03FF, 0x2000, 0x206F, 0x20A0, 0x20CF, 0x2100, 0x214F, 0x2190, 0x21FF, 0 };
@@ -189,8 +204,7 @@ static void build_fonts(int upload)
     if (upload) {
         ImGui_ImplOpenGL3_DestroyFontsTexture();
         ImGui_ImplOpenGL3_CreateFontsTexture();
-        io.Fonts->ClearInputData();   /* the font files */
-        io.Fonts->ClearTexData();     /* the CPU copy: the GL texture has it */
+        free_font_inputs();   /* the font files and the CPU copy: the GL texture has it */
     } else s_fontFreePending = 2;   /* counted down by swap_hook: freed one frame after the upload */
     for (i = 0; i < 0x10000 / 32; i++) s_have[i] |= want[i];   /* tried: never rebuilt for a glyph no font has */
     for (i = 0; i + 1 < baseRanges.Size && baseRanges[i]; i += 2)   /* the base ranges never trigger a rebuild */
@@ -326,8 +340,7 @@ static void swap_hook(void *window)
     int panel = s_open != 0;
     if ((panel || (!s_failed && hud_wants_frame())) && init_once()) {
         if (s_fontFreePending && --s_fontFreePending == 0) {   /* the previous frame uploaded the first atlas */
-            ImGui::GetIO().Fonts->ClearInputData();
-            ImGui::GetIO().Fonts->ClearTexData();
+            free_font_inputs();
             s_fontFreePending = 0;
         } else if (!s_fontFreePending && s_fontDirty) build_fonts(1);   /* new characters: rebuild between frames */
         ImGui_ImplOpenGL3_NewFrame();
