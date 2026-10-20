@@ -1,0 +1,142 @@
+/* Shared-world state replication: snapshot / delta / apply engine.
+ *
+ * Game-agnostic. The only game knowledge is the region table (state_regions.h): every
+ * region is a run of bytes reached from the module image base, optionally through one or
+ * two pointer hops. The engine compares each region with a per-peer snapshot, encodes the
+ * changed runs, and applies received runs to live memory and to the snapshot, so nothing is
+ * echoed back.
+ *
+ * Topology: the host is the single ordering point. A guest talks only to the host (peer 0
+ * on the guest). The host keeps one snapshot per guest ("what this guest is known to
+ * have"), so a change from guest A reaches guest B through the host's next collect for B,
+ * and host-local changes go to everyone. Up to SS_MAX_PEERS guests.
+ *
+ * Contract with the transport: every non-empty message produced by a collect or a full
+ * snapshot MUST be delivered, reliably and in order (the guest's "ack" counter relies on
+ * it). All calls are made from the game thread.
+ *
+ * Wire format (little-endian, SS_WIRE_VERSION = 1):
+ *   u8  version
+ *   u8  kind          0 = delta, 1 = full snapshot
+ *   u32 ack           guest->host: number of host messages the guest had applied when it
+ *                     collected (lets the host detect crossing messages); host->guest: 0
+ *   runs until the end of the message:
+ *     u16    region index (into the table both sides were built with)
+ *     varint logical offset inside the region
+ *     varint length in bytes
+ *     payload: delta SS_BITS: length mask bytes, then length value bytes
+ *              delta SS_SUM: length bytes of per-element deltas (two's complement, width w)
+ *              everything else (and every run of a full snapshot): length value bytes
+ */
+#pragma once
+#include <stdint.h>
+
+#define SS_WIRE_VERSION 1
+#define SS_MAX_PEERS    3
+#define SS_HDR_BYTES    6
+
+/* merge rules */
+enum {
+    SS_HOST_WINS = 0,  /* bytes; a guest change is accepted unless the host (or another guest)
+                          changed the same byte since this guest last saw it */
+    SS_BITS      = 1,  /* bit-level 3-way merge: only the bits the sender changed are applied;
+                          host wins per bit on a conflict. Handles set AND clear. */
+    SS_SUM       = 2,  /* counters: the sender's signed delta per element (width 1/2/4) is added */
+    SS_MAX       = 3,  /* monotonic: element-wise unsigned max (width 1/2/4) */
+    SS_MAX_LEX   = 4   /* one element = a multi-word u32 number, least significant word first
+                          (e.g. minute, hour, day, season, year); the larger element wins whole */
+};
+
+/* region flags */
+#define SSF_HOST_ONLY 0x01  /* guests never send it and are forced back to the host's value */
+#define SSF_CUSTOM    0x02  /* writes go through the write hook (if it returns 1) */
+#define SSF_CLAMP0    0x04  /* SS_SUM: the host clamps a negative result (signed at width) to 0 */
+
+/* A region: logical bytes = ptr_count blocks x count elements x size bytes.
+ *   deref 0: block = image + base_rva
+ *   deref 1: block = *(image + base_rva)                         (NULL = absent)
+ *   deref 2: block = *( *(image + base_rva) + ptr_off + b * ptr_stride ), b < ptr_count
+ *   element e of a block = block + offset + e * stride            (size bytes)
+ * deref 0/1 need ptr_count 1. Elements must not overlap (stride >= size when count > 1). */
+typedef struct ss_region {
+    const char *name;
+    uint32_t base_rva;
+    uint8_t  deref;
+    uint8_t  rule;
+    uint8_t  width;      /* element width for SS_SUM / SS_MAX (1, 2, 4); 4 for SS_MAX_LEX */
+    uint8_t  flags;
+    uint32_t ptr_off;
+    uint32_t ptr_count;
+    uint32_t ptr_stride;
+    uint32_t offset;
+    uint32_t size;
+    uint32_t count;
+    uint32_t stride;
+} ss_region_t;
+
+typedef int (*ss_ready_fn)(void *ctx);  /* 1 = world loaded, region memory may be read */
+/* return 1 if the hook performed the write; 0 = let the engine memcpy */
+typedef int (*ss_write_fn)(void *ctx, int region, uint32_t logical_off, void *dst,
+                           const void *src, uint32_t len);
+
+typedef struct ss_stats {
+    uint32_t msgs_out, msgs_in, bytes_out, bytes_in, runs_out, runs_in;
+    uint32_t conflicts;   /* host: guest bytes/bits rejected because the host's value differed */
+    uint32_t echoes;      /* host: crossing messages that forced an echo */
+    uint32_t rebinds;     /* a block pointer changed */
+    uint32_t restored;    /* guest: host-only bytes forced back */
+    uint32_t rejected;    /* malformed messages */
+} ss_stats;
+
+typedef struct ss_ctx ss_ctx;
+
+/* ---- context API (used by the tests; the global API below wraps one context) ---- */
+ss_ctx *ssx_create(int is_host, uint8_t *image_base, const ss_region_t *table, int count,
+                   ss_ready_fn ready, void *ready_ctx);
+void ssx_destroy(ss_ctx *c);
+void ssx_set_write_hook(ss_ctx *c, ss_write_fn fn, void *ctx);
+void ssx_reset(ss_ctx *c);
+void ssx_peer_join(ss_ctx *c, int peer);
+void ssx_peer_leave(ss_ctx *c, int peer);
+int  ssx_peer_needs_full(ss_ctx *c, int peer);
+int  ssx_collect_for_peer(ss_ctx *c, int peer, uint8_t *out, int cap);
+int  ssx_apply_from_peer(ss_ctx *c, int peer, const uint8_t *msg, int len);
+int  ssx_full_snapshot_for_peer(ss_ctx *c, int peer, uint8_t *out, int cap);
+int  ssx_full_size(ss_ctx *c);
+int  ssx_need_full(ss_ctx *c);
+void ssx_rebaseline(ss_ctx *c);
+const ss_stats *ssx_stats(ss_ctx *c);
+int  ssx_region_count(ss_ctx *c);
+uint32_t ssx_region_bytes(ss_ctx *c, int region);  /* logical size */
+
+/* ---- global API (one engine per process) ---- */
+/* table NULL = the built-in g_state_regions catalogue */
+int  ss_init(int is_host, uint8_t *image_base, const ss_region_t *table, int count,
+             ss_ready_fn ready, void *ready_ctx);
+void ss_shutdown(void);
+void ss_set_write_hook(ss_write_fn fn, void *ctx);
+/* forget every snapshot (world unloaded / reloaded): the guest then needs a full snapshot,
+ * the host must send each guest a full snapshot before deltas resume for it */
+void ss_reset(void);
+void ss_peer_join(int peer);      /* host: a guest joined (send it a full snapshot next) */
+void ss_peer_leave(int peer);
+int  ss_peer_needs_full(int peer);
+/* guest: changes for the host. host: same as ss_collect_for_peer(0, ...).
+ * Returns the message length, 0 = nothing to send, -1 = error. */
+int  ss_collect(uint8_t *out, int cap);
+int  ss_collect_for_peer(int peer, uint8_t *out, int cap);
+/* guest: apply a host message (delta or full). host: apply a message from guest 0;
+ * use ss_apply_from_peer for other guests. */
+void ss_apply(const uint8_t *msg, int len, int from_host);
+int  ss_apply_from_peer(int peer, const uint8_t *msg, int len);  /* 0 ok, <0 malformed */
+/* host: every present region, absolute; resets that guest's snapshot. Returns length or
+ * -needed when cap is too small (see ss_full_size). */
+int  ss_full_snapshot(uint8_t *out, int cap);                      /* for peer 0 */
+int  ss_full_snapshot_for_peer(int peer, uint8_t *out, int cap);
+int  ss_apply_full(const uint8_t *msg, int len);                   /* guest */
+int  ss_full_size(void);
+int  ss_need_full(void);          /* guest: dropped data or a block re-bound; ask for a full */
+/* take the current memory as agreed without sending anything (host: before the full
+ * snapshot that follows the day change) */
+void ss_rebaseline(void);
+const ss_stats *ss_get_stats(void);

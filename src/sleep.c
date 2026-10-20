@@ -1,0 +1,109 @@
+/* sleep.c - the night passes when everyone who shares the world is in bed.
+ *
+ * Every bed (home beds through bank 1120's "Call it a day?" scene, the inn's guest bed in bank 152,
+ * the dev menu) ends in the script op 204 SleepInBed(cinematic). Its handler,
+ * g_sceneActionHandlerTable[204] = Bed_TickSleepSequence (+0x205CC0), returns nonzero while it is still
+ * running and is called again next frame. A cinematic sleep (argument != 0) that has not started yet
+ * (scene ctx byte 161 == 0) waits here, inside the bed scene, until every other player is in bed too:
+ * this PC reports "in bed" in its player state (mp.c) and asks mp_all_in_bed() each frame. Cancel
+ * (after letting go of it once) leaves the bed without sleeping; in bank 152 the next statement is RET.
+ * Story sleeps (argument 0) are never held.
+ *
+ * The overnight work is Player_SleepInBed (+0x1EF6E0), called from Bed_TickSleepSequence at two sites.
+ * mp.c is told when it starts and ends: deltas stop, every PC runs its own night, and the host's
+ * morning (a full snapshot) then replaces whatever differs. */
+#include <windows.h>
+#include <stdint.h>
+#include <string.h>
+#include "rf4s.h"
+#include "patch.h"
+#include "sleep.h"
+
+#define RVA_Player_SleepInBed     0x1EF6E0   /* the overnight handler */
+#define RVA_SleepSite_Immediate   0x205E58   /* E8 in Bed_TickSleepSequence, SleepInBed(0) path */
+#define RVA_SleepSite_Sequence    0x206633   /* E8 in Bed_TickSleepSequence, state 4 */
+#define RVA_Bed_TickSleepSequence 0x205CC0   /* op 204 SleepInBed handler (scene_ctx, vm) */
+#define RVA_ActionTable_Op204     0x4DBDF0   /* &g_sceneActionHandlerTable[204] (table +0x4DB790) */
+#define SCENE_STATE_BYTE          161        /* Bed_TickSleepSequence state (0 = not started) */
+
+typedef uint64_t (__fastcall *OpFn)(void *ctx, void *vm);
+typedef uint64_t (__fastcall *SleepFn)(uint64_t a, uint64_t b, uint64_t c, uint64_t d);
+
+static int s_waiting, s_armed, s_installed;
+static uint32_t s_lastCall;
+
+/* The op's argument, read exactly as Bed_TickSleepSequence reads it (vm +52 top, vm +40 stack). */
+static int op_arg(uint8_t *vm)
+{
+    uint32_t top, argc;
+    uint32_t *stk;
+    if (!vm) return 0;
+    top = *(uint32_t *)(vm + 52);
+    stk = *(uint32_t **)(vm + 40);
+    if (!top || !stk) return 0;
+    argc = stk[top - 1];
+    if (!argc || top < 2 * argc + 1) return 0;
+    return (int)stk[top - 3];
+}
+
+static void stop_waiting(const char *why)
+{
+    if (!s_waiting) return;
+    s_waiting = 0;
+    mp_set_in_bed(0);
+    mp_log("frame %u: left the bed (%s)", mp_tick(), why);
+}
+
+static uint64_t __fastcall bed_op_hook(void *ctx, void *vm)
+{
+    s_lastCall = mp_tick();
+    if (ctx && ((uint8_t *)ctx)[SCENE_STATE_BYTE] == 0 && op_arg((uint8_t *)vm) && mp_others_present()) {
+        int cancel = (*(uint32_t *)((uint8_t *)RF4(RVA_PadBlock) + PAD_HELD_LO) & BTN_CANCEL) != 0;
+        if (!s_waiting) {
+            s_waiting = 1;
+            s_armed = 0;
+            mp_set_in_bed(1);
+            mp_log("frame %u: in bed, waiting for the others (cancel leaves the bed)", mp_tick());
+        }
+        if (!mp_all_in_bed()) {
+            if (!cancel) s_armed = 1;
+            else if (s_armed) { stop_waiting("cancel"); return 0; }
+            return 1;
+        }
+        s_waiting = 0;   /* everyone is in bed: the normal sleep runs; mp keeps "in bed" set through the night */
+        mp_log("frame %u: everyone is in bed", mp_tick());
+    }
+    return ((OpFn)RF4(RVA_Bed_TickSleepSequence))(ctx, vm);
+}
+
+static uint64_t __fastcall sleep_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d)
+{
+    uint64_t r;
+    mp_night_begin();
+    r = ((SleepFn)RF4(RVA_Player_SleepInBed))(a, b, c, d);
+    mp_night_end();
+    return r;
+}
+
+/* Per frame: the scene was aborted under us (the handler stopped being called). */
+void sleep_tick(void)
+{
+    if (s_installed && s_waiting && mp_tick() - s_lastCall > 30) stop_waiting("bed scene ended");
+}
+
+void sleep_install(void)
+{
+    static const uint32_t sleepSites[2] = { RVA_SleepSite_Immediate, RVA_SleepSite_Sequence };
+    uint64_t oldOp = (uint64_t)(uintptr_t)RF4(RVA_Bed_TickSleepSequence), newOp = (uint64_t)(uintptr_t)bed_op_hook;
+    int i, ok = 0;
+    for (i = 0; i < 2; i++) {
+        uint8_t *s = g_base + sleepSites[i];
+        if (s[0] != 0xE8 || s + 5 + *(int32_t *)(s + 1) != g_base + RVA_Player_SleepInBed) break;
+    }
+    if (i < 2) { mp_log("sleep: site +%X does not match; shared nights off", sleepSites[i]); return; }
+    if (memcmp(g_base + RVA_ActionTable_Op204, &oldOp, 8)) { mp_log("sleep: op 204 slot does not match; shared nights off"); return; }
+    for (i = 0; i < 2; i++) ok += hook_call(sleepSites[i], RVA_Player_SleepInBed, (void *)sleep_hook);
+    ok += patch_bytes(RVA_ActionTable_Op204, (const uint8_t *)&oldOp, (const uint8_t *)&newOp, 8, "op 204 SleepInBed handler");
+    s_installed = 1;
+    mp_log("sleep: %d/3 hooks installed", ok);
+}

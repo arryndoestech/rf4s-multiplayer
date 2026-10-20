@@ -1,0 +1,659 @@
+/* Shared-world state replication engine. See state_sync.h for the model and wire format. */
+#include "state_sync.h"
+#include "state_regions.h"
+#include <stdlib.h>
+#include <string.h>
+
+#define SS_GAP_BYTES 8   /* coalesce runs separated by at most this many unchanged bytes */
+
+typedef struct {
+    uint32_t lsize;        /* logical bytes */
+    uint32_t block_bytes;  /* count * size */
+    uint32_t unit;         /* alignment unit of runs */
+    uint8_t *live;         /* gathered live bytes */
+    uint8_t *present;      /* per block */
+    uintptr_t *lastptr;    /* per block */
+    uint8_t *snap[SS_MAX_PEERS];
+    uint32_t stamp;
+} ss_rstate;
+
+struct ss_ctx {
+    int is_host;
+    uint8_t *img;
+    const ss_region_t *tab;
+    int n;
+    ss_ready_fn ready;
+    void *ready_ctx;
+    ss_write_fn write;
+    void *write_ctx;
+    ss_rstate *rs;
+    int npeers;                     /* snapshots allocated */
+    uint8_t peer_on[SS_MAX_PEERS];
+    uint8_t valid[SS_MAX_PEERS];
+    uint32_t sent[SS_MAX_PEERS];    /* host: messages produced for that guest */
+    uint32_t recv;                  /* guest: host messages applied */
+    uint32_t stamp;
+    int need_full;
+    ss_stats st;
+};
+
+/* ------------------------------------------------------------------ helpers */
+
+static uint32_t rd_le(const uint8_t *p, int w)
+{
+    uint32_t v = 0;
+    int i;
+    for (i = w - 1; i >= 0; i--) v = (v << 8) | p[i];
+    return v;
+}
+
+static void wr_le(uint8_t *p, int w, uint32_t v)
+{
+    int i;
+    for (i = 0; i < w; i++) { p[i] = (uint8_t)v; v >>= 8; }
+}
+
+static int put_varint(uint8_t *out, int cap, int pos, uint32_t v)
+{
+    do {
+        if (pos >= cap) return -1;
+        out[pos++] = (uint8_t)((v & 0x7F) | (v > 0x7F ? 0x80 : 0));
+        v >>= 7;
+    } while (v);
+    return pos;
+}
+
+static int get_varint(const uint8_t *in, int len, int pos, uint32_t *v)
+{
+    uint32_t r = 0;
+    int shift = 0;
+    for (;;) {
+        uint8_t b;
+        if (pos >= len || shift > 28) return -1;
+        b = in[pos++];
+        r |= (uint32_t)(b & 0x7F) << shift;
+        if (!(b & 0x80)) break;
+        shift += 7;
+    }
+    *v = r;
+    return pos;
+}
+
+static uint8_t *block_ptr(const ss_ctx *c, const ss_region_t *r, uint32_t b)
+{
+    uint8_t *p = c->img + r->base_rva;
+    if (r->deref == 0) return p;
+    p = *(uint8_t *const *)p;
+    if (!p) return NULL;
+    if (r->deref == 1) return p;
+    return *(uint8_t *const *)(p + r->ptr_off + (size_t)b * r->ptr_stride);
+}
+
+/* Read the region's live bytes into rs->live; track block presence and pointer changes. */
+static void gather(ss_ctx *c, int i)
+{
+    const ss_region_t *r = &c->tab[i];
+    ss_rstate *s = &c->rs[i];
+    uint32_t b, e;
+    for (b = 0; b < r->ptr_count; b++) {
+        uint8_t *bp = block_ptr(c, r, b);
+        uint8_t *dst = s->live + (size_t)b * s->block_bytes;
+        s->present[b] = bp != NULL;
+        if (bp) {
+            if (r->count == 1 || r->stride == r->size)
+                memcpy(dst, bp + r->offset, s->block_bytes);
+            else
+                for (e = 0; e < r->count; e++)
+                    memcpy(dst + (size_t)e * r->size, bp + r->offset + (size_t)e * r->stride, r->size);
+        }
+        if ((uintptr_t)bp != s->lastptr[b]) {
+            if (bp && s->lastptr[b]) c->st.rebinds++;
+            if (bp && !c->is_host && c->valid[0]) {
+                /* a re-created object: take it as the baseline and ask for the host's copy */
+                memcpy(s->snap[0] + (size_t)b * s->block_bytes, dst, s->block_bytes);
+                c->need_full = 1;
+            }
+            /* host: keep the snapshots, the new content goes out as changes */
+            s->lastptr[b] = (uintptr_t)bp;
+        }
+    }
+    s->stamp = c->stamp;
+}
+
+/* Write logical bytes [off, off+len) of rs->live back to memory. */
+static void put_live(ss_ctx *c, int i, uint32_t off, uint32_t len)
+{
+    const ss_region_t *r = &c->tab[i];
+    ss_rstate *s = &c->rs[i];
+    while (len) {
+        uint32_t b = off / s->block_bytes, in = off % s->block_bytes;
+        uint32_t e = in / r->size, eo = in % r->size;
+        uint32_t n = r->size - eo;
+        if (n > len) n = len;
+        if (s->present[b]) {
+            uint8_t *bp = block_ptr(c, r, b);
+            if (bp) {
+                uint8_t *dst = bp + r->offset + (size_t)e * r->stride + eo;
+                if (!((r->flags & SSF_CUSTOM) && c->write &&
+                      c->write(c->write_ctx, i, off, dst, s->live + off, n)))
+                    memcpy(dst, s->live + off, n);
+            }
+        }
+        off += n;
+        len -= n;
+    }
+}
+
+static int unit_present(const ss_rstate *s, uint32_t off)
+{
+    return s->present[off / s->block_bytes];
+}
+
+static int lex_greater(const uint8_t *a, const uint8_t *b, uint32_t size)
+{
+    int k;
+    for (k = (int)(size / 4) - 1; k >= 0; k--) {
+        uint32_t x = rd_le(a + 4 * k, 4), y = rd_le(b + 4 * k, 4);
+        if (x != y) return x > y;
+    }
+    return 0;
+}
+
+static int world_ready(ss_ctx *c)
+{
+    return !c->ready || c->ready(c->ready_ctx);
+}
+
+/* ------------------------------------------------------------------ lifecycle */
+
+ss_ctx *ssx_create(int is_host, uint8_t *image_base, const ss_region_t *table, int count,
+                   ss_ready_fn ready, void *ready_ctx)
+{
+    ss_ctx *c;
+    int i, p;
+    if (!image_base || !table || count <= 0 || count > 0xFFFF) return NULL;
+    for (i = 0; i < count; i++) {
+        const ss_region_t *r = &table[i];
+        uint32_t w = r->width ? r->width : 1;
+        if (!r->size || !r->ptr_count || !r->count || r->deref > 2) return NULL;
+        if (r->deref < 2 && r->ptr_count != 1) return NULL;
+        if (r->count > 1 && r->stride < r->size) return NULL;
+        if ((r->rule == SS_SUM || r->rule == SS_MAX) && (!(w == 1 || w == 2 || w == 4) || r->size % w))
+            return NULL;
+        if (r->rule == SS_MAX_LEX && r->size % 4) return NULL;
+        if (r->rule > SS_MAX_LEX) return NULL;
+    }
+    c = (ss_ctx *)calloc(1, sizeof *c);
+    if (!c) return NULL;
+    c->is_host = is_host;
+    c->img = image_base;
+    c->tab = table;
+    c->n = count;
+    c->ready = ready;
+    c->ready_ctx = ready_ctx;
+    c->npeers = is_host ? SS_MAX_PEERS : 1;
+    c->rs = (ss_rstate *)calloc((size_t)count, sizeof *c->rs);
+    if (!c->rs) { free(c); return NULL; }
+    for (i = 0; i < count; i++) {
+        const ss_region_t *r = &table[i];
+        ss_rstate *s = &c->rs[i];
+        s->block_bytes = r->count * r->size;
+        s->lsize = r->ptr_count * s->block_bytes;
+        s->unit = r->rule == SS_MAX_LEX ? r->size
+                : (r->rule == SS_SUM || r->rule == SS_MAX) ? r->width : 1;
+        s->live = (uint8_t *)calloc(s->lsize, 1);
+        s->present = (uint8_t *)calloc(r->ptr_count, 1);
+        s->lastptr = (uintptr_t *)calloc(r->ptr_count, sizeof(uintptr_t));
+        if (!s->live || !s->present || !s->lastptr) { ssx_destroy(c); return NULL; }
+        for (p = 0; p < c->npeers; p++) {
+            s->snap[p] = (uint8_t *)calloc(s->lsize, 1);
+            if (!s->snap[p]) { ssx_destroy(c); return NULL; }
+        }
+    }
+    if (!is_host) { c->peer_on[0] = 1; c->need_full = 1; }
+    return c;
+}
+
+void ssx_destroy(ss_ctx *c)
+{
+    int i, p;
+    if (!c) return;
+    if (c->rs) {
+        for (i = 0; i < c->n; i++) {
+            free(c->rs[i].live);
+            free(c->rs[i].present);
+            free(c->rs[i].lastptr);
+            for (p = 0; p < SS_MAX_PEERS; p++) free(c->rs[i].snap[p]);
+        }
+        free(c->rs);
+    }
+    free(c);
+}
+
+void ssx_set_write_hook(ss_ctx *c, ss_write_fn fn, void *ctx) { c->write = fn; c->write_ctx = ctx; }
+
+void ssx_reset(ss_ctx *c)
+{
+    int i;
+    memset(c->valid, 0, sizeof c->valid);
+    for (i = 0; i < c->n; i++) {
+        memset(c->rs[i].lastptr, 0, c->tab[i].ptr_count * sizeof(uintptr_t));
+        memset(c->rs[i].present, 0, c->tab[i].ptr_count);
+    }
+    if (!c->is_host) c->need_full = 1;
+}
+
+void ssx_peer_join(ss_ctx *c, int peer)
+{
+    if (!c->is_host || peer < 0 || peer >= SS_MAX_PEERS) return;
+    c->peer_on[peer] = 1;
+    c->valid[peer] = 0;
+    c->sent[peer] = 0;
+}
+
+void ssx_peer_leave(ss_ctx *c, int peer)
+{
+    if (!c->is_host || peer < 0 || peer >= SS_MAX_PEERS) return;
+    c->peer_on[peer] = 0;
+    c->valid[peer] = 0;
+}
+
+int ssx_peer_needs_full(ss_ctx *c, int peer)
+{
+    if (peer < 0 || peer >= c->npeers) return 0;
+    return c->peer_on[peer] && !c->valid[peer];
+}
+
+int ssx_need_full(ss_ctx *c) { return c->need_full; }
+const ss_stats *ssx_stats(ss_ctx *c) { return &c->st; }
+int ssx_region_count(ss_ctx *c) { return c->n; }
+uint32_t ssx_region_bytes(ss_ctx *c, int region)
+{
+    return (region >= 0 && region < c->n) ? c->rs[region].lsize : 0;
+}
+
+void ssx_rebaseline(ss_ctx *c)
+{
+    int i, p;
+    if (!world_ready(c)) return;
+    c->stamp++;
+    for (i = 0; i < c->n; i++) {
+        ss_rstate *s = &c->rs[i];
+        gather(c, i);
+        for (p = 0; p < c->npeers; p++)
+            if (c->peer_on[p]) memcpy(s->snap[p], s->live, s->lsize);
+    }
+    for (p = 0; p < c->npeers; p++)
+        if (c->peer_on[p]) c->valid[p] = 1;
+}
+
+/* ------------------------------------------------------------------ collect */
+
+static int put_hdr(uint8_t *out, int cap, int kind, uint32_t ack)
+{
+    if (cap < SS_HDR_BYTES) return -1;
+    out[0] = SS_WIRE_VERSION;
+    out[1] = (uint8_t)kind;
+    wr_le(out + 2, 4, ack);
+    return SS_HDR_BYTES;
+}
+
+/* Emit the changed runs of region i for peer p. Returns the new position, or -(pos)-1 when
+ * the buffer filled up (runs that did not fit stay unsynced for the next collect). */
+static int emit_delta(ss_ctx *c, int i, int p, uint8_t *out, int cap, int pos)
+{
+    const ss_region_t *r = &c->tab[i];
+    ss_rstate *s = &c->rs[i];
+    uint8_t *snap = s->snap[p];
+    uint32_t u = s->unit, off = 0;
+    /* host->guest host_wins runs are never gap-coalesced: gap bytes would overwrite a
+     * guest's pending local change that the host never touched */
+    int coalesce = !(c->is_host && r->rule == SS_HOST_WINS);
+    uint32_t gap_units = coalesce ? (SS_GAP_BYTES + u - 1) / u : 0;
+    while (off < s->lsize) {
+        uint32_t start, end, k, len;
+        int hp, pl;
+        if (!unit_present(s, off) || !memcmp(s->live + off, snap + off, u)) { off += u; continue; }
+        start = off;
+        end = off + u;
+        for (;;) {
+            uint32_t probe = end, gaps = 0, found = 0;
+            while (probe < s->lsize && gaps <= gap_units) {
+                if (!unit_present(s, probe)) break;
+                if (memcmp(s->live + probe, snap + probe, u)) { found = 1; break; }
+                probe += u;
+                gaps++;
+            }
+            if (!found || gaps > gap_units) break;
+            end = probe + u;
+        }
+        len = end - start;
+        {   /* split a run that does not fit; the rest goes in the next message */
+            int avail = cap - pos - 12, mul = r->rule == SS_BITS ? 2 : 1;
+            uint32_t maxlen = avail > 0 ? (uint32_t)(avail / mul) / u * u : 0;
+            if (maxlen < u) return -pos - 1;
+            if (len > maxlen) { len = maxlen; end = start + len; }
+        }
+        pl = (int)len * (r->rule == SS_BITS ? 2 : 1);
+        /* header */
+        if (pos + 2 > cap) return -pos - 1;
+        hp = pos;
+        out[hp] = (uint8_t)i;
+        out[hp + 1] = (uint8_t)(i >> 8);
+        pos += 2;
+        pos = put_varint(out, cap, pos, start);
+        if (pos >= 0) pos = put_varint(out, cap, pos, len);
+        if (pos < 0 || pos + pl > cap) return -hp - 1;
+        if (r->rule == SS_BITS) {
+            for (k = 0; k < len; k++) out[pos + k] = (uint8_t)(s->live[start + k] ^ snap[start + k]);
+            memcpy(out + pos + len, s->live + start, len);
+        } else if (r->rule == SS_SUM) {
+            for (k = 0; k < len; k += u) {
+                uint32_t d = rd_le(s->live + start + k, (int)u) - rd_le(snap + start + k, (int)u);
+                wr_le(out + pos + k, (int)u, d);
+            }
+        } else {
+            memcpy(out + pos, s->live + start, len);
+        }
+        pos += pl;
+        memcpy(snap + start, s->live + start, len);
+        c->st.runs_out++;
+        off = end;
+    }
+    return pos;
+}
+
+int ssx_collect_for_peer(ss_ctx *c, int peer, uint8_t *out, int cap)
+{
+    int i, pos;
+    if (peer < 0 || peer >= c->npeers || !c->peer_on[peer] || !out) return -1;
+    if (!world_ready(c)) return 0;
+    if (c->is_host && !c->valid[peer]) return 0;       /* waiting for its full snapshot */
+    pos = put_hdr(out, cap, 0, c->is_host ? 0 : c->recv);
+    if (pos < 0) return -1;
+    c->stamp++;
+    for (i = 0; i < c->n; i++) {
+        const ss_region_t *r = &c->tab[i];
+        ss_rstate *s = &c->rs[i];
+        gather(c, i);
+        if (!c->valid[peer]) continue;                  /* guest before any baseline */
+        if (!c->is_host && (r->flags & SSF_HOST_ONLY)) {
+            /* host-only: force local drift back to the host's value */
+            uint32_t off;
+            for (off = 0; off < s->lsize; off++)
+                if (unit_present(s, off) && s->live[off] != s->snap[0][off]) {
+                    uint32_t a = off;
+                    while (off < s->lsize && unit_present(s, off) && s->live[off] != s->snap[0][off]) off++;
+                    memcpy(s->live + a, s->snap[0] + a, off - a);
+                    put_live(c, i, a, off - a);
+                    c->st.restored += off - a;
+                }
+            continue;
+        }
+        pos = emit_delta(c, i, peer, out, cap, pos);
+        if (pos < 0) { pos = -pos - 1; break; }
+    }
+    if (!c->valid[peer]) {
+        /* guest's first collect: baseline its own memory */
+        for (i = 0; i < c->n; i++) memcpy(c->rs[i].snap[peer], c->rs[i].live, c->rs[i].lsize);
+        c->valid[peer] = 1;
+        return 0;
+    }
+    if (pos == SS_HDR_BYTES) return 0;
+    if (c->is_host) c->sent[peer]++;
+    c->st.msgs_out++;
+    c->st.bytes_out += (uint32_t)pos;
+    return pos;
+}
+
+int ssx_full_size(ss_ctx *c)
+{
+    int i;
+    int64_t total = SS_HDR_BYTES;
+    for (i = 0; i < c->n; i++)
+        total += (int64_t)c->tab[i].ptr_count * (2 + 5 + 5) + c->rs[i].lsize;
+    return total > 0x7FFFFFFF ? 0x7FFFFFFF : (int)total;
+}
+
+int ssx_full_snapshot_for_peer(ss_ctx *c, int peer, uint8_t *out, int cap)
+{
+    int i, pos;
+    if (!c->is_host || peer < 0 || peer >= SS_MAX_PEERS || !c->peer_on[peer] || !out) return -1;
+    if (!world_ready(c)) return 0;
+    if (cap < ssx_full_size(c)) return -ssx_full_size(c);
+    pos = put_hdr(out, cap, 1, 0);
+    c->stamp++;
+    for (i = 0; i < c->n; i++) {
+        ss_rstate *s = &c->rs[i];
+        uint32_t b = 0, nb = c->tab[i].ptr_count;
+        gather(c, i);
+        while (b < nb) {
+            uint32_t b0, start, len;
+            if (!s->present[b]) { b++; continue; }
+            b0 = b;
+            while (b < nb && s->present[b]) b++;
+            start = b0 * s->block_bytes;
+            len = (b - b0) * s->block_bytes;
+            out[pos] = (uint8_t)i;
+            out[pos + 1] = (uint8_t)(i >> 8);
+            pos = put_varint(out, cap, pos + 2, start);
+            pos = put_varint(out, cap, pos, len);
+            memcpy(out + pos, s->live + start, len);
+            memcpy(s->snap[peer] + start, s->live + start, len);
+            pos += (int)len;
+            c->st.runs_out++;
+        }
+    }
+    c->valid[peer] = 1;
+    c->sent[peer]++;
+    c->st.msgs_out++;
+    c->st.bytes_out += (uint32_t)pos;
+    return pos;
+}
+
+/* ------------------------------------------------------------------ apply */
+
+/* Validate the whole message first so a malformed one never half-applies. */
+static int validate(ss_ctx *c, const uint8_t *msg, int len, int *kind, uint32_t *ack)
+{
+    int pos = SS_HDR_BYTES;
+    if (!msg || len < SS_HDR_BYTES || msg[0] != SS_WIRE_VERSION || msg[1] > 1) return -1;
+    *kind = msg[1];
+    *ack = rd_le(msg + 2, 4);
+    while (pos < len) {
+        uint32_t reg, off, n, pl;
+        const ss_rstate *s;
+        if (pos + 2 > len) return -1;
+        reg = (uint32_t)msg[pos] | ((uint32_t)msg[pos + 1] << 8);
+        pos = get_varint(msg, len, pos + 2, &off);
+        if (pos < 0) return -1;
+        pos = get_varint(msg, len, pos, &n);
+        if (pos < 0 || reg >= (uint32_t)c->n || !n) return -1;
+        s = &c->rs[reg];
+        if (off > s->lsize || n > s->lsize - off || off % s->unit || n % s->unit) return -1;
+        pl = (*kind == 0 && c->tab[reg].rule == SS_BITS) ? 2 * n : n;
+        if (pl > (uint32_t)(len - pos)) return -1;
+        pos += (int)pl;
+    }
+    return 0;
+}
+
+static void apply_run(ss_ctx *c, int peer, int i, uint32_t off, uint32_t n,
+                      const uint8_t *pl, int full, int crossing)
+{
+    const ss_region_t *r = &c->tab[i];
+    ss_rstate *s = &c->rs[i];
+    uint8_t *live = s->live, *snap = s->snap[peer];
+    uint32_t k, u = s->unit, lo = 0xFFFFFFFF, hi = 0;
+    int host = c->is_host;
+    int w = (int)u;
+    if (s->stamp != c->stamp) gather(c, i);
+    c->st.runs_in++;
+#define TOUCH(a, b) do { if ((a) < lo) lo = (a); if ((b) > hi) hi = (b); } while (0)
+    if (full) {
+        /* guest: absolute values */
+        for (k = 0; k < n; k++) {
+            if (!unit_present(s, off + k)) continue;
+            if (live[off + k] != pl[k]) { live[off + k] = pl[k]; TOUCH(off + k, off + k + 1); }
+            snap[off + k] = pl[k];
+        }
+    } else if (host && (r->flags & SSF_HOST_ONLY)) {
+        return;  /* guests may not change it */
+    } else if (r->rule == SS_SUM) {
+        for (k = 0; k < n; k += u) {
+            uint32_t a = off + k, d = rd_le(pl + k, w), v, mask;
+            if (!unit_present(s, a)) continue;
+            v = rd_le(live + a, w) + d;
+            mask = w == 4 ? 0xFFFFFFFFu : ((1u << (8 * w)) - 1);
+            v &= mask;
+            if (host && (r->flags & SSF_CLAMP0) && (v >> (8 * w - 1)) & 1) v = 0;
+            wr_le(live + a, w, v);
+            wr_le(snap + a, w, rd_le(snap + a, w) + d);
+            TOUCH(a, a + u);
+        }
+    } else if (r->rule == SS_BITS) {
+        const uint8_t *m = pl, *v = pl + n;
+        for (k = 0; k < n; k++) {
+            uint32_t a = off + k;
+            uint8_t acc, nl;
+            if (!unit_present(s, a) || !m[k]) continue;
+            acc = m[k];
+            if (host) {
+                uint8_t seen = (uint8_t)(live[a] ^ snap[a]);  /* bits this guest has not seen */
+                if (acc & seen) c->st.conflicts++;
+                acc &= (uint8_t)~seen;
+                if (!crossing) snap[a] = (uint8_t)((snap[a] & ~m[k]) | (v[k] & m[k]));
+            } else {
+                snap[a] = (uint8_t)((snap[a] & ~acc) | (v[k] & acc));
+            }
+            nl = (uint8_t)((live[a] & ~acc) | (v[k] & acc));
+            if (nl != live[a]) { live[a] = nl; TOUCH(a, a + 1); }
+        }
+    } else if (r->rule == SS_MAX || r->rule == SS_MAX_LEX) {
+        for (k = 0; k < n; k += u) {
+            uint32_t a = off + k;
+            int greater;
+            if (!unit_present(s, a)) continue;
+            greater = r->rule == SS_MAX ? rd_le(pl + k, w) > rd_le(live + a, w)
+                                        : lex_greater(pl + k, live + a, u);
+            if (greater) { memcpy(live + a, pl + k, u); TOUCH(a, a + u); }
+            if (!host || !crossing) memcpy(snap + a, pl + k, u);
+        }
+    } else { /* SS_HOST_WINS */
+        for (k = 0; k < n; k++) {
+            uint32_t a = off + k;
+            if (!unit_present(s, a)) continue;
+            if (host) {
+                if (live[a] == snap[a]) {
+                    if (live[a] != pl[k]) { live[a] = pl[k]; TOUCH(a, a + 1); }
+                } else if (pl[k] != snap[a]) {
+                    c->st.conflicts++;
+                }
+                if (!crossing) snap[a] = pl[k];
+            } else {
+                if (live[a] != pl[k]) { live[a] = pl[k]; TOUCH(a, a + 1); }
+                snap[a] = pl[k];
+            }
+        }
+    }
+#undef TOUCH
+    if (lo < hi) put_live(c, i, lo, hi - lo);
+}
+
+static int apply_msg(ss_ctx *c, int peer, const uint8_t *msg, int len)
+{
+    int kind, pos = SS_HDR_BYTES, crossing = 0;
+    uint32_t ack;
+    if (peer < 0 || peer >= c->npeers || validate(c, msg, len, &kind, &ack) < 0) {
+        c->st.rejected++;
+        return -1;
+    }
+    if (c->is_host && kind != 0) { c->st.rejected++; return -1; }  /* guests never send fulls */
+    c->st.msgs_in++;
+    c->st.bytes_in += (uint32_t)len;
+    if (!c->is_host) c->recv++;
+    if (!world_ready(c)) {          /* cannot touch memory: drop and resync */
+        if (!c->is_host) c->need_full = 1;
+        return 0;
+    }
+    if (c->is_host) {
+        if (!c->valid[peer]) return 0;              /* its full snapshot is still pending */
+        crossing = ack != c->sent[peer];
+        if (crossing) c->st.echoes++;
+    }
+    c->stamp++;
+    while (pos < len) {
+        uint32_t reg, off, n;
+        reg = (uint32_t)msg[pos] | ((uint32_t)msg[pos + 1] << 8);
+        pos = get_varint(msg, len, pos + 2, &off);
+        pos = get_varint(msg, len, pos, &n);
+        apply_run(c, peer, (int)reg, off, n, msg + pos, kind == 1, crossing);
+        pos += (int)((kind == 0 && c->tab[reg].rule == SS_BITS) ? 2 * n : n);
+    }
+    if (kind == 1) {
+        c->valid[peer] = 1;
+        c->need_full = 0;
+    } else if (!c->valid[peer]) {
+        /* guest got deltas before any baseline: take memory as agreed from now on */
+        int i;
+        for (i = 0; i < c->n; i++) {
+            if (c->rs[i].stamp != c->stamp) gather(c, i);
+            memcpy(c->rs[i].snap[peer], c->rs[i].live, c->rs[i].lsize);
+        }
+        c->valid[peer] = 1;
+    }
+    return 0;
+}
+
+int ssx_apply_from_peer(ss_ctx *c, int peer, const uint8_t *msg, int len)
+{
+    return apply_msg(c, peer, msg, len);
+}
+
+/* ------------------------------------------------------------------ global API */
+
+static ss_ctx *g_ss;
+
+int ss_init(int is_host, uint8_t *image_base, const ss_region_t *table, int count,
+            ss_ready_fn ready, void *ready_ctx)
+{
+    ss_shutdown();
+    if (!table) { table = g_state_regions; count = STATE_REGION_COUNT; }
+    g_ss = ssx_create(is_host, image_base, table, count, ready, ready_ctx);
+    return g_ss != NULL;
+}
+
+void ss_shutdown(void) { ssx_destroy(g_ss); g_ss = NULL; }
+void ss_set_write_hook(ss_write_fn fn, void *ctx) { if (g_ss) ssx_set_write_hook(g_ss, fn, ctx); }
+void ss_reset(void) { if (g_ss) ssx_reset(g_ss); }
+void ss_peer_join(int peer) { if (g_ss) ssx_peer_join(g_ss, peer); }
+void ss_peer_leave(int peer) { if (g_ss) ssx_peer_leave(g_ss, peer); }
+int  ss_peer_needs_full(int peer) { return g_ss ? ssx_peer_needs_full(g_ss, peer) : 0; }
+int  ss_collect(uint8_t *out, int cap) { return g_ss ? ssx_collect_for_peer(g_ss, 0, out, cap) : -1; }
+int  ss_collect_for_peer(int peer, uint8_t *out, int cap)
+{
+    return g_ss ? ssx_collect_for_peer(g_ss, peer, out, cap) : -1;
+}
+void ss_apply(const uint8_t *msg, int len, int from_host)
+{
+    if (!g_ss) return;
+    if (from_host == !g_ss->is_host) apply_msg(g_ss, 0, msg, len);
+}
+int  ss_apply_from_peer(int peer, const uint8_t *msg, int len)
+{
+    return g_ss ? apply_msg(g_ss, peer, msg, len) : -1;
+}
+int  ss_full_snapshot(uint8_t *out, int cap) { return g_ss ? ssx_full_snapshot_for_peer(g_ss, 0, out, cap) : -1; }
+int  ss_full_snapshot_for_peer(int peer, uint8_t *out, int cap)
+{
+    return g_ss ? ssx_full_snapshot_for_peer(g_ss, peer, out, cap) : -1;
+}
+int  ss_apply_full(const uint8_t *msg, int len)
+{
+    if (!g_ss || g_ss->is_host || len < 2 || msg[1] != 1) return -1;
+    return apply_msg(g_ss, 0, msg, len);
+}
+int  ss_full_size(void) { return g_ss ? ssx_full_size(g_ss) : 0; }
+int  ss_need_full(void) { return g_ss ? g_ss->need_full : 0; }
+void ss_rebaseline(void) { if (g_ss) ssx_rebaseline(g_ss); }
+const ss_stats *ss_get_stats(void) { return g_ss ? &g_ss->st : NULL; }

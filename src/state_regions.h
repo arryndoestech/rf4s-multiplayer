@@ -1,0 +1,198 @@
+/* The shared-world catalogue: every region of RF4S.exe memory that must agree between the
+ * players. Built from the save serializer: rf3BackupSaveDataBuild (+0x7D6F0) reads every live
+ * source listed here, rf3BackupLoadDataApply (+0x7F770), Save_DeserializeInventory (+0x7F1E0)
+ * and MonsterFarm_RestoreFromSaveData (+0x1E2F10) write them back, and
+ * rf3BackupContinueJustInit (+0x81010) restores the "persisted in place" save-buffer fields.
+ * The full catalogue (shared, per-player, ephemeral, with evidence) is docs_state_catalogue.md.
+ *
+ * All addresses are RVAs from the RF4S.exe image base. "file +0xNNNN" is the offset of the
+ * matching field in rf4_sNN.sav (the live save buffer g_slotSave_checksum +0xE728F8 = file +0).
+ * Rows whose base is a save-buffer address (+0xE728F8..+0xE94CA0) are fields the game keeps
+ * live in the save buffer itself ("persisted in place"); the serializer does not rebuild them.
+ *
+ * Row: { name, base_rva, deref, rule, width, flags, ptr_off, ptr_count, ptr_stride,
+ *        offset, size, count, stride }   (see ss_region_t in state_sync.h)
+ *
+ * Rule summary: SS_HOST_WINS (default), SS_BITS (bit-level merge; handles clears, so it is
+ * used for every bitset, including ones the game clears daily), SS_SUM (counters spent and
+ * earned concurrently), SS_MAX (monotonic records), SS_MAX_LEX (the clock), SSF_HOST_ONLY
+ * (decided by the host's daily roll: weather, daily seed, gossip topic, request NPC). */
+#pragma once
+#include "state_sync.h"
+
+#define SSR_DIRECT(nm, rva, sz, rule, w, fl) \
+    { nm, rva, 0, rule, w, fl, 0, 1, 0, 0, sz, 1, 0 }
+#define SSR_PTR(nm, rva, off, sz, rule, w, fl) \
+    { nm, rva, 1, rule, w, fl, 0, 1, 0, off, sz, 1, 0 }
+#define SSR_PTR2(nm, rva, poff, pcount, pstride, off, sz, cnt, strd, rule, w, fl) \
+    { nm, rva, 2, rule, w, fl, poff, pcount, pstride, off, sz, cnt, strd }
+
+/* item-container pages: *g_itemDatabase (+0xE6EED0) + page_off -> InventoryPageHeader_t
+ * (24 B: +0 slots ptr = header+24, +8 u16 slot count, fixed at capacity by
+ * ItemDatabase_AllocateAndInit +0x3FBE0), then 48-byte slots at header+24; the slot's first
+ * 28 bytes are the Save_Item_t, +28 slot flags (container tag), +32 page back-pointer
+ * (heap, never synced). Save_DeserializeInventory copies exactly the 28 bytes at
+ * header + 24 + 48*k. */
+#define SSR_ITEMPAGE(nm, page_off, slots) \
+    SSR_PTR2(nm, 0xE6EED0, page_off, 1, 0, 24, 28, slots, 48, SS_HOST_WINS, 0, 0)
+
+/* villager record field: *(g_gameGlobalsSlotTable.entries[0] (+0xE9C490) + 8*char_id) ->
+ * NpcFriendshipEntry_t (272 B), char_id 1..23 (pointer array starts at table +8). */
+#define SSR_VILLAGER(nm, off, sz, rule) \
+    SSR_PTR2(nm, 0xE9C490, 8, 23, 8, off, sz, 1, 0, rule, 0, 0)
+
+static const ss_region_t g_state_regions[] = {
+    /* ---- story / event / game flags ---- */
+    /* GameFlags: g_gameFlagsBuffer -> {u32 0x1000, u32 0xA00, ptr bits = block+16} + 832 B of
+     * FLG_/REG_ bits (6656). ScriptTask_FirstTimeInit +0x1EE440 allocates it (memset +16, 0x340);
+     * the serializer copies 4*((nA+nB+31)>>5) = 832 B to file +0x1E8C4. Calendar_TimeAdvance
+     * clears ranges (PackedFlags_ClearRange24) and REG_ fields are multi-bit, so SS_BITS (merges
+     * set and clear per bit) instead of OR. NULL after Game_OnSceneUnload_TeardownNpcAiAndSceneState. */
+    SSR_PTR("game_flags", 0xE9E4B0, 16, 832, SS_BITS, 0, 0),
+
+    /* ---- calendar / clock / weather ---- */
+    /* Clock: g_calendarTask (Task_t*) -> work buffer at +0xB0 (Game_BootMainWorld +0x82EBB spawns
+     * "time_task", work 0x148 B) = {u32 sec_q12, minute, hour, day 1..30, season 0..3, year}. Region =
+     * minute..year (work +4, 20 B, least significant first). Seconds are left local so a message is
+     * only produced once per game minute. Advanced per tick by Calendar_FastForwardForSleep
+     * (+0x19BCF0, the task's tick: sec += work+0x30 while work+0x3C is set). The serializer copies
+     * work+0..+23 to file +0x08. SSF_CUSTOM: mp.c should apply a later time through
+     * Calendar_SetAbsoluteDateTimeAndAdvance (+0x19C1F0) so the per-hour callbacks fire. */
+    SSR_PTR2("clock", 0xE96008, 0xB0, 1, 0, 4, 20, 1, 0, SS_MAX_LEX, 4, SSF_CUSTOM),
+    /* Weather: g_weather (+0xE96010) -> weather work (WeatherTask_Spawn +0x19C4BD). The serializer
+     * packs +0x38 (code/roll/pct/streak bits) and +0x40 (runey countdown + accumulator); the loader
+     * writes +0x38, +0x40..+0x53 (roll +0x44, pct +0x48, streak +0x4C, runey +0x50), +0x70/+0x74
+     * (weather code), +0x778 (storm dword) and +0x781 (heavy-storm byte). +0x3C (time accumulator)
+     * and +0x62..+0x6F (wind, rolled from the gameplay RNG every tick) stay local. Host-only:
+     * the host's daily roll is the world's weather. */
+    SSR_PTR("weather_pack",  0xE96010, 0x38,  4,    SS_HOST_WINS, 0, SSF_HOST_ONLY),
+    SSR_PTR("weather_state", 0xE96010, 0x40,  0x14, SS_HOST_WINS, 0, SSF_HOST_ONLY),
+    SSR_PTR("weather_code",  0xE96010, 0x70,  8,    SS_HOST_WINS, 0, SSF_HOST_ONLY),
+    SSR_PTR("weather_storm", 0xE96010, 0x778, 4,    SS_HOST_WINS, 0, SSF_HOST_ONLY),
+    SSR_PTR("weather_heavy", 0xE96010, 0x781, 1,    SS_HOST_WINS, 0, SSF_HOST_ONLY),
+    /* g_calendarDailyRandomSeed: rolled at the day change, saved to file +0x20698. */
+    SSR_DIRECT("daily_seed", 0xE94F98, 4, SS_HOST_WINS, 0, SSF_HOST_ONLY),
+
+    /* ---- wallet ---- */
+    /* g_playerGold, g_playerLumber, g_playerStone, g_playerCompost (u32 x 4, +0xE94FA0..+0xE94FAF;
+     * +0xE94FB0 has no reference). Save file +0x4C / +0x3C / +0x40 / +0x44. Both players spend and
+     * earn at once: per-element deltas; the host clamps at 0 (the loader clamps gold 0..2e9,
+     * materials 0..50000). */
+    SSR_DIRECT("wallet", 0xE94FA0, 16, SS_SUM, 4, SSF_CLAMP0),
+
+    /* ---- shared storage (all item containers except the bag/equipment/rune pages) ---- */
+    /* page index (ItemDatabase_t field, offset): fridge 3 +0x18 (990), storage chest 4 +0x20
+     * (990, all upgrade tiers: capacity is fixed at 990, the tier is the REG_STORAGE_LV flag),
+     * bookshelf 5 +0x28 (90), weapon rack 6 +0x30 (120), wardrobe/closet 7 +0x38 (120), farm
+     * tool box 8 +0x40 (150), shipping bin 9 +0x48 (300), shop box 10 +0x50 (15).
+     * Save file +0x62A4 / +0xCEEC / +0x18850 (packed u16) / +0x13B34 / +0x14854 / +0x15574 /
+     * +0x165DC / +0x186AC. Byte-level host_wins (slots are moved and swapped). */
+    SSR_ITEMPAGE("fridge",        0x18, 990),
+    SSR_ITEMPAGE("storage_chest", 0x20, 990),
+    SSR_ITEMPAGE("bookshelf",     0x28, 90),
+    SSR_ITEMPAGE("weapon_rack",   0x30, 120),
+    SSR_ITEMPAGE("wardrobe",      0x38, 120),
+    SSR_ITEMPAGE("tool_box",      0x40, 150),
+    SSR_ITEMPAGE("shipping_bin",  0x48, 300),
+    SSR_ITEMPAGE("shop_box",      0x50, 15),
+    /* g_playerInventoryFlags_word: dungeon area-clear / inventory flag bits (written by
+     * Dungeon_OnAreaClear_AwardAchievement, read by Script_VMOp_QueryPlayerInventoryFlagBit). file +0x50 */
+    SSR_DIRECT("inventory_flags", 0xE94F76, 2, SS_BITS, 0, 0),
+
+    /* ---- farm fields (9 fields incl. dungeon fields) ---- */
+    /* g_currentMapTiles (+0xE95D50) = the "ffarm" task work (FarmFieldTask_Spawn +0x184356, spawned
+     * once per world by Game_BootMainWorld). +72: 9 pointers to 76 tiles x 64 B; the saved part
+     * of a tile is qword +0 and dword +8 (file +0x1AEA4). +144: 9 pointers to 18 soil records x
+     * 16 B (file +0x1AEB4). +216: pointer to 8 x 128 B dynamic tile objects (file +0x1B8D4). */
+    SSR_PTR2("crop_tiles",    0xE95D50, 72,  9, 8, 0, 12,   76, 64, SS_HOST_WINS, 0, 0),
+    SSR_PTR2("soil_records",  0xE95D50, 144, 9, 8, 0, 288,  1,  0,  SS_HOST_WINS, 0, 0),
+    SSR_PTR2("field_objects", 0xE95D50, 216, 1, 0, 0, 1024, 1,  0,  SS_HOST_WINS, 0, 0),
+    /* today's collected search spots: g_gameGlobalsSlotTable.entries[1] (+0xE9C498) -> 220 B (file +0x1BCD4) */
+    SSR_PTR("search_spots_today", 0xE9C498, 0, 220, SS_BITS, 0, 0),
+    /* crop_best_quality: best shipped quality per crop link 38..92 (persisted in place, file
+     * +0x1E669; read by Item_GetDefaultQualityForSeedItem). Only rises. */
+    SSR_DIRECT("crop_best_quality", 0xE90F61, 55, SS_MAX, 1, 0),
+
+    /* ---- NPCs: friendship, daily state, romance ---- */
+    /* villager records (rf3BackupSaveDataBuild loop at +0x7E620 -> file +0x1DB14, 24 x 44 B).
+     * Synced fields only; +188/+192/+196 (room, x, y) are local NPC positions, +20/+48/+72..+88
+     * runtime state, +64 the actor pointer. */
+    SSR_VILLAGER("npc_6",          6,   2, SS_HOST_WINS),
+    SSR_VILLAGER("npc_friendship", 12,  8, SS_HOST_WINS),  /* +12 u32 friendship pts, +16 line cursor, +17, +18 */
+    SSR_VILLAGER("npc_26",         26,  2, SS_HOST_WINS),
+    SSR_VILLAGER("npc_daily",      52,  4, SS_BITS),       /* talked/gift-today/dating/date-state bits */
+    SSR_VILLAGER("npc_56",         56,  3, SS_HOST_WINS),
+    SSR_VILLAGER("npc_outings",    214, 1, SS_HOST_WINS),  /* companion-out counter */
+    SSR_VILLAGER("npc_220",        220, 14, SS_HOST_WINS),
+    SSR_VILLAGER("npc_gift_bits",  249, 1, SS_BITS),       /* first-time gift bits */
+    SSR_VILLAGER("npc_cards",      252, 4, SS_BITS),       /* cards received (-> file +0x21920) */
+    /* NPC equipment-bonus records (27 x 100 B, level/HP/stats) for NPCs whose actor is not
+     * loaded: persisted in place at file +0xB8, read by Equipment_ApplyBonuses, written by
+     * Save_SerializePlayerEquipment / Sleep_RestPlayerAndVillagers. A loaded NPC holds its own
+     * copy in actor stats+416 until it despawns. */
+    SSR_DIRECT("npc_bonus", 0xE729B0, 2700, SS_HOST_WINS, 0, 0),
+    /* NPC equipment (27 x 9 Save_Item_t, gifts of gear), persisted in place at file +0x1EC04 */
+    SSR_DIRECT("npc_equipment", 0xE914FC, 6804, SS_HOST_WINS, 0, 0),
+    /* card bits for children 24..26 are written here directly; 1..23 mirror npc_cards on save */
+    SSR_DIRECT("card_bits", 0xE94218, 108, SS_BITS, 0, 0),
+    /* daily guest/traveller roster + child records (char 24..47): g_currentEventParticipantNpcList
+     * object +0xE9E3B0, 244 B (file +0x1DF34) */
+    SSR_DIRECT("guest_roster", 0xE9E3B0, 244, SS_HOST_WINS, 0, 0),
+    /* today's gossip topic + used-topics mask (+0xE9B308 bytes 0..5; file +0x21AB4/+0x21AB8),
+     * picked by Day_UpdateNpcDailyFlags */
+    SSR_DIRECT("gossip_topic", 0xE9B308, 6, SS_HOST_WINS, 0, SSF_HOST_ONLY),
+    /* family name string (19 B at +0xE3CBB7, file +0x1E656): read by Npc_GetDisplayName,
+     * Text_PostProcessControlCodes, written by ScriptVMOp_CommitMarriageToSpouseAndFireAchievements */
+    SSR_DIRECT("family_name", 0xE3CBB7, 19, SS_HOST_WINS, 0, 0),
+
+    /* ---- requests / orders / town ---- */
+    /* g_npcDailyRequestArray (+0xE9AC50) 0x534 B: 24 request slots, reward popup record, throw
+     * templates, sub-event words (file +0x1E028) */
+    SSR_DIRECT("requests", 0xE9AC50, 0x534, SS_HOST_WINS, 0, 0),
+    SSR_DIRECT("today_request_npc", 0xE98DE4, 4, SS_HOST_WINS, 0, SSF_HOST_ONLY),
+    /* PrincePointMenuState_t (+0xE9AC08, file +0x20710): +0 prince points, +4 tourists (counters,
+     * concurrently earned/spent), +8 rank, +9 daily counter, +0xC license bits, rest */
+    SSR_DIRECT("prince_points", 0xE9AC08, 8, SS_SUM, 4, SSF_CLAMP0),
+    SSR_DIRECT("prince_state",  0xE9AC10, 24, SS_HOST_WINS, 0, 0),
+    /* g_effectAppliedBits (+0xE9AC28, 4 x u32, file +0x20730): party-join bits, festival
+     * scheduled bitmap, effect-29 grants (Airship License), festivals ever ordered */
+    SSR_DIRECT("effect_bits", 0xE9AC28, 16, SS_BITS, 0, 0),
+    /* g_sakuraActiveTouristCount (+0xE9ABF8, 16 B, file +0x20700) */
+    SSR_DIRECT("sakura_state", 0xE9ABF8, 16, SS_HOST_WINS, 0, 0),
+    /* script-owned dword (+0xE9AC40, file +0x20748; ScriptTask_FirstTimeInit) */
+    SSR_DIRECT("script_dword", 0xE9AC40, 4, SS_HOST_WINS, 0, 0),
+    /* furniture / tile-object registry 64 x 8 B (+0xE95D60, file +0x1E6A6) */
+    SSR_DIRECT("entity_registry", 0xE95D60, 512, SS_HOST_WINS, 0, 0),
+    /* recent taming items ring u16[3] (+0xE956A0 dword + +0xE956A4 word, file +0x1E6A0) */
+    SSR_DIRECT("tame_ring", 0xE956A0, 6, SS_HOST_WINS, 0, 0),
+
+    /* ---- barn / monsters ---- */
+    /* g_MonsterFarmTable 200 x 36 B (+0xE98FB0, file +0x1BDB0) */
+    SSR_DIRECT("monster_table", 0xE98FB0, 7200, SS_HOST_WINS, 0, 0),
+    /* barn monster equipment-bonus records 200 x 100 B (in place, file +0xB44) */
+    SSR_DIRECT("monster_bonus", 0xE7343C, 20000, SS_HOST_WINS, 0, 0),
+    /* g_farmMonsterMng (+0xE9ABE0, GameSystems_Init) +0..+249 barn names, +250 active count */
+    SSR_PTR("barn_names", 0xE9ABE0, 0, 251, SS_HOST_WINS, 0, 0),
+    /* +252 u16 fodder bin (file +0x48) */
+    SSR_PTR("fodder", 0xE9ABE0, 252, 2, SS_SUM, 2, SSF_CLAMP0),
+    /* boss defeat counts u8[54] for char 200..253 (in place, file +0x2069C, cap 32) */
+    SSR_DIRECT("boss_defeats", 0xE92F94, 54, SS_MAX, 1, 0),
+
+    /* ---- encyclopedia / records ---- */
+    /* +0xE6F100, 0x10C8 B: 16 B header + 1106 x 30-bit best sale prices + int[33] craft level
+     * records (file +0x20750) */
+    SSR_DIRECT("sale_craft_records", 0xE6F100, 0x10C8, SS_HOST_WINS, 0, 0),
+    /* item discovered bitset (in place, file +0x21818) */
+    SSR_DIRECT("item_discovered", 0xE94110, 160, SS_BITS, 0, 0),
+    /* shipped-once bitset (in place, file +0x21ABC) */
+    SSR_DIRECT("shipped_once", 0xE943B4, 160, SS_BITS, 0, 0),
+    /* g_fishCaughtBitfield (+0xE98F88, file +0x21900; reset on festival day) */
+    SSR_DIRECT("fish_dex", 0xE98F88, 16, SS_BITS, 0, 0),
+    /* biggest catch u16[36] (in place, file +0x219B4) and smallest u16[36] (file +0x219FC) */
+    SSR_DIRECT("fish_biggest",  0xE942AC, 72, SS_MAX, 2, 0),
+    SSR_DIRECT("fish_smallest", 0xE942F4, 72, SS_HOST_WINS, 0, 0),
+    /* minimap reveal bitfield 1440 B (+0xE956B0, file +0x18904; Minimap_BuildForMap) */
+    SSR_DIRECT("minimap_revealed", 0xE956B0, 1440, SS_BITS, 0, 0),
+};
+
+#define STATE_REGION_COUNT ((int)(sizeof g_state_regions / sizeof g_state_regions[0]))

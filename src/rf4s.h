@@ -71,6 +71,12 @@
 #define RVA_SaveInitCallSite            0x157A70  /* E8 rf3BackupSaveInit(task, region 21..40) - slot save, main thread */
 #define RVA_rf3BackupSaveInit           0x80630
 
+/* shared world */
+#define RVA_ShippingBin_ProcessOvernight 0x5F000  /* (page) -> gold; empties the bin, records sales */
+#define RVA_ShipSite_HourTick           0x85710   /* E8 in Calendar_TimeAdvance (clock passes 8:00) */
+#define RVA_ShipSite_Sleep              0x1EF780  /* E8 in Player_SleepInBed */
+#define RVA_g_currentRoomId             0x9EC578  /* u16 base room id */
+
 /* guest items and record */
 #define RVA_g_playerEquipmentBonus      0xE7294C  /* 100-byte player record (save file 0x54) */
 #define RVA_Equipment_ApplyBonuses      0xAE150   /* (actor): record -> stats+416, derives stats+0.. */

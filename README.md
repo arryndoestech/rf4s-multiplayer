@@ -1,13 +1,13 @@
 # RF4S Online Multiplayer
 
-Two-player online co-op for Rune Factory 4 Special (PC). Both games run the same simulation in input
-lockstep. The host's save is the world, and the guest gets a second player body. There is no
-dedicated server.
+Online co-op for Rune Factory 4 Special (PC), up to 3 players. The host's save is the world. Each
+player runs their own game: you can be on different maps, and menus, dialogue and the camera are your
+own. The shared world is kept in sync by the host: story progress, the calendar and clock, gold,
+storage boxes, the fridge, the wardrobe, the shipping bin, fields, NPCs and the barn. Players on the
+same map see each other. There is no dedicated server.
 
-**Status:** the two-instance loopback test passes. The guest joins at startup and receives the host's
-save folder, and both games run the title, load and field in lockstep with no desyncs. The guest body
-spawns on both. Camera, menus and the guest's own inventory are next (see [DESIGN.md](DESIGN.md), which
-also lists every RF4S.exe structure the mod touches, with RVAs).
+**Status:** being rebuilt from input lockstep to state sync (branch `state-sync`). See
+[DESIGN.md](DESIGN.md), which also lists every RF4S.exe structure the mod touches, with RVAs.
 
 The mod also carries two fixes that apply in every mode, including solo: a lighter frame limiter (much
 lower CPU use) and the fix for the intermittent crash on Return to Title.
@@ -17,10 +17,16 @@ lower CPU use) and the fix for the intermittent crash on Return to Title.
     cmd //c "C:\path\to\multiplayer\build.bat"
     python install.py "C:\path\to\game folder"
 
-Then edit `rf4mp.ini` next to RF4S.exe: `mode=host` on one PC, and on the other `mode=guest` with
-`host=<host ip>`. The host forwards UDP 47774. The host starts first; its game waits on the first frame
-for player 2 (**F10** plays solo). When the guest starts, it receives the host's saves and both games
-start together. Only the host uses the title menus. **Shift+F10** ends a session. Logs are written to
-`rf4mp_host.log`, `rf4mp_guest.log` or `rf4mp_solo.log` next to the exe.
+Then edit `rf4mp.ini` next to RF4S.exe: `mode=host` on one PC, and on the others `mode=guest` with
+`host=<host ip>`. The host forwards UDP 47774.
+
+- The host plays normally and can be joined at any time.
+- A guest's game downloads the host's saves at startup. Load the save the host is playing.
+- Your character (level, skills, bag, equipment) is your own. The host keeps it next to its save
+  (`rf4_sNN_mp.sav`) whenever the host saves. Only the host saves the world.
+- The night passes when everyone is in bed.
+- **Shift+F10** leaves the session.
+
+Logs are written to `rf4mp_host.log`, `rf4mp_guest.log` or `rf4mp_solo.log` next to the exe.
 
     python install.py "C:\path\to\game folder" --remove

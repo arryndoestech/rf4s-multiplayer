@@ -1,0 +1,58 @@
+/* puppet.c: the other players' bodies on this PC.
+ * A puppet is a player actor (Player_CreatePlayerActorTask) that is NOT in g_playerActor[], has
+ * its task hooks replaced (no input, no physics, no hit volumes, no triggers) and is driven only
+ * by received PuppetState. See docs_puppet.md. */
+#pragma once
+#include <stdint.h>
+
+#define PUPPET_MAX_PEERS   3        /* peer index 1..3 (0 = this PC, never a puppet) */
+#define PUPPET_STATE_VER   1
+
+/* PuppetState.flags */
+#define PST_IN_FIELD   0x01   /* sender is in the field on `map` (not loading, no fade): show a body */
+#define PST_HIDDEN     0x02   /* sender's own body is hidden (scene node flag bit 0) */
+#define PST_LEST       0x04   /* control_flags 0x8000000 (clear = Frey) */
+#define PST_ANIM_LOOP  0x08   /* model flags bit 0x4: current clip loops */
+#define PST_BUSY       0x10   /* sender runs a scene/event (g_currentScene != NULL) */
+
+#pragma pack(push, 1)
+typedef struct {
+    uint16_t seq;          /* sender's capture counter (+1 per tick), drives interpolation */
+    uint16_t map;          /* g_currentRoomId (base room id) */
+    uint8_t  flags;        /* PST_* */
+    uint8_t  version;      /* PUPPET_STATE_VER */
+    int8_t   tile_x;       /* actor +0xCC / +0xD0: whole-unit render offsets (boots set tile_y = -2) */
+    int8_t   tile_y;
+    int32_t  x, y;         /* actor +0x58 / +0x5C world position, Q12 */
+    int32_t  z;            /* actor +0x50 height_off_z, Q12 (negative = up) */
+    int32_t  depth;        /* actor +0x60 pos_z, Q12 (draw depth bias) */
+    uint16_t facing;       /* actor +0x9C facing_yaw (65536 = 360 deg) */
+    uint16_t model_yaw;    /* actor +0xA2 model_yaw_deg (tilt) */
+    uint16_t anim;         /* actor +0x1D0 current animation archive id (absolute file index) */
+    uint16_t action_state; /* actor +0x1CC */
+    float    anim_time;    /* model +392 current clip time (frames) */
+    int16_t  anim_rate_q8; /* model +384 playback rate, Q8 (256 = 1.0) */
+    uint16_t model_res;    /* actor +0x1D8 attached model file index (gender + outfit + transform resolved) */
+    uint16_t model_base;   /* actor +0x220 base model (1217 Lest / 1233 Frey / transform target) */
+    uint16_t anim_base;    /* actor +0x222 clip-set base (14497 Lest / 14255 Frey) */
+    uint16_t outfit_base;  /* actor +0x22C (= base model + 1) */
+    uint16_t outfit;       /* actor +0x1E8 outfit variant */
+    uint16_t scale;        /* actor +0x88 scale_x, Q12 (4096 Lest, 3904 Frey) */
+    uint16_t held_item;    /* reserved for the item in hand (v2; always 0 now) */
+    uint16_t weapon;       /* stats +180 equipped weapon item id (not rendered yet) */
+    uint8_t  reserved[10];
+} PuppetState;
+#pragma pack(pop)
+
+typedef char puppet_state_size_check[(sizeof(PuppetState) == 64) ? 1 : -1];
+
+int  puppet_install(void);                           /* verify code bytes once; 0 = puppets disabled */
+int  puppet_capture(PuppetState *out);               /* local slot 0 -> state; returns the map id (0 if not in a world) */
+void puppet_update(int peer, const PuppetState *s);  /* newest received state for peer 1..3 (any order, duplicates ok) */
+void puppet_tick(void);                              /* once per game tick, before Task_RunTickChain (mp.c's tick hook) */
+void puppet_world_unloading(void);                   /* title / world teardown: forget bodies, touch nothing */
+void puppet_forget_peer(int peer);                   /* peer left: despawn its body */
+
+/* mode=local test helper: capture this PC's player, delay it `delay` ticks (0..60) and feed it to
+ * peer 1 with x shifted by dx_q12. Call once per tick before puppet_tick(). */
+void puppet_local_echo(int delay, int32_t dx_q12);
