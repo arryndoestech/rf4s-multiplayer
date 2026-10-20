@@ -17,6 +17,9 @@
 /* PvpHit.flags */
 #define PVPF_PROJECTILE  0x0001   /* the attack volume belonged to a spell/projectile actor (owner flag 0x100) */
 #define PVPF_OWNER_BOOST 0x0002   /* attacker misc_combat_flags 0x10000 (Combat_ComputeDamage step 12) */
+#define PVPF_GRAB        0x0004   /* gloves: grab the stunned victim (no damage); the victim's PC attaches
+                                     its player to the attacker's puppet (Actor_OnGrabbedByMount) */
+#define PVPF_THROW       0x0008   /* gloves: throw the held victim (Actor_TickWhileCarriedByMount throws) */
 
 #pragma pack(push, 1)
 typedef struct {
@@ -56,6 +59,7 @@ typedef struct {
 
 #define PVPR_APPLIED 0x01   /* Combat_ResolveHit ran */
 #define PVPR_KO      0x02   /* the victim's HP is 0 after the hit */
+#define PVPR_GRABBED 0x08   /* a PVPF_GRAB took: the victim is held */
 #define PVPR_DROPPED 0x04   /* not applied (PvP off here, other room, no attacker puppet, timed out) */
 
 typedef char pvp_hit_size_check[(sizeof(PvpHit) == 80) ? 1 : -1];

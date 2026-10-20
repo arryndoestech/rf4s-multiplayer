@@ -1085,6 +1085,7 @@ int puppet_capture(PuppetState *o)
     o->outfit_base = (uint16_t)AT(int32_t, a, A_OUTFIT_BASE);
     o->outfit = AT(uint16_t, a, A_OUTFIT);
     o->scale = (uint16_t)AT(int32_t, a, A_SCALE_X);
+    if (((char (__fastcall *)(void *))RF4(0xA6AB0))(a)) o->flags |= PST_STUNNED;   /* Npc_IsBusyOrInaccessible */
     if (AT(uint32_t, a, A_STATUS_FLAGS) & SF_RIDING) {
         uint8_t *m = AT(uint8_t *, a, A_HELD_ENTITY);
         o->flags |= PST_RIDING;
@@ -1152,6 +1153,15 @@ void puppet_forget_peer(int peer)
     memset(p->have, 0, sizeof p->have);
     p->any = 0;
     p->playValid = 0;
+}
+
+int puppet_flags(int peer)
+{
+    const Peer *p;
+    if (!s_ok || peer < 1 || peer > PUPPET_MAX_PEERS) return -1;
+    p = &s_peer[peer];
+    if (!p->any || s_tick - p->rxTick >= STALE_TICKS) return -1;
+    return p->ring[p->newestU % RING].flags;
 }
 
 void *puppet_actor(int peer)

@@ -823,6 +823,17 @@ Off by default; session option `friendly_fire`. With it on, this PC's attacks hi
 
 **`PvpHit`** (80 B, `PVP_VER` 1): u8 victim, u8 version, u16 room, u16 flags (`PVPF_PROJECTILE` 1, `PVPF_OWNER_BOOST` 2), u16 crit_q12 (stats+72), i32 att_x/att_y, i16 anchor_x/anchor_y (volume +176/+178), u32 atk_flags (+320), i32 base_atk (+324), i32 mult_q12 (+328), i32 kb_x (+304), kb_speed (+308), launch (+312), launch_add (+316), i16 kb_strength (+332), u16 hunger (+334), u16 proc[7] (+340..+352), u16 hp_drain (+354), u32 acc_bits, u32 serial (+4), u8 reserved[4]. **`PvpResult`** (12 B): u8 attacker, u8 flags (`PVPR_APPLIED` 1, `PVPR_KO` 2, `PVPR_DROPPED` 4), u16 reserved, i32 damage, u32 serial.
 
+**Stun.** The game's stun is the hurt-stagger timer, not a status proc: AttackInfo +332 (30 + 30 × stats+60 >> 12, +20 with weapon ability bit 4, cap 900) becomes victim +576 = (+332 × victim stats+68) >> 12 in `Combat_ResolveHit` (+0xA3F20..), then `Actor_EnterHitStaggerState` (+0xA6F90, clip `dmg1_shock` above 40 frames) and `Actor_TickDamageHurtStunDecay` (+0xA70D0). `PvpHit.kb_strength` carries +332, so a PvP hit stuns the victim as it would a monster.
+
+**Glove grab** (`pvp_grab.inc`). In the game a stunned monster is grabbed with the interact button while wearing gloves (`Player_TickFieldInteraction` +0x166770: `Npc_IsBusyOrInaccessible` +0xA6AB0 on the target, weapon category byte +4 of `*(g_itemDatabase +0x60) + 40·id` == 0x1A for stats +180, then `Player_PickUpOrCarry`); players are excluded and a puppet has no interaction volume. So:
+- Every PC streams `PST_STUNNED` (0x40) when `Npc_IsBusyOrInaccessible(its player)`.
+- Attacker: an interact press (rising edge of ActorInner +1832 & 5) with gloves, empty hands (stats +178 = 0) and the world running, within 40 units of a puppet whose newest state says stunned, sends a `PvpHit` with `PVPF_GRAB` (no damage) to the nearest. The next press sends `PVPF_THROW`; the hold also ends with a throw after 8 s or when the puppet goes away. A refusal (`PvpResult` without `PVPR_GRABBED`) ends it.
+- Victim: a grab is taken only if its own player is stunned there, not riding and not carried already: the attacker's puppet's action state +460 is set to 17 and `Actor_OnGrabbedByMount(player, puppet)` (+0xAA020) attaches the player as Marionetta's carry does (carrier +272, hits rejected, `Actor_TickWhileCarriedByMount` +0xAA1C0 follows the carrier's +592 hand slot while its +460 is 17/18). `Combat_ResolveHit` grabs through flag 0x8000 only for char 231, so it is called directly. While held the puppet is kept at 17 every tick (its stream would overwrite it); a throw (or 10 s) sets 18 and the model's anim time (+392) to 36, and the carried tick throws the player along the attacker's facing (`Actor_BeginThrownByCarrier` +0xAA2C0). The puppet going away sets +272 = NULL and the carried tick lets go. The attacker sees it all through the victim's own stream; its own player plays no grab animation.
+
+**Damage numbers.** The attacker spawns the number over the victim's puppet at head height (y − (u16 +0xAC << 11), as `Combat_ResolveHit` places its own), and logs what each result said (every 2 s at most), for the case where none appear.
+
+Not verified in game.
+
 Not handled: thrown items and farm tools never hit puppets; spells with hard-coded masks (`MagicEffect_Slot83/90/166/192`) don't either; no PvP rules beyond the game's. Homing spells of slot 0 may curve toward a puppet (`Combat_FindNearestEnemyTo` +0x138720 uses the caster's mask).
 
 ## 12. Container locks (`locks.c`)

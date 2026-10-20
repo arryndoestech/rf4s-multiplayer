@@ -15,6 +15,7 @@
 #define PST_LEST       0x04   /* control_flags 0x8000000 (clear = Frey) */
 #define PST_ANIM_LOOP  0x08   /* model flags bit 0x4: current clip loops */
 #define PST_BUSY       0x10   /* sender runs a scene/event (g_currentScene != NULL) */
+#define PST_STUNNED    0x40   /* Npc_IsBusyOrInaccessible(sender): stunned / knocked about, glove-grabbable (pvp.c) */
 #define PST_RIDING     0x20   /* actor +0x10 bit 0x4000: sender rides a monster (seated on its companion puppet, else hidden) */
 
 /* PuppetState.equip_hide: the sender's held-item model is hidden this tick (MCModel +8 bit 0), so the
@@ -66,6 +67,7 @@ void puppet_update(int peer, const PuppetState *s);  /* newest received state fo
 void puppet_tick(void);                              /* once per game tick, before Task_RunTickChain (mp.c's tick hook) */
 void puppet_world_unloading(void);                   /* title / world teardown: forget bodies, touch nothing */
 void puppet_forget_peer(int peer);                   /* peer left: despawn its body */
+int   puppet_flags(int peer);                       /* peer 1..3 -> PST_* of its newest fresh state, -1 none */
 void *puppet_actor(int peer);                        /* peer 1..3 -> its live body (Actor_t*), or NULL */
 int  puppet_player_of(void *actor);                  /* Actor_t* -> peer index 1..3 whose body it is, or 0 */
 

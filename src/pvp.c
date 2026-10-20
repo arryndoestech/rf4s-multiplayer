@@ -22,6 +22,8 @@
 /* puppet.c accessors (declared in puppet.h; repeated here so pvp.c does not depend on its other contents) */
 extern void *puppet_actor(int peer);          /* live body of peer 1..3, NULL if none or despawning */
 extern int   puppet_player_of(void *actor);   /* peer index 1..3 of a puppet body, 0 if not a puppet */
+extern int   puppet_flags(int peer);          /* PST_* of its newest fresh state, -1 none */
+#define PST_STUNNED 0x40                       /* puppet.h */
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs */
 #define PVP_RVA_g_playerActor           0xE15078
@@ -318,6 +320,8 @@ static void push_result(int attacker, uint8_t flags, int damage, uint32_t serial
     s_resN++;
 }
 
+#include "pvp_grab.inc"
+
 /* Returns 1 when the entry is finished (applied or dropped), 0 to keep waiting. */
 static int apply_one(const InHit *e)
 {
@@ -342,6 +346,7 @@ static int apply_one(const InHit *e)
         push_result(e->attacker, PVPR_DROPPED, 0, h->serial);
         return 1;
     }
+    if (h->flags & (PVPF_GRAB | PVPF_THROW)) return grab_incoming(e, me, p);
 
     /* AttackInfo as Attack_PopulateAttackInfoFromWeaponAndStatus / Combat_FillAttackInfoFromEffectKind
      * leave it, owned by the attacker's puppet */
@@ -455,6 +460,7 @@ void pvp_tick(void)
             if (p) register_puppet_volume(p);
         }
     }
+    grab_tick(me);
     /* incoming hits, oldest first; an entry that cannot be applied yet waits up to IN_TIMEOUT ticks */
     n = s_inN;
     for (i = 0; i < n; i++) {
@@ -499,15 +505,30 @@ int pvp_take_result(PvpResult *out)
     return 1;
 }
 
-void pvp_show_result(int victim_player, const PvpResult *r)
+void pvp_show_result(int victim_slot, const PvpResult *r)
 {
+    static DWORD lastLog;
     uint8_t *p;
-    if (!s_ok || !r || !(r->flags & PVPR_APPLIED) || r->damage <= 0) return;
-    p = (uint8_t *)puppet_actor(victim_player);
-    if (!p || !field_ok()) return;
-    /* kind 0 = the colour a monster's damage number uses (Combat_ApplyDamageAndEffects: kind 1 is a
-     * player-side defender, +4 crit); (24, 0) as that caller passes */
-    ((DmgNumFn)RF4(PVP_RVA_DamageNumber_Spawn))(p, r->damage, AT(int32_t, p, A_X), AT(int32_t, p, A_Y), 0, 24, 0);
+    int shown = 0;
+    if (!s_ok || !r) return;
+    grab_result(victim_slot, r);
+    if ((r->flags & PVPR_APPLIED) && r->damage > 0) {
+        p = (uint8_t *)puppet_actor(victim_slot);
+        if (p && field_ok()) {
+            /* kind 0 = the colour a monster's damage number uses (Combat_ApplyDamageAndEffects: kind 1 is
+             * a player-side defender, +4 crit); (24, 0) as that caller passes. y as Combat_ResolveHit
+             * places it: the actor's y minus its height (u16 +0xAC << 11), above the head */
+            int32_t y = AT(int32_t, p, A_Y) - ((int32_t)AT(uint16_t, p, 0xAC) << 11);
+            ((DmgNumFn)RF4(PVP_RVA_DamageNumber_Spawn))(p, r->damage, AT(int32_t, p, A_X), y, 0, 24, 0);
+            shown = 1;
+        }
+    }
+    if (GetTickCount() - lastLog > 2000) {   /* diagnostics: what the attacker got back */
+        lastLog = GetTickCount();
+        mp_log("pvp: result from slot %d: flags %X damage %d serial %X -> %s", victim_slot, r->flags, r->damage, r->serial,
+               shown ? "number shown" : !(r->flags & PVPR_APPLIED) ? "not applied there" : r->damage <= 0 ? "no damage"
+               : !puppet_actor(victim_slot) ? "no puppet here" : "field not ready");
+    }
 }
 
 /* ------------------------------------------------------------------ local test: the echo hits back */
