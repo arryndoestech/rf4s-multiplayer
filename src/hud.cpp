@@ -10,12 +10,20 @@
  *   then Rf4PolygonOffsetSetPosZ (rf4lib.glsl.inc) sets clip = (-clip.x, clip.y, z', w): the
  *   PC shaders MIRROR X, compensating the camera's mirrored basis (LookAtTargetViewUpdater
  *   +0x1ADC60 builds x = z cross up). So ndc.x = -clip.x / clip.w, ndc.y = clip.y / clip.w.
- *   The point is the actor's scene node translation (node = actor +0x18, trans +80): what
+ *   The feet are the actor's scene node translation (node = actor +0x18, trans +80): what
  *   Actor_SyncSceneNodeTransformAndAnim (+0xA0F60) writes, = (actor x + tile, actor y + height +
  *   tile, depth + 307200) / 4096 minus the map-scroll origin. Screen y grows downward (-y is up).
- * NDC -> window: the game image is the frustum's aspect (P[5]/P[0]) fitted into the client area,
- * centred (hud_fit=stretch fills it instead). feet_offset= (render units, + = down) shifts the
- * projected feet point if the model's feet are not at the node origin (measured, see docs). */
+ *   The head is the model's own skeleton: the world matrices of every bone (model +352 -> +32,
+ *   48 bytes each, translation at floats 9..11, count u16 at +80) and the Bip01_Head matrix the
+ *   signal slot (actor +0x250, +0x70, valid byte +0x102) copies in
+ *   rf3CharNodeCallBackSignalSlot__CalculateWorld_CaptureAttachBones (+0x9E4A0). Same space as the
+ *   node translation (the mount seat writes a rider's node from the same matrices).
+ * NDC -> window: the top screen spans the whole content view, x and y scaled independently:
+ *   Input_ReadTouchStateFromUi (+0x3D1670) maps a touch in MUNavigationViewContentView to 1280x720 by
+ *   the view's size and Input_TickPadStickPointerAndMotion (+0x1C1780, pointer mode 1) maps that
+ *   linearly to 400x240 (mode 2, the bottom screen, keeps its aspect with a 53.33 offset instead); in
+ *   the single-screen layout Application_RenderScene (+0x3E9BD0) sizes the main screen to the window.
+ *   hud_fit=fit (the frustum's aspect, centred) is kept for comparison. */
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
@@ -47,6 +55,16 @@ void mp_log(const char *fmt, ...);
 #define HUD_NODE_FLAGS                      8         /* bit 0 = not drawn */
 #define HUD_NODE_TRANS                      80        /* float x, y, z (render units) */
 #define HUD_NODE_SCALE                      96        /* float x, y, z */
+#define HUD_A_MODEL                         0x20      /* MCModel */
+#define HUD_A_SIGNAL_SLOT                   0x250     /* rf3CharNodeCallBackSignalSlot (Resource_ResolveBoneNames) */
+#define HUD_M_SKELETON                      352       /* model -> skeleton instance */
+#define HUD_SK_WORLD                        32        /* -> bone world matrices, 48 B each */
+#define HUD_SK_COUNT                        80        /* u16 bone count */
+#define HUD_SS_HEAD                         0x70      /* signal slot: Bip01_Head world matrix */
+#define HUD_SS_HEAD_OK                      0x102     /* u8: head matrix captured */
+#define HUD_MTX_T                           36        /* translation = floats 9..11 of a 48-byte matrix */
+#define HUD_HEAD_K                          0.45f     /* head joint -> top of hair, as a part of feet -> head joint */
+#define HUD_TOP_K                           0.15f     /* no head bone: above the topmost joint */
 #define HUD_STATS_HP                        0
 #define HUD_STATS_RP_Q12                    4
 #define HUD_STATS_HP_MAX                    8
@@ -84,8 +102,7 @@ static char      s_applyName[HUD_PLAYER_NAME_BUF];/* guest: what the game buffer
 static char      s_polled[HUD_NAME_BYTES];
 static int       s_polledOnce;
 static int       s_isGuest, s_debug, s_stretch;
-static float     s_tagHeight = 42.0f;             /* render units above the feet */
-static float     s_feetDy = 0.0f;                 /* feet_offset=: node origin -> visible feet, render units (+ = down) */
+static float     s_tagHeight = 42.0f;             /* render units above the feet; only for a model without a skeleton */
 static float     s_listX = 6.0f, s_listY = 62.0f; /* logical px (240 high) */
 static char     *s_mapName[HUD_MAX_ROOMS];
 static uint8_t   s_mapTried[HUD_MAX_ROOMS];
@@ -199,14 +216,11 @@ extern "C" void hud_init(const char *ini, int isGuest)
     if (!s_cfgName[0]) windows_user_name(s_cfgName, sizeof s_cfgName);
     s_debug = GetPrivateProfileIntA("mp", "hud_debug", 0, ini) != 0
            || (GetEnvironmentVariableA("RF4MP_HUD_DEBUG", buf, sizeof buf) > 0 && buf[0] != '0');
-    GetPrivateProfileStringA("mp", "hud_fit", "fit", buf, sizeof buf, ini);
-    s_stretch = !_stricmp(buf, "stretch");
+    GetPrivateProfileStringA("mp", "hud_fit", "stretch", buf, sizeof buf, ini);
+    s_stretch = _stricmp(buf, "fit") != 0;
     GetPrivateProfileStringA("mp", "tag_height", "42", buf, sizeof buf, ini);
     s_tagHeight = (float)atof(buf);
     if (s_tagHeight < 0 || s_tagHeight > 200) s_tagHeight = 42.0f;
-    GetPrivateProfileStringA("mp", "feet_offset", "0", buf, sizeof buf, ini);
-    s_feetDy = (float)atof(buf);
-    if (!(s_feetDy >= -100.0f && s_feetDy <= 100.0f)) s_feetDy = 0.0f;
     GetPrivateProfileStringA("mp", "hud_list_x", "6", buf, sizeof buf, ini);  s_listX = (float)atof(buf);
     GetPrivateProfileStringA("mp", "hud_list_y", "62", buf, sizeof buf, ini); s_listY = (float)atof(buf);
     mp_log("hud: name \"%s\"%s, fit %s, tag height %.0f%s", s_cfgName, isGuest ? " (guest)" : "",
@@ -270,6 +284,7 @@ extern "C" void hud_set_player(int player, int slot, const char *utf8Name)
     if (slot >= 1 && slot <= PUPPET_MAX_PEERS) s_pl[player].slot = slot;
     if (utf8Name && utf8Name[0]) utf8_copy(s_pl[player].name, sizeof s_pl[player].name, utf8Name);
     unlock();
+    overlay_note_text(utf8Name);   /* glyphs of any script get into the font atlas */
 }
 
 extern "C" void hud_set_vitals(int player, const HudVitals *v)
@@ -323,6 +338,7 @@ extern "C" void hud_toast(const char *utf8)
     utf8_copy(t->text, sizeof t->text, utf8);
     t->at = GetTickCount64();
     unlock();
+    overlay_note_text(utf8);
     mp_log("toast: %s", utf8);
 }
 
@@ -379,6 +395,7 @@ static void load_map_name(int room)
     }
     if (!tmp[0] || tmp[0] == '_') return;                       /* '_' = the minimap hides this name */
     s_mapName[room] = _strdup(tmp);
+    overlay_note_text(tmp);
 }
 
 static const char *map_name(int room, char *fallback, int n)
@@ -453,8 +470,7 @@ static int project(const float V[12], const float P[16], const GameRect &r, cons
     return 1;
 }
 
-/* actor -> its feet point (scene node translation + feet_offset) and height scale;
- * 0 = no node or not drawn */
+/* actor -> its feet point (scene node translation) and height scale; 0 = no node or not drawn */
 static int actor_point(void *actor, float out[3], float *scaleY)
 {
     __try {
@@ -464,9 +480,64 @@ static int actor_point(void *actor, float out[3], float *scaleY)
         memcpy(out, node + HUD_NODE_TRANS, 12);
         s = *(float *)(node + HUD_NODE_SCALE + 4);
         *scaleY = (s > 0.3f && s < 3.0f) ? s : 1.0f;
-        out[1] += s_feetDy * *scaleY;
         return _finite(out[0]) && _finite(out[1]) && _finite(out[2]);
     } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+}
+
+/* where a body is on screen, from its own skeleton */
+typedef struct {
+    float fx, fy;          /* feet (node origin) */
+    float tagY;            /* bottom of the name tag: just above the top of the head */
+    float topY, lowY;      /* topmost / lowest joint (debug) */
+    float hx, hy;          /* head joint (debug) */
+    int   head, bones;     /* head joint used / joints projected */
+} Shape;
+
+static int bone_screen(const float *m, const float V[12], const float P[16], const GameRect &r, float *x, float *y)
+{
+    float p[3] = { m[HUD_MTX_T / 4], m[HUD_MTX_T / 4 + 1], m[HUD_MTX_T / 4 + 2] };
+    if (!_finite(p[0]) || !_finite(p[1]) || !_finite(p[2]) || fabsf(p[0]) > 1e6f || fabsf(p[1]) > 1e6f) return 0;
+    return project(V, P, r, p, x, y);
+}
+
+/* Feet = node origin. Head: a Biped rig's Bip01_Head joint sits at the base of the head (the player
+ * and villager models have no head-top bone), so the top of the hair is HUD_HEAD_K of the feet-to-joint
+ * height above it; a rig without Bip01_Head (own-rig monsters) uses its topmost joint plus HUD_TOP_K.
+ * No skeleton at all: tag_height render units above the feet (the old estimate). */
+static int actor_shape(void *actor, const float V[12], const float P[16], const GameRect &r, Shape *s)
+{
+    float feet[3], sy = 1;
+    memset(s, 0, sizeof *s);
+    if (!actor_point(actor, feet, &sy) || !project(V, P, r, feet, &s->fx, &s->fy)) return 0;
+    s->topY = s->lowY = s->fy;
+    __try {
+        uint8_t *a = (uint8_t *)actor, *model = *(uint8_t **)(a + HUD_A_MODEL), *sk = NULL, *slot;
+        const float *mats = NULL;
+        int n = 0, i;
+        if (model) sk = *(uint8_t **)(model + HUD_M_SKELETON);
+        if (sk) { n = *(uint16_t *)(sk + HUD_SK_COUNT); mats = *(const float **)(sk + HUD_SK_WORLD); }
+        if (mats && n > 0 && n <= 512)
+            for (i = 0; i < n; i++) {
+                float x, y;
+                if (!bone_screen(mats + 12 * i, V, P, r, &x, &y)) continue;
+                if (!s->bones || y < s->topY) s->topY = y;
+                if (!s->bones || y > s->lowY) s->lowY = y;
+                s->bones++;
+            }
+        slot = *(uint8_t **)(a + HUD_A_SIGNAL_SLOT);
+        if (slot && *(uint8_t *)(slot + HUD_SS_HEAD_OK) && bone_screen((const float *)(slot + HUD_SS_HEAD), V, P, r, &s->hx, &s->hy))
+            s->head = 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { s->bones = 0; s->head = 0; }
+    if (s->head && s->fy - s->hy > 2.0f)
+        s->tagY = s->hy - HUD_HEAD_K * (s->fy - s->hy);
+    else if (s->bones && s->fy - s->topY > 2.0f)
+        s->tagY = s->topY - HUD_TOP_K * (s->fy - s->topY);
+    else {
+        float h[3] = { feet[0], feet[1] - s_tagHeight * sy, feet[2] }, hx;
+        s->head = 0;
+        if (!project(V, P, r, h, &hx, &s->tagY)) return 0;
+    }
+    return _finite(s->tagY) != 0;
 }
 
 /* ------------------------------------------------------------------ drawing */
@@ -509,14 +580,15 @@ static void draw_tags(ImDrawList *dl, const float V[12], const float P[16], cons
     for (i = 0; i < 4; i++) {
         char lb[32];
         const char *name;
-        float p[3], sy = 1, x, y;
+        float x, y;
         ImVec2 ts;
+        Shape sh;
         void *a;
         if (!s_pl[i].known || !s_pl[i].slot) continue;
         a = puppet_actor(s_pl[i].slot);
-        if (!a || !actor_point(a, p, &sy)) continue;
-        p[1] -= s_tagHeight * sy;                          /* -y is up on screen */
-        if (!project(V, P, r, p, &x, &y)) continue;
+        if (!a || !actor_shape(a, V, P, r, &sh)) continue;
+        x = sh.fx;
+        y = sh.tagY - 2.0f * k;                            /* a small gap above the hair */
         if (x < r.x - 40 || x > r.x + r.w + 40 || y < r.y - 40 || y > r.y + r.h + 40) continue;
         name = label_of(i, lb, sizeof lb);
         ts = ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, name);
@@ -533,7 +605,7 @@ static void draw_tags(ImDrawList *dl, const float V[12], const float P[16], cons
 static void draw_list(ImDrawList *dl, const GameRect &r)
 {
     float k = r.h / 240.0f, size = ImGui::GetFontSize() * 0.8f;
-    float x = r.x + s_listX * k, y = r.y + s_listY * k, lineH = size + 4.0f;
+    float x = r.x + s_listX * (r.w / 400.0f), y = r.y + s_listY * k, lineH = size + 4.0f;
     uint16_t myRoom = RF4V(uint16_t, RVA_g_currentRoomId);
     int i, rows = 0;
     ULONGLONG now = GetTickCount64();
@@ -591,27 +663,48 @@ static void draw_toasts(ImDrawList *dl, const GameRect &r)
 static void draw_debug(ImDrawList *dl, const float V[12], const float P[16], const GameRect &r)
 {
     static ULONGLONG lastLog;
-    float p[3], sy = 1, x = 0, y = 0, hx = 0, hy = 0;
+    float p[3], sy = 1, x = 0, y = 0;
     uint8_t *me = player0();
     int ok = me && actor_point(me, p, &sy) && project(V, P, r, p, &x, &y);
+    Shape sh = {};
+    int shaped = me && actor_shape(me, V, P, r, &sh);
     dl->AddRect(ImVec2(r.x, r.y), ImVec2(r.x + r.w, r.y + r.h), IM_COL32(255, 0, 255, 200));
     {   /* green plus = centre of the assumed game image (where the camera axis lands) */
         float cx = r.x + r.w * 0.5f, cy = r.y + r.h * 0.5f;
         dl->AddLine(ImVec2(cx - 6, cy), ImVec2(cx + 6, cy), IM_COL32(0, 255, 0, 255), 1);
         dl->AddLine(ImVec2(cx, cy - 6), ImVec2(cx, cy + 6), IM_COL32(0, 255, 0, 255), 1);
     }
-    if (ok) {
-        float h[3] = { p[0], p[1] - s_tagHeight * sy, p[2] };
+    if (ok) {   /* red cross = the node origin (feet) */
         dl->AddLine(ImVec2(x - 8, y), ImVec2(x + 8, y), IM_COL32(255, 0, 0, 255), 2);
         dl->AddLine(ImVec2(x, y - 8), ImVec2(x, y + 8), IM_COL32(255, 0, 0, 255), 2);
-        if (project(V, P, r, h, &hx, &hy)) dl->AddCircle(ImVec2(hx, hy), 6, IM_COL32(255, 255, 0, 255), 0, 2);
+    }
+    if (shaped) {
+        /* cyan dots = every joint of this player's skeleton: they must sit on the drawn body if the
+         * image placement is right; orange = Bip01_Head; yellow circle = the tag anchor */
+        __try {
+            uint8_t *model = *(uint8_t **)(me + HUD_A_MODEL), *sk = model ? *(uint8_t **)(model + HUD_M_SKELETON) : NULL;
+            const float *mats = sk ? *(const float **)(sk + HUD_SK_WORLD) : NULL;
+            int n = sk ? *(uint16_t *)(sk + HUD_SK_COUNT) : 0, i;
+            for (i = 0; mats && i < n && i < 512; i++) {
+                float bx, by;
+                if (bone_screen(mats + 12 * i, V, P, r, &bx, &by)) dl->AddCircleFilled(ImVec2(bx, by), 2.5f, IM_COL32(0, 230, 255, 220));
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        if (sh.head) dl->AddCircleFilled(ImVec2(sh.hx, sh.hy), 4.0f, IM_COL32(255, 150, 0, 255));
+        dl->AddCircle(ImVec2(sh.fx, sh.tagY), 6, IM_COL32(255, 255, 0, 255), 0, 2);
     }
     if (GetTickCount64() - lastLog > 5000) {
         lastLog = GetTickCount64();
         if (me) {
-            mp_log("hud debug: actor x %.2f y %.2f h %.2f | node %s %.2f %.2f %.2f -> win %.1f %.1f | rect %.0f,%.0f %.0fx%.0f aspect %.4f",
+            float k = r.h / 240.0f;
+            mp_log("hud debug: actor x %.2f y %.2f h %.2f | node %s %.2f %.2f %.2f -> win %.1f %.1f | rect %.0f,%.0f %.0fx%.0f aspect %.4f (%s)",
                    *(int32_t *)(me + ACTOR_X) / 4096.0, *(int32_t *)(me + ACTOR_Y) / 4096.0, *(int32_t *)(me + 0x50) / 4096.0,
-                   ok ? "" : "(none)", ok ? p[0] : 0, ok ? p[1] : 0, ok ? p[2] : 0, x, y, r.x, r.y, r.w, r.h, r.aspect);
+                   ok ? "" : "(none)", ok ? p[0] : 0, ok ? p[1] : 0, ok ? p[2] : 0, x, y, r.x, r.y, r.w, r.h, r.aspect,
+                   s_stretch ? "stretch" : "fit");
+            if (shaped)
+                mp_log("hud debug: skeleton %d joints | in logical px from the node: lowest joint %+.1f, topmost %+.1f, head %s%+.1f, tag %+.1f",
+                       sh.bones, (sh.lowY - sh.fy) / k, (sh.topY - sh.fy) / k, sh.head ? "" : "(none) ",
+                       sh.head ? (sh.hy - sh.fy) / k : 0.0f, (sh.tagY - sh.fy) / k);
             mp_log("hud debug: V %.4f %.4f %.4f | %.4f %.4f %.4f | %.4f %.4f %.4f | t %.2f %.2f %.2f",
                    V[0], V[1], V[2], V[3], V[4], V[5], V[6], V[7], V[8], V[9], V[10], V[11]);
             mp_log("hud debug: P %.5f %.5f %.5f %.5f | %.5f %.5f %.5f %.5f | %.5f %.5f %.5f %.5f | %.5f %.5f %.5f %.5f",
@@ -620,10 +713,10 @@ static void draw_debug(ImDrawList *dl, const float V[12], const float P[16], con
                 uint8_t *node = *(uint8_t **)(me + 0x18), *cs = (uint8_t *)RF4(HUD_RVA_CameraState);
                 uint8_t *mt = RF4V(uint8_t *, RVA_g_currentMapTask), *wb = mt ? *(uint8_t **)(mt + TASK_WORK_BUFFER) : NULL;
                 const float *R = node ? (const float *)(node + 32) : NULL, *S = node ? (const float *)(node + HUD_NODE_SCALE) : NULL;
-                mp_log("hud debug: camera state %.2f %.2f | map scroll tile %d %d | actor tile %d %d depth %.2f | feet_offset %.1f",
+                mp_log("hud debug: camera state %.2f %.2f | map scroll tile %d %d | actor tile %d %d depth %.2f",
                        *(int32_t *)(cs + 0x10) / 4096.0, *(int32_t *)(cs + 0x14) / 4096.0,
                        wb ? *(int32_t *)(wb + 44) : -1, wb ? *(int32_t *)(wb + 48) : -1,
-                       *(int32_t *)(me + 0xCC), *(int32_t *)(me + 0xD0), *(int32_t *)(me + 0x60) / 4096.0, s_feetDy);
+                       *(int32_t *)(me + 0xCC), *(int32_t *)(me + 0xD0), *(int32_t *)(me + 0x60) / 4096.0);
                 if (R) mp_log("hud debug: node rot %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | scale %.3f %.3f %.3f | flags %08X",
                               R[0], R[1], R[2], R[3], R[4], R[5], R[6], R[7], R[8], R[9], R[10], R[11], S[0], S[1], S[2],
                               *(uint32_t *)(node + HUD_NODE_FLAGS));

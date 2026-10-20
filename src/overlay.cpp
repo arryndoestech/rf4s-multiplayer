@@ -63,6 +63,141 @@ static const char *glsl_version(void)
     return (major > 3 || (major == 3 && minor >= 2)) ? "#version 150" : "#version 130";
 }
 
+/* ------------------------------------------------------------------ fonts
+ * The atlas holds Segoe UI's Latin, Greek and Cyrillic, plus only the other characters that some
+ * drawn text actually used (overlay_note_text): those are merged in from the Windows fonts that cover
+ * their script (Meiryo / MS Gothic for kana and kanji, Microsoft YaHei / JhengHei for the remaining
+ * hanzi, Malgun Gothic for Hangul, Leelawadee UI for Thai, Nirmala UI for Indic scripts, Segoe UI and
+ * Segoe UI Symbol for the rest). A new character marks the atlas dirty; it is rebuilt before the next
+ * frame. The font files and the CPU copy of the texture are freed after each build, so the cost is the
+ * glyphs in use (a 48 px CJK glyph is about 2.5 KB of texture). */
+static volatile LONG s_want[0x10000 / 32];   /* characters some text needs */
+static uint32_t      s_have[0x10000 / 32];   /* characters the current atlas was built with (or tried) */
+static volatile LONG s_fontDirty;
+static float         s_fontPx = 20.0f;
+static int           s_fontScaled;           /* no TTF at all: the built-in font scaled */
+static int           s_fontFreePending;      /* the first build: free the CPU data after the first frame uploaded it */
+
+static int utf8_next(const unsigned char **ps)
+{
+    const unsigned char *s = *ps;
+    int c = s[0], n, i;
+    if (c < 0x80) { *ps = s + 1; return c; }
+    n = (c & 0xE0) == 0xC0 ? 1 : (c & 0xF0) == 0xE0 ? 2 : (c & 0xF8) == 0xF0 ? 3 : -1;
+    if (n < 0) { *ps = s + 1; return -1; }
+    c &= 0x3F >> n;
+    for (i = 1; i <= n; i++) {
+        if ((s[i] & 0xC0) != 0x80) { *ps = s + i; return -1; }
+        c = (c << 6) | (s[i] & 0x3F);
+    }
+    *ps = s + n + 1;
+    return c;
+}
+
+extern "C" void overlay_note_text(const char *utf8)
+{
+    const unsigned char *s = (const unsigned char *)utf8;
+    if (!s) return;
+    while (*s) {
+        int c = utf8_next(&s);
+        if (c < 0x80 || c > 0xFFFF) continue;                    /* ASCII is always there; ImWchar is 16 bits */
+        if (s_have[c >> 5] & (1u << (c & 31))) continue;
+        if (!(s_want[c >> 5] & (1 << (c & 31)))) {
+            InterlockedOr(&s_want[c >> 5], (LONG)(1u << (c & 31)));
+            InterlockedExchange(&s_fontDirty, 1);
+        }
+    }
+}
+
+static int font_path(char *out, int n, const char *file)
+{
+    GetWindowsDirectoryA(out, n);
+    strcat_s(out, n, "\\Fonts\\");
+    strcat_s(out, n, file);
+    return GetFileAttributesA(out) != INVALID_FILE_ATTRIBUTES;
+}
+
+static int in_ranges(int c, const ImWchar *r)
+{
+    for (; r[0]; r += 2) if (c >= r[0] && c <= r[1]) return 1;
+    return 0;
+}
+
+/* upload = the GL objects exist (a rebuild between frames); the first build is uploaded by the
+ * backend's first NewFrame (ImGui_ImplOpenGL3_CreateDeviceObjects) and freed after that frame */
+static void build_fonts(int upload)
+{
+    static const ImWchar baseExtra[] = { 0x0100, 0x024F, 0x0370, 0x03FF, 0x2000, 0x206F, 0x20A0, 0x20CF, 0x2100, 0x214F, 0x2190, 0x21FF, 0 };
+    static const ImWchar cjk[]    = { 0x3000, 0x30FF, 0x31F0, 0x31FF, 0x3400, 0x4DBF, 0x4E00, 0x9FFF, 0xF900, 0xFAFF, 0xFF00, 0xFFEF, 0 };
+    static const ImWchar hanzi[]  = { 0x3400, 0x4DBF, 0x4E00, 0x9FFF, 0xF900, 0xFAFF, 0 };
+    static const ImWchar hangul[] = { 0x1100, 0x11FF, 0x3130, 0x318F, 0xA960, 0xA97F, 0xAC00, 0xD7FF, 0 };
+    static const ImWchar thai[]   = { 0x0E00, 0x0EFF, 0x1780, 0x17FF, 0 };
+    static const ImWchar indic[]  = { 0x0900, 0x0DFF, 0 };
+    static const struct { const char *file, *alt; const ImWchar *when; } merge[] = {
+        { "segoeui.ttf",  NULL,           NULL   },   /* NULL = any extra character (Arabic, Hebrew, Armenian, ...) */
+        { "meiryo.ttc",   "msgothic.ttc", cjk    },
+        { "msyh.ttc",     "simsun.ttc",   hanzi  },
+        { "msjh.ttc",     "mingliub.ttc", hanzi  },
+        { "malgun.ttf",   "gulim.ttc",    hangul },
+        { "LeelawUI.ttf", "leelawad.ttf", thai   },
+        { "Nirmala.ttf",  "mangal.ttf",   indic  },
+        { "seguisym.ttf", NULL,           NULL   },
+    };
+    static ImVector<ImWchar> baseRanges, extraRanges;
+    ImGuiIO &io = ImGui::GetIO();
+    ImFontGlyphRangesBuilder bb, eb;
+    char path[MAX_PATH];
+    uint32_t want[0x10000 / 32];
+    int c, i, nExtra = 0, nFonts = 0;
+    ImFont *font;
+
+    for (i = 0; i < 0x10000 / 32; i++) want[i] = (uint32_t)s_want[i];
+    InterlockedExchange(&s_fontDirty, 0);
+    bb.AddRanges(io.Fonts->GetGlyphRangesDefault());
+    bb.AddRanges(io.Fonts->GetGlyphRangesCyrillic());
+    bb.AddRanges(baseExtra);
+    baseRanges.clear(); bb.BuildRanges(&baseRanges);
+    for (c = 0x80; c < 0x10000; c++)
+        if ((want[c >> 5] & (1u << (c & 31))) && !in_ranges(c, baseRanges.Data)) { eb.AddChar((ImWchar)c); nExtra++; }
+    extraRanges.clear(); eb.BuildRanges(&extraRanges);
+
+    io.Fonts->Clear();
+    s_fontScaled = 0;
+    font = font_path(path, sizeof path, "segoeui.ttf") ? io.Fonts->AddFontFromFileTTF(path, s_fontPx, NULL, baseRanges.Data) : NULL;
+    if (!font) {
+        io.Fonts->AddFontDefault();
+        s_fontScaled = 1;
+    } else if (nExtra) {
+        for (i = 0; i < (int)(sizeof merge / sizeof merge[0]); i++) {
+            int use = !merge[i].when, k;
+            ImFontConfig cfg;
+            for (k = 0; !use && k < extraRanges.Size - 1 && extraRanges[k]; k += 2) {
+                int a = extraRanges[k], b = extraRanges[k + 1];
+                for (c = a; c <= b && !use; c++) use = in_ranges(c, merge[i].when);
+            }
+            if (!use) continue;
+            if (!font_path(path, sizeof path, merge[i].file) && !(merge[i].alt && font_path(path, sizeof path, merge[i].alt))) continue;
+            cfg.MergeMode = true;
+            cfg.OversampleH = 1;
+            cfg.OversampleV = 1;
+            cfg.PixelSnapH = true;
+            if (io.Fonts->AddFontFromFileTTF(path, s_fontPx, &cfg, extraRanges.Data)) nFonts++;   /* earlier sources win */
+        }
+    }
+    io.FontGlobalScale = s_fontScaled ? s_fontPx / 13.0f : 1.0f;
+    io.Fonts->Build();
+    if (upload) {
+        ImGui_ImplOpenGL3_DestroyFontsTexture();
+        ImGui_ImplOpenGL3_CreateFontsTexture();
+        io.Fonts->ClearInputData();   /* the font files */
+        io.Fonts->ClearTexData();     /* the CPU copy: the GL texture has it */
+    } else s_fontFreePending = 2;   /* counted down by swap_hook: freed one frame after the upload */
+    for (i = 0; i < 0x10000 / 32; i++) s_have[i] |= want[i];   /* tried: never rebuilt for a glyph no font has */
+    for (i = 0; i + 1 < baseRanges.Size && baseRanges[i]; i += 2)   /* the base ranges never trigger a rebuild */
+        for (c = baseRanges[i]; c <= baseRanges[i + 1]; c++) s_have[c >> 5] |= 1u << (c & 31);
+    mp_log("overlay: font atlas %d px, %d extra characters from %d more fonts", (int)s_fontPx, nExtra, nFonts);
+}
+
 static int init_once(void)
 {
     typedef HDC (WINAPI *CurDcFn)(void);
@@ -81,22 +216,17 @@ static int init_once(void)
     ImGui::StyleColorsDark();
     {   /* a real font at the window's size (the built-in one is a 13 px bitmap) */
         RECT rc;
-        char path[MAX_PATH];
-        float px;
         GetClientRect(s_hwnd, &rc);
-        px = 20.0f * (rc.bottom > 720 ? (float)rc.bottom / 720.0f : 1.0f);
-        GetWindowsDirectoryA(path, MAX_PATH);
-        strcat_s(path, sizeof path, "\\Fonts\\segoeui.ttf");
-        if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES || !io.Fonts->AddFontFromFileTTF(path, px))
-            io.FontGlobalScale = px / 13.0f;
-        ImGui::GetStyle().ScaleAllSizes(px / 20.0f);
-        ImGui::GetStyle().WindowRounding = 8.0f * px / 20.0f;
+        s_fontPx = 20.0f * (rc.bottom > 720 ? (float)rc.bottom / 720.0f : 1.0f);
+        ImGui::GetStyle().ScaleAllSizes(s_fontPx / 20.0f);
+        ImGui::GetStyle().WindowRounding = 8.0f * s_fontPx / 20.0f;
     }
     if (!ImGui_ImplWin32_InitForOpenGL(s_hwnd) || !ImGui_ImplOpenGL3_Init(glsl_version())) {
         s_failed = 1;
         mp_log("overlay: ImGui backend init failed; panel disabled");
         return 0;
     }
+    build_fonts(0);
     s_origWndProc = (WNDPROC)SetWindowLongPtrW(s_hwnd, GWLP_WNDPROC, (LONG_PTR)overlay_wndproc);
     s_ready = 1;
     mp_log("overlay: ready");
@@ -122,6 +252,10 @@ static void draw_character_combo(void)
     static char filter[32];
     int n = charmodel_count(), cur = charmodel_get(), i, lastKind = -1;
     if (n <= 0) { ImGui::TextDisabled("My character: available once a save is loaded"); return; }
+    {   /* names come from the game's text (any language): their glyphs, once per list */
+        static int noted;
+        if (noted != n) { for (i = 0; i < n; i++) overlay_note_text(charmodel_name(i)); noted = n; }
+    }
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
     if (ImGui::BeginCombo("My character", charmodel_name_of(cur), ImGuiComboFlags_HeightLarge)) {
         if (ImGui::IsWindowAppearing()) { filter[0] = 0; ImGui::SetKeyboardFocusHere(); }
@@ -155,11 +289,12 @@ static void draw_panel(void)
     ImGui::SetNextWindowBgAlpha(0.92f);
     if (!ImGui::Begin("Multiplayer (F9)", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) { ImGui::End(); return; }
     guest = mp_status(line, sizeof line);
+    overlay_note_text(line);
     ImGui::TextUnformatted(line);
     if (mp_join_line(line, sizeof line)) ImGui::TextUnformatted(line);
     if (mp_forward_line(line, sizeof line)) ImGui::TextDisabled("%s", line);
     if (mp_hint_line(line, sizeof line)) { ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30); ImGui::TextDisabled("%s", line); ImGui::PopTextWrapPos(); }
-    for (i = 0; i < 4; i++) if (mp_player_row(i, line, sizeof line)) ImGui::BulletText("%s", line);
+    for (i = 0; i < 4; i++) if (mp_player_row(i, line, sizeof line)) { overlay_note_text(line); ImGui::BulletText("%s", line); }
     ImGui::Separator();
     ImGui::TextDisabled(guest ? "Session (set by the host)" : "Session (sent to every player)");
     for (i = 0; i < OPT_COUNT; i++) {
@@ -190,6 +325,11 @@ static void swap_hook(void *window)
      * memory reads, so with nothing to show the hook still does nothing but call the original. */
     int panel = s_open != 0;
     if ((panel || (!s_failed && hud_wants_frame())) && init_once()) {
+        if (s_fontFreePending && --s_fontFreePending == 0) {   /* the previous frame uploaded the first atlas */
+            ImGui::GetIO().Fonts->ClearInputData();
+            ImGui::GetIO().Fonts->ClearTexData();
+            s_fontFreePending = 0;
+        } else if (!s_fontFreePending && s_fontDirty) build_fonts(1);   /* new characters: rebuild between frames */
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::GetIO().MouseDrawCursor = panel;  /* the game hides the OS cursor; only the panel needs one */

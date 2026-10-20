@@ -21,7 +21,8 @@ typedef struct {
 } HudVitals;
 
 /* mp_init, after options_load: reads [mp] name= (default: the Windows user name), hud_debug=,
- * tag_height=, hud_fit=, hud_list_x=, hud_list_y= from rf4mp.ini. */
+ * hud_fit= (stretch, the game's own placement, or fit), tag_height= (only for a model without a
+ * skeleton), hud_list_x=, hud_list_y= from rf4mp.ini. */
 void hud_init(const char *ini, int isGuest);
 
 /* Once per game tick (mp.c tick hook, any mode): toast timers, the guest's own name in the
@@ -31,6 +32,10 @@ void hud_tick(void);
 /* overlay.cpp */
 int  hud_wants_frame(void);   /* anything to draw this frame? (cheap; no ImGui calls) */
 void hud_draw(void);          /* inside an ImGui frame: background draw list only, no windows */
+
+/* overlay.cpp provides: text that will be drawn (names, toasts, map names, panel rows). Characters the
+ * font atlas lacks are added before the next frame from the Windows fonts that have them (any thread). */
+void overlay_note_text(const char *utf8);
 
 /* toasts: one line each, shown for about 4 seconds, newest at the bottom (at most 4 at once) */
 void hud_toast(const char *utf8);

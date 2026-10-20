@@ -49,6 +49,16 @@
 #define PUP_RVA_Sprite_RecomputeBillboardBasisFromAnchorMatrix 0xA4FC0 /* node +128 callback (stored, not called): node
                                                      transform = (node+152)->+0x108 mount's signal slot +160 matrix / +196 pos */
 
+/* minimap markers (DESIGN.md section 7, "Minimap"): an icon widget per puppet, built like
+ * MiniMap_BuildInitialIcons (+0x139160) builds the party icons and placed like Minimap_UpdateNpcIcons
+ * (+0x13C680) places them */
+#define PUP_RVA_g_minimapTask            0xE95C50  /* Task_t* (Game_BootMainWorld; NULLed by its destroy, MiniMap_Render +0x13C630) */
+#define PUP_RVA_g_minimapLerpTable       0x4C6AC8  /* float[], indexed by work +920 (expanded-view transition) */
+#define PUP_RVA_Sprite_SpawnFromItemId   0x2441E0  /* (parent task, u32 args[5] {icon, 0, x, y, flags}, 0) -> widget (obj_task work) */
+#define PUP_RVA_UI_SetWidgetPosition     0x244850  /* (widget, x, y) in the minimap's 1280-wide layout units */
+#define PUP_RVA_Sprite_RetargetToItemId  0x2442F0  /* (widget, icon, 0, 0) */
+#define PUP_RVA_Sprite_ResyncZOrder      0x1BD7C0  /* (sprite) */
+
 /* first bytes of each function we call or store (checked once by puppet_install) */
 static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; } s_sig[] = {
     { PUP_RVA_Player_CreatePlayerActorTask,       10, {0x41,0x56,0x48,0x83,0xEC,0x40,0xB2,0x3E,0xE8,0x43}, "Player_CreatePlayerActorTask" },
@@ -64,6 +74,14 @@ static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; 
     { PUP_RVA_CarriedItem_TickSpriteFollowCarrier,16, {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xEC,0x70,0x48}, "CarriedItem_TickSpriteFollowCarrier" },
     { PUP_RVA_Cloth_RenderSegmented,              10, {0x41,0x54,0x41,0x56,0x41,0x57,0x48,0x81,0xEC,0x00}, "Cloth_RenderSegmented" },
     { PUP_RVA_Sprite_RecomputeBillboardBasisFromAnchorMatrix, 16, {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x6C,0x24,0x18,0x57,0x48,0x81,0xEC,0xA0,0x00}, "Sprite_RecomputeBillboardBasisFromAnchorMatrix" },
+};
+
+/* the minimap markers' functions: a mismatch turns only the markers off */
+static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; } s_mmSig[] = {
+    { PUP_RVA_Sprite_SpawnFromItemId,  16, {0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xEC,0x20,0x0F,0xBF,0x81,0xD0,0x00,0x00}, "Sprite_SpawnFromItemId" },
+    { PUP_RVA_UI_SetWidgetPosition,    16, {0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x30,0x69,0xD2,0xB0,0x04,0x00,0x00}, "UI_SetWidgetPosition" },
+    { PUP_RVA_Sprite_RetargetToItemId, 16, {0x48,0x85,0xC9,0x0F,0x84,0x4A,0x04,0x00,0x00,0x55,0x57,0x41,0x54,0x41,0x56,0x48}, "Sprite_RetargetToItemId" },
+    { PUP_RVA_Sprite_ResyncZOrder,     12, {0x40,0x53,0x48,0x83,0xEC,0x20,0x83,0x39,0x01,0x48,0x8B,0xD9}, "Sprite_ResyncZOrder" },
 };
 
 /* ---------------------------------------------------------------- struct offsets */
@@ -684,6 +702,152 @@ static void advance_clock(Peer *p)
     if (p->play > (double)p->newestU) p->play = (double)p->newestU;   /* never extrapolate */
 }
 
+/* ---------------------------------------------------------------- minimap markers
+ * One icon widget per remote player, a child of the minimap's own widget parent (work +72), so it is
+ * drawn, scaled and destroyed with the minimap. Built the way MiniMap_BuildInitialIcons builds the party
+ * icons (Sprite_SpawnFromItemId, then its blend/alpha/z fields; the z of the NPC icons, so a remote
+ * marker is drawn under this player's own icon), with the player icon of the remote character (4062
+ * Lest / 4063 Frey, as Player_SetCharacterVariantLestOrFrey picks for the own icon). Placed every tick
+ * with Minimap_UpdateNpcIcons' transform; the scale is copied from this player's own icon (work +168),
+ * so the expanded-view transition scales it too. Never freed by us: hidden when unused, forgotten when
+ * the minimap task or its work changes (MiniMap_Render, the task's destroy, NULLs g_minimapTask). */
+#define MM_W_ROOMS       56     /* -> 52-byte room records: +4/+8 origin, +28/+32 scale (Q12) */
+#define MM_W_PARENT      72     /* parent task of the icon widgets */
+#define MM_W_FLAGS       80     /* bit 0 built, 0x400 icons hidden (map menu mode) */
+#define MM_W_PLAYER_ICON 168    /* widget of this player's icon (char 0) */
+#define MM_W_LERP        920    /* u8 index into g_minimapLerpTable */
+#define WG_SPRITE        8      /* widget -> sprite */
+#define SP_FLAGS         8      /* bit 0 hidden, 0x40000000 linked into the draw list */
+#define SP_PIVOT         96     /* float x, y */
+#define SP_SCALE         804    /* float x, y */
+#define SP_Z             812
+#define SP_ALPHA         828
+#define SP_DIRTY         880
+#define SP_BLEND         964
+#define MM_ICON_LEST     4062
+#define MM_ICON_FREY     4063
+#define MM_Z             (-55040)   /* the NPC icons' z (the own icon uses -55296: drawn on top) */
+#define MM_ORDER         49367
+
+typedef void *(__fastcall *SpawnIconFn)(void *parentTask, const uint32_t *args, int kind);
+typedef void  (__fastcall *SetPosFn)(void *widget, int x, int y);
+typedef void  (__fastcall *RetargetFn)(void *widget, uint32_t icon, int64_t a3, int64_t a4);
+typedef void  (__fastcall *ResyncFn)(void *sprite);
+
+static int      s_mmOk;                         /* signatures matched */
+static uint8_t *s_mmTask, *s_mmWork;            /* the minimap the widgets belong to */
+static struct { uint8_t *w; uint16_t icon; } s_mark[PUPPET_MAX_PEERS + 1];
+static int      s_mmFails;
+
+static void mm_forget(void)
+{
+    memset(s_mark, 0, sizeof s_mark);
+    s_mmTask = s_mmWork = NULL;
+}
+
+static void mm_hide(uint8_t *w)
+{
+    uint8_t *sp = w ? AT(uint8_t *, w, WG_SPRITE) : NULL;
+    if (sp) AT(uint32_t, sp, SP_FLAGS) |= 1;
+}
+
+/* the per-icon fields MiniMap_BuildInitialIcons writes after the spawn (scale comes per tick) */
+static void mm_style(uint8_t *w)
+{
+    uint8_t *sp = AT(uint8_t *, w, WG_SPRITE);
+    float a;
+    if (!sp) return;
+    AT(uint32_t, sp, SP_BLEND) = (AT(uint32_t, sp, SP_BLEND) & 0xFFFCFFFFu) | 0x1C0000u;
+    a = (float)(AT(uint16_t, sp, SP_BLEND + 2) & 0x1F) / 31.0f;
+    if (AT(float, sp, SP_ALPHA) != a) { AT(uint32_t, sp, SP_DIRTY) |= 0x8000u; AT(float, sp, SP_ALPHA) = a; }
+    AT(int32_t, w, 64) = 1;
+    AT(int32_t, sp, 192) = 1;
+    AT(int32_t, w, 36) = MM_Z;
+    AT(float, sp, SP_Z) = (float)MM_Z;
+    AT(int32_t, w, 60) = MM_ORDER;
+    AT(int32_t, sp, 4) = MM_ORDER;
+    if (AT(uint32_t, sp, SP_FLAGS) & 0x40000000u) ((ResyncFn)RF4(PUP_RVA_Sprite_ResyncZOrder))(sp);
+    AT(uint32_t, sp, SP_DIRTY) &= ~3u;
+}
+
+static uint8_t *mm_create(uint8_t *work, uint16_t icon)
+{
+    uint32_t args[10];
+    uint8_t *parent = AT(uint8_t *, work, MM_W_PARENT), *w;
+    if (!parent) return NULL;
+    memset(args, 0, sizeof args);
+    args[0] = icon;
+    args[4] = 0x90;                     /* BuildInitialIcons' flags for the party icons */
+    w = (uint8_t *)((SpawnIconFn)RF4(PUP_RVA_Sprite_SpawnFromItemId))(parent, args, 0);
+    if (!w || !AT(uint8_t *, w, WG_SPRITE)) return NULL;
+    mm_style(w);
+    mp_log("puppet: minimap marker built (icon %u)", icon);
+    return w;
+}
+
+static void mm_tick(void)
+{
+    uint8_t *task, *work, *me, *pi, *pis, *recs;
+    uint16_t room;
+    int i, hideAll;
+    float L;
+    if (!s_mmOk) return;
+    task = RF4V(uint8_t *, PUP_RVA_g_minimapTask);
+    if (!task) { mm_forget(); return; }                                   /* destroyed with its widgets */
+    if (gsf() & GSF_TITLE_OR_COOP) {                                      /* the world is going down: hide, then let go */
+        if (task == s_mmTask) for (i = 1; i <= PUPPET_MAX_PEERS; i++) mm_hide(s_mark[i].w);
+        mm_forget();
+        return;
+    }
+    work = AT(uint8_t *, task, TASK_WORK);
+    if (task != s_mmTask || work != s_mmWork) { mm_forget(); s_mmTask = task; s_mmWork = work; }
+    if (!work || !(AT(uint32_t, work, MM_W_FLAGS) & 1)) return;
+    me = (uint8_t *)party()[0];
+    pi = AT(uint8_t *, work, MM_W_PLAYER_ICON);
+    pis = pi ? AT(uint8_t *, pi, WG_SPRITE) : NULL;
+    recs = AT(uint8_t *, work, MM_W_ROOMS);
+    room = me ? AT(uint16_t, me, A_ROOM) : 0xFFFF;
+    hideAll = !me || !pis || !recs || !field_ok() || (AT(uint32_t, pis, SP_FLAGS) & 1)
+           || (AT(uint32_t, work, MM_W_FLAGS) & 0x400) || (uint16_t)(room - 442) <= 11   /* maze floors: grid map */
+           || RF4V(void *, PUP_RVA_g_currentScene) != NULL;
+    L = ((const float *)RF4(PUP_RVA_g_minimapLerpTable))[AT(uint8_t, work, MM_W_LERP)];
+    for (i = 1; i <= PUPPET_MAX_PEERS; i++) {
+        Peer *p = &s_peer[i];
+        uint8_t *a = (uint8_t *)puppet_actor(i), *w, *sp, *rec;
+        uint16_t icon;
+        int32_t px, py;
+        int ix, iy;
+        if (hideAll || !a || p->hide || !p->any) { mm_hide(s_mark[i].w); continue; }
+        icon = (p->ring[p->newestU % RING].flags & PST_LEST) ? MM_ICON_LEST : MM_ICON_FREY;
+        if (!s_mark[i].w) {
+            if (s_mmFails > 3) continue;
+            s_mark[i].w = mm_create(work, icon);
+            s_mark[i].icon = icon;
+            if (!s_mark[i].w) { s_mmFails++; continue; }
+        } else if (s_mark[i].icon != icon) {
+            ((RetargetFn)RF4(PUP_RVA_Sprite_RetargetToItemId))(s_mark[i].w, icon, 0, 0);
+            mm_style(s_mark[i].w);
+            s_mark[i].icon = icon;
+        }
+        w = s_mark[i].w;
+        sp = AT(uint8_t *, w, WG_SPRITE);
+        if (!sp) continue;
+        /* Minimap_UpdateNpcIcons, party branch: record of this room, actor x/y >> 12 */
+        rec = recs + 52u * room;
+        px = AT(int32_t, rec, 4) + (int32_t)(((int64_t)AT(int32_t, rec, 28) * ((int64_t)AT(int32_t, a, A_X) >> 12)) >> 12);
+        py = AT(int32_t, rec, 8) + (int32_t)(((int64_t)AT(int32_t, rec, 32) * ((int64_t)AT(int32_t, a, A_Y) >> 12)) >> 12);
+        ix = (int)((float)px * L + (float)px * L);
+        iy = (int)((float)py * L + (float)py * L);
+        ((SetPosFn)RF4(PUP_RVA_UI_SetWidgetPosition))(w, (int)((float)ix - (L * 12.0f + 634.0f)),
+                                                      (int)(((1.0f - L) * 432.0f - (L * 64.0f + 78.0f)) + (float)iy));
+        AT(float, sp, SP_PIVOT) = 0.5f;
+        AT(float, sp, SP_PIVOT + 4) = 0.5f;
+        AT(float, sp, SP_SCALE) = AT(float, pis, SP_SCALE);
+        AT(float, sp, SP_SCALE + 4) = AT(float, pis, SP_SCALE + 4);
+        AT(uint32_t, sp, SP_FLAGS) &= ~1u;
+    }
+}
+
 /* ---------------------------------------------------------------- API */
 
 int puppet_install(void)
@@ -698,6 +862,14 @@ int puppet_install(void)
     }
     for (i = 0; i <= PUPPET_MAX_PEERS; i++) { memset(&s_peer[i], 0, sizeof s_peer[i]); s_peer[i].body = -1; }
     memset(s_body, 0, sizeof s_body);
+    s_mmOk = 1;
+    for (i = 0; i < (int)(sizeof s_mmSig / sizeof s_mmSig[0]); i++)
+        if (memcmp(RF4(s_mmSig[i].rva), s_mmSig[i].b, s_mmSig[i].n)) {
+            mp_log("puppet: %s at +%X has unexpected bytes; no minimap markers", s_mmSig[i].name, s_mmSig[i].rva);
+            s_mmOk = 0;
+            break;
+        }
+    mm_forget();
     s_ok = 1;
     mp_log("puppet: installed (state %u bytes)", (unsigned)sizeof(PuppetState));
     return 1;
@@ -890,6 +1062,16 @@ void puppet_tick(void)
                    || RF4V(void *, PUP_RVA_g_currentScene) != NULL;
         }
     }
+    {   /* a fault in the marker code turns the markers off, never the puppets */
+        static int faulted;
+        if (!faulted) {
+            __try { mm_tick(); }
+            __except (EXCEPTION_EXECUTE_HANDLER) {
+                faulted = 1; s_mmOk = 0; mm_forget();
+                mp_log("puppet: fault in the minimap markers; markers off for this session");
+            }
+        }
+    }
 }
 
 void puppet_world_unloading(void)
@@ -900,6 +1082,10 @@ void puppet_world_unloading(void)
     for (i = 1; i <= PUPPET_MAX_PEERS; i++) { s_peer[i].body = -1; s_peer[i].playValid = 0; s_peer[i].mountWant = NULL; }
     for (i = 0; i < MAX_BODIES; i++) if (s_body[i].actor) s_body[i].dying = 1;
     s_readyTicks = 0;
+    /* markers: hidden while their minimap still exists (mp.c's echo mode calls this every frame while
+     * puppets are off); forgotten by mm_tick once the minimap is gone or the world is down */
+    if (s_mmTask && RF4V(uint8_t *, PUP_RVA_g_minimapTask) == s_mmTask && !(gsf() & GSF_TITLE_OR_COOP))
+        for (i = 1; i <= PUPPET_MAX_PEERS; i++) mm_hide(s_mark[i].w);
 }
 
 /* ---------------------------------------------------------------- mode=local echo */

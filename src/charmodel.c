@@ -12,6 +12,10 @@
  * (the next NPC, a clip, a texture). So while a costume is on, actor +488 = 0 (the real outfit is kept
  * here and written back into the record's bits 18..23) and +0x22C = 933, which makes
  * Actor_ApplyNpcOutfitVariant (+0xA49B0: wardrobe, swimsuit festival, script op 25/26) return at once.
+ * Outfit changes still work: that function's entry is detoured (cm_outfit_hook) so that on the
+ * costumed player it runs against the real character (real +0x22C and outfit, its attach suppressed)
+ * and the result becomes the real outfit; the costume then shows its own file of that outfit when the
+ * costume's model has one (NPC_N_LEON_SWIM for NPC_PLAYER_00_SWIM), else its plain model.
  *
  * Clip side (own-rig characters only): see cm_posttick. Every clip of a monster set is
  * set +0 .. +n-1, set = rec +302 + 12584, and the game's ladder is shared with the human one up to
@@ -19,6 +23,7 @@
  * (Actor_BeginAttackOrSkill: ordinal = anim_offset + 14). */
 #include <windows.h>
 #include <string.h>
+#include <wchar.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "rf4s.h"
@@ -44,6 +49,10 @@
 #define CM_RVA_nsFileArchive_Release        0x241B80  /* (index, 0) */
 #define CM_RVA_Text_LoadStringFromArchive   0x232290  /* (TextBuffer*, archive, entry, 0) */
 #define CM_RVA_Memory_Free                  0x1B1410  /* (0, ptr) */
+/* outfits while a costume is on (DESIGN.md section 9, "Outfits in costume") */
+#define CM_RVA_Actor_ApplyNpcOutfitVariant  0xA49B0   /* (actor, u16 variant) -> 1 applied / 0 refused; entry detoured */
+#define CM_RVA_OutfitAttachSite             0xA4AE8   /* its only call: Resource_AttachToTask(actor, file, 1) */
+#define CM_RVA_Resource_AttachToTask        0x9F100   /* (actor, file index, 1 = skinned model) */
 
 #define CM_ARC_NPC_PARAM    14812   /* rom:/param/rf3NpcParam.bin: record = data + 308*id + 28 */
 #define CM_ARC_NPC_NAMES    16369   /* rom:/textAndData/text/rf3TxtNpc_split2_1 (.jpn id; the game swaps the locale), entry = char id */
@@ -70,7 +79,8 @@ static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; 
 #define A_STATS         0x130
 #define A_ANIM_ORD      0x1CC   /* anim ordinal (Player_StartAnimSequence) */
 #define A_ANIM_ID       0x1D0   /* bound clip file index */
-#define A_MODEL_RES     0x1D8   /* attached model file index */
+#define A_MODEL_RES     0x1D8   /* attached model file index (Resource_AttachToTask writes it first) */
+#define A_CB_ANIM_END   0x048   /* actor callback Actor_ApplyNpcOutfitVariant calls after the attach */
 #define A_OUTFIT        0x1E8   /* u16 */
 #define A_MODEL_BASE    0x220   /* u16 model_res_id */
 #define A_ANIM_BASE     0x222   /* u16 */
@@ -110,6 +120,8 @@ typedef void  (__fastcall *ReleaseFn)(int index, int a2);
 typedef struct { char *ptr; uint32_t len; uint32_t pad; } TextBuffer;
 typedef char  (__fastcall *LoadStrFn)(TextBuffer *out, unsigned int archive, int64_t entry, int64_t unused);
 typedef void  (__fastcall *MemFreeFn)(int64_t pool, void *ptr);
+typedef int64_t (__fastcall *OutfitFn)(void *actor, uint32_t variant);
+typedef void  (__fastcall *AttachFn)(void *actor, int index, int mode);
 
 /* ---------------------------------------------------------------- the list */
 typedef struct {
@@ -135,6 +147,13 @@ static int  s_cur;               /* char id applied by us (0 = none) */
 static const Entry *s_entry;     /* entry of s_cur */
 static uint8_t *s_actor;         /* the actor s_cur was applied to */
 static uint16_t s_realOutfit;
+static int32_t  s_realBase;      /* actor +0x22C before the first costume (the real model + 1) */
+static uint16_t s_wantRes;       /* file the costume shows: its model, or its own variant of the real outfit */
+static int  s_varFails, s_lastVar;
+/* the outfit detour (Actor_ApplyNpcOutfitVariant entry + its attach call) */
+static OutfitFn s_outfitOrig;    /* trampoline: the original function */
+static int  s_outfitHooked;
+static uint8_t *s_dry;           /* the call in progress runs against the real character: attach suppressed */
 static int  s_fails, s_lastTry;
 static uint32_t s_frame;
 static int  s_remapOff;          /* a fault in the clip remap: off for the session */
@@ -510,11 +529,133 @@ static void keep_outfit_bits(uint8_t *a)
     if (stats) AT(uint32_t, stats, STATS_RECORD_FLAGS) = (AT(uint32_t, stats, STATS_RECORD_FLAGS) & ~0xFC0000u) | bits;
 }
 
+/* ---------------------------------------------------------------- outfits in costume */
+
+/* The costume's own file for the real outfit: the game's outfit files follow each base model
+ * (NPC_PLAYER_00 +1 _PAJAMA, +2 _SWIM, +3 _WED, +4 _Z_BATH, ...; villagers have some of them, e.g.
+ * NPC_N_LEON _PAJAMA/_SWIM/_WED). The real variant's suffix is looked up among the 24 files after the
+ * costume's model; no match (or outfit 0) = the costume's plain model. */
+static uint16_t costume_file(const Entry *e, int32_t realBase, uint16_t outfit)
+{
+    const wchar_t *p0, *pv, *pc;
+    wchar_t want[128];
+    size_t n0, nc;
+    int k;
+    if (!e) return 0;
+    if (!outfit || realBase <= 1 || realBase == OUTFIT_LOCK || !table_ok()) return e->model;
+    p0 = path_of((uint32_t)realBase - 1);
+    pv = path_of((uint32_t)realBase - 1 + outfit);
+    pc = path_of(e->model);
+    n0 = wcsnlen(p0, 127);
+    nc = wcsnlen(pc, 127);
+    if (n0 < 7 || nc < 7 || _wcsicmp(p0 + n0 - 6, L".bfres") || _wcsicmp(pc + nc - 6, L".bfres")) return e->model;
+    if (_wcsnicmp(pv, p0, n0 - 6) || pv[n0 - 6] != L'_' || !path_ends((uint32_t)realBase - 1 + outfit, L".bfres")) return e->model;
+    /* want = costume stem + the real variant's suffix ("_SWIM.bfres") */
+    if (nc - 6 + wcsnlen(pv + n0 - 6, 127) >= 127) return e->model;
+    wmemcpy(want, pc, nc - 6);
+    wcscpy_s(want + (nc - 6), 128 - (nc - 6), pv + n0 - 6);
+    for (k = 1; k <= 24; k++)
+        if (!_wcsicmp(path_of(e->model + k), want)) return (uint16_t)(e->model + k);
+    return e->model;
+}
+
+/* what Actor_ApplyNpcOutfitVariant does to change the body: Resource_AttachToTask (a new, hidden,
+ * unanimated model and signal slot), then the actor's +0x48 callback (Player_AnimEndTransition for the
+ * player: binds a clip and goes on with the state machine) */
+static void attach_costume_file(uint8_t *a, uint16_t file)
+{
+    ActorFn cb;
+    free_m(AT(uint8_t *, a, A_MODEL));                                     /* the costume clip object belongs to the old model */
+    ((AttachFn)RF4(CM_RVA_Resource_AttachToTask))(a, file, 1);
+    cb = AT(ActorFn, a, A_CB_ANIM_END);
+    if (cb) cb(a);
+}
+
+/* attach the costume file for the current real outfit now (the char_change task is not involved) */
+static void show_outfit(uint8_t *a)
+{
+    uint16_t want = costume_file(s_entry, s_realBase, s_realOutfit);
+    s_wantRes = want;
+    if (!want || AT(uint32_t, a, A_CONTROL) & CF_CHAR_CHANGE) return;   /* the pending change attaches; the tick follows */
+    if (AT(uint32_t, a, A_MODEL_RES) == want) return;
+    attach_costume_file(a, want);
+    mp_log("charmodel: costume file %u for outfit %u", want, s_realOutfit);
+}
+
+/* The only Resource_AttachToTask call inside Actor_ApplyNpcOutfitVariant: suppressed while that call
+ * runs against the real character (s_dry), passed through otherwise. */
+static void __fastcall cm_attach_hook(void *actor, int index, int mode)
+{
+    if (s_dry && (uint8_t *)actor == s_dry) return;
+    ((AttachFn)RF4(CM_RVA_Resource_AttachToTask))(actor, index, mode);
+}
+
+/* Actor_ApplyNpcOutfitVariant (wardrobe, swimsuit festival, script ops 25/26, party outfit ops,
+ * Npc_SetOutfitFlagsAndApplyVariant). On the costumed player the game's own rules run against the real
+ * character: +0x22C = the real model + 1 and +488 = the real outfit for the call, its attach is
+ * suppressed, and what it leaves in +488 is the new real outfit (saved through the record bits and
+ * charmodel_presave). Then the costume lock is put back and the costume's own variant is shown. */
+static int64_t __fastcall cm_outfit_hook(void *actor, uint32_t variant)
+{
+    uint8_t *a = (uint8_t *)actor;
+    int64_t r;
+    uint16_t now;
+    if (!s_ok || !s_cur || !s_entry || a != s_actor || s_dry || AT(int32_t, a, A_OUTFIT_BASE) != OUTFIT_LOCK
+        || s_realBase <= 1 || s_realBase == OUTFIT_LOCK)
+        return s_outfitOrig(actor, variant);
+    AT(int32_t, a, A_OUTFIT_BASE) = s_realBase;
+    AT(uint16_t, a, A_OUTFIT) = s_realOutfit;
+    s_dry = a;
+    r = s_outfitOrig(actor, variant);
+    s_dry = NULL;
+    now = AT(uint16_t, a, A_OUTFIT);
+    AT(uint16_t, a, A_OUTFIT) = 0;
+    AT(int32_t, a, A_OUTFIT_BASE) = OUTFIT_LOCK;
+    if (now != s_realOutfit) {
+        mp_log("charmodel: outfit %u -> %u while in costume (kept for your own character)", s_realOutfit, now);
+        s_realOutfit = now;
+        keep_outfit_bits(a);
+        s_varFails = 0;
+        show_outfit(a);
+    }
+    return r;
+}
+
+/* entry detour: E9 at +0xA49B0 -> thunk -> cm_outfit_hook; trampoline = the 5 displaced bytes
+ * (mov [rsp+10h], rbx: position-independent) + jmp back to +0xA49B5 */
+static void install_outfit_hook(void)
+{
+    static const uint8_t head[16] = { 0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x6C,0x24,0x18,0x48,0x89,0x74,0x24,0x20,0x57 };
+    uint8_t *site = (uint8_t *)RF4(CM_RVA_Actor_ApplyNpcOutfitVariant), *thunk, *tramp, jmp[5];
+    int32_t rel;
+    if (memcmp(site, head, sizeof head)) { mp_log("charmodel: Actor_ApplyNpcOutfitVariant has unexpected bytes; outfits stay locked in costume"); return; }
+    if (!hook_call(CM_RVA_OutfitAttachSite, CM_RVA_Resource_AttachToTask, (void *)cm_attach_hook)) {
+        mp_log("charmodel: outfit attach site not as expected; outfits stay locked in costume");
+        return;
+    }
+    thunk = exec_alloc(16);
+    tramp = exec_alloc(32);
+    if (!thunk || !tramp) { mp_log("charmodel: no thunk memory; outfits stay locked in costume"); return; }
+    thunk[0] = 0xFF; thunk[1] = 0x25; *(uint32_t *)(thunk + 2) = 0; *(uint64_t *)(thunk + 6) = (uint64_t)(uintptr_t)cm_outfit_hook;
+    memcpy(tramp, head, 5);
+    tramp[5] = 0xFF; tramp[6] = 0x25; *(uint32_t *)(tramp + 7) = 0; *(uint64_t *)(tramp + 11) = (uint64_t)(uintptr_t)(site + 5);
+    FlushInstructionCache(GetCurrentProcess(), thunk, 16);
+    FlushInstructionCache(GetCurrentProcess(), tramp, 32);
+    s_outfitOrig = (OutfitFn)(void *)tramp;
+    rel = (int32_t)(thunk - (site + 5));
+    jmp[0] = 0xE9; memcpy(jmp + 1, &rel, 4);
+    if (!patch_bytes(CM_RVA_Actor_ApplyNpcOutfitVariant, head, jmp, 5, "Actor_ApplyNpcOutfitVariant entry (outfits in costume)")) return;
+    s_outfitHooked = 1;
+}
+
 static void apply(uint8_t *a, const Entry *e)
 {
     uint16_t of = AT(uint16_t, a, A_OUTFIT);
-    if (!s_cur) s_realOutfit = of;          /* first costume: remember what the player wears */
-    else if (of) s_realOutfit = of;         /* someone dressed the player meanwhile */
+    if (!s_cur) {                           /* first costume: remember what the player wears */
+        int32_t base = AT(int32_t, a, A_OUTFIT_BASE);
+        s_realOutfit = of;
+        s_realBase = (base > 1 && base != OUTFIT_LOCK) ? base : ((AT(uint32_t, a, A_CONTROL) & CF_LEST) ? 1218 : 1234);
+    } else if (of) s_realOutfit = of;       /* someone dressed the player meanwhile */
     free_m(AT(uint8_t *, a, A_MODEL));
     AT(uint16_t, a, A_OUTFIT) = 0;          /* char_change attaches +0x220, never +0x22C - 1 + outfit */
     ((TransformFn)RF4(CM_RVA_Player_TransformToCharacterById))(a, e->id);
@@ -525,6 +666,8 @@ static void apply(uint8_t *a, const Entry *e)
     s_entry = e;
     s_actor = a;
     keep_outfit_bits(a);
+    s_wantRes = costume_file(e, s_realBase, s_realOutfit);   /* attached by the tick once char_change is done */
+    s_varFails = 0;
     mp_log("charmodel: you are %s (char %u, model %u, %s)", e->name, e->id, e->model,
            e->kind == 2 ? "own clips remapped" : "human clips");
 }
@@ -548,6 +691,7 @@ static void revert(uint8_t *a)
     s_cur = 0;
     s_entry = NULL;
     s_actor = NULL;
+    s_wantRes = 0;
 }
 
 /* ---------------------------------------------------------------- API */
@@ -567,6 +711,7 @@ void charmodel_install(void)
         return;
     }
     s_ok = 1;
+    if (!s_outfitHooked) install_outfit_hook();
     s_want = options_model();
     if (GetEnvironmentVariableA("RF4MP_TEST_MODEL", buf, sizeof buf)) { s_want = atoi(buf); s_test = 1; }
     mp_log("charmodel: installed, chosen char %ld%s", (long)s_want, s_test ? " (RF4MP_TEST_MODEL)" : "");
@@ -645,7 +790,7 @@ void charmodel_tick(void)
         free_m(NULL);
         s_wrapTask = NULL;
         memset(s_hide, 0, sizeof s_hide);
-        s_cur = 0; s_entry = NULL; s_actor = NULL;
+        s_cur = 0; s_entry = NULL; s_actor = NULL; s_wantRes = 0;
     }
     if (!a || !s_listReady) return;
     settled = RF4V(void *, CM_RVA_g_currentMapTask) && !(gsf() & GSF_BUSY);
@@ -655,6 +800,16 @@ void charmodel_tick(void)
         return;
     }
     if (s_cur) keep_outfit_bits(a);
+    if (s_cur && s_wantRes && AT(uint32_t, a, A_MODEL_RES) == s_wantRes) s_varFails = 0;
+    /* the costume's outfit file, after char_change (or a scene's pose reset) attached the plain model;
+     * also during scenes (the swimsuit festival and the wedding dress the player inside one) */
+    if (s_cur && s_entry && s_wantRes && !s_suspended && a == s_actor
+        && !(AT(uint32_t, a, A_CONTROL) & CF_CHAR_CHANGE) && AT(uint16_t, a, A_MODEL_BASE) == s_entry->model
+        && AT(uint32_t, a, A_MODEL_RES) != s_wantRes && s_varFails < 5 && (int)s_frame - s_lastVar > 30) {
+        s_lastVar = (int)s_frame;
+        s_varFails++;                        /* reset once the file is seen attached; 5 tries otherwise */
+        attach_costume_file(a, s_wantRes);
+    }
     if (s_suspended || RF4V(void *, CM_RVA_g_currentScene)) return;   /* changes wait for the end of scenes */
 
     want = (int)s_want;
