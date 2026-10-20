@@ -37,6 +37,7 @@
 #include "charmodel.h"
 #include "savepack.h"
 #include "quickjoin.h"
+#include "joinwin.h"
 #include "grounditems.h"
 #include "version.h"
 
@@ -496,6 +497,8 @@ static Peer     s_peer[MAX_PEERS];
 static int      s_me;                  /* my peer index: 0 host, 1..3 guest */
 static uint32_t s_exeStamp, s_exeSize;
 static int      s_netUp;
+static int      s_hostLeft;            /* guest: the host left this session */
+static char     s_joinFailed[96];      /* guest: why joining at startup failed ("" = it did not) */
 static uint8_t  s_myFlags;
 
 /* host: the latest character of every guest seen this run, written into the sidecar on save */
@@ -574,11 +577,19 @@ static int guest_join(const char *folder)
     snprintf(b.name, sizeof b.name, "%s", hud_local_name());
     memset(&r, 0, sizeof r);
     mp_log("guest: connecting to %s:%d", cfg.host, cfg.port);
+    {
+        char line[160];
+        snprintf(line, sizeof line, "Connecting to %s:%d ...", cfg.host, cfg.port);
+        joinwin_open(line);
+    }
     res = net_connect(cfg.host, (uint16_t)cfg.port, &b, sizeof b, 120000, &r, &rl);
     if (res != NET_OK) {
         r.why[63] = 0;
         mp_log(res == NET_REJECTED ? "the host refused: %s" : res == NET_FULL ? "the session is full%s"
                : "could not reach the host%s", res == NET_REJECTED ? r.why : "");
+        joinwin_close();
+        snprintf(s_joinFailed, sizeof s_joinFailed, "%s", res == NET_REJECTED ? (r.why[0] ? r.why : "the host refused")
+                 : res == NET_FULL ? "the session is full" : "the host did not answer");
         if (res == NET_REJECTED && !strncmp(r.why, "different", 9)) version_show_refusal(r.why);
         return 0;
     }
@@ -592,6 +603,7 @@ static int guest_join(const char *folder)
     s_peer[0].connected = 1;
     s_netUp = 1;
     mp_log("connected as player %d; receiving the host's save folder", s_me + 1);
+    joinwin_set("Connected - receiving the host's saves ...");
     for (;;) {
         if (net_poll(&ev)) {
             int saves = ev.type == NET_EV_MSG && ev.len > 0 && ev.data[0] == M_SAVES;
@@ -602,9 +614,9 @@ static int guest_join(const char *folder)
             int ok = saves && unpack_saves(folder, ev.data, ev.len);
             net_free(ev.data);
             if (saves) return ok;
-            if (ev.type == NET_EV_DISCONNECT) { mp_log("the host left while sending its saves"); return 0; }
+            if (ev.type == NET_EV_DISCONNECT) { mp_log("the host left while sending its saves"); strcpy(s_joinFailed, "the host left during the download"); return 0; }
         } else {
-            if (GetTickCount() - start > 300000) { mp_log("no save folder within 5 minutes"); return 0; }
+            if (GetTickCount() - start > 300000) { mp_log("no save folder within 5 minutes"); strcpy(s_joinFailed, "the saves did not arrive"); return 0; }
             Sleep(5);
         }
     }
@@ -614,6 +626,7 @@ static HRESULT WINAPI storage_hook(HWND hwnd, int csidl, HANDLE token, DWORD fla
 {
     static int done;
     char base[MAX_PATH], folder[MAX_PATH], src[MAX_PATH], dst[MAX_PATH];
+    int res;
     HRESULT hr = s_origSHGetFolderPathA(hwnd, csidl, token, flags, out);
     if ((csidl & 0xFF) != 0x1A || hr < 0 || done) return hr;
     done = 1;
@@ -631,7 +644,9 @@ static HRESULT WINAPI storage_hook(HWND hwnd, int csidl, HANDLE token, DWORD fla
     CreateDirectoryA(base, NULL);
     snprintf(folder, sizeof folder, "%s\\%s", base, STORAGE_PRODUCT);
     CreateDirectoryA(folder, NULL);
-    if (!guest_join(folder)) {
+    res = guest_join(folder);
+    joinwin_close();
+    if (!res) {
         mp_log("joining failed; starting solo with your own saves");
         if (s_netUp) net_shutdown();
         s_netUp = 0;
@@ -1455,7 +1470,7 @@ static void pump_network(void)
             mp_log("player %d left (reason %d)", i + 1, ev.code);
             if (hud_player_name(i)[0]) hud_toastf("%s left", hud_player_name(i)); else hud_toastf("Player %d left", i + 1);
             hud_player_left(i);
-            if (i == 0 && cfg.mode == MODE_GUEST) { s_guestSynced = 0; s_netUp = 0; mp_log("the host left; you continue alone (saves stay on the host)");
+            if (i == 0 && cfg.mode == MODE_GUEST) { s_guestSynced = 0; s_netUp = 0; s_hostLeft = 1; mp_log("the host left; you continue alone (saves stay on the host)");
                 {   int j; for (j = 0; j < MAX_PEERS; j++) hud_player_left(j); }
                 hud_toast("The host left - you continue alone"); }
         } else if (ev.type == NET_EV_MSG) {
@@ -1778,6 +1793,45 @@ int mp_status(char *buf, int n)
     else
         snprintf(buf, n, "%s on UDP %d - %s - build %s", m, cfg.port, mp_others_present() ? "players in the world" : "nobody else in the world yet", version_label());
     return cfg.mode == MODE_GUEST;
+}
+
+/* The HUD's status line (lower left): what the session is doing right now, in a few words.
+ * Returns 0 when there is nothing to say (solo play). */
+int mp_status_short(char *buf, int n)
+{
+    const char *host = hud_player_name(0)[0] ? hud_player_name(0) : "the host";
+    int i, slot = -1, joining = -1, players = 0, ping = 0;
+    if (s_joinFailed[0]) { snprintf(buf, n, "Could not join (%s) - playing alone", s_joinFailed); return 1; }
+    if (cfg.mode == MODE_GUEST) {
+        if (s_hostLeft) { snprintf(buf, n, "The host left - playing alone"); return 1; }
+        if (!s_netUp) return 0;
+        if (s_guestSynced) { snprintf(buf, n, "In %s's world - ping %d ms", host, net_rtt_ms(0)); return 1; }
+        if (s_worldLoaded) { snprintf(buf, n, "Joining %s's world ...", host); return 1; }
+        switch (mp_quickjoin_state(&slot)) {
+        case QJ_HOST_AT_TITLE: snprintf(buf, n, "Connected - waiting for %s to load a game", host); break;
+        case QJ_HOST_UNSAVED:  snprintf(buf, n, "Connected - waiting for %s to save its new game", host); break;
+        case QJ_FETCHING:      snprintf(buf, n, "Downloading %s's save ...", host); break;
+        case QJ_READY:         snprintf(buf, n, "Ready - Story Mode joins %s's world (file %d)", host, slot); break;
+        default:               snprintf(buf, n, "Connected to %s", host); break;
+        }
+        return 1;
+    }
+    if (cfg.mode != MODE_HOST) return 0;
+    if (!s_netUp) { snprintf(buf, n, "Not hosting - UDP port %d could not be opened", cfg.port); return 1; }
+    for (i = 1; i < MAX_PEERS; i++) {
+        if (!s_peer[i].connected) continue;
+        if (!s_peer[i].synced) { if (joining < 0) joining = i; continue; }
+        players++;
+        if (net_rtt_ms(i) > ping) ping = net_rtt_ms(i);
+    }
+    if (joining >= 0) {
+        if (hud_player_name(joining)[0]) snprintf(buf, n, "%s is joining ...", hud_player_name(joining));
+        else snprintf(buf, n, "Player %d is joining ...", joining + 1);
+    } else if (players)
+        snprintf(buf, n, "Hosting - %d other player%s - ping %d ms", players, players > 1 ? "s" : "", ping);
+    else
+        snprintf(buf, n, "Hosting on UDP port %d - waiting for players", cfg.port);
+    return 1;
 }
 
 /* F9 panel (host): the address to give the guests, and what to forward by hand if the router refused */

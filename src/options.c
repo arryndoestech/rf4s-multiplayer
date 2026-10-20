@@ -25,6 +25,7 @@ static const OptDesc s_desc[OPT_COUNT] = {
     { "killer_loot",      "Monster drops only for the player who lands the kill", 1, 0 },
     { "shared_supplies",  "Shared compost and fodder",                1, 1 },
     { "shared_bin",       "Shared shipping bin",                      1, 1 },
+    { "show_status",      "Show connection status (lower left)",      0, 1 },
 };
 
 static volatile LONG s_val[OPT_COUNT];
@@ -32,6 +33,10 @@ static volatile LONG s_version;
 static volatile LONG s_isGuest;
 static char s_ini[MAX_PATH];
 static volatile LONG s_model;   /* [mp] model: this PC's character (charmodel.c) */
+static volatile LONG s_ui[UI_COUNT];   /* [ui] sizes in percent */
+static const char *const s_uiKey[UI_COUNT] = { "menu_size", "hud_size" };
+
+static int ui_clamp(int v) { return v < 50 ? 50 : v > 250 ? 250 : v; }
 
 void options_load(const char *ini, int isGuest)
 {
@@ -42,6 +47,7 @@ void options_load(const char *ini, int isGuest)
     for (i = 0; i < OPT_COUNT; i++)
         s_val[i] = GetPrivateProfileIntA("options", s_desc[i].key, s_desc[i].def, s_ini) != 0;
     s_model = GetPrivateProfileIntA("mp", "model", 0, s_ini);
+    for (i = 0; i < UI_COUNT; i++) s_ui[i] = ui_clamp(GetPrivateProfileIntA("ui", s_uiKey[i], 100, s_ini));
     if (GetEnvironmentVariableA("RF4MP_MODEL", env, sizeof env)) s_model = atoi(env);
     InterlockedIncrement(&s_version);
 }
@@ -55,6 +61,19 @@ void options_set_model(int id)
     s_model = id;
     snprintf(v, sizeof v, "%d", id);
     WritePrivateProfileStringA("mp", "model", v, s_ini);
+}
+
+int options_ui(int which) { return which >= 0 && which < UI_COUNT ? (int)s_ui[which] : 100; }
+
+void options_set_ui(int which, int percent)
+{
+    char v[16];
+    if (which < 0 || which >= UI_COUNT) return;
+    percent = ui_clamp(percent);
+    if (s_ui[which] == percent) return;
+    s_ui[which] = percent;
+    snprintf(v, sizeof v, "%d", percent);
+    WritePrivateProfileStringA("ui", s_uiKey[which], v, s_ini);
 }
 
 int  options_get(int id)      { return id >= 0 && id < OPT_COUNT ? (int)s_val[id] : 0; }

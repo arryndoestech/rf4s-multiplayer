@@ -13,6 +13,7 @@ enum {
     OPT_KILLER_LOOT,       /* session: a shared monster's drops and XP go only to the player who lands the kill */
     OPT_SHARED_SUPPLIES,   /* session: compost (fertilizer) and the barn's fodder shared (off: per player) */
     OPT_SHARED_BIN,        /* session: one shipping bin for everyone (off: each player ships their own) */
+    OPT_SHOW_STATUS,       /* this PC: the connection status line in the lower left (hud.cpp) */
     OPT_COUNT
 };
 
@@ -30,3 +31,9 @@ const char *options_label(int id);
  * RF4MP_MODEL overrides the ini like every [mp] key */
 int  options_model(void);
 void options_set_model(int char_id);
+
+/* this PC's UI sizes in percent (rf4mp.ini [ui] menu_size / hud_size, 50..250, default 100): the F9
+ * panel on top of its automatic size (window height / 720), and the HUD text (overlay.cpp, hud.cpp) */
+enum { UI_MENU_SIZE, UI_HUD_SIZE, UI_COUNT };
+int  options_ui(int which);
+void options_set_ui(int which, int percent);

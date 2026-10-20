@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <ctype.h>
+#include <math.h>
 #include "imgui.h"
 #include "backends/imgui_impl_opengl3.h"
 #include "backends/imgui_impl_win32.h"
@@ -213,6 +214,26 @@ static void build_fonts(int upload)
     mp_log("overlay: font atlas %d px, %d extra characters from %d more fonts", (int)s_fontPx, nExtra, nFonts);
 }
 
+/* The UI size: 20 px at 720 lines (more on a taller window), times this PC's menu size. It is
+ * re-read every frame, so a window that grows after the overlay started (fullscreen, a resize) or a
+ * new menu size takes effect on the next frame. */
+static float target_px(void)
+{
+    RECT rc;
+    float h = GetClientRect(s_hwnd, &rc) ? (float)rc.bottom : 720.0f;
+    return floorf(20.0f * (h > 720.0f ? h / 720.0f : 1.0f) * options_ui(UI_MENU_SIZE) / 100.0f + 0.5f);
+}
+
+static void apply_style(float px)
+{
+    ImGuiStyle &st = ImGui::GetStyle();
+    st = ImGuiStyle();
+    ImGui::StyleColorsDark();
+    st.ScaleAllSizes(px / 20.0f);
+    st.WindowRounding = 8.0f * px / 20.0f;
+    s_fontPx = px;
+}
+
 static int init_once(void)
 {
     typedef HDC (WINAPI *CurDcFn)(void);
@@ -228,14 +249,7 @@ static int init_once(void)
     ImGuiIO &io = ImGui::GetIO();
     io.IniFilename = NULL;                 /* nothing written next to the game */
     io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
-    ImGui::StyleColorsDark();
-    {   /* a real font at the window's size (the built-in one is a 13 px bitmap) */
-        RECT rc;
-        GetClientRect(s_hwnd, &rc);
-        s_fontPx = 20.0f * (rc.bottom > 720 ? (float)rc.bottom / 720.0f : 1.0f);
-        ImGui::GetStyle().ScaleAllSizes(s_fontPx / 20.0f);
-        ImGui::GetStyle().WindowRounding = 8.0f * s_fontPx / 20.0f;
-    }
+    apply_style(target_px());
     if (!ImGui_ImplWin32_InitForOpenGL(s_hwnd) || !ImGui_ImplOpenGL3_Init(glsl_version())) {
         s_failed = 1;
         mp_log("overlay: ImGui backend init failed; panel disabled");
@@ -295,6 +309,28 @@ static void draw_character_combo(void)
         ImGui::SetTooltip("Only how you look: your moves, reach and hits stay your own.\nThe other players see it too.");
 }
 
+/* "UI" tab: this PC's menu and HUD sizes. A size is applied when the slider is let go (the menu
+ * size rebuilds the font), and kept in rf4mp.ini [ui]. */
+static void draw_ui_tab(void)
+{
+    static const char *const label[UI_COUNT] = { "Menu size", "HUD text size" };
+    static const char *const tip[UI_COUNT] = {
+        "This window. 100% follows the game window's height.",
+        "Name tags, the player list, messages and the status line." };
+    static int edit[UI_COUNT], editing = -1;
+    int i;
+    for (i = 0; i < UI_COUNT; i++) {
+        if (editing != i) edit[i] = options_ui(i);
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 12);
+        ImGui::SliderInt(label[i], &edit[i], 50, 250, "%d%%", ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::IsItemActivated()) editing = i;
+        if (ImGui::IsItemDeactivated()) { options_set_ui(i, edit[i]); editing = -1; }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip[i]);
+    }
+    if (ImGui::Button("Reset sizes")) for (i = 0; i < UI_COUNT; i++) options_set_ui(i, 100);
+    ImGui::TextDisabled("Ctrl+click a slider to type a value.");
+}
+
 static void draw_panel(void)
 {
     ImGuiIO &io = ImGui::GetIO();
@@ -303,6 +339,8 @@ static void draw_panel(void)
     ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowBgAlpha(0.92f);
     if (!ImGui::Begin("Multiplayer (F9)", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) { ImGui::End(); return; }
+    if (!ImGui::BeginTabBar("tabs")) { ImGui::End(); return; }
+    if (ImGui::BeginTabItem("Session")) {
     guest = mp_status(line, sizeof line);
     overlay_note_text(line);
     ImGui::TextUnformatted(line);
@@ -321,15 +359,24 @@ static void draw_panel(void)
         if (ImGui::Checkbox(options_label(i), &v)) options_set(i, v);
         ImGui::EndDisabled();
     }
-    ImGui::Separator();
-    ImGui::TextDisabled("This PC");
-    for (i = 0; i < OPT_COUNT; i++) {
-        bool v;
-        if (options_is_session(i)) continue;
-        v = options_get(i) != 0;
-        if (ImGui::Checkbox(options_label(i), &v)) options_set(i, v);
+    ImGui::EndTabItem();
     }
-    draw_character_combo();
+    if (ImGui::BeginTabItem("This PC")) {
+        draw_character_combo();
+        ImGui::Spacing();
+        for (i = 0; i < OPT_COUNT; i++) {
+            bool v;
+            if (options_is_session(i)) continue;
+            v = options_get(i) != 0;
+            if (ImGui::Checkbox(options_label(i), &v)) options_set(i, v);
+        }
+        ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem("UI")) {
+        draw_ui_tab();
+        ImGui::EndTabItem();
+    }
+    ImGui::EndTabBar();
     ImGui::Spacing();
     if (ImGui::Button("Close")) s_open = 0;
     ImGui::End();
@@ -344,7 +391,11 @@ static void swap_hook(void *window)
         if (s_fontFreePending && --s_fontFreePending == 0) {   /* the previous frame uploaded the first atlas */
             free_font_inputs();
             s_fontFreePending = 0;
-        } else if (!s_fontFreePending && s_fontDirty) build_fonts(1);   /* new characters: rebuild between frames */
+        } else if (!s_fontFreePending) {
+            float px = target_px();
+            if (px != s_fontPx) { apply_style(px); build_fonts(1); }    /* new size: restyle and rebuild */
+            else if (s_fontDirty) build_fonts(1);                       /* new characters: rebuild between frames */
+        }
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplWin32_NewFrame();
         ImGui::GetIO().MouseDrawCursor = panel;  /* the game hides the OS cursor; only the panel needs one */

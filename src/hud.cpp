@@ -39,6 +39,8 @@ extern "C" {
 #include "puppet.h"
 #include "hud.h"
 void mp_log(const char *fmt, ...);
+int  mp_status_short(char *buf, int n);   /* the status line; 0 = nothing to say */
+void overlay_note_text(const char *utf8);
 }
 
 /* ---- RF4S.exe (RVAs; not in rf4s.h yet - see DESIGN.md "rf4s.h additions") ---- */
@@ -547,6 +549,13 @@ static ImU32 hp_color(float f)
     return f > 0.5f ? IM_COL32(90, 220, 90, 255) : f > 0.25f ? IM_COL32(240, 200, 60, 255) : IM_COL32(235, 70, 60, 255);
 }
 
+/* The HUD's text size: the overlay font (window height and the menu size) with the menu size taken
+ * back out and this PC's HUD size put in. */
+static float hud_px(void)
+{
+    return ImGui::GetFontSize() * options_ui(UI_HUD_SIZE) / (float)options_ui(UI_MENU_SIZE);
+}
+
 static void text_outlined(ImDrawList *dl, float size, ImVec2 pos, ImU32 col, const char *s)
 {
     ImFont *f = ImGui::GetFont();
@@ -575,7 +584,7 @@ static const char *label_of(int i, char *buf, int n)
 
 static void draw_tags(ImDrawList *dl, const float V[12], const float P[16], const GameRect &r)
 {
-    float size = ImGui::GetFontSize() * 0.85f, k = r.h / 240.0f;
+    float size = hud_px() * 0.85f, k = r.h / 240.0f;
     int i;
     for (i = 0; i < 4; i++) {
         char lb[32];
@@ -606,7 +615,7 @@ static void draw_list(ImDrawList *dl, const GameRect &r)
 {
     /* one row per player: name and where they are, then HP with RP stacked under it; the dark box is
      * as wide as its widest row (sizes follow the font, not the window) */
-    float k = r.h / 240.0f, size = ImGui::GetFontSize() * 0.8f;
+    float k = r.h / 240.0f, size = hud_px() * 0.8f;
     float x = r.x + s_listX * (r.w / 400.0f), y = r.y + s_listY * k, lineH = size + 4.0f;
     float bw = size * 5.0f, bh = (float)(int)(size * 0.18f + 1.0f), indent = size * 0.8f, wmax = 0.0f;
     uint16_t myRoom = RF4V(uint16_t, RVA_g_currentRoomId);
@@ -658,7 +667,7 @@ static void draw_list(ImDrawList *dl, const GameRect &r)
 
 static void draw_toasts(ImDrawList *dl, const GameRect &r)
 {
-    float size = ImGui::GetFontSize(), y = r.y + r.h * 0.18f;
+    float size = hud_px(), y = r.y + r.h * 0.18f;
     ULONGLONG now = GetTickCount64();
     int i;
     lock();
@@ -673,6 +682,22 @@ static void draw_toasts(ImDrawList *dl, const GameRect &r)
         y += ts.y + 12;
     }
     unlock();
+}
+
+/* The connection status in the lower-left corner of the game image (mp_status_short). */
+static void draw_status(ImDrawList *dl, const GameRect &r)
+{
+    char line[200];
+    float size = hud_px() * 0.75f, pad = size * 0.4f;
+    ImVec2 ts;
+    float x, y;
+    if (!mp_status_short(line, sizeof line)) return;
+    overlay_note_text(line);
+    ts = ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, line);
+    x = floorf(r.x + pad * 2.0f);
+    y = floorf(r.y + r.h - ts.y - pad * 2.0f);
+    dl->AddRectFilled(ImVec2(x - pad, y - pad * 0.5f), ImVec2(x + ts.x + pad, y + ts.y + pad * 0.5f), IM_COL32(0, 0, 0, 110), pad);
+    text_outlined(dl, size, ImVec2(x, y), IM_COL32(235, 235, 235, 230), line);
 }
 
 static void draw_debug(ImDrawList *dl, const float V[12], const float P[16], const GameRect &r)
@@ -743,8 +768,10 @@ static void draw_debug(ImDrawList *dl, const float V[12], const float P[16], con
 extern "C" int hud_wants_frame(void)
 {
     int i, any = 0;
+    char line[200];
     if (s_toastCount) return 1;
     if (s_debug && player0()) return 1;
+    if (options_get(OPT_SHOW_STATUS) && mp_status_short(line, sizeof line)) return 1;
     for (i = 0; i < 4; i++) any |= s_pl[i].known;
     if (!any || !(options_get(OPT_SHOW_NAMES) || options_get(OPT_SHOW_PLAYER_LIST))) return 0;
     return world_visible();
@@ -762,4 +789,5 @@ extern "C" void hud_draw(void)
         if (cam && s_debug) draw_debug(dl, V, P, r);
     }
     draw_toasts(dl, r);
+    if (options_get(OPT_SHOW_STATUS)) draw_status(dl, r);
 }
