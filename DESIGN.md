@@ -31,7 +31,7 @@ Up to 3 players on separate PCs share one world over the internet. The host's sa
 | Host | the final value of every shared region; host-only regions (weather, daily seed, gossip topic, today's request NPC); the container lock table and every thrown-in deposit; the event-token table; the allocation pools (crop tiles, furniture registry); the maze-run decisions; shipping-bin processing; the daily world work (crop growth, barn day, farm-monster field work, weather field effects, debris roll); the morning after a night; saving the world and every guest's sidecar record; the session options |
 | Map authority (any PC, per room or maze cell) | the monsters of that place: gates, waves, AI, HP, kills (§10) |
 | Each PC | its own player on slot 0 and everything local to it: menus, HUD, camera, dialogue, the scenes it holds a token for, map loading, NPC positions and AI, drops, effects, its own companions, puppets and mirrors of the others, its character model, the clock's seconds |
-| Guest | its own character; the host persists it (the guest's own save writes only to its redirected copy, discarded at the next join) |
+| Guest | its own character; the host persists it at its next save (the guest's save menu writes nothing; it uploads the character, §3 Saving) |
 
 ### Pieces
 
@@ -85,7 +85,7 @@ Each frame, from the tick hook (before the game's tick): `track_arrival`, `hud_t
 - **Region deltas every `sync_every` frames** (6 = 100 ms), reliable, while the world is ready, someone is synced and no night is running: a guest sends `ss_collect`; the host sends `ss_collect_for_peer` to each synced guest. A guest whose engine reports `ss_need_full` (dropped data or a moved heap block) sends `M_LOADED` again and gets a fresh full snapshot.
 - **Character upload:** a guest sends `M_PAYLOAD` every 600 frames (10 s) when its payload hash changed, and always when its save menu saves and on shutdown.
 - **Shipping only on the host.** `ShippingBin_ProcessOvernight` is called at 8:00 from `Calendar_TimeAdvance` and from `Player_SleepInBed`. On a synced guest both calls return 0 and leave the bin alone; the host empties the bin and its gold and bin changes sync.
-- **Saving.** The host's save (`rf3BackupSaveInit` call site) writes every known guest's latest payload into that slot's sidecar. A guest's save only uploads its character; its world file lands in its redirected copy. Around the call `charmodel_presave` / `charmodel_postsave` put the real outfit back into actor +488 (§9).
+- **Saving.** The host's save (`rf3BackupSaveInit` call site +0x157A70) writes every known guest's latest payload into that slot's sidecar. A menu save is two `rf3BackupSaveInit` calls: kind slot+1 at +0x1580EA (`Save_UserSlot_Init`: the slot's row, occupancy bit and current-slot word, written to `rf4_sys.sav`) and kind slot+21 at +0x157A70 (the slot file). A guest whose save folder is the redirected copy skips both, so nothing is written there. With no save task, `g_saveTaskHandle` stays NULL and `SaveLoadMenu_TickAwaitSaveComplete` goes on at once to its "saved" text. The busy bit (+0xE15990 bit 4, set by the caller) and `g_saveSlotKind/Index` end as after a real save (`SaveTask_OnDestroy` restores the bit from the task's copy; the task saves and restores the slot globals around its write). Connected and synced, the guest uploads its payload, sends `M_SAVED` and shows "Your character was sent to the host: it is saved with the host's next save"; the host shows "<name> saved - save the game to keep their progress". Without the host: "Not saved: this is the host's world and the host is not connected". The sidecar is written only with the host's world save (an earlier write would let a guest's bag run ahead of the world's boxes). Around the host's call `charmodel_presave` / `charmodel_postsave` put the real outfit back into actor +488 (§9). Not done: a host option that lets a guest trigger a host save.
 
 **Fault guards.** Each subsystem's per-frame call runs inside `GUARDED(name, call)` (`mp.c`): a structured exception is logged once ("FAULT in monsters: code C0000005 at RF4S.exe+offset (access …); monsters switched off") and that call site is skipped for the rest of the session, so a bug in one feature never takes the game down. Guarded: `locks`, `events`, `world`, `puppet`, `companions`, `pvp`, `monsters`, `hud` (`hud_tick` and `hud_frame`, each its own guard), `charmodel`. The guard covers the per-frame call only; hooks the game calls (pair callback, script ops, target pick, post-tick wrappers) are not guarded, except the clip remap inside `charmodel.c`'s post-tick, which has its own `__try`.
 
@@ -155,7 +155,7 @@ Reliable channel: one fragment sequence per direction and peer, a window of 512 
 
 ### Session messages (`PROTO` 13)
 
-The first byte of every message is its type. All little-endian, packed. Types 1..15 are in `proto.h`, 16..19 in `locks.h`, 20..22 in `events.h`, 24 in `world.h`. On the host, `from` is replaced by the actual sender before a relay; a relay goes to the synced guests other than the sender.
+The first byte of every message is its type. All little-endian, packed. Types 1..15 and 23 are in `proto.h`, 16..19 in `locks.h`, 20..22 in `events.h`, 24 in `world.h`. On the host, `from` is replaced by the actual sender before a relay; a relay goes to the synced guests other than the sender.
 
 | Message | Direction | Channel | Body after the type byte |
 |---|---|---|---|
@@ -166,7 +166,7 @@ The first byte of every message is its type. All little-endian, packed. Types 1.
 | `M_LOADED` 3 | g→h | rel | i16 slot_file (−1 = title); also "send me a full snapshot" |
 | `M_DELTA` 4 | both | rel | a state-sync delta (§5) |
 | `M_FULL` 5 | h→g | rel | u8 has_payload, u32 night, then a state-sync full snapshot |
-| `M_PAYLOAD` 6 | both | rel | u64 guest_id, `GuestPayload` v3 (3,328 B, §6) |
+| `M_PAYLOAD` 6 | both | rel | u64 guest_id, `GuestPayload` v4 (3,340 B, §6) |
 | `M_TEXT` 7 | h→g | rel | text; the guest logs it and drops its sync |
 | `M_OPTIONS` 8 | h→g | rel | u32 session option bits (bit = option id, §14); on connect (applied inside the join loop) and on every change |
 | `M_PVP_HIT` 9 | attacker→victim (via host) | rel | u8 from, u8 to, `PvpHit` (80 B, §11) |
@@ -183,6 +183,7 @@ The first byte of every message is its type. All little-endian, packed. Types 1.
 | `M_EVENT` 20 | g→h | rel | u8 seq, u8 op (1 acquire, 0 release), u32 key, u32 id (§13) |
 | `M_EVENTREPLY` 21 | h→g | rel | u8 seq, u8 granted, u8 holder, u32 key |
 | `M_EVENTNOTE` 22 | h→others | rel | u8 op (1 busy, 0 free), u8 player, u32 key, u32 id |
+| `M_SAVED` 23 | g→h | rel | none: the guest used its save menu (its `M_PAYLOAD` went just before) |
 | `M_WALLOC` 24 | g→h (`WA_REQ` 1), h→g (`WA_GRANT` 2) | rel | u8 op, u8 seq, u8 pool (0..8 crop field, 9 registry), u8 want, u8 n, u8 idx[12] (§5) |
 
 **Monster kinds** (`M_MONSTER`, `MonMsgHdr.kind`, all bodies follow the 12-byte header; `to` = 0xFF for everyone on the place):
@@ -222,11 +223,13 @@ Game-agnostic. A region is a run of bytes reached from the image base directly (
 
 **Merge rules:** **HW** `SS_HOST_WINS` per byte (a guest change is accepted unless the host or another guest changed that byte since the guest last saw it). **BITS** `SS_BITS`: three-way per bit, only the bits the sender changed apply, host wins a bit on conflict; handles clears, so used for every bitset. **SUM** `SS_SUM`: signed per-element delta (width 1/2/4); `SSF_CLAMP0` clamps at 0 on the host. **MAX** `SS_MAX`: element-wise unsigned max. **LEX** `SS_MAX_LEX`: a multi-word number, the later value wins whole. **HO** `SSF_HOST_ONLY`: guests never send it and their drift is reverted. **CUSTOM** `SSF_CUSTOM`: writes go through the write hook (`clock_write_hook`, then `world_write_hook`).
 
-**Per-PC bits in a shared region:** `ss_region_t` can mark bits as this PC's own (`ign_period`, `ign_off`, `ign_mask`: in every logical byte k with k % period = off, the masked bits): they read as 0 when collecting and are never overwritten when applying. `monster_table` uses it for +32 bit 0x80 of every 36-byte record ("an actor of it exists on this PC", set by `FarmMonsterMng_Tick` +0x1E4540, cleared by `MonsterFarm_TickMonsterSlot` +0x1E4A10 and at load), so a second player entering a barn sees the monsters there.
+**Per-PC bits in a shared region:** `ss_region_t` can mark bits as this PC's own: `ign_period` plus either `ign_off`/`ign_mask` (one byte per period) or `ign_pat` (a mask per byte of the period). They read as 0 when collecting and are never overwritten when applying. `monster_table` (`k_monsterTableOwn`, per 36-byte record): +22..+23 location code (`FarmMonster_AdvanceLocationCodeWaypoint` via `FarmMonster_WalkBarnWaypointsTowardField` +0x17FB50), +26..+29 x/y (`MonsterFarm_TickMonsterSlot` +0x1E4A10 copies the barn actor's position), +32 0x70 work state, +32 0x80 "an actor exists here" (`FarmMonsterMng_Tick` +0x1E4540; so a second player entering a barn sees the monsters there), +34 0x01 (flags 0x10000, "out working today"; `FarmMonster_TickFarmWorkStateMachine` +0x17F8F0). Everything else stays shared: name, species, home room, affinity, 0x100 party, 0x200/0x400 work orders, 0x800 companion request, 0x1000 used, 0x20000 seeded, 0x40000 plant. Each PC's roster walks its own copies; tiles, bin and gold come from the host's roster (Day processing). `sys_flags` uses `k_sysFlagsOwn` (System file, below).
+
+**Traffic log.** Per region the engine counts runs sent, runs applied and host conflicts (`ss_region_traffic`). While someone shares the world, every PC logs "world traffic, last minute (runs out/in)" with each region that moved, so churn shows as a region that is in every line.
 
 **Heap regions** (game flags, clock, weather, item pages, farm tiles/soil/objects, search spots, villager records, barn names/fodder) are re-resolved on every collect; a NULL base is skipped. A changed block pointer counts as a re-created object: a guest re-baselines that block and asks for a full snapshot.
 
-### Catalogue (`state_regions.h`: 61 regions, 137,133 bytes; full snapshot bound 140,439 bytes)
+### Catalogue (`state_regions.h`: 62 regions, 137,130 bytes; full snapshot bound 140,448 bytes)
 
 Built from the save serializer: `rf3BackupSaveDataBuild` (+0x7D6F0) reads every live source below; `rf3BackupLoadDataApply` (+0x7F770), `Save_DeserializeInventory` (+0x7F1E0) and `MonsterFarm_RestoreFromSaveData` (+0x1E2F10) write them back. Some fields are kept by the game in the save buffer itself ("in place": the live address is the save-buffer address; `rf3BackupContinueJustInit` +0x81010 restores them raw).
 
@@ -281,7 +284,7 @@ Item pages: `*g_itemDatabase` (+0xE6EED0) + page offset → a 24-byte `Inventory
 
 | Region | Location | Bytes | Rule | Notes |
 |---|---|---|---|---|
-| npc_6, npc_friendship, npc_26, npc_daily, npc_56, npc_outings, npc_220, npc_gift_bits, npc_cards | `*(*(+0xE9C490) + 8·id)`, id 1..23, `NpcFriendshipEntry_t` (272 B) | 23 × 39 | HW; BITS for +52, +249, +252 | fields +6 (2), +12..+19 (friendship u32, line cursor, +17, +18), +26 (2), +52 daily bits (talked, gift today, dating, date state), +56..+58, +214 outing counter, +220..+233, +249 first-gift bits, +252 cards. Serializer loop at +0x7E620. |
+| npc_6, npc_friendship, npc_26, npc_daily, npc_56, npc_outings, npc_220, npc_gift_bits, npc_cards | `*(*(+0xE9C490) + 8·id)`, id 1..23, `NpcFriendshipEntry_t` (272 B) | 23 × 38 | HW; BITS for +52, +249, +252 | fields +6 (2), +12..+19 (friendship u32, line cursor, +17, +18), +26 (1), +52 daily bits (talked, gift today, dating, date state), +56..+58, +214 outing counter, +220..+233, +249 first-gift bits, +252 cards. Serializer loop at +0x7E620; the synced fields are exactly the ones it saves (+27 is runtime and not synced; +188/+192/+196 are saved but local). |
 | npc_bonus | +0xE729B0 (in place) | 2,700 | HW, CUSTOM | 27 × 100-byte bonus records of NPCs whose actor is not loaded |
 | npc_equipment | +0xE914FC (in place) | 6,804 | HW | 27 × 9 `Save_Item_t` |
 | card_bits | +0xE94218 (in place) | 108 | BITS | children 24..26 direct; 1..23 mirror +252 on save |
@@ -310,7 +313,7 @@ House, farm, barn and storage levels and fashion unlocks are game flags; the sav
 
 | Region | Location | Bytes | Rule | Notes |
 |---|---|---|---|---|
-| monster_table | +0xE98FB0 | 7,200 | HW; +32 bit 0x80 per PC | `g_MonsterFarmTable`, 200 × 36 B (file +0x1BDB0) |
+| monster_table | +0xE98FB0 | 7,200 | HW; per-PC bytes `k_monsterTableOwn` | `g_MonsterFarmTable`, 200 × 36 B (file +0x1BDB0) |
 | monster_bonus | +0xE7343C (in place) | 20,000 | HW, CUSTOM | 200 × 100 B |
 | barn_names | `*(+0xE9ABE0) +0` | 251 | HW | `g_farmMonsterMng`: 10 × 25 names + active count +250 |
 | fodder | `*(+0xE9ABE0) +252` | 2 | SUM u16, clamp 0 | file +0x48 |
@@ -327,14 +330,23 @@ House, farm, barn and storage levels and fashion unlocks are game flags; the sav
 | fish_biggest / fish_smallest | +0xE942AC / +0xE942F4 (in place) | 72 / 72 | MAX u16 / HW | |
 | minimap_revealed | +0xE956B0 | 1,440 | BITS | shared because only the host's save persists it |
 
+**System file (`rf4_sys.sav`)**
+
+| Region | Location | Bytes | Rule | Notes |
+|---|---|---|---|---|
+| sys_flags | +0xE704B0 (system buffer +0x10..+0x23) | 20 | BITS, per-PC `k_sysFlagsOwn` | +0x10 `g_saveConfigFlags`: shared bits 0..5 (bit 0 game cleared, gates Extra Orders; 1 married once; 2/3 marriage kind; 4/5 script bits) and 9 (all Newlywed spouses unlocked); per PC: bit 6 (save bank), bit 10 (voice language), unused bits. +0x14/+0x16 current slot per bank: per PC. +0x18 script system flags 0..26: per PC (no writer in the exe). +0x1C spouse-cleared bits (`Script_VMOp_MarkSpouseCleared`): shared. +0x20 NPC presence (`ScriptVMOp275`): shared. The host's next slot save writes them into its `rf4_sys.sav`. |
+
+Not synced: slot occupancy, slot rows (`g_saveSlotMetadata` +0xE70990), spouse arrays (system buffer +0x30/+0x90) and names (+0x1E90), written from the saving PC's live state by `Save_UserSlot_Init` (a guest no longer saves). Rune Medals (+0xE704CC, ticker +0xE704C8, `RuneMedal_PassiveTick` from `Calendar_FastForwardForSleep`) are each player's own, carried in payload v4 (§6); a new guest starts at 0, because a copy of the host's medals would convert into shared gold (`Currency_ConvertMedalsToGold`, op 675). Achievements: the in-game record is game flags (`GameFlags_WritePacked_OrAchievement` → `GameFlags_WriteField`, shared); the Steam unlock (`Achievement_SetCount`) happens on the PC that runs the write.
+
 ### Live refresh (`world.c`)
 
 The write hook sees the old and new bytes of the `SSF_CUSTOM` regions, records what changed and lets the engine write; `world_tick` then does per changed element what the game's own code does after the same change.
 
 - **crop_tiles** (up to 24 per frame, any field). Tile +24 soil pointer, +32 sprite, +40 archive id, +42..+46 flags/radius/stage/overlay, +47 field index, +56 hit link are runtime. Kind 0 → `FarmTile_DestroyAndClear`; else +47 = field, release the sprite if kind or place changed on the displayed field, `Crop_FinalizeTickResolve` (also for fields not on display), then on the displayed field `MapEntity_RecomputeTileLink` (with the fade-in, `sprite +964`) when sprite or hit link are missing, else `Crop_FinalizeWriteState`. Rocks, stumps, weeds, branches and ore are tile kinds 1..37 and take the same path.
 - **field_objects.** 512 u16 records: bit 0 used, bits 1..10 room, bits 11..15 hits left; used with a value below 0x800 = destroyed today. Dynamic tiles at map work +224 (count +9, ≤ 32) point at their record through tile +16. For a changed record a live tile points at: destroyed → `FarmTile_DestroyAndClear`; fewer hits → lower tile +8; a room mismatch → detach (`+16 = NULL`, logged).
-- **entity_registry.** `dword0 = item<<16 | 0x8000 active | room`, `dword1 = y<<16 | x`. The visual is a `"furniture"` actor (task name string +0x4E5528, child of `g_gameMainTask`, actor +560 slot, +8 item+2048, +88/+92 Q12 place) whose tick rewrites the record every frame. While the map is settled (no `GSF_ARRIVING`/`GSF_FADE`), per changed slot: skip the slot the local player carries; remove extra or stale visuals (dirt clouds + `Task_MarkForDestruction`); spawn one with `TileObject_SpawnFurnitureVisualTask` for an active record in this room (room = `g_currentRoomId`, or none while `g_inputSuppressedFlag` +0xE94FD3 or main-task work +8 bit 1 is set); move it when x/y differ.
-- **npc_bonus / monster_bonus.** A loaded actor carries its record in stats+416 (`Equipment_ApplyBonuses` at spawn) and writes it back on despawn (`Save_SerializePlayerEquipment`, called by `Task_MarkForDestruction`, saves and `Sleep_RestPlayerAndVillagers`), which would clobber a newer synced record. So when a record changes and its actor is loaded here, it is pushed into the actor: stats+416..+515 = record, stats+0 = HP, stats+8 = record+4, stats+4 = RP << 12. Villager id 1..26: `*(*(+0xE9C490) + 8·id) +64`; monster slot: the 11 actors at `*(+0xE9ABE0) +256+8j → +0` and party actors 1..2 with `+486 == slot`.
+- **entity_registry.** `dword0 = item<<16 | 0x8000 active | room`, `dword1 = y<<16 | x`. The visual is a `"furniture"` actor (task name string +0x4E5528, child of `g_gameMainTask`, actor +560 slot, +8 item+2048, +88/+92 Q12 place) whose tick rewrites the record every frame. While the map is settled (below), per changed slot: skip the slot the local player carries; remove extra or stale visuals (dirt clouds + `Task_MarkForDestruction`); spawn one with `TileObject_SpawnFurnitureVisualTask` for an active record in this room (room = `g_currentRoomId`, or none while `g_inputSuppressedFlag` +0xE94FD3 or main-task work +8 bit 1 is set); move it when x/y differ.
+- **npc_bonus / monster_bonus.** A loaded actor carries its record in stats+416 (`Equipment_ApplyBonuses` at spawn) and writes it back on despawn (`Save_SerializePlayerEquipment`, called by `Task_MarkForDestruction`, saves and `Sleep_RestPlayerAndVillagers`), which would clobber a newer synced record. So when a record changes and its actor is loaded here, it is pushed into the actor: stats+416..+515 = record, stats+0 = HP, stats+4 = RP << 12, then `Actor_RecomputeStats` (+0xB0180, 12 bytes checked) rebuilds the derived stats as the game does after a level-up: `Actor_LoadBaseStatsFromTemplate` copies the record's base values (stats+420.. → stats+8..), adds the tamed-monster level bonuses (farm slot +486) and the NPC equipment, and keeps HP/RP; HP and RP are then clamped to the new maxima. Villager id 1..26: `*(*(+0xE9C490) + 8·id) +64`; monster slot: the 11 actors at `*(+0xE9ABE0) +256+8j → +0` and party actors 1..2 with `+486 == slot`.
+- **Settled map** = map task, map tiles, no `GSF_FADE` / `GSF_ARRIVING`, and main-task work +16 = 0. `MapTransition_TickFadeOutWait2_SpawnChildAndFadeIn` (+0x87AA0) clears `GSF_FADE`, sets work +16 = 1 and spawns the next scene; `MapTransition_TickChildWait_RecreateFadeAndContinue` (+0x87B60) waits for +16 = 0 and sets `GSF_FADE` again. In between, neither flag is up while the next map or screen loads (a box screen too, so map objects wait until it closes). If +16 stays set for 30 s in the field, it is ignored (logged once). Verified safe: `MapEntity_RecomputeTileLink` only creates a missing sprite or hit link (no duplicates); `FarmTile_QueueSpriteForDeferredRelease` nulls +32/+56 and queues into a 2,048-entry ring that `RenderResource_DrainDeferredReleaseRings` empties one frame later, every frame, which 24 tiles per frame cannot fill.
 - **Town-event bit.** Invariant: request word bit 0x4 ⇔ `REG_SUBEV_NOW` (game-flags bit 162, width 9) ≠ 0 (set by op 536, cleared by op 549). On the host, after a session was seen, every 30 frames with no local scene: if the invariant failed for 180 frames, set or clear 0x4 to match and log it. `request_word` being BITS already avoids most losses.
 
 ### Allocation (`world.c`)
@@ -359,7 +371,7 @@ Verified with the bot: registry slots 63 and 62 granted, freed when it left.
 **Rules (guest = a guest in a session):**
 
 - Guest, all three `Day_OnAdvance` sites: only `Sleep_RestPlayerAndVillagers` and the bit-1 clear run; the day is pending until the host's full snapshot, after which `world_on_full_applied` runs `Day_RefreshNpcSchedules` (fallback: session end or 1,800 frames).
-- Guest, calendar callbacks: the two indirect calls in `Calendar_FastForwardForSleep` go through a dispatcher that skips `Crop_AdvanceAllTilesForSleep`, `Calendar_OnDayBoundary_RefreshMonsterFarm` and `Map_RollAndRespawnDaily`.
+- Guest, calendar callbacks: the two indirect calls in `Calendar_FastForwardForSleep` go through a dispatcher that skips `Crop_AdvanceAllTilesForSleep` (6:00) and `Map_RollAndRespawnDaily` (hourly table, work +0x48, registered by `FarmFieldTask_Spawn`). `Calendar_OnDayBoundary_RefreshMonsterFarm` runs: it plays each roster entry's work state machine from entry +56 to the end of the day, then sets +56 = 0 (skipping it left +56 at the previous day's end, so a guest's barn monsters stood still all day). On a guest it writes only per-PC `monster_table` bytes, and its one tool-hit call returns 0. `Day_RefreshNpcSchedules(0, NULL)` is safe: its argument reaches `Schedule_GetNpcStateForToday`, which ignores it.
 - Guest, farm monsters: the single `TileObject_ApplyToolHit` call in `FarmMonster_TickFieldSweepToolUse` returns 0 (the monster still walks and animates; no tile, bin or gold changes).
 - Guest, weather: both calls of `Weather_TickFieldEffects_RainWaterStormDebris` are skipped.
 - Guest, shipping: skipped (§3).
@@ -369,28 +381,28 @@ Verified with the bot: registry slots 63 and 62 granted, freed when it left.
 
 | What | Why |
 |---|---|
-| each player's record, skills, item pages, held item, outfit, gender, watering can, position | per-player; the guest's copy goes to the sidecar (§6) |
+| each player's record, skills, item pages (the item in hand is equipment slot 0), food buff, outfit, gender, watering can, Rune Medals, position | per-player; the guest's copy goes to the sidecar (§6) |
 | clock seconds, calendar work +24.. (previous time, increment, flags, running byte +60, rolled mask +64) | per-PC; seconds would make the clock region change every frame |
 | weather +0x3C accumulator, +0x62..+0x6F wind | advanced every tick from the gameplay RNG |
 | villager +188/+192/+196 (room, x, y), +20, +48, +72..+88, +64 actor pointer | NPC positions are local; runtime state the loader resets |
 | NPC AI, drops, effects | local to each PC; drops exist only on the PC that rolled them |
 | companions (`g_playerActor[1..2]`) | each PC runs its own party; the others see copies (§8). Two players can recruit the same villager at once |
 | monsters | not memory regions: shared per place by the map authority's stream (§10) |
-| live farm-monster positions (`Save_SerializeMonsterFarm` roster, file +0x1D9D0), monster_table +32 bit 0x80 | local; the bit is excluded with the per-PC mask |
+| live farm-monster positions (`Save_SerializeMonsterFarm` roster, file +0x1D9D0), monster_table location, x/y, work state, actor-here bit | local; per-PC bytes `k_monsterTableOwn` |
 | appearance change `g_playerAppearanceCharId` +0xE9AC38; difficulty/sound bits `g_globalGameStateFlags & 0x4000C780` | per-player |
 | scene context (+0xE98F68, +0xE98F98/+0xE98FA0), flag mirrors in the save | ephemeral or derived |
-| `rf4_sys.sav` (Rune Medals, achievements, slot names in `g_saveSlotMetadata` +0xE70990) | not part of the slot |
+| `rf4_sys.sav` slot rows, occupancy, current slot, spouse arrays and names; voice and bank bits | per PC (system file); shared flags are region `sys_flags`, medals are in the payload |
 
 ### Known conflict risks
 
 1. **Two players in one box** would duplicate or lose items under HW; solved by the container locks (§12). Moving items between two different boxes is safe.
 2. **Same-window field edits:** HW keeps the host's tile; the allocation pools keep host and guests from picking the same free tile, but two players editing the same existing tile in one window still resolve host-wins.
-3. **field_objects allocation:** two PCs entering different maps start from different room-hashed indexes; a collision is still possible when the hashed ranges overlap. The detach stops corruption, but that object stops being shared.
-4. **monster_table carries farm-work AI state** (+22 room code, +32 flags, work anchor) that the guest's roster still writes; the per-PC 0x80 bit is excluded, the rest may still churn conflicts (watch `ss_get_stats()->conflicts`).
-5. **Loaded barn actors:** a barn monster loaded on two PCs keeps its own HP/level on each until it despawns; the later write-back wins. A barn monster out with another player is suspended here (§8).
+3. **field_objects allocation:** two PCs entering different maps start from different room-hashed indexes; a collision is still possible when the hashed ranges overlap. The detach stops corruption, but that object stops being shared. Watch the log for "object record N was reused".
+4. **monster_table** churn is removed: the bytes the barn roster and barn actors write on every PC are per-PC (`k_monsterTableOwn`). A remaining conflict is two PCs changing a shared byte in one window (party, a companion request, naming, affinity).
+5. **Loaded barn actors:** a barn monster loaded on two PCs carries its own HP/level copy until it despawns, and the later write-back wins. A newer synced record is pushed into a loaded actor with a full stat recompute (Live refresh). A barn monster out with another player is suspended here (§8).
 6. **Multi-bit REG_ fields** under BITS can merge two values into a third when written in the same window (rare: story fields are written by events that run on one PC at a time, §13).
-7. **Unknown villager fields** (+6, +17, +18, +26, +56..+58, +220..+233): if one is per-frame runtime state it will churn HW traffic.
-8. **Uncertain classes:** `family_name` (probably the child's name; its block is memset on scene unload), `tame_ring` (world or per-player?).
+7. **Villager fields** (+6, +17, +18, +26, +56..+58, +220..+233) are all fields the save serializer persists (loop at +0x7E620), not runtime state; +27 was runtime and is no longer synced. Per-frame churn would show in the traffic log.
+8. **Classes decided:** `family_name` (+0xE3CBB7, written by `ScriptVMOp_CommitMarriageToSpouseAndFireAchievements`, read by NPC names, dialogue codes and the calendar) is the world's family name: shared HW. `tame_ring` (`g_monsterTameRecentItemsRing_3slot`, read and written by `MonsterTame_RollAttemptWithItem`) is world state used by whichever PC rolls (the map authority, §10): shared HW; two authorities rolling in one window keep the host's ring.
 9. **`Calendar_SetAbsoluteDateTimeAndAdvance` sets calendar work +64 to 0xFFFF**; whether readers of +64 (`RuneMedal_PassiveTick` tests bit 2) do extra work is untested.
 10. **Check, then take:** a quest script that counts items and then takes them with op 428 can lose the race between the two ops.
 
@@ -400,15 +412,15 @@ Verified with the bot: registry slots 63 and 62 granted, freed when it left.
 
 **Frey or Lest.** When the payload's `is_frey` differs from this world's player, the guest switches its own player with `Player_SetCharacterVariantLestOrFrey(actor, lest, 0)` (+0x166060, first 12 bytes checked): model, clip set, scale, shop and minimap icons, then its character-change transform and equipment rebuild, the way the game does it. Only this PC sees it; the host's save keeps its own player. Verified with `RF4MP_TEST_SWAP_GENDER` (§17).
 
-### Payload (`GuestPayload`, version 3, 3,328 bytes)
+### Payload (`GuestPayload`, version 4, 3,340 bytes)
 
 | Offset | Field | Source |
 |---|---|---|
-| 0 | u16 version (3), u16 bag slot count | bag page +8 |
+| 0 | u16 version (4), u16 bag slot count | bag page +8 |
 | 4 | stats_live[28] | actor stats (+0x130) +0..+27 |
 | 32 | record[100] | stats+416..+515 (level u16 +440, xp u32 +444) |
 | 132 | skills[320] | `*(actor+0x138)`: 40 × {u32 level, u32 xp} |
-| 452 | held[28] | actor +496 |
+| 452 | food_buff[28] | actor +496: the record of the food whose buff is active. `Item_UseOnActor` (+0xB4150) copies the eaten item's record there and sets the timer; `Actor_RecomputeStats` adds its stats; `Actor_PreTickFrameCleanupAndDecay` counts the timer down and clears the item id at 0 |
 | 480 | u16 outfit | actor +488 (the real outfit while a costume is on, §9) |
 | 482 | u8 is_frey | actor +568 bit 0x8000000 clear |
 | 483 | u8 watering_can | ActorInner +1855 |
@@ -416,8 +428,11 @@ Verified with the bot: registry slots 63 and 62 granted, freed when it left.
 | 792 | bag[60][28] | page 1 |
 | 2472 | rune[30][28] | page 2 |
 | 3312 | u32 wallet[4] | gold, lumber, stone, compost (+0xE94FA0..); applied only for a resource that is not shared |
+| 3328 | u32 food_timer | actor +528 (days × 0x2A30) |
+| 3332 | u32 rune_medals | +0xE704CC; applied on a guest (capped 20,000) |
+| 3336 | u32 reserved | 0 |
 
-Version 2 is version 3 without the wallet (3,312 B); the sidecar reader accepts both, `M_PAYLOAD` only v3.
+The item in hand is equipment slot 0 (`Player_TickConsumeHeldItemAndApplyEffect` reads ActorInner +0x678 → +0x18); actor +0x108 is the carried actor (runtime, §7). v2 (3,312 B) = v3 without the wallet; v3 (3,328 B) = v4 without timer and medals. The sidecar reader accepts all three, `M_PAYLOAD` only v4. From v2/v3 the buff is cleared, because a zero timer would never expire it. A guest with no record, or a v2/v3 record, starts with 0 medals.
 
 ### Sidecar `rf4_sNN_mp.sav`
 
@@ -701,6 +716,8 @@ A shared box can be open on one PC at a time. The host owns the table `s_owner[p
 
 **Close.** `locks_tick` watches GSF 0x800, cleared by `Game_TickAfterFadeOutInitTwinFadeInAndInterrupt` (+0x87D16) after the return fade; boxes are released 10 frames after it drops. The release (10 frames) is longer than the delta period (6), so the last item changes travel ahead of it on the ordered channel; a grant also goes out 10 frames after it is decided, so the requester first gets the previous holder's contents. A denial goes out at once.
 
+**Verified.** Op 375's own first call returns 1 (dispatch), then 0 once `ScriptVMHelper_WaitForFadeAndSceneChange_ReturnDoneWhen3` is done, so a few frames of 1 while the lock is asked for are the op's normal contract. The deny path returns 0 before `World_DispatchInteractionEvent`: no fade, no GSF 0x800, no main-task work +8 bit 4, no controller resume; the script goes on to its next statement and the scene ends normally. GSF 0x800 is set by `World_FireTrigger` at fire time and cleared only at +0x87D16 after the return fade (no other immediate clear of 0x800), so it covers the whole screen.
+
 **Op 428** (quest item take): acquires every shared box except the shop box, all or nothing, runs the original, releases. Refused: it keeps asking every 30 frames with one toast "Waiting for someone to close their storage." (it cannot be skipped: the script would pay without taking).
 
 **Deposits** (held item thrown at a box) never wait and are never refused. A guest sends `M_DEPOSIT` and clears its hand as a success does (`Item_PackSlotFields(slot, 0, 0, 0)`, slot +24 kept). The host applies it with `Inventory_AddItemToPage` (+0x46640), or queues it (up to 128) while another player holds that box. What does not fit returns in `M_DEPOSITBACK` to the depositor's bag; anything left is logged as lost. So two deposits into the bin never overwrite each other.
@@ -836,13 +853,13 @@ All drawing goes to ImGui's background draw list from the `SDL_GL_SwapWindow` ho
 **Unit tests** (host-only, no game):
 
 - `tests/net_test.c` (`build_net_test.bat`): handshake + accept blob, rejection and hostname lookup, unreliable, 10,000 ordered messages each way, a 4 MB message, 20% loss + reordering with a 2 MB message inside 3,000, throughput at 100 ms RTT clean and with 1% loss, a frozen game thread keeps the link while a silent peer times out, three guests with a fourth turned away, broadcast, leave + rejoin, shutdown.
-- `tests/state_sync_test.c` (`build_state_sync_test.bat`, `/W4 /WX`): one host and two guests with fake images and pointer-reached blocks; every rule and addressing mode, crossing messages, rebinds, host-only restore; checks the real catalogue (61 regions, 137,133 bytes; full snapshot bound 140,439).
+- `tests/state_sync_test.c` (`build_state_sync_test.bat`, `/W4 /WX`): one host and two guests with fake images and pointer-reached blocks; every rule and addressing mode, crossing messages, rebinds, host-only restore; checks the real catalogue (62 regions, 137,130 bytes; full snapshot bound 140,448). The per-byte ignore pattern (`ign_pat`) is covered by a scratch test so far, still to be folded into `state_sync_test.c`.
 - `tests/sidecar_test.c` (`build_tests.bat`): the sidecar container.
 - `tests/upnp_probe.c` (`build_upnp_probe.bat`): `--selftest` (parsers and a fake IGD, 44 checks), or the real router (§4).
 
 **`mode=local`** (§3): puppet echo 30 frames late, 32 units right; PvP hits on the echo; companion copies beside the echo; the echo named "Echo" in the HUD; shared monsters with `RF4MP_MON_ECHO`.
 
-**Bot guest** (`tests/bot_guest.c`, `build_bot.bat`): `bot_guest.exe <RF4S.exe> <slot file> [host] [port] [seconds]`. It joins with RF4S.exe's identity, receives the save folder, reports the slot as loaded, applies the full snapshot to a fake memory image, echoes the host's player state back 48 units to the left (the host sees a puppet), adds 500 G through a `gold` delta after 15 s, reports `PF_IN_BED` at `BOT_BED_AT` seconds (default 25, 0 = never) and runs its own night when it sees the host's `PF_NIGHT` while in bed, and logs every received delta by region. It polls a command file (`BOT_CMD`, default `bot_cmd.txt`; read, then deleted), one command per line: `bed 1|0`, `gold N`, `dump F`, `tile F S w0 w1 w2`, `till F X Y`, `clear F S`, `ask P N` (an allocation pool, §5), `give P`, `pools`, `ptill F X Y` (till from the pool like a real guest), `comp R C` / `comp off` (stream a companion of char C that is barn record R, 96 units left of the host), `quit`.
+**Bot guest** (`tests/bot_guest.c`, `build_bot.bat`): `bot_guest.exe <RF4S.exe> <slot file> [host] [port] [seconds]`. It joins with RF4S.exe's identity, receives the save folder, reports the slot as loaded, applies the full snapshot to a fake memory image, echoes the host's player state back 48 units to the left (the host sees a puppet), adds 500 G through a `gold` delta after 15 s, reports `PF_IN_BED` at `BOT_BED_AT` seconds (default 25, 0 = never) and runs its own night when it sees the host's `PF_NIGHT` while in bed, and logs every received delta by region. It polls a command file (`BOT_CMD`, default `bot_cmd.txt`; read, then deleted), one command per line: `bed 1|0`, `gold N`, `dump F`, `tile F S w0 w1 w2`, `till F X Y`, `clear F S`, `ask P N` (an allocation pool, §5), `give P`, `pools`, `ptill F X Y` (till from the pool like a real guest), `comp R C` / `comp off` (stream a companion of char C that is barn record R, 96 units left of the host), `saved` (send `M_SAVED`, as a guest's save menu does), `quit`.
 
 **Test knobs** (environment; read once unless noted):
 
@@ -912,15 +929,15 @@ All drawing goes to ImGui's background draw list from the `SDL_GL_SwapWindow` ho
 7. **Mirror visuals for species post-ticks:** 205/206, 222, 237, 246..248, 164/165/249 shown (§10 Species visuals); 241 spike flash, AI-action auras and status effects open.
 8. **Maze runs:** numbered per (day, area); entering joins a run another player is on, else a new run (§10 Maze floors). Joining needs two PCs to verify.
 9. **Dedicated server** (§19).
-10. **The guest's save menu is not blocked;** it writes into the redirected copy (discarded next join) and uploads the character.
-11. **Held item at actor +496 (+0x1F0):** the payload saves it as the held item, but `Actor_PreTickFrameCleanupAndDecay`'s food-buff timer clears it, so it is likely the eaten-food record (`puppet.c` uses +0x108 for the carried item). Check before relying on it.
-12. Conflict risks of §5 (monster_table churn, field_objects collisions, loaded barn actors, uncertain classes).
-13. `world.c` uncertain parts: `RecomputeTileLink`/`FinalizeWriteState` called from the frame hook (sprite duplicates or the release-ring assert); whether `GSF_ARRIVING|GSF_FADE` covers the whole room transition (furniture spawn race); record push with HP above a stale max (derived stats until respawn); a guest skipping `Calendar_OnDayBoundary_RefreshMonsterFarm` (roster timers +56); `Day_RefreshNpcSchedules(0, NULL)` alone; `Map_RollAndRespawnDaily` really hourly.
+10. **Guest save menu:** done (§3 Saving): nothing written locally, the character uploaded, toasts on both sides. Not verified in game.
+11. **Actor +496:** done: it is the food buff (with its timer at +528), payload v4 (§6). Not verified in game.
+12. Conflict risks of §5: monster_table churn and `npc_26` fixed, classes decided, traffic log added; field_objects collisions and loaded barn actors remain (§5 risks 3, 5).
+13. `world.c` checks: done (§5 Live refresh, Day processing): tile links safe, settled map now also waits for main-task work +16, record push recomputes stats, the guest runs the 6:00 farm-monster catch-up, the schedule refresh and the hourly debris roll confirmed. Not verified in game.
 14. Puppet: minimap marker done (§7 "Minimap"), not verified in game; markers are Lest/Frey icons, not player-coloured. No face animation to replicate; effect belts left as created.
 15. HUD: tags placed from the skeleton (head joint + 0.45, an estimated proportion) and the image placement traced through input (stretch), not through the final draw; needs one `hud_debug` run to confirm the joints lie on the body. Non-Latin names render from Windows fonts (not verified in game).
-16. Lock checks: deny path ends the interaction cleanly; several frames of op 375 returning 1; GSF 0x800 held for the whole screen.
+16. Lock checks: done, verified by code reading (§12 Verified); no change needed.
 17. One unexplained game close during a room change (QA 2, first run, not reproduced).
-18. `rf4_sys.sav` data (Rune Medals, achievements, slot names) is not covered.
+18. `rf4_sys.sav`: sys flags shared (`sys_flags`), medals per player (payload v4), slot rows per PC (§5 System file). `sys_flags` after a guest marriage not verified in game.
 19. **Boss-room intro skip** for late joiners (§13 Boss rooms): not verified in game; the action-table wrapping touches 20 op slots for every scene (pass-through unless skipping).
 
 ## 19. Future: dedicated server (after everything runs)
@@ -945,7 +962,7 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | **Globals** | | | |
 | `g_playerActor[3]` | +0xE15078 | `Actor_t*[3]` inline; [0] = this PC's player, [1..2] companions | mp.c, puppet.c, pvp.c, world.c, monsters.c, companions.c, charmodel.c, hud.cpp |
 | party ActorInner array `g_partyInner` | +0xE15090 | `ActorInner_t*[3]`, adjacent to `g_playerActor` (creator's index 3); saved/restored | puppet.c |
-| `g_gameMainTask` | +0xE12878 | `Task_t*`; parent of puppets, mirrors, companion puppets; work (+0xB0) +8 bit 1 | puppet.c, world.c, locks.c, monsters.c, companions.c, events.c |
+| `g_gameMainTask` | +0xE12878 | `Task_t*`; parent of puppets, mirrors, companion puppets; work (+0xB0) +8 bit 1, +16 transition child running | puppet.c, world.c, locks.c, monsters.c, companions.c, events.c |
 | `g_currentMapTask` | +0xE15188 | non-NULL in the field | mp.c, puppet.c, pvp.c, world.c, monsters.c, companions.c, charmodel.c, hud.cpp |
 | `g_currentScene` | +0xE98FA8 | non-NULL in scenes/events; +4 scene type (target pick rule) | mp.c, puppet.c, pvp.c, world.c, monsters.c, companions.c, charmodel.c, events.c, hud.cpp |
 | `g_globalGameStateFlags` | +0xE94F6C | u32: 0x8000000 fade, 0x800000 arriving, 0x400000/0x1000 not in game, 0x800 field menu | mp.c, puppet.c, pvp.c, world.c, locks.c, monsters.c, companions.c, charmodel.c, events.c, hud.cpp |
@@ -953,6 +970,8 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | `g_inputSuppressedFlag` | +0xE94FD3 | u8 | world.c |
 | `g_itemDatabase` | +0xE6EED0 | → pages at +0x00..+0x50 (§5): header +0 → slots, +8 u16 count; slot 48 B: +0..+27 item, +24 kept on deposit, +28 flags | mp.c, locks.c, state_regions.h |
 | `g_goldAndMaterials` | +0xE94FA0 | u32 gold, lumber, stone, compost | mp.c, state_regions.h |
+| `g_runeMedals` | +0xE704CC | u32, payload v4 | mp.c |
+| system buffer flags | +0xE704B0..+0xE704C3 | region `sys_flags` | state_regions.h |
 | `g_playerEquipmentBonus` | +0xE7294C | 100-byte player record; +32 equip flags (outfit bits 18..23) | mp.c, puppet.c, charmodel.c |
 | `g_saveConfigFlags` | +0xE704B0 | u32 bit 0x40 = Newlywed bank | mp.c |
 | `g_itemDiscoveredBitset` | +0xE94110 | u32 word saved/restored around `Item_SpawnVisualTask` | puppet.c |
@@ -994,7 +1013,7 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | `g_sceneActionHandlerTable` | +0x4DB790 | slots 204 (+0x4DBDF0), 375 (+0x4DC348), 376 (+0x4DC350), 428 (+0x4DC4F0) | sleep.c, locks.c |
 | **Structures** | | | |
 | `Task_t` | via the globals | +0x18 → pool (+112/+116 paused), +0x20 flags (0x100 kill, 0x5000000/0x2000000 spawn class), +0x30 pre-tick, +0x38 tick, +0x40 post-tick, +0x48, +0x50 destroy, +0x58 parent, +0x60 first child, +0x70 next child, +0xB0 work | puppet.c, pvp.c, world.c, monsters.c, companions.c, charmodel.c |
-| `Actor_t` (600 B) | via `g_playerActor`, puppets, mirrors | +0x08 char, +0x0C appearance char, +0x10 status flags (0x1 player, 0x2 NPC, 0x4 wild, 0x10 item, 0x100 projectile, 0x200 party/companion, 0x800 boss/chest, 0x4000 riding, 0x8000 ridden, 0x10000 event defeat, 0x10000000 hidden), +0x18 node, +0x20 model, +0x30 hit-stop (2 × u16), +0x38 u16 timer, +0x48 anim-end cb, +0x50 height, +0x54 room, +0x58/+0x5C x/y, +0x60 depth, +0x64 prev x/y/z, +0x70 velocity, +0x7C push drift, +0x88..+0x90 scale, +0x9C facing, +0x9E, +0xA2 tilt, +0xB0, +0xCC/+0xD0 render offsets, +0xE8/+0xF0/+0xF8 hit volumes, +0x108 (264) carried/mount/rider, grabbed actor (grab-slam), owner of a 0x8000 attacker, thrower of an item, +0x110 (272) carrier (carried victim), +0x118 (280) last victim, +0x120 (288) last attacker, +0x128 AI ctx, +0x130 stats, +0x138 skills, +0x1A8 ActorInner, +0x1CC action state / clip ordinal (13 defeat, 14..16 grab-slam, 17/18 carry), +0x17C (380) a thrown item's record, +0x1D0 clip, +0x1D8 model, +0x1E8 (488) outfit, +0x1F0 (496) held item, +0x220/+0x222/+0x22C bases, +0x238 (568) control flags (0x4 char change pending, 0x20 untouchable, 0x40 skip range cull, 0x80, 0x8000000 Lest, 0x20000000 outside camera range, 0x40000000 dying), +0x23C misc combat flags (0x4 culled, 0x10000 boost), +0x250 signal slot (+160 seat matrix, +196 seat position, +224/+232/+240 models), +0xA4 (164) hit frames, +0x1E6 (486) i16 `Actor_SpawnByCharId` a3 (≥ 0 event-spawned: player-side hits only, event defeat) / farm slot | mp.c, puppet.c, pvp.c, world.c, monsters.c, companions.c, charmodel.c |
+| `Actor_t` (600 B) | via `g_playerActor`, puppets, mirrors | +0x08 char, +0x0C appearance char, +0x10 status flags (0x1 player, 0x2 NPC, 0x4 wild, 0x10 item, 0x100 projectile, 0x200 party/companion, 0x800 boss/chest, 0x4000 riding, 0x8000 ridden, 0x10000 event defeat, 0x10000000 hidden), +0x18 node, +0x20 model, +0x30 hit-stop (2 × u16), +0x38 u16 timer, +0x48 anim-end cb, +0x50 height, +0x54 room, +0x58/+0x5C x/y, +0x60 depth, +0x64 prev x/y/z, +0x70 velocity, +0x7C push drift, +0x88..+0x90 scale, +0x9C facing, +0x9E, +0xA2 tilt, +0xB0, +0xCC/+0xD0 render offsets, +0xE8/+0xF0/+0xF8 hit volumes, +0x108 (264) carried/mount/rider, grabbed actor (grab-slam), owner of a 0x8000 attacker, thrower of an item, +0x110 (272) carrier (carried victim), +0x118 (280) last victim, +0x120 (288) last attacker, +0x128 AI ctx, +0x130 stats, +0x138 skills, +0x1A8 ActorInner, +0x1CC action state / clip ordinal (13 defeat, 14..16 grab-slam, 17/18 carry), +0x17C (380) a thrown item's record, +0x1D0 clip, +0x1D8 model, +0x1E8 (488) outfit, +0x1F0 (496) food buff record, +0x210 (528) food buff timer, +0x220/+0x222/+0x22C bases, +0x238 (568) control flags (0x4 char change pending, 0x20 untouchable, 0x40 skip range cull, 0x80, 0x8000000 Lest, 0x20000000 outside camera range, 0x40000000 dying), +0x23C misc combat flags (0x4 culled, 0x10000 boost), +0x250 signal slot (+160 seat matrix, +196 seat position, +224/+232/+240 models), +0xA4 (164) hit frames, +0x1E6 (486) i16 `Actor_SpawnByCharId` a3 (≥ 0 event-spawned: player-side hits only, event defeat) / farm slot | mp.c, puppet.c, pvp.c, world.c, monsters.c, companions.c, charmodel.c |
 | stats block (608 B, actor +0x130) | | +0..+27 live (HP +0, RP +4 Q12, HP max +8, RP max +12), +72 crit, +84 AI script id, +172 status, +178 carried id, +180/+182/+184 held-model ids, +220 sight, +222 FOV, +248/+256/+264 equip tasks, +288..+303 drop ids, +408 accessory record, +416..+515 record (level +440, kill XP / xp +444, equip flags +448) | mp.c, puppet.c, pvp.c, world.c, monsters.c, companions.c, charmodel.c, hud.cpp |
 | `ActorInner_t` (0x7D0 B) | actor +0x1A8 | +0x08 slot index, +0x758 action flags (0x40108 input locked), +1280 give/brush target, +1855 watering can | mp.c, puppet.c, hud.cpp |
 | scene node / model `GfxCtrNode_t` (actor +0x18 = +0x20 for players) | | +8 flags (bit 0 hidden, bit 1 paused, bit 2 loop, 0x2000 mounted), +80 translation, +96 scale, +128 anchor cb, +136/+144 cbs, +152 owner, +168 clip data, +352 attached, +368 anim object, +376 second anim, +384 rate, +388 previous time, +392 time | puppet.c, monsters.c, companions.c, charmodel.c, hud.cpp |
@@ -1016,6 +1035,7 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | **Functions called** | | | |
 | `Calendar_SetAbsoluteDateTimeAndAdvance(u32[6])` | +0x19C1F0 | host: another day | mp.c |
 | `Actor_ReapplyEquipmentAndRecomputeStats(actor)` | +0x16CF80 | after the payload apply | mp.c |
+| `Actor_RecomputeStats(actor)` | +0xB0180 | `48 8B C4 53 55 41 56 41 57 48 81 EC`; record push | world.c |
 | `Player_PostLoadRefreshEquippedSlots(actor)` | +0x16DB40 | HUD icons | mp.c |
 | `Player_SetCharacterVariantLestOrFrey(actor, lest, 0)` | +0x166060 | `48 89 6C 24 10 48 89 74 24 18 57 48`; the guest's Frey/Lest | mp.c |
 | `Player_CreatePlayerActorTask(parent)` | +0x164980 | `41 56 48 83 EC 40 B2 3E E8 43` | puppet.c |
@@ -1107,6 +1127,7 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | title boot task init | `lea rdx` at +0x829A1 (→ `Boot_TitleMode_FlagWorldResetPlayer` +0x82A10) | thunk clears world loaded | mp.c |
 | slot load | +0x157FB5 (E8 `rf3BackupLoadJustInit` +0x80AB0), +0x157F35 (E8 `rf3BackupContinueJustInit` +0x81010) | slot file + sidecar read | mp.c |
 | slot save | +0x157A70 (E8 `rf3BackupSaveInit` +0x80630) | sidecar write / guest upload / costume outfit | mp.c |
+| sys save | +0x1580EA (E8 `rf3BackupSaveInit` +0x80630) | a guest skips the `rf4_sys.sav` write | mp.c |
 | shipping | +0x85710 (E8 in `Calendar_TimeAdvance`), +0x1EF780 (E8 in `Player_SleepInBed`) → `ShippingBin_ProcessOvernight` +0x5F000 | guest returns 0 | mp.c |
 | `SHELL32!SHGetFolderPathA` | import table | storage redirect / `storage` | mp.c |
 | `SDL2!SDL_GL_SwapWindow`, `SDL2!SDL_PollEvent` | import table | panel and HUD draw / input swallow | overlay.cpp |
