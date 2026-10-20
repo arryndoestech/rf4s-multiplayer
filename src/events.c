@@ -10,6 +10,9 @@
 #include "rf4s.h"
 #include "events.h"
 
+/* monsters.c (v4): is another player's boss fight running on this PC's place? (1 / 2 yes, 0 no, -1 unknown yet) */
+int monsters_boss_fight_state(void);
+
 /* hud_toast may not exist yet: without a definition the linker uses the fallback below. */
 #pragma comment(linker, "/alternatename:hud_toast=events_toast_fallback")
 void events_toast_fallback(const char *utf8);
@@ -22,6 +25,7 @@ void events_toast_fallback(const char *utf8);
 #define RVA_g_currentSceneContext        0xE3CB10   /* scene context block (TickOneActor passes its address) */
 #define RVA_g_gameEventQueue             0xE3CCB0   /* = context +0x1A0: 32 x 8-byte game events, kind u16 at +0 */
 #define RVA_Toast_SpawnInstantMessage    0x4BF20
+#define RVA_SceneActionTable             0x4DB790   /* g_sceneActionHandlerTable: 702 x ScriptVMOpFn(ctx, vm) */
 #define RVA_GameFlags_ReadField          0x1D74B0   /* (int *out, char buf_sel, int bit, int width) -> ok */
 #define GF_REG_SUBEV_RSV                 153        /* 9-bit reserved town event (bank) */
 #define GF_REG_SUBEV_NOW                 162        /* 9-bit running town event (bank) */
@@ -136,6 +140,11 @@ static struct { int state; uint8_t seq; uint32_t key, id; uint8_t granted, holde
 static struct { int on; uint8_t *vm; uint8_t *slot; uint32_t pc; EvClass c; uint32_t t; } s_park;
 static struct { int on; EvClass c; int room; uint32_t t, next, grantAt; int granted; } s_def;
 static uint8_t  s_busyMask;      /* players noted busy (from notes / the host's table) */
+/* boss rooms (v4): a late joiner's intro scene runs without its cutscene part */
+static struct { int on; uint8_t *vm; uint32_t id; } s_skip;
+static struct { int on; uint8_t *vm; uint8_t *slot; uint32_t pc; EvClass c; uint32_t t; } s_bhold;
+static int      s_skipTest;      /* RF4MP_TEST_INTRO_SKIP=1: every map-entry scene that spawns event actors runs skipped */
+#define BHOLD_MAX 120            /* frames a boss-room intro waits for monsters.c to know whether a fight runs */
 
 /* host only */
 static struct { uint32_t key, id; int owner; uint32_t since; int noted; int relBy; uint32_t relAt; int used; } s_tok[MAX_TOK];
@@ -236,6 +245,7 @@ static int bank_has(const uint8_t *slot, int type, uint32_t pc, int32_t *maxKey)
 #define SC_FESTIVAL 2   /* op 559 StartFestivalContest */
 #define SC_REWARD   4   /* items to the player: 423/424 GivePlayerItem, 457/459 reward popups,
                            460 AddRewardItem, 462 GiveRewardItems, 675 ConvertMedalsToGold */
+#define SC_SPAWN    8   /* op 153/154/155 SpawnEventActor(Variant/Ex): a boss room's intro spawns its boss */
 #define SC_DONE     0x80
 #define SCAN_MAX_STMTS 4096
 #define SCAN_STACK     96
@@ -265,6 +275,7 @@ static int scan_scene(const uint8_t *buf, uint32_t size, uint32_t entry)
                 else if (op == 559) flags |= SC_FESTIVAL;
                 else if (op == 423 || op == 424 || op == 457 || op == 459 || op == 460 || op == 462 || op == 675)
                     flags |= SC_REWARD;
+                else if (op >= 153 && op <= 155) flags |= SC_SPAWN;
                 pc += 2 * (rd16(buf + pc + 2) + 2);
                 continue;
             }
@@ -550,6 +561,90 @@ static int acquire_step(uint32_t key, uint32_t id, int *holder)
     return AQ_GRANTED;
 }
 
+/* ------------------------------------------------------------------ boss-room intro skip (v4)
+ *
+ * A boss room's entry scene (map bank, type 6 MapEnterScene / 15 WarpArrivalScene) spawns the boss
+ * with SpawnEventActor, plays a cutscene (camera pans, walks, waits, the boss's roar animation, shake,
+ * sound), then sets the fight up: the boss music (PlayMusic + FLG_BGM_NOT_RETURN), the room's fight
+ * flags (e.g. SetFlagBit(99)), MakeActorUntameable, WarpMonstersToPlayer. When another player's fight
+ * is already running here (monsters.c: a streamed boss), this PC's copy of that scene runs with its
+ * choreography ops completing at once: the scene still spawns this PC's own event boss (monsters.c
+ * demotes it into the mirror of the authority's boss: HP bar, music, kill list, doors), and every flag
+ * and music write still happens. The player stays where it entered. Dialogue lines still show. */
+typedef char (__fastcall *OpFn)(void *ctx, uint8_t *vm);
+static const struct { uint16_t op; uint32_t rva; uint8_t wait; } k_skipOps[] = {
+    {   2, 0x1FAB50, 1 },   /* Wait: still yields one frame (the countdown is cleared) */
+    {   4, 0x1FABC0, 1 },   /* WaitPlain */
+    { 110, 0x1FCF20, 0 },   /* FaceEventActor */
+    { 125, 0x1FBFA0, 0 },   /* MoveActorByOffsetFaceTravel */
+    { 129, 0x1FC6D0, 0 },   /* WaitActorMoveDone */
+    { 142, 0x204510, 0 },   /* WalkPlayerToAndFace */
+    { 145, 0x204A00, 0 },   /* WaitPlayerMoveDone */
+    { 149, 0x204C50, 0 },   /* PlayPlayerAnim */
+    { 152, 0x204F70, 0 },   /* WaitPlayerAnimDone */
+    { 160, 0x214390, 0 },   /* WalkEventActorTo */
+    { 162, 0x214960, 0 },   /* TurnEventActorToAngle */
+    { 164, 0x214BC0, 0 },   /* WaitEventActorMoveDone */
+    { 169, 0x215930, 0 },   /* WaitEventActorAnimDone */
+    { 190, 0x20B830, 0 },   /* SetCameraTarget */
+    { 195, 0x20BE50, 0 },   /* WaitCameraAtMark */
+    { 197, 0x20BF20, 0 },   /* ShakeCamera */
+    { 387, 0x21A680, 0 },   /* PlaySfxWithNpcRemap (the roar) */
+    { 496, 0x201F50, 0 },   /* WalkCompanionToAndFace */
+    { 498, 0x2024E0, 0 },   /* MoveCompanionByOffset */
+    { 502, 0x202EE0, 0 },   /* WaitCompanionSettled */
+};
+#define N_SKIP ((int)(sizeof k_skipOps / sizeof k_skipOps[0]))
+static OpFn s_skipOrig[N_SKIP];
+static int  s_skipOk;
+
+static char skip_op(int i, void *ctx, uint8_t *vm)
+{
+    char r;
+    if (!s_skip.on || vm != s_skip.vm) return s_skipOrig[i](ctx, vm);
+    if (!k_skipOps[i].wait) return 0;                    /* done at once */
+    r = s_skipOrig[i](ctx, vm);
+    if (*(uint32_t *)(vm + VM_STATE) == 2) *(uint32_t *)(vm + VM_WAIT) = 0;
+    return r;
+}
+#define SKIPW(i) static char __fastcall skip_w##i(void *c, uint8_t *v) { return skip_op(i, c, v); }
+SKIPW(0) SKIPW(1) SKIPW(2) SKIPW(3) SKIPW(4) SKIPW(5) SKIPW(6) SKIPW(7) SKIPW(8) SKIPW(9)
+SKIPW(10) SKIPW(11) SKIPW(12) SKIPW(13) SKIPW(14) SKIPW(15) SKIPW(16) SKIPW(17) SKIPW(18) SKIPW(19)
+static OpFn const k_skipW[] = { skip_w0, skip_w1, skip_w2, skip_w3, skip_w4, skip_w5, skip_w6, skip_w7, skip_w8, skip_w9,
+                                skip_w10, skip_w11, skip_w12, skip_w13, skip_w14, skip_w15, skip_w16, skip_w17, skip_w18, skip_w19 };
+typedef char skipw_count_check[(sizeof k_skipW / sizeof k_skipW[0] == N_SKIP) ? 1 : -1];
+
+static void skip_install(void)
+{
+    int i, ok = 0;
+    for (i = 0; i < N_SKIP; i++) {
+        uint64_t expect = (uint64_t)(g_base + k_skipOps[i].rva), with = (uint64_t)k_skipW[i];
+        char what[48];
+        s_skipOrig[i] = (OpFn)(g_base + k_skipOps[i].rva);
+        snprintf(what, sizeof what, "script op %u (boss intro skip)", k_skipOps[i].op);
+        ok += patch_bytes(RVA_SceneActionTable + 8u * k_skipOps[i].op, (const uint8_t *)&expect, (const uint8_t *)&with, 8, what);
+    }
+    s_skipOk = ok == N_SKIP;   /* a slot that did not match keeps the game's handler (that op plays normally) */
+    if (!s_skipOk) mp_log("events: boss intro skip: %d/%d script op slots patched", ok, N_SKIP);
+}
+
+static void skip_begin(uint8_t *vm, const EvClass *c, int state)
+{
+    char k[64];
+    s_skip.on = 1; s_skip.vm = vm; s_skip.id = c->id;
+    if (s_def.on && s_def.c.id == c->id) s_def.on = 0;   /* it runs now */
+    mp_log("events: %s: %s; its intro runs without the cutscene", key_name(c->id, k, sizeof k),
+           state == 2 ? "the boss was already defeated here" : "another player's boss fight is running here");
+    if (state != 2) toast("Boss fight in progress: joining it.");
+}
+
+/* the bank slot's scene spawns event actors, and it is a map entry scene (type 6 / 15) */
+static int boss_intro(uint8_t *vm, const EvClass *c)
+{
+    const uint8_t *slot = *(uint8_t *const *)(vm + VM_BANK);
+    return c->policy == POL_DEFER && slot && (scene_flags(slot, c->id, (uint32_t)c->pc) & SC_SPAWN);
+}
+
 /* ------------------------------------------------------------------ the gate */
 
 static void defer_scene(const EvClass *c)
@@ -581,13 +676,25 @@ static int gate(uint8_t *vm, int site)
         for (i = 0; i < MAX_RUN; i++) if (s_run[i].used && s_run[i].vm == vm) run_end(i);
     }
     if (s_park.on && s_park.vm == vm) s_park.on = 0;   /* the parked scene was replaced */
-    if (!others() && !s_trace) return V_RUN;
+    if (s_bhold.on && s_bhold.vm == vm) s_bhold.on = 0;
+    if (s_skip.on && s_skip.vm == vm) s_skip.on = 0;   /* the skipped scene is over: a new one starts */
+    if (!others() && !s_trace && !s_skipTest) return V_RUN;
     if (!classify(vm, &c)) {
         if (s_trace) mp_log("events: %s scene kind %d bank %d pc 0x%04X: ungated", site ? "start" : "kick", c.kind, c.bank, c.pc);
         return V_RUN;
     }
     if (s_trace) mp_log("events: %s scene %08X -> %s (%s)%s", site ? "start" : "kick", c.id,
                         key_name(c.key, k, sizeof k), c.why, c.hostOnly ? " host-only" : "");
+    /* v4: a boss room's entry scene while another player's fight runs here: no token, no intro */
+    if (s_skipOk && (others() || s_skipTest) && boss_intro(vm, &c)) {
+        int b = s_skipTest ? 1 : monsters_boss_fight_state();
+        if (b > 0) { skip_begin(vm, &c, b); return V_RUN; }
+        if (b < 0) {   /* just arrived: wait (parked) until monsters.c has heard the others' presence */
+            s_bhold.on = 1; s_bhold.vm = vm; s_bhold.slot = *(uint8_t **)(vm + VM_BANK);
+            s_bhold.pc = *(uint32_t *)(vm + VM_PC); s_bhold.c = c; s_bhold.t = now();
+            return V_PARK;
+        }
+    }
     if (!others()) return V_RUN;
     if (c.hostOnly && !mp_is_host()) {
         mp_log("events: %s is the host's (town-event morning scene); skipped here", key_name(c.id, k, sizeof k));
@@ -656,6 +763,40 @@ static void tick_park(void)
     if (res == AQ_GRANTED) run_add(vm, s_park.c.key);
     else { refused(&s_park.c, holder); vm[VM_REPLAY] = 1; }
     *(uint32_t *)(vm + VM_WAIT) = 0;   /* next per-frame step: state 2 -> 4, runs (or ENDs) */
+}
+
+/* v4: a boss-room entry scene parked until monsters.c knows whether another player's fight runs here */
+static void tick_bhold(void)
+{
+    uint8_t *vm = s_bhold.vm;
+    int b;
+    if (!s_bhold.on) return;
+    if (!vm || vm_state(vm) != 2 || *(uint8_t **)(vm + VM_BANK) != s_bhold.slot || *(uint32_t *)(vm + VM_PC) != s_bhold.pc) {
+        mp_log("events: held boss-room scene %08X went away", s_bhold.c.id);
+        s_bhold.on = 0;
+        return;
+    }
+    *(uint32_t *)(vm + VM_WAIT) = PARK_WAIT;
+    b = monsters_boss_fight_state();
+    if (b > 0) {
+        s_bhold.on = 0;
+        skip_begin(vm, &s_bhold.c, b);
+        *(uint32_t *)(vm + VM_WAIT) = 0;                 /* next per-frame step: state 2 -> 4, runs */
+        return;
+    }
+    if (b < 0 && !elapsed(s_bhold.t, BHOLD_MAX)) return;
+    /* nobody fights here: the scene is gated as before (the token decides, parked meanwhile) */
+    s_bhold.on = 0;
+    if (!others()) { *(uint32_t *)(vm + VM_WAIT) = 0; return; }
+    s_park.on = 1; s_park.vm = vm; s_park.slot = s_bhold.slot; s_park.pc = s_bhold.pc; s_park.c = s_bhold.c; s_park.t = now();
+}
+
+static void tick_skip(void)
+{
+    if (s_skip.on && (!s_skip.vm || vm_state(s_skip.vm) == 1 || vm_state(s_skip.vm) == 5)) {
+        mp_log("events: skipped intro %08X finished", s_skip.id);
+        s_skip.on = 0;
+    }
 }
 
 /* the game would pop a game event now: no scene, vm idle, nothing queued */
@@ -810,6 +951,8 @@ void events_tick(void)
         if (s_req.granted && !is_held(s_req.key)) { hold(s_req.key); release_now(s_req.key); }
         s_req.state = RQ_IDLE;
     }
+    tick_bhold();
+    tick_skip();
     tick_park();
     tick_running();
     tick_defer();
@@ -837,6 +980,8 @@ void events_reset(void)
     memset(&s_req, 0, sizeof s_req);
     memset(&s_park, 0, sizeof s_park);
     memset(&s_def, 0, sizeof s_def);
+    memset(&s_skip, 0, sizeof s_skip);
+    memset(&s_bhold, 0, sizeof s_bhold);
     memset(s_tok, 0, sizeof s_tok);
     memset(s_replies, 0, sizeof s_replies);
     memset(&s_selfReply, 0, sizeof s_selfReply);
@@ -860,8 +1005,9 @@ int events_busy_text(char *buf, int n)
 
 static void read_test_knobs(void)
 {
-    const char *e = getenv("RF4MP_EVENTTEST"), *t = getenv("RF4MP_EVENTTOAST"), *p;
+    const char *e = getenv("RF4MP_EVENTTEST"), *t = getenv("RF4MP_EVENTTOAST"), *p, *sk = getenv("RF4MP_TEST_INTRO_SKIP");
     if (t) s_toastOn = atoi(t) != 0;
+    if (sk && atoi(sk)) { s_skipTest = 1; mp_log("events test: boss-room entry scenes run without their intro (RF4MP_TEST_INTRO_SKIP)"); }
     if (!e) return;
     if ((p = strstr(e, "busy="))) {
         const char *v = p + 5;
@@ -892,6 +1038,7 @@ void events_install(void)
     if (ok != N_KICK) mp_log("events: scene kick-off hooks %d/%d", ok, N_KICK);
     for (ok = 0, i = 0; i < N_START; i++) ok += hook_call(k_startSites[i], RVA_NpcAi_StartEventScriptAtPc, (void *)start_hook);
     if (ok != N_START) mp_log("events: scene start hooks %d/%d", ok, N_START);
+    skip_install();
     s_installed = 1;
     mp_log("events installed (toast %s)", s_toastOn ? "on" : "off");
 }

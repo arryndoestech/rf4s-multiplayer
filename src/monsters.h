@@ -45,7 +45,8 @@
 #pragma once
 #include <stdint.h>
 
-#define MON_VER        3       /* 3: MonMsgHdr.place, bosses (ids 12..15), maze floors, MonPresence.cell */
+#define MON_VER        4       /* 3: MonMsgHdr.place, bosses (ids 12..15), maze floors, MonPresence.cell;
+                                  4: MK_VIS, MonEvent.flags, MHF_GRAB, maze run numbers (MonMazeRun.run, MsgPlace.in_*) */
 #define MON_IDS        16      /* 0..9 = kill-list monsters, 10..11 = gates, 12..15 = bosses */
 #define MON_GATE_ID0   10
 #define MON_BOSS_ID0   12
@@ -53,7 +54,8 @@
 
 /* message kinds (MonMsgHdr.kind); every monster message travels as ONE proto type (M_MONSTER) */
 enum { MK_STATES = 1, MK_EVENT, MK_HIT, MK_ATTACK, MK_RESULT,
-       MK_PRESENCE, MK_GATES, MK_HANDOFF, MK_TAME, MK_TAME_RESULT };
+       MK_PRESENCE, MK_GATES, MK_HANDOFF, MK_TAME, MK_TAME_RESULT,
+       MK_VIS };                   /* v4: species visual state of tracked monsters (MonVis) */
 
 /* MonState.flags */
 #define MSF_GATE        0x01   /* a gate actor (id 10/11) */
@@ -68,10 +70,18 @@ enum { MK_STATES = 1, MK_EVENT, MK_HIT, MK_ATTACK, MK_RESULT,
 #define MHF_PROJECTILE  0x01   /* the attack volume belonged to a spell/projectile (owner flag 0x100) */
 #define MHF_OWNER_BOOST 0x02   /* attacker misc_combat_flags 0x10000 */
 #define MHF_COMPANION   0x04   /* the sender's companion landed it (credited to the sender's puppet) */
+#define MHF_GRAB        0x08   /* v4, MK_ATTACK: the monster grabbed the victim's puppet on the authority
+                                  (grab-slam-throw): replayed as damage + knockdown + release */
 
 /* MonEvent.kind */
 #define ME_KILL         1      /* died on the authority: run the defeat cleanup on the mirror */
 #define ME_DESPAWN      2      /* left without dying (tamed, destroyed by the game): remove silently */
+
+/* MonEvent.flags (v4) */
+#define MEF_STORY       0x01   /* KILL of a boss whose defeat took the story path on the authority
+                                  (Boss_BeginDefeatSequence queued an event instead of the explosion) */
+#define MEF_CHAIN       0x02   /* KILL of a kill-list monster force-defeated by a boss defeat (240 / 248) */
+#define MEF_FORCED      0x04   /* KILL forced by the RF4MP_TEST Ctrl+F4 key */
 
 /* MonResult.flags */
 #define MRF_APPLIED     0x01
@@ -84,6 +94,8 @@ enum { MK_STATES = 1, MK_EVENT, MK_HIT, MK_ATTACK, MK_RESULT,
 #define MPF_AUTH        0x04   /* this PC simulates (streams) the monsters of the header's room */
 #define MPF_SPAWNED     0x08   /* the authority's gates were placed on this visit (an adopter must not
                                   release its own spawn request) */
+#define MPF_BOSS        0x10   /* v4: the authority streams a live boss on this place (late joiners skip
+                                  the boss room's intro, events.c) */
 
 /* MonTame.kind */
 #define MT_ITEM         1      /* give-in-hand (or thrown) food: MonsterTame_RollAttemptWithItem */
@@ -154,7 +166,7 @@ typedef struct {
     uint8_t  kind;       /* ME_* */
     uint8_t  killer;     /* player index of the last attacker (MON_NOBODY = unknown / a non-player) */
     uint16_t char_id;
-    uint16_t reserved;
+    uint16_t flags;      /* v4: MEF_* */
     int32_t  x, y;       /* last authority position, Q12 */
 } MonEvent;              /* 16 bytes */
 
@@ -218,6 +230,22 @@ typedef struct {
     uint32_t reserved;
 } MonTameResult;         /* 8 bytes */
 
+/* MK_VIS (v4) = hdr + count x MonVis, unreliable, every VIS_EVERY authority ticks for tracked monsters
+ * of the species whose post-tick draws something (see DESIGN.md section 10, "Species visuals"). The
+ * mirror applies only the visual part; no post-tick gameplay code runs on a mirror. */
+#define MVF_PHASE       0x01   /* phase is valid (Crystal Mammoth 205/206 progressive-damage tick) */
+#define MVF_BONES       0x02   /* bones is valid (Ancient Bone 222 part visibility) */
+#define MVF_TINT        0x04   /* tint is valid (Heaven's Gate 246..248 four-part RGB) */
+#define MVF_SPIKE       0x08   /* control 0x80000 (spike armour / part-flash state; informational) */
+typedef struct {
+    uint8_t  id, gen;
+    uint8_t  flags;      /* MVF_* */
+    uint8_t  phase;      /* AI ctx +184 (0..9): the secondary animation's time, model +400 */
+    uint16_t bones;      /* 14 bits: model mesh-mask bits named by the exe's byte table +0x4BB790 */
+    uint8_t  tint[12];   /* model floats [234..236], [231..233], [243..245], [246..248] x 255 */
+    uint8_t  reserved[2];
+} MonVis;                /* 20 bytes */
+
 /* ---------------------------------------------------------------- maze runs and places (v3) */
 /* The inputs of one dungeon run (Dungeon_SpawnTaskAndInitForArea's writes into the "dung" work),
  * agreed per (host daily seed, dungeon area): the first PC to enter proposes its values, the host
@@ -234,7 +262,9 @@ typedef struct {
     uint32_t rooms_q12;  /* +160 room count (Rosary = hard mode: 4096) */
     uint32_t grow;       /* +164: lo16 per-floor room growth, hi16 floor countdown */
     uint32_t level;      /* +176: lo16 base level (party levels in the default area), hi16 final boss */
-} MonMazeRun;            /* 24 bytes */
+    uint16_t run;        /* v4: run number of (day, area), 1.. (seed = hash(day, area, run)) */
+    uint16_t reserved;
+} MonMazeRun;            /* 28 bytes */
 
 /* M_PLACE (new proto message, mp.c): where a player is, and maze run records. Reliable, to every
  * player in the session regardless of room (guest -> host, the host relays to the other guests).
@@ -246,14 +276,18 @@ typedef struct {
     uint16_t   room;     /* sender's g_currentRoomId */
     uint32_t   place;    /* sender's monsters_place_key() */
     MonMazeRun run;      /* flags 0 = no record in this message */
-} MsgPlace;              /* 32 bytes */
+    uint16_t   in_mode;  /* v4: the dungeon area of the run this PC is on a floor of (in_run 0 = none) */
+    uint16_t   in_run;   /* v4: that run's number: players entering the area while it is non-zero join it */
+} MsgPlace;              /* 40 bytes */
 #pragma pack(pop)
 
 typedef char mon_state_size_check[(sizeof(MonState) == 48) ? 1 : -1];
 typedef char mon_hit_size_check[(sizeof(MonHit) == 80) ? 1 : -1];
 typedef char mon_hdr_size_check[(sizeof(MonMsgHdr) == 12) ? 1 : -1];
 typedef char mon_gate_size_check[(sizeof(MonGate) == 120) ? 1 : -1];
-typedef char mon_place_size_check[(sizeof(MsgPlace) == 32) ? 1 : -1];
+typedef char mon_place_size_check[(sizeof(MsgPlace) == 40) ? 1 : -1];
+typedef char mon_vis_size_check[(sizeof(MonVis) == 20) ? 1 : -1];
+typedef char mon_event_size_check[(sizeof(MonEvent) == 16) ? 1 : -1];
 
 /* ---------------------------------------------------------------- API (mp.c) */
 /* Once, after pvp_install() and puppet_install(). msg_type = the proto enum value M_MONSTER that
@@ -291,6 +325,12 @@ uint32_t monsters_place_key(void);
 int  monsters_place_poll(MsgPlace *out);
 /* v3: an M_PLACE arrived (after mp.c stored the place and, on the host, relayed it). */
 void monsters_on_place(int from_player, const uint8_t *msg, int len);
+
+/* v4 (events.c): is another player's boss fight running on this PC's place? 1 = yes (a streamed
+ * boss, a boss mirror or a peer's MPF_BOSS presence), 2 = the streamed boss was killed here on this
+ * visit, 0 = no, -1 = not known yet (just arrived while other players are on this map). A boss
+ * room's intro scene runs without its cutscene part when this is > 0. */
+int  monsters_boss_fight_state(void);
 
 /* ---------------------------------------------------------------- needed from mp.c (existing) */
 int  mp_map_authority(void);    /* 1: no lower player index on this map (v2: only RF4MP_MON_FORCE_MIRROR uses it) */

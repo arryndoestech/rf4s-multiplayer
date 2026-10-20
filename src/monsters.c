@@ -101,6 +101,20 @@ extern void pvp_set_monster_hit_cb(MonPairCb cb);
 #define MON_RVA_Actor_BeginHoleFallWarp           0xAAB40   /* (player, room, x, y, facing); test warp only */
 /* v3: bosses */
 #define MON_RVA_Boss_BeginDefeatSequence          0xA8020   /* (actor): defeat anim, BGM stop, explosion tick -> cleanup */
+/* v4: defeats, grabs, visuals, thrown food */
+#define MON_RVA_DefeatSite_Dispatch               0xA76F6   /* E9 -> Boss_BeginDefeatSequence in Actor_OnHitDispatchKnockbackOrDefeat */
+#define MON_RVA_DefeatSite_Knockdown              0xA7F01   /* E9 -> Boss_BeginDefeatSequence in Actor_TickKnockdownRecover */
+#define MON_RVA_Monster_TickBossDefeatExplosion   0xA8790   /* the explosion tick Boss_BeginDefeatSequence installs */
+#define MON_RVA_Actor_TickGrabSlamAndThrow        0x161E10  /* grabber tick: +264 = the grabbed actor, +460 14/15/16 */
+#define MON_RVA_Actor_TickWhileCarriedByMount     0xAA1C0   /* carried victim's tick: follows +272 while its +460 is 17/18 */
+#define MON_RVA_Boss_TickProgressive              0x162750  /* 205/206 post-tick: AI ctx +184 phase -> model +400 */
+#define MON_RVA_PostTick_BoneParts                0x8EB50   /* 222 post-tick: 14 mesh-mask bits (byte table +0x4BB790) */
+#define MON_RVA_PostTick_MultiPartTint            0x94DC0   /* 246..248 post-tick: four RGB tints in model floats */
+#define MON_RVA_PostTick_FlyingCreature           0x92520   /* 237 post-tick: altitude scale, wing-flap sound */
+#define MON_RVA_PostTick_MotionFlag               0x162B50  /* 164/165/249 post-tick: model +396 = moving */
+#define MON_RVA_BoneTable                         0x4BB790  /* u8[14] mesh indices of the 222 parts */
+#define MON_RVA_N3DAnim_RefreshTime               0x3C5F40  /* (anim object +56) */
+#define MON_RVA_InventorySlot_DecCharges          0x46170   /* (u16 *payload, 1): a thrown multi-use item's charge */
 
 static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sig[] = {
     { MON_RVA_Encounter_TickMonsterSpawnSlots,  {0x40,0x56,0x41,0x56,0x48,0x83,0xEC,0x68,0x33,0xF6}, "Encounter_TickMonsterSpawnSlots" },
@@ -149,6 +163,19 @@ static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigMaze
     { MON_RVA_Dungeon_GenerateLayout,           {0x4C,0x8B,0xDC,0x53,0x41,0x54,0x48,0x81,0xEC,0x88}, "Dungeon_GenerateLayoutAndSelectBoss" };
 static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigBoss =
     { MON_RVA_Boss_BeginDefeatSequence,         {0x40,0x53,0x56,0x57,0x48,0x83,0xEC,0x20,0x48,0x8B}, "Boss_BeginDefeatSequence" };
+/* v4: a mismatch disables only the feature that needs it (defeat routing, grabs, species visuals) */
+static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigV4[] = {
+    { MON_RVA_Monster_TickBossDefeatExplosion,  {0x40,0x56,0x48,0x83,0xEC,0x50,0x8B,0x51,0x08,0x48}, "Monster_TickBossDefeatExplosionSequence" },
+    { MON_RVA_Actor_TickGrabSlamAndThrow,       {0x48,0x89,0x6C,0x24,0x20,0x56,0x48,0x81,0xEC,0xA0}, "Actor_TickGrabSlamAndThrow" },
+    { MON_RVA_Actor_TickWhileCarriedByMount,    {0x48,0x83,0xEC,0x38,0x48,0x8B,0x91,0x10,0x01,0x00}, "Actor_TickWhileCarriedByMount" },
+    { MON_RVA_Boss_TickProgressive,             {0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x20}, "Boss_TickProgressiveDamageOrDeathSequenceWithSfx" },
+    { MON_RVA_PostTick_BoneParts,               {0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x20}, "PostTick_BoneParts (sub +0x8EB50)" },
+    { MON_RVA_PostTick_MultiPartTint,           {0x48,0x89,0x5C,0x24,0x10,0x57,0x48,0x81,0xEC,0xE0}, "Actor_TickMultiPartCreature_EaseFour4PartRgb..." },
+    { MON_RVA_PostTick_FlyingCreature,          {0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x20}, "Actor_TickFlyingCreature_AltitudeTint..." },
+    { MON_RVA_PostTick_MotionFlag,              {0x40,0x53,0x48,0x83,0xEC,0x20,0x48,0x8B,0xD9,0xE8}, "Actor_PostTickEnvAndSetSpriteMotionFlagFromVelocityX" },
+    { MON_RVA_N3DAnim_RefreshTime,              {0x40,0x53,0x48,0x83,0xEC,0x20,0xF3,0x0F,0x10,0x51}, "N3DAnimationObject_RefreshCurrentTimeFromVtable" },
+    { MON_RVA_InventorySlot_DecCharges,         {0x48,0x89,0x5C,0x24,0x08,0x0F,0xB6,0xDA,0x4C,0x8B}, "InventorySlot_ShiftAndDecChargesU5" },
+};
 static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigWarp[] = {
     { MON_RVA_Dungeon_BeginArea,                {0x66,0x89,0x0D,0x21,0xAE,0xD1,0x00,0x33,0xC9,0x38}, "Dungeon_BeginArea" },
     { MON_RVA_Actor_BeginHoleFallWarp,          {0x40,0x53,0x48,0x83,0xEC,0x20,0xF6,0x41,0x10,0x01}, "Actor_BeginHoleFallWarp" },
@@ -227,8 +254,13 @@ static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigWarp
 #define A_LAST_ATTACKER 0x120     /* +288, defender side */
 #define A_AI_CTX       0x128      /* +296 MonsterScriptCtx_t* (back pointer, ctx +0 = actor) */
 #define A_STATS        0x130
-#define A_ANIM_ORD     0x1CC
+#define A_IFRAMES      0x0A4      /* u16 +164: Combat_ResolveHit rejects while non-zero */
+#define A_CARRIER      0x110      /* +272: the actor carrying this one (Actor_OnGrabbedByMount) */
+#define A_ITEM_REC     0x17C      /* +380: a thrown item actor's item record (u16 id | charges, +4 level) */
+#define A_ANIM_ORD     0x1CC      /* +460: also the action state (Boss_BeginDefeatSequence 13, grabs 14..18) */
 #define A_ANIM_ID      0x1D0
+#define A_EVENT_SLOT   0x1E6      /* i16 +486: Actor_SpawnByCharId's a3; >= 0 for event-spawned actors (their
+                                     defeat is the event's; Combat_ResolveHit then requires a player-side attacker) */
 #define A_CONTROL      0x238      /* 0x20 untouchable, 0x40 skip range cull, 0x800000 running,
                                      0x20000000 outside the camera range, 0x40000000 dying/map changed */
 #define A_MISC         0x23C      /* 0x4 culled this frame, 0x10000 damage boost */
@@ -238,7 +270,7 @@ static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigWarp
 #define S_HP_MAX       8
 #define S_CRIT         72
 #define S_AI_SCRIPT    84         /* u32 AIBN script id, -1 = none (Actor_SpawnFromSpawnDescriptor's test) */
-#define S_STATUS       172
+#define S_STATUS       172        /* 0x20 invulnerable (Combat_ResolveHit rejects hits with base >= 0) */
 #define S_SIGHT        220        /* u16, 0xFFFF = unlimited */
 #define S_FOV          222        /* u16 full width */
 #define S_DROP_ID      288        /* u32[4] */
@@ -318,6 +350,11 @@ typedef char    (__fastcall *PetFn)(void *actor);
 typedef uint16_t(__fastcall *GenFn)(uint8_t *dw);
 typedef int64_t (__fastcall *BeginAreaFn)(int16_t area);
 typedef void    (__fastcall *HoleWarpFn)(void *actor, int16_t room, int16_t x, int16_t y, uint16_t facing);
+typedef int64_t (__fastcall *DefeatFn)(void *actor);
+typedef void    (__fastcall *DecChargesFn)(uint16_t *payload, uint32_t n);
+typedef void    (__fastcall *AnimRefreshFn)(void *obj);
+typedef void    (__fastcall *VCall1Fn)(void *obj);
+typedef void    (__fastcall *VCall2Fn)(void *obj, void *arg);
 
 /* ---------------------------------------------------------------- tuning */
 #define SEND_EVERY     2          /* authority ticks between state messages (30 Hz) */
@@ -359,6 +396,11 @@ typedef struct {
     uint16_t chr;
     uint32_t spawnTick;
     int32_t  hp, x, y;         /* cached each tick (used after the actor is gone) */
+    uint16_t evFlags;          /* v4: MEF_* for its KILL */
+    uint8_t  grabbing;         /* v4: a grab of a puppet was forwarded (until the grab tick ends) */
+    uint8_t  visSent;          /* v4: MK_VIS carried this id at least once */
+    MonVis   visLast;          /* v4: last MonVis sent */
+    uint32_t visAt;            /* v4: s_tick of that send */
 } Trk;
 
 /* mirror side */
@@ -391,6 +433,13 @@ typedef struct {
     uint32_t  ringPos;
     RingEnt   ring[RING];
     int       hidden, untouchable;
+    /* v4 */
+    MonVis    vis;             /* newest species visual state (vis.flags 0 = none) */
+    uint8_t   visPhase;        /* phase last applied (sound on a step) */
+    uint8_t   carryHold;       /* a carry grab landed on my player: keep action state 17 until the stream says 17/18 */
+    uint32_t  carryUntil;
+    float     prevTime;        /* model time last tick (wing-flap sound) */
+    int32_t   prevX, prevY;    /* position last tick (motion flag) */
 } Mir;
 
 typedef struct { MonHit h; int from; uint32_t t; } InHit;
@@ -455,11 +504,15 @@ static uint32_t  s_place;             /* place key of s_room */
 static int       s_mazeHold;          /* maze: keep gate_mng +100 up (doors shut, no early "room clear") */
 static int       s_placeStream;       /* a state message for this place arrived since the place began */
 typedef struct { MonMazeRun r; uint8_t sendPending; } RunEnt;
-#define RUNS     8
+#define RUNS     16
+static struct { uint16_t mode, run; } s_curRun;                       /* v4: the run this PC is on (run 0 = none) */
+static struct { uint16_t mode, run; uint32_t rx; } s_peerRun[MON_PLAYERS];   /* v4: from MsgPlace.in_* */
+#define PEER_RUN_FRESH 200
 static RunEnt    s_runs[RUNS];
 static uint32_t  s_placeSentAt, s_placeSent = 0xFFFFFFFFu;
 static uint16_t  s_placeSentRoom;
 static uint8_t   s_cellSent;          /* cell byte (0x80 | type) in the last MsgPlace */
+static uint16_t  s_runSent;           /* v4: in_run in the last MsgPlace */
 static int       s_runCursor;
 static uint32_t  s_genCount;          /* floors generated through our wrapper (log) */
 /* v3: bosses */
@@ -471,6 +524,14 @@ typedef struct { int have; uint32_t epoch, stamp, since; MonState s; } BossPend;
 static BossPend  s_bossPend[MON_IDS - MON_BOSS_ID0];   /* mirror: streamed bosses with no local actor yet */
 static uint16_t  s_bossKilled[8]; static int s_bossKilledN;   /* mirror: chars the authority killed on this place */
 static uint8_t  *s_bossDefeated[8]; static int s_bossDefeatedN; /* local bosses we already sent into their defeat */
+/* v4 */
+static int       s_okDefeat;          /* both Boss_BeginDefeatSequence tail jumps wrapped (story / chain defeats routed) */
+static int       s_okGrab;            /* grab ticks verified (grab forwarding, carry hold, dangling-carrier guard) */
+static int       s_okThrow;           /* thrown food reaches mirrors */
+static uint8_t   s_okVisFn[8];        /* per species post-tick (VISF_*) */
+enum { VISF_PHASE, VISF_BONES, VISF_TINT, VISF_FLY, VISF_MOTION, VISF_N };
+#define VIS_EVERY      10             /* authority ticks between MK_VIS */
+static int       s_testBossHp = -1;   /* RF4MP_TEST_BOSS_HP */
 
 /* ---------------------------------------------------------------- small helpers */
 /* g_playerActor is an inline Actor_t*[3] at +0xE15078 (not a pointer to an array) */
@@ -616,7 +677,9 @@ static void send_msg(const void *msg, int len, int reliable, int queue)
     else mp_monster_send(reliable, msg, len);
 }
 
-static void send_event_raw(int id, uint8_t gen, uint16_t chr, int killer, int32_t x, int32_t y, uint8_t kind)
+/* queue = 1 from inside the game's tick chain (a defeat hook, the hit system) */
+static void send_event_ex(int id, uint8_t gen, uint16_t chr, int killer, int32_t x, int32_t y, uint8_t kind,
+                          uint16_t flags, int queue)
 {
     uint8_t buf[sizeof(MonMsgHdr) + sizeof(MonEvent)];
     MonEvent *e = (MonEvent *)(buf + sizeof(MonMsgHdr));
@@ -627,15 +690,21 @@ static void send_event_raw(int id, uint8_t gen, uint16_t chr, int killer, int32_
     e->kind = kind;
     e->killer = (uint8_t)killer;
     e->char_id = chr;
+    e->flags = flags;
     e->x = x;
     e->y = y;
-    send_msg(buf, sizeof buf, 1, 0);
-    mp_log("monsters: %s id %d gen %u (char %u, killer %d)", kind == ME_KILL ? "KILL" : "DESPAWN",
-           id, gen, chr, killer == MON_NOBODY ? -1 : killer);
+    send_msg(buf, sizeof buf, 1, queue);
+    mp_log("monsters: %s id %d gen %u (char %u, killer %d%s%s%s)", kind == ME_KILL ? "KILL" : "DESPAWN",
+           id, gen, chr, killer == MON_NOBODY ? -1 : killer, (flags & MEF_STORY) ? ", story defeat" : "",
+           (flags & MEF_CHAIN) ? ", chain defeat" : "", (flags & MEF_FORCED) ? ", test key" : "");
+}
+static void send_event_raw(int id, uint8_t gen, uint16_t chr, int killer, int32_t x, int32_t y, uint8_t kind)
+{
+    send_event_ex(id, gen, chr, killer, x, y, kind, 0, 0);
 }
 static void send_event(int id, const Trk *t, uint8_t kind)
 {
-    send_event_raw(id, t->gen, t->chr, t->killer, t->x, t->y, kind);
+    send_event_ex(id, t->gen, t->chr, t->killer, t->x, t->y, kind, kind == ME_KILL ? t->evFlags : 0, 0);
 }
 
 static void send_result(int to, const MonHit *h, uint8_t flags, int damage, int queue)
@@ -917,6 +986,9 @@ static void trk_tick(int id)
     Trk *t = &s_trk[id];
     if (!t->actor || t->killSent) return;
     if (t->gone || actor_gone(t->actor)) {              /* defeat cleanup ran (or the game removed it) */
+        /* v4: a monster force-defeated this frame (boss chain, HP set to 0 and cleaned up at once) had
+         * HP > 0 in the cache; it is still allocated while in its slot, so read it once more */
+        if (!t->gone && !t->boss && slot_actor(gate_mng(), t->slot) == t->actor) t->hp = hp_of(t->actor);
         send_event(id, t, t->hp <= 0 ? ME_KILL : ME_DESPAWN);
         t->killSent = 1;
         return;
@@ -944,6 +1016,41 @@ static void trk_tick(int id)
         memset(st + S_DROP_ID, 0, 16);
         t->lootZeroed = 1;
     }
+}
+
+/* v4: both tail jumps to Boss_BeginDefeatSequence (Actor_OnHitDispatchKnockbackOrDefeat's HP <= 0 path,
+ * Actor_TickKnockdownRecover) come here. On the authority a tracked boss's defeat is reported at once,
+ * whatever the defeat does: the explosion, the story path (239 / 236 in room 347: healed, a story event
+ * queued, the boss stays; HP may never be seen at 0) or a force-defeat chain (240 / 248: every other
+ * kill-list entry gets HP 0 and Actor_OnDefeatedCleanup inside the call; those are marked so their
+ * removal is reported as KILL). Returns what the original returns. */
+static int64_t __fastcall defeat_hook(uint8_t *a)
+{
+    uint8_t *gm = gate_mng(), *before[10];
+    int id = -1, i, k;
+    int64_t r;
+    if (s_ok && s_okBoss && s_role == ROLE_AUTH && a) id = trk_id_of(a);
+    memset(before, 0, sizeof before);
+    for (i = 0; id >= 0 && gm && i < 10; i++) before[i] = AT(uint8_t *, gm, GM_KILL + 8 * i);
+    r = ((DefeatFn)RF4(MON_RVA_Boss_BeginDefeatSequence))(a);
+    if (id < 0) return r;
+    /* chain: entries that the call force-defeated (still allocated: destroyed later this frame) */
+    for (i = 0; i < 10; i++) {
+        if (!before[i] || before[i] == a || (k = trk_id_of(before[i])) < 0 || s_trk[k].boss) continue;
+        if (hp_of(before[i]) <= 0 && actor_gone(before[i])) { s_trk[k].hp = 0; s_trk[k].evFlags |= MEF_CHAIN; }
+    }
+    if (is_boss_id(id) && !s_trk[id].killSent) {
+        Trk *t = &s_trk[id];
+        int kk = killer_of(a);
+        if (kk != MON_NOBODY) t->killer = (uint8_t)kk;
+        t->x = AT(int32_t, a, A_X);
+        t->y = AT(int32_t, a, A_Y);
+        t->hp = 0;
+        if (tick_of(a) != RF4(MON_RVA_Monster_TickBossDefeatExplosion)) t->evFlags |= MEF_STORY;
+        send_event_ex(id, t->gen, t->chr, t->killer, t->x, t->y, ME_KILL, t->evFlags, 1);
+        t->killSent = 1;
+    }
+    return r;
 }
 
 /* kill-list monsters that no gate spawned are shared too on a maze floor (ProcDungeon's waves and
@@ -1092,7 +1199,9 @@ static void capture_and_send(int reliable)
         else if (gm) { int g = gate_id_of_member(gm, a); o->gate = (uint8_t)(g >= 0 ? g - MON_GATE_ID0 + 1 : 0); }
         if (node && (AT(uint32_t, node, N_FLAGS) & 1)) o->flags |= MSF_HIDDEN;
         if (stats && AT(int32_t, stats, S_HP) <= 0) o->flags |= MSF_DYING;
-        if (AT(uint32_t, a, A_CONTROL) & 0x20) o->flags |= MSF_UNTOUCHABLE;
+        /* control 0x20 or status 0x20 (invulnerable: intro phases, defeat): Combat_ResolveHit would
+         * reject the hit, so the mirror does not pretend to take it */
+        if ((AT(uint32_t, a, A_CONTROL) & 0x20) || (stats && (AT(uint32_t, stats, S_STATUS) & 0x20))) o->flags |= MSF_UNTOUCHABLE;
         if (s_tick - t->spawnTick < 30) o->flags |= MSF_FRESH;
         o->x = AT(int32_t, a, A_X);
         o->y = AT(int32_t, a, A_Y);
@@ -1117,6 +1226,61 @@ static void capture_and_send(int reliable)
     }
     h->count = (uint8_t)n;
     send_msg(buf, (int)(sizeof(MonMsgHdr) + 8 + n * sizeof(MonState)), reliable, 0);
+}
+
+/* v4: species visual state (MK_VIS). Read from the fields the species' own post-tick writes; only
+ * the ids whose state changed (or every 60 ticks) are sent. */
+static const int k_tintIdx[12] = { 234, 235, 236, 231, 232, 233, 243, 244, 245, 246, 247, 248 };
+static int vis_capture(uint8_t *a, MonVis *v)
+{
+    uint8_t *task = AT(uint8_t *, a, A_TASK), *model = AT(uint8_t *, a, A_MODEL);
+    void *post = task ? AT(void *, task, T_POST_TICK) : NULL;
+    int i;
+    memset(v, 0, sizeof *v);
+    if (!post || !model) return 0;
+    if (s_okVisFn[VISF_PHASE] && post == RF4(MON_RVA_Boss_TickProgressive)) {
+        uint8_t *ctx = AT(uint8_t *, a, A_AI_CTX);
+        int32_t ph = ctx ? AT(int32_t, ctx, 184) : 0;
+        v->phase = (uint8_t)(ph < 0 ? 0 : ph > 9 ? 9 : ph);
+        v->flags |= MVF_PHASE;
+    } else if (s_okVisFn[VISF_BONES] && post == RF4(MON_RVA_PostTick_BoneParts)) {
+        const uint8_t *tab = (const uint8_t *)RF4(MON_RVA_BoneTable);
+        for (i = 0; i < 14; i++)
+            if ((AT(uint32_t, model, 0x51C + 4 * (tab[i] >> 5)) >> (tab[i] & 31)) & 1) v->bones |= (uint16_t)(1u << i);
+        v->flags |= MVF_BONES;
+    } else if (s_okVisFn[VISF_TINT] && post == RF4(MON_RVA_PostTick_MultiPartTint)) {
+        for (i = 0; i < 12; i++) {
+            float f = ((float *)model)[k_tintIdx[i]] * 255.0f;
+            v->tint[i] = (uint8_t)(f < 0 ? 0 : f > 255 ? 255 : f + 0.5f);
+        }
+        v->flags |= MVF_TINT;
+    }
+    if (AT(uint32_t, a, A_CONTROL) & 0x80000) v->flags |= MVF_SPIKE;
+    return v->flags != 0;
+}
+
+static void capture_vis(void)
+{
+    uint8_t buf[sizeof(MonMsgHdr) + MON_IDS * sizeof(MonVis)];
+    MonVis *o = (MonVis *)(buf + sizeof(MonMsgHdr));
+    int i, n = 0;
+    for (i = 0; i < MON_IDS; i++) {
+        Trk *t = &s_trk[i];
+        MonVis v;
+        if (!t->actor || t->killSent || t->gone || actor_gone(t->actor)) continue;
+        if (!vis_capture(t->actor, &v)) { t->visSent = 0; continue; }
+        v.id = (uint8_t)i;
+        v.gen = t->gen;
+        if (t->visSent && !memcmp(&v, &t->visLast, sizeof v) && s_tick - t->visAt < 60) continue;
+        t->visLast = v;
+        t->visSent = 1;
+        t->visAt = s_tick;
+        o[n++] = v;
+    }
+    if (!n) return;
+    fill_hdr((MonMsgHdr *)buf, MK_VIS, MON_NOBODY, me_player());
+    ((MonMsgHdr *)buf)->count = (uint8_t)n;
+    send_msg(buf, (int)(sizeof(MonMsgHdr) + n * sizeof(MonVis)), 0, 0);
 }
 
 /* gate records: what an adopter needs to rebuild each tracked gate */
@@ -1182,6 +1346,7 @@ static uint8_t presence_flags(void)
     if (s_away) f |= MPF_AWAY;
     if (s_role == ROLE_AUTH) f |= MPF_AUTH;
     if (s_role == ROLE_AUTH && s_spawned) f |= MPF_SPAWNED;
+    if (s_role == ROLE_AUTH && s_okBoss && boss_tracked_any()) f |= MPF_BOSS;
     return f;
 }
 
@@ -1278,6 +1443,66 @@ static int auth_puppet_hit(uint8_t *a, uint8_t *b, int slot)
     return 1;
 }
 
+/* v4: a tracked monster started a grab-slam-throw (Actor_TickGrabSlamAndThrow, grabbed actor at +264)
+ * on a puppet. The grab cannot run here (the victim's body is on its own PC, and the tick would move,
+ * damage and throw the puppet), so it ends now the way the tick itself ends an invalid grab (+264 =
+ * NULL, the +72 return callback), and the victim's PC gets the grab's outcome as one MK_ATTACK with
+ * MHF_GRAB: the slam's damage (six pulses of rand(stats+16 + stats+28) + 1, as the tick computes it),
+ * the throw's knockdown and the status procs the throw rolls. */
+static void grab_scan(void)
+{
+    int i, k;
+    if (!s_okGrab) return;
+    for (i = 0; i < MON_IDS; i++) {
+        Trk *t = &s_trk[i];
+        uint8_t *a = t->actor, *v, *st, *pup;
+        void *cb;
+        if (!a || t->killSent || t->gone) continue;
+        if (tick_of(a) != RF4(MON_RVA_Actor_TickGrabSlamAndThrow)) { t->grabbing = 0; continue; }
+        v = AT(uint8_t *, a, A_HELD);
+        for (k = 1, pup = NULL; k <= PUPPET_MAX_PEERS && !pup; k++) if (v && v == s_pup[k]) pup = v;
+        if (!pup) continue;
+        k--;
+        if (!t->grabbing) {
+            uint8_t buf[sizeof(MonMsgHdr) + sizeof(MonHit)];
+            MonHit *h = (MonHit *)(buf + sizeof(MonMsgHdr));
+            int32_t pulse = 1, lv;
+            uint16_t pr;
+            st = AT(uint8_t *, a, A_STATS);
+            if (st) pulse = (AT(int32_t, st, 16) + AT(int32_t, st, 28)) / 2 + 1;
+            lv = st ? AT(uint16_t, st, S_LEVEL) : 1;
+            pr = (uint16_t)(16 * ((lv < 96 ? lv : 96) + 64));
+            memset(h, 0, sizeof *h);
+            h->id = (uint8_t)i;
+            h->gen = t->gen;
+            h->version = MON_VER;
+            h->flags = MHF_GRAB;
+            h->att_x = AT(int32_t, a, A_X);
+            h->att_y = AT(int32_t, a, A_Y);
+            h->anchor_x = (int16_t)(AT(int32_t, pup, A_X) >> 12);
+            h->anchor_y = (int16_t)(AT(int32_t, pup, A_Y) >> 12);
+            h->base_atk = 6 * pulse;
+            h->kb_x = 0;
+            h->kb_speed = 40960;                 /* the throw: +112 = 40960, +120 = -2048, z -8192 */
+            h->launch = -12288;
+            h->kb_strength = 0x200;
+            h->proc[0] = h->proc[1] = h->proc[2] = pr;
+            h->proc[4] = h->proc[5] = (uint16_t)(pr >> 1);
+            h->serial = ++s_serial;
+            fill_hdr((MonMsgHdr *)buf, MK_ATTACK, player_of_slot(k), me_player());
+            send_msg(buf, sizeof buf, 1, 0);
+            mp_log("monsters: id %d (char %u) grabbed player %d: grab forwarded as one hit (base %d), grab ended here",
+                   i, t->chr, player_of_slot(k), h->base_atk);
+            t->grabbing = 1;
+        }
+        /* end it here (Actor_TickGrabSlamAndThrow's own invalid-target exit) */
+        AT(uint8_t *, a, A_HELD) = NULL;
+        AT(uint32_t, pup, A_CONTROL) &= ~0x24u;   /* in case the pull/slam step already marked the puppet */
+        cb = AT(void *, a, A_CB_ANIM_END);
+        if (cb) ((ActorFn)cb)(a);
+    }
+}
+
 /* Monster_TickValidateOrAcquireTarget's two calls of Monster_PickClosestVisibleTargetFromParty:
  * a tracked wild monster may also pick a puppet, by the same notice law (sight, FOV, moving or
  * within 64 sub-units; docs/42 section 7) */
@@ -1318,6 +1543,25 @@ static void *__fastcall pick_target_hook(uint8_t *ctx)
     return best;
 }
 
+/* v4: Combat_ResolveHit's early rejections (+0xA2A50, in its order) for a log line that says why a
+ * forwarded hit did not land. Only reads fields; the call itself decides. */
+static const char *hit_reject_reason(uint8_t *atk, uint8_t *m, uint8_t *p)
+{
+    uint8_t *ms = AT(uint8_t *, m, A_STATS);
+    uint32_t mf = AT(uint32_t, m, A_FLAGS);
+    if (actor_paused(p)) return "the attacker's task pool is paused";
+    if (task_dying(p) || task_dying(m)) return "attacker or monster dying";
+    if ((AT(uint32_t, p, A_CONTROL) | AT(uint32_t, m, A_CONTROL)) & 0x20) return "control 0x20 (untouchable) on the monster";
+    if (!(mf & 0x10000) && AT(int32_t, m, A_Z) < -180224) return "the monster is more than 44 units up (no 0x10000)";
+    if (AT(uint32_t, atk, AI_FLAGS) & 0x100) return "attack flag 0x100 (hits players only)";
+    if (ms && (AT(uint32_t, ms, S_STATUS) & 0x20) && AT(int32_t, atk, AI_BASE) >= 0) return "status 0x20 (invulnerable: intro, phase or defeat)";
+    if (AT(int16_t, m, A_EVENT_SLOT) >= 0 && !(AT(uint32_t, p, A_FLAGS) & 0x10201)
+        && !((AT(uint32_t, p, A_FLAGS) & 0x8000) && AT(uint8_t *, p, A_HELD)))
+        return "event-spawned (+486 >= 0): the attacker must be a player or companion";
+    if (AT(uint16_t, m, A_IFRAMES)) return "hit invulnerability frames (+164)";
+    return "a later rule (incapacitated tick, held item, scene type)";
+}
+
 /* authority: apply a remote player's hit on tracked monster h->id with Combat_ResolveHit, the
  * attacker's puppet dressed as the attacker (pvp.c's victim-side method). 1 = finished. */
 static int apply_player_hit(const InHit *e)
@@ -1347,6 +1591,16 @@ static int apply_player_hit(const InHit *e)
     memcpy(snapA, p, sizeof snapA);
     if (pstats) memcpy(snapS, pstats, sizeof snapS);
     AT(uint32_t, p, A_FLAGS) = 8;                    /* human, not player: no XP-on-hit, no player-only branches */
+    /* v4: an event-spawned monster (+486 >= 0: every event boss) or chars 273..275 / 301..303 only take
+     * hits whose attacker resolves to a player, companion or 0x10000 actor. Combat_ResolveHit resolves
+     * an attacker with flag 0x8000 through its +264 owner pointer (as a rider's mount), so the dressed
+     * puppet names this PC's own player as its owner: the check passes, nothing else reads it, and the
+     * damage, knockback, aggro and last-attacker (+288 = the puppet) stay the puppet's. */
+    if ((AT(int16_t, m, A_EVENT_SLOT) >= 0 || (uint32_t)(AT(uint32_t, m, A_CHAR) - 273) <= 2
+         || (uint32_t)(AT(uint32_t, m, A_CHAR) - 301) <= 2) && party(0)) {
+        AT(uint32_t, p, A_FLAGS) = 8 | 0x8000;
+        AT(uint8_t *, p, A_HELD) = party(0);
+    }
     AT(uint32_t, p, A_CONTROL) &= ~0x40000020u;
     if (h->flags & MHF_OWNER_BOOST) AT(uint32_t, p, A_MISC) |= 0x10000; else AT(uint32_t, p, A_MISC) &= ~0x10000u;
     AT(int32_t, p, A_Z) = 0;
@@ -1359,13 +1613,16 @@ static int apply_player_hit(const InHit *e)
     hp0 = hp_of(m);
     rc = ((ResolveFn)RF4(MON_RVA_Combat_ResolveHit))(s_atk, body);
     hp1 = hp_of(m);
-    memcpy(p, snapA, sizeof snapA);
-    if (pstats) memcpy(pstats, snapS, sizeof snapS);
-    /* m +288 (last attacker) now points at the puppet: killer_of() reads it, puppets_update() scrubs it */
-    if (hp1 <= 0 && hp0 > 0) t->killer = (uint8_t)e->from;
-    send_result(e->from, h, (uint8_t)(MRF_APPLIED | (hp1 <= 0 ? MRF_KILLED : 0)), hp0 - hp1, 0);
-    mp_log("monsters: player %d hit id %d: %s, HP %d -> %d (base %d)", e->from, h->id,
-           rc ? "rejected" : "applied", hp0, hp1, h->base_atk);
+    {
+        const char *why = rc ? hit_reject_reason(s_atk, m, p) : NULL;   /* before the puppet is restored */
+        memcpy(p, snapA, sizeof snapA);
+        if (pstats) memcpy(pstats, snapS, sizeof snapS);
+        /* m +288 (last attacker) now points at the puppet: killer_of() reads it, puppets_update() scrubs it */
+        if (hp1 <= 0 && hp0 > 0) t->killer = (uint8_t)e->from;
+        send_result(e->from, h, (uint8_t)(MRF_APPLIED | (hp1 <= 0 ? MRF_KILLED : 0)), hp0 - hp1, 0);
+        mp_log("monsters: player %d hit id %d (char %u%s): %s%s%s, HP %d -> %d (base %d)", e->from, h->id, t->chr,
+               t->boss ? ", boss" : "", rc ? "rejected" : "applied", why ? ": " : "", why ? why : "", hp0, hp1, h->base_atk);
+    }
     return 1;
 }
 
@@ -1415,6 +1672,17 @@ static void __fastcall mir_posttick(void *actor)
     ((ActorFn)RF4(MON_RVA_Actor_SyncSceneNodeTransformAndAnim))(actor);
     m = mir_by_actor(a);
     if (m && m->hidden && !m->released) AT(uint32_t, node, N_FLAGS) |= 1;
+}
+
+/* v4: a party actor carried by this mirror (carry grab) must not keep a pointer to it: with +272
+ * NULL Actor_TickWhileCarriedByMount releases it on its next tick (its own exit path) */
+static void drop_carrier(const uint8_t *actor)
+{
+    int i;
+    for (i = 0; i < 3; i++) {
+        uint8_t *p = party(i);
+        if (p && AT(uint8_t *, p, A_CARRIER) == actor) AT(uint8_t *, p, A_CARRIER) = NULL;
+    }
 }
 
 static void __fastcall mir_destroy(void *actor, void *arg)
@@ -1497,6 +1765,7 @@ static void mir_remove(Mir *m, const char *why)
         return;
     }
     m->released = 1;
+    drop_carrier(m->actor);
     if (!actor_gone(m->actor)) ((ActorFn)RF4(MON_RVA_Task_MarkForDestruction))(m->actor);
     mp_log("monsters: mirror id %d removed (%s)", m->id, why);
 }
@@ -1514,19 +1783,33 @@ static void mir_remove_all(const char *why)
  * HP <= 0 path): defeat anim, BGM stop, Monster_TickBossDefeatExplosionSequence -> Actor_OnDefeatedCleanup
  * (XP, drops, boss flags) or, with actor flag 0x10000, this PC's own defeat event. The mirror entry
  * (and mir_destroy) stays until the destroy; the AI script task stays parked. */
-static void boss_defeat(uint8_t *a, int reward)
+/* Returns 1 = the explosion runs, 2 = the story path took it (Boss_BeginDefeatSequence for 239 / 236 in
+ * room 347 with the matching story state heals the boss and queues the story event instead), 0 = nothing
+ * done. Chars 240 / 248 force-defeat every other kill-list entry inside the call: this PC's mirrors are
+ * kept out of that (their deaths arrive as the authority's KILLs), its own real ones are not. */
+static int boss_defeat(uint8_t *a, int reward)
 {
-    uint8_t *st = AT(uint8_t *, a, A_STATS);
+    uint8_t *st = AT(uint8_t *, a, A_STATS), *gm = gate_mng(), *hid[10];
+    uint32_t c = AT(uint32_t, a, A_CHAR);
     int i;
-    for (i = 0; i < s_bossDefeatedN; i++) if (s_bossDefeated[i] == a) return;
+    for (i = 0; i < s_bossDefeatedN; i++) if (s_bossDefeated[i] == a) return 0;
     if (s_bossDefeatedN < 8) s_bossDefeated[s_bossDefeatedN++] = a;
-    if (!st || actor_gone(a)) return;
+    if (!st || actor_gone(a)) return 0;
     AT(int32_t, st, S_HP) = 0;
     if (!reward && !(AT(uint32_t, a, A_FLAGS) & 0x10000)) { AT(uint32_t, st, S_KILL_XP) = 0; memset(st + S_DROP_ID, 0, 16); }
     memcpy(a + A_PREV, a + A_X, 8);
     memset(a + A_VEL, 0, 12);
     AT(int32_t, a, A_Z) = 0;              /* as the dispatcher clears +80 with +112/+120 */
+    memset(hid, 0, sizeof hid);
+    if ((c == 240 || c == 248) && gm)
+        for (i = 0; i < 10; i++) {
+            uint8_t *k = AT(uint8_t *, gm, GM_KILL + 8 * i);
+            if (k && k != a && mir_by_actor(k)) { hid[i] = k; AT(uint8_t *, gm, GM_KILL + 8 * i) = NULL; }
+        }
     ((ActorFn)RF4(MON_RVA_Boss_BeginDefeatSequence))(a);
+    for (i = 0; gm && i < 10; i++)
+        if (hid[i] && !AT(uint8_t *, gm, GM_KILL + 8 * i)) AT(uint8_t *, gm, GM_KILL + 8 * i) = hid[i];
+    return (s_okDefeat && tick_of(a) != RF4(MON_RVA_Monster_TickBossDefeatExplosion)) ? 2 : 1;
 }
 static void mir_kill_boss(Mir *m, int killer)
 {
@@ -1539,7 +1822,21 @@ static void mir_kill_boss(Mir *m, int killer)
     AT(void *, a, A_CB_ANIM_END) = RF4(MON_RVA_Npc_FinalizeTeleportAndNotify);
     if (v && m->origSaved) { AT(uint8_t, v, HV_CHANNEL) = m->bodyCh; AT(uint8_t, v, HV_TESTMASK) = m->bodyMask; AT(void *, v, HV_CB_ATTACKER) = m->bodyCb; }
     if (!m->had40) AT(uint32_t, a, A_CONTROL) &= ~0x40u;
-    boss_defeat(a, reward);
+    if (boss_defeat(a, reward) == 2) {
+        /* v4: the story path (239 / 236 in room 347): the boss was healed and this PC's story event is
+         * queued; the boss is not destroyed and that event drives it. Own event boss: it becomes this
+         * PC's real actor again (as on the authority). A plain mirror has no event here: removed. */
+        if (m->bound) {
+            int id = m->id;
+            promote_restore(m, a);
+            memset(m, 0, sizeof *m);
+            mp_log("monsters: boss id %d (char %u): story defeat; this PC's own event takes the boss", id, AT(uint32_t, a, A_CHAR));
+        } else {
+            m->released = 0;
+            mir_remove(m, "story defeat (no own event boss here)");
+        }
+        return;
+    }
     mp_log("monsters: boss mirror id %d (char %u%s) defeated by player %d: this PC's defeat sequence runs", m->id, m->chr,
            m->bound ? ", own event boss" : "", killer == MON_NOBODY ? -1 : killer);
 }
@@ -1549,6 +1846,7 @@ static void mir_kill(Mir *m, int killer)
     uint8_t *a = m->actor, *stats = AT(uint8_t *, a, A_STATS);
     int reward = !s_killerOnly || killer == me_player();
     if (m->released) return;
+    drop_carrier(a);
     if (m->boss && s_okBoss) { mir_kill_boss(m, killer); return; }
     m->released = 1;
     if (!stats || actor_gone(a)) return;
@@ -1788,6 +2086,66 @@ static void on_result(const uint8_t *msg, int len)
     ((DmgNumFn)RF4(MON_RVA_DamageNumber_Spawn))(m->actor, r->damage, AT(int32_t, m->actor, A_X), AT(int32_t, m->actor, A_Y), 0, 24, 0);
 }
 
+/* v4: species visuals of the authority's monsters */
+static void on_vis(const uint8_t *msg, int len)
+{
+    const MonMsgHdr *h = (const MonMsgHdr *)msg;
+    const MonVis *v = (const MonVis *)(msg + sizeof(MonMsgHdr));
+    int i;
+    if (len < (int)(sizeof(MonMsgHdr) + h->count * sizeof(MonVis))) return;
+    for (i = 0; i < h->count; i++) {
+        Mir *m = v[i].id < MON_IDS ? mir_live(v[i].id) : NULL;
+        if (m && m->gen == v[i].gen) m->vis = v[i];
+    }
+}
+
+/* the visual part of the species post-tick, on a mirror (its own post-tick is replaced by
+ * mir_posttick: no physics, status damage, hit volumes or effects run). Called after mir_apply. */
+static void vis_apply(Mir *m)
+{
+    uint8_t *a = m->actor, *model = AT(uint8_t *, a, A_MODEL), *node = AT(uint8_t *, a, A_NODE);
+    int i;
+    if (!model) return;
+    if ((m->vis.flags & MVF_PHASE) && s_okVisFn[VISF_PHASE] && node && !(AT(uint32_t, node, N_FLAGS) & 2)
+        && !(AT(uint32_t, a, A_FLAGS) & 0x200)) {
+        /* Boss_TickProgressiveDamageOrDeathSequenceWithSfx: model +400 = phase, then the secondary
+         * animation object (model +376) refreshes its time and re-evaluates into model +216 */
+        uint8_t *obj = AT(uint8_t *, model, 376);
+        if (obj && *(void ***)obj) {
+            void **vt = *(void ***)obj;
+            AT(float, model, 400) = (float)m->vis.phase;
+            ((AnimRefreshFn)RF4(MON_RVA_N3DAnim_RefreshTime))(AT(void *, obj, 56));
+            ((VCall1Fn)vt[1])(obj);
+            ((VCall2Fn)vt[2])(obj, model + 216);
+        }
+        if (m->vis.phase > m->visPhase && m->vis.phase != 8)
+            ((SfxFn)RF4(MON_RVA_Sfx_PlayAtWorldPos))(m->vis.phase == 9 ? 0x10022B0u : 0x10022B6u,
+                                                     AT(int32_t, a, A_X), AT(int32_t, a, A_Y), 1.0f);
+        m->visPhase = m->vis.phase;
+    }
+    if ((m->vis.flags & MVF_BONES) && s_okVisFn[VISF_BONES]) {
+        const uint8_t *tab = (const uint8_t *)RF4(MON_RVA_BoneTable);
+        for (i = 0; i < 14; i++) {
+            uint32_t *w = (uint32_t *)(model + 0x51C + 4 * (tab[i] >> 5)), bit = 1u << (tab[i] & 31);
+            if (m->vis.bones & (1u << i)) *w |= bit; else *w &= ~bit;
+        }
+    }
+    if ((m->vis.flags & MVF_TINT) && s_okVisFn[VISF_TINT])
+        for (i = 0; i < 12; i++) ((float *)model)[k_tintIdx[i]] = m->vis.tint[i] / 255.0f;
+    /* from the stream itself, no MK_VIS needed */
+    if (s_okVisFn[VISF_MOTION] && m->origPost == RF4(MON_RVA_PostTick_MotionFlag))
+        AT(float, model, 396) = (AT(int32_t, a, A_X) != m->prevX || AT(int32_t, a, A_Y) != m->prevY) ? 1.0f : 0.0f;
+    if (s_okVisFn[VISF_FLY] && m->origPost == RF4(MON_RVA_PostTick_FlyingCreature)) {
+        uint32_t st = AT(uint32_t, a, A_ANIM_ORD);
+        float tm = AT(float, model, M_TIME) + AT(float, model, M_RATE);   /* mir_apply pre-subtracted the rate */
+        if ((st == 1 || st == 3) && m->prevTime < 60.0f && tm >= 60.0f)
+            ((SfxFn)RF4(MON_RVA_Sfx_PlayAtWorldPos))(0x10022B1u, AT(int32_t, a, A_X), AT(int32_t, a, A_Y), 1.0f);
+        m->prevTime = tm;
+    }
+    m->prevX = AT(int32_t, a, A_X);
+    m->prevY = AT(int32_t, a, A_Y);
+}
+
 /* victim side: mirror h->id's attack lands on my slot 0 through Combat_ResolveHit. 1 = finished. */
 static int apply_monster_attack(const InHit *e)
 {
@@ -1825,10 +2183,24 @@ static int apply_monster_attack(const InHit *e)
     memcpy(a, snapA, sizeof snapA);
     if (astats) memcpy(astats, snapS, sizeof snapS);
     AT(void *, me, A_LAST_ATTACKER) = myLast;           /* no pointer to a mirror left in slot 0 */
-    mp_log("monsters: id %d hit me: %s, HP %d -> %d (base %d, flags %X)", h->id,
+    /* v4: a carry grab (attack flag 0x8000 of Marionetta, char 231: Combat_ResolveHit ran
+     * Actor_OnGrabbedByMount, so my player now follows the mirror while the mirror's action state
+     * +460 is 17/18). The stream shows that state 6 ticks late: hold it at 17 until it arrives. */
+    if (s_okGrab && (h->atk_flags & 0x8000) && tick_of(me) == RF4(MON_RVA_Actor_TickWhileCarriedByMount)
+        && AT(uint8_t *, me, A_CARRIER) == a) {
+        uint32_t st = AT(uint32_t, a, A_ANIM_ORD);
+        m->carryHold = 1;
+        m->carryUntil = s_tick + 90;
+        if (st != 17 && st != 18) AT(uint32_t, a, A_ANIM_ORD) = 17;
+        mp_log("monsters: id %d carries me (grab)", h->id);
+    }
+    mp_log("monsters: id %d %s me: %s, HP %d -> %d (base %d, flags %X)", h->id, (h->flags & MHF_GRAB) ? "grabbed" : "hit",
            rc ? "rejected by Combat_ResolveHit" : "applied", hp0, hp1, h->base_atk, h->atk_flags);
     return 1;
 }
+
+static int  mirror_for_tame(uint8_t *mon, Mir **out);
+static void send_tame(Mir *m, uint8_t kind, uint16_t item, uint8_t ilevel);
 
 /* a local volume touched mirror m's body volume (inside HitTask_Tick) */
 static int mirror_hit(uint8_t *a, uint8_t *b, Mir *m)
@@ -1848,6 +2220,21 @@ static int mirror_hit(uint8_t *a, uint8_t *b, Mir *m)
     if (s_okTame && AT(void *, a, HV_CB_ATTACKER) == RF4(MON_RVA_Player_HitCb_TrackInteract)) return 0;
     if (m->untouchable) return 2;
     if (AT(void *, a, HV_CB_ATTACKER) != RF4(MON_RVA_Combat_ResolveHit)) return 2;
+    /* v4: an item this player threw (item actor, flag 0x10, thrower at +264): Combat_IsImmuneToHit's
+     * monster branch would use it on the monster and roll the tame. On a mirror the roll goes to the
+     * authority (MK_TAME, as hand-feeding); the item is spent here as that branch spends it, and the
+     * pair counts as a hit, so the item ends its flight as it does on a real monster. */
+    if (src && (AT(uint32_t, src, A_FLAGS) & 0x10) && !(AT(uint32_t, src, A_FLAGS) & 0x100)) {
+        uint16_t *rec = (uint16_t *)(src + A_ITEM_REC);
+        Mir *tm;
+        if (!s_okThrow || AT(uint8_t *, src, A_HELD) != me) return 2;      /* someone else's item: not here */
+        if (!((uint16_t)((rec[0] & 0x7FF) - 1102) & 0xFFFA)) return 2;   /* 1102/1103/1106/1107: the prank path, not food */
+        ((SfxFn)RF4(MON_RVA_Sfx_PlayAtWorldPos))(0x100224Bu, AT(int32_t, m->actor, A_X), AT(int32_t, m->actor, A_Y), 1.0f);
+        if (mirror_for_tame(m->actor, &tm)) send_tame(tm, MT_ITEM, (uint16_t)(rec[0] & 0x7FF), *((uint8_t *)rec + 4));
+        else mp_log("monsters: item %u thrown at mirror id %d (not tameable here)", rec[0] & 0x7FF, m->id);
+        if (rec[0] >= 0x800) ((DecChargesFn)RF4(MON_RVA_InventorySlot_DecCharges))(rec, 1);
+        return 1;
+    }
     owner = resolve_owner(src, &proj);
     comp = owner && (owner == party(1) || owner == party(2));
     if (!owner || (owner != me && !comp)) return 2;   /* thrown items, NPCs, other monsters, mirrors */
@@ -1952,6 +2339,10 @@ static void mir_apply(Mir *m, double play)
             keep_clip(m, c.anim);
         }
     }
+    if (m->carryHold) {                                 /* v4: a carry grab on my player (apply_monster_attack) */
+        if (c.anim_ord == 17 || c.anim_ord == 18 || (int32_t)(s_tick - m->carryUntil) >= 0) m->carryHold = 0;
+        else c.anim_ord = 17;
+    }
     AT(uint32_t, a, A_ANIM_ORD) = c.anim_ord;
     if (c.flags & MSF_LOOP) AT(uint32_t, model, N_FLAGS) |= M_FLAG_LOOP;
     else AT(uint32_t, model, N_FLAGS) &= ~M_FLAG_LOOP;
@@ -2045,12 +2436,13 @@ static void mirrors_tick(void)
     for (i = 0; i < MAX_MIR; i++) {
         Mir *m = &s_mir[i];
         if (!m->actor || m->released) continue;
-        if (actor_gone(m->actor)) { m->released = 1; continue; }     /* the game removed it */
+        if (actor_gone(m->actor)) { m->released = 1; drop_carrier(m->actor); continue; }     /* the game removed it */
         install_hooks(m);                               /* reassert: alerts/actions may switch the state tick */
         if (m->parked) { memset(m->actor + A_VEL, 0, 20); continue; }
         if (s_tick - s_lastRx < 30 && (m->lastStamp ? (int32_t)(s_newest - m->lastStamp) > MIRROR_STALE
                                                     : s_tick - m->born > 2 * MIRROR_STALE)) { mir_remove(m, "no longer streamed"); continue; }
         mir_apply(m, s_play);
+        vis_apply(m);
     }
 }
 
@@ -2784,6 +3176,9 @@ static void handle(int from, const uint8_t *msg, int len, int echoSide)
     case MK_RESULT:
         on_result(msg, len);
         break;
+    case MK_VIS:
+        if (s_role == ROLE_MIRROR || echoSide) on_vis(msg, len);
+        break;
     case MK_HANDOFF:
         /* the authority stopped (paused): it no longer streams; role_tick elects the successor now */
         if (!echoSide && len >= (int)(sizeof *h + sizeof(MonHandoff)) && from >= 0 && from < MON_PLAYERS) {
@@ -2895,58 +3290,90 @@ static void maze_cell_sync(void)
     *c = (uint8_t)((*c & 0xF0) | t);
 }
 
-static RunEnt *run_find(uint32_t day, uint16_t mode)
+/* v4: runs are keyed by (host daily seed, area, run number) */
+static RunEnt *run_find(uint32_t day, uint16_t mode, uint16_t run)
 {
     int i;
     for (i = 0; i < RUNS; i++)
-        if ((s_runs[i].r.flags & MRUN_VALID) && s_runs[i].r.day_seed == day && s_runs[i].r.mode == mode) return &s_runs[i];
+        if ((s_runs[i].r.flags & MRUN_VALID) && s_runs[i].r.day_seed == day && s_runs[i].r.mode == mode
+            && s_runs[i].r.run == run) return &s_runs[i];
     return NULL;
 }
-static RunEnt *run_slot(uint32_t day, uint16_t mode)
+static RunEnt *run_slot(uint32_t day, uint16_t mode, uint16_t run)
 {
-    RunEnt *e = run_find(day, mode);
+    RunEnt *e = run_find(day, mode, run), *old = NULL;
     uint32_t today = RF4V(uint32_t, MON_RVA_g_calendarDailyRandomSeed);
     int i;
     if (e) return e;
     for (i = 0; i < RUNS; i++) if (!(s_runs[i].r.flags & MRUN_VALID)) return &s_runs[i];
     for (i = 0; i < RUNS; i++) if (s_runs[i].r.day_seed != today) return &s_runs[i];   /* an older day's */
-    return &s_runs[s_tick % RUNS];
+    for (i = 0; i < RUNS; i++)                                                          /* today's lowest run number */
+        if (!old || s_runs[i].r.run < old->r.run) old = &s_runs[i];
+    return old;
+}
+/* the highest run number of (day, area) this PC knows of: records and the runs players are on now */
+static uint16_t run_latest(uint32_t day, uint16_t mode)
+{
+    uint16_t best = 0;
+    int i;
+    for (i = 0; i < RUNS; i++)
+        if ((s_runs[i].r.flags & MRUN_VALID) && s_runs[i].r.day_seed == day && s_runs[i].r.mode == mode && s_runs[i].r.run > best)
+            best = s_runs[i].r.run;
+    for (i = 0; i < MON_PLAYERS; i++)
+        if (s_peerRun[i].rx && s_peerRun[i].mode == mode && s_peerRun[i].run > best) best = s_peerRun[i].run;
+    return best;
+}
+/* the run another player is on in this area right now (0 = none): entering then joins it */
+static uint16_t run_live(uint16_t mode)
+{
+    uint16_t best = 0;
+    int i;
+    for (i = 0; i < MON_PLAYERS; i++)
+        if (i != me_player() && s_peerRun[i].rx && s_tick - s_peerRun[i].rx < PEER_RUN_FRESH
+            && s_peerRun[i].mode == mode && s_peerRun[i].run > best) best = s_peerRun[i].run;
+    return best;
 }
 
-/* the run's seed: the host's synced daily seed and the area (every PC computes the same) */
-static uint32_t run_seed(uint32_t day, uint16_t mode)
+/* the run's seed: the host's synced daily seed, the area and the run number (every PC computes the same) */
+static uint32_t run_seed(uint32_t day, uint16_t mode, uint16_t run)
 {
-    uint32_t h = fnv32(fnv32(2166136261u, day), 0x4D5A0000u | mode);
+    uint32_t h = fnv32(fnv32(fnv32(2166136261u, day), 0x4D5A0000u | mode), run);
     return h ? h : 1;
 }
 
-/* Dungeon_SpawnTaskAndInitForArea, just before its generator call: the agreed seed and run inputs */
+/* Dungeon_SpawnTaskAndInitForArea, just before its generator call: the agreed seed and run inputs.
+ * v4: a player entering an area where another player is on a run joins that run; otherwise a new run
+ * starts (number = the highest known + 1), so re-entering gives a new layout. */
 static void maze_apply_run(uint8_t *dw)
 {
     uint32_t day = RF4V(uint32_t, MON_RVA_g_calendarDailyRandomSeed);
-    uint16_t mode = dung_mode();
-    RunEnt *e = run_find(day, mode);
+    uint16_t mode = dung_mode(), run = run_live(mode);
+    RunEnt *e = run ? run_find(day, mode, run) : NULL;
     if (e) {
         AT(uint64_t, dw, DW_LCG) = AT(uint64_t, dw, DW_SEED) = e->r.seed;
         AT(uint32_t, dw, DW_ROOMS) = e->r.rooms_q12;
         AT(uint32_t, dw, DW_GROW) = e->r.grow;
         AT(uint32_t, dw, DW_LEVEL) = e->r.level;
-        mp_log("monsters: maze area %u: run of day %08X (%s): seed %08X, rooms %u, level %u", mode, day,
+        s_curRun.mode = mode; s_curRun.run = run;
+        mp_log("monsters: maze area %u: joining run %u of day %08X (%s): seed %08X, rooms %u, level %u", mode, run, day,
                (e->r.flags & MRUN_CANON) ? "host" : "own proposal", e->r.seed, e->r.rooms_q12 >> 12, e->r.level & 0xFFFF);
         return;
     }
-    e = run_slot(day, mode);
+    if (!run) run = (uint16_t)(run_latest(day, mode) + 1);   /* else: a live run whose record has not arrived */
+    e = run_slot(day, mode, run);
     memset(e, 0, sizeof *e);
     e->r.day_seed = day;
     e->r.mode = mode;
-    e->r.seed = run_seed(day, mode);
+    e->r.run = run;
+    e->r.seed = run_seed(day, mode, run);
     e->r.rooms_q12 = AT(uint32_t, dw, DW_ROOMS);
     e->r.grow = AT(uint32_t, dw, DW_GROW);
     e->r.level = AT(uint32_t, dw, DW_LEVEL);
     e->r.flags = (uint8_t)(MRUN_VALID | (me_player() == 0 ? MRUN_CANON : 0));
     e->sendPending = 1;                          /* host: the decision; guest: a proposal */
     AT(uint64_t, dw, DW_LCG) = AT(uint64_t, dw, DW_SEED) = e->r.seed;
-    mp_log("monsters: maze area %u: new run of day %08X (%s): seed %08X, rooms %u, level %u", mode, day,
+    s_curRun.mode = mode; s_curRun.run = run;
+    mp_log("monsters: maze area %u: run %u of day %08X (%s): seed %08X, rooms %u, level %u", mode, run, day,
            me_player() == 0 ? "decided here" : "proposed to the host", e->r.seed, e->r.rooms_q12 >> 12, e->r.level & 0xFFFF);
 }
 
@@ -2996,6 +3423,9 @@ int monsters_place_poll(MsgPlace *out)
     place = place_now();
     out->room = room;
     out->place = place;
+    if (s_curRun.run && !dung()) s_curRun.run = 0;   /* left the procedural dungeon */
+    out->in_mode = s_curRun.mode;
+    out->in_run = s_curRun.run;
     {
         uint8_t *c = s_okMaze ? cur_cell() : NULL;
         out->run.cell = (uint8_t)(c ? 0x80 | (*c & 0xF) : 0);
@@ -3010,8 +3440,9 @@ int monsters_place_poll(MsgPlace *out)
             s_placeSent = place; s_placeSentRoom = room; s_placeSentAt = s_tick; s_cellSent = cell;
             return 1;
         }
-    if (place == s_placeSent && room == s_placeSentRoom && out->run.cell == s_cellSent && s_tick - s_placeSentAt < 60) return 0;
-    s_placeSent = place; s_placeSentRoom = room; s_placeSentAt = s_tick; s_cellSent = out->run.cell;
+    if (place == s_placeSent && room == s_placeSentRoom && out->run.cell == s_cellSent && s_curRun.run == s_runSent
+        && s_tick - s_placeSentAt < 60) return 0;
+    s_placeSent = place; s_placeSentRoom = room; s_placeSentAt = s_tick; s_cellSent = out->run.cell; s_runSent = s_curRun.run;
     /* host: the periodic message carries today's decisions in turn (late joiners get them) */
     today = RF4V(uint32_t, MON_RVA_g_calendarDailyRandomSeed);
     if (me_player() == 0)
@@ -3033,6 +3464,9 @@ void monsters_on_place(int from, const uint8_t *msg, int len)
     const MsgPlace *m = (const MsgPlace *)msg;
     RunEnt *e;
     if (!s_ok || !msg || len < (int)sizeof *m || from < 0 || from >= MON_PLAYERS || from == me_player()) return;
+    s_peerRun[from].mode = m->in_mode;
+    s_peerRun[from].run = m->in_run;
+    s_peerRun[from].rx = m->in_run ? (s_tick ? s_tick : 1) : 0;
     /* a cell the sender stands in, populated: the same cell of my copy of that floor is done too */
     if ((m->run.cell & 0x80) && CELL_DONE(m->run.cell & 0xF) && s_okMaze && maze_room(room_id()) && dung()
         && m->place && (m->place >> 8) == (place_now() >> 8) && (m->place & 0xFF) < DW_GRID_BYTES) {
@@ -3045,26 +3479,45 @@ void monsters_on_place(int from, const uint8_t *msg, int len)
     if (!(m->run.flags & MRUN_VALID)) return;
     if (me_player() == 0) {
         /* host: the first record of a (day, area) wins; everyone hears the decision */
-        e = run_find(m->run.day_seed, m->run.mode);
+        e = run_find(m->run.day_seed, m->run.mode, m->run.run);
         if (e && (e->r.flags & MRUN_CANON)) {
             if (memcmp(&e->r.seed, &m->run.seed, 16)) {
-                mp_log("monsters: player %d's maze run (area %u) differs from the decided one; it plays its own layout until it re-enters", from, m->run.mode);
+                mp_log("monsters: player %d's maze run %u (area %u) differs from the decided one; it plays its own layout until it re-enters",
+                       from, m->run.run, m->run.mode);
                 e->sendPending = 1;
             }
             return;
         }
-        e = run_slot(m->run.day_seed, m->run.mode);
+        e = run_slot(m->run.day_seed, m->run.mode, m->run.run);
         e->r = m->run;
+        e->r.cell = 0;
         e->r.flags = MRUN_VALID | MRUN_CANON;
         e->sendPending = 1;
-        mp_log("monsters: maze run of area %u decided by player %d's entry (seed %08X)", m->run.mode, from, m->run.seed);
+        mp_log("monsters: maze run %u of area %u decided by player %d's entry (seed %08X)", m->run.run, m->run.mode, from, m->run.seed);
     } else if (from == 0 && (m->run.flags & MRUN_CANON)) {
-        e = run_slot(m->run.day_seed, m->run.mode);
+        e = run_slot(m->run.day_seed, m->run.mode, m->run.run);
         if ((e->r.flags & MRUN_VALID) && memcmp(&e->r.seed, &m->run.seed, 16))
-            mp_log("monsters: the host decided maze run (area %u) differently; used from the next entry", m->run.mode);
+            mp_log("monsters: the host decided maze run %u (area %u) differently; used from the next entry", m->run.run, m->run.mode);
         e->r = m->run;
+        e->r.cell = 0;
         e->sendPending = 0;
     }
+}
+
+int monsters_boss_fight_state(void)
+{
+    int i, p;
+    if (!s_ok || !s_okBoss || !mp_world_ready() || s_echo) return 0;
+    if (s_role == ROLE_AUTH) return 0;                       /* this PC runs the place: it is the first */
+    for (i = 0; i < MAX_MIR; i++)
+        if (s_mir[i].actor && s_mir[i].boss && !s_mir[i].released && !s_mir[i].parked) return 1;
+    for (i = 0; i < MON_IDS - MON_BOSS_ID0; i++) if (s_bossPend[i].have) return 1;
+    for (p = 0; p < MON_PLAYERS; p++)
+        if (p != me_player() && peer_on_room(p) && (s_peers[p].flags & MPF_BOSS)) return 1;
+    if (s_bossKilledN) return 2;
+    /* just arrived with other players on this map: their presence (every 15 ticks) is not in yet */
+    if (mp_map_others() > 0 && s_settle < SETTLE_TICKS + 2 * PRESENCE_EVERY + 10) return -1;
+    return 0;
 }
 
 uint32_t monsters_place_key(void)
@@ -3083,7 +3536,8 @@ static void test_keys(void)
     static int keys, warpOk = -1, room, x, y, area = -1, bossChr;
     int f6 = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_F6) & 0x8000);
     int f5 = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_F5) & 0x8000);
-    int now = (f6 ? 1 : 0) | (f5 ? 2 : 0), pressed = now & ~keys;
+    int f4 = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_F4) & 0x8000);
+    int now = (f6 ? 1 : 0) | (f5 ? 2 : 0) | (f4 ? 4 : 0), pressed = now & ~keys;
     uint8_t *me = party(0);
     keys = now;
     if (warpOk < 0) {
@@ -3097,6 +3551,30 @@ static void test_keys(void)
             warpOk = room > 0;
         }
         if (GetEnvironmentVariableA("RF4MP_TEST_BOSS", v, sizeof v) > 0) bossChr = atoi(v);
+        if (GetEnvironmentVariableA("RF4MP_TEST_BOSS_HP", v, sizeof v) > 0) s_testBossHp = atoi(v);
+    }
+    /* Ctrl+F4 (authority, bosses on): the first tracked live boss dies through the game's own boss
+     * defeat (HP 0, Boss_BeginDefeatSequence through defeat_hook, which reports the KILL), killer = this
+     * player. Every PC on the place then runs its own defeat sequence. */
+    if ((pressed & 4) && s_okBoss && s_role == ROLE_AUTH && field_ok()) {
+        int i;
+        for (i = MON_BOSS_ID0; i < MON_IDS; i++) {
+            Trk *t = &s_trk[i];
+            uint8_t *a = t->actor, *st;
+            if (!a || t->killSent || t->gone || actor_gone(a) || !(st = AT(uint8_t *, a, A_STATS))) continue;
+            mp_log("monsters: test key: authority kills boss id %d (char %u)", i, t->chr);
+            t->killer = (uint8_t)me_player();
+            t->evFlags |= MEF_FORCED;
+            AT(int32_t, st, S_HP) = 0;
+            AT(uint32_t, st, S_STATUS) &= ~0x20u;
+            memcpy(a + A_PREV, a + A_X, 8);
+            memset(a + A_VEL, 0, 12);
+            AT(int32_t, a, A_Z) = 0;
+            AT(uint8_t *, a, A_LAST_ATTACKER) = party(0);
+            defeat_hook(a);
+            break;
+        }
+        if (i == MON_IDS) mp_log("monsters: test key: no tracked boss to kill");
     }
     if (!pressed || !field_ok() || !me || actor_paused(me)) return;
     if ((pressed & 1) && warpOk) {
@@ -3120,7 +3598,14 @@ static void test_keys(void)
         }
         AT(uint8_t *, gm, GM_KILL + 8 * i) = a;
         AT(uint8_t, gm, GM_COUNT)++;
-        mp_log("monsters: test boss char %d spawned into kill-list slot %d", bossChr, i);
+        if (s_testBossHp > 0 && AT(void *, a, A_STATS)) {
+            /* RF4MP_TEST_BOSS_HP: a few hits kill it (and no spawn invulnerability without its event) */
+            uint8_t *st = AT(uint8_t *, a, A_STATS);
+            AT(int32_t, st, S_HP) = s_testBossHp < AT(int32_t, st, S_HP_MAX) ? s_testBossHp : AT(int32_t, st, S_HP_MAX);
+            AT(uint32_t, st, S_STATUS) &= ~0x20u;
+            AT(uint32_t, a, A_CONTROL) &= ~0x20u;
+        }
+        mp_log("monsters: test boss char %d spawned into kill-list slot %d (HP %d)", bossChr, i, hp_of(a));
     }
 }
 
@@ -3181,6 +3666,27 @@ int monsters_install(uint8_t msg_type, int pvp_ok)
     }
     s_okBoss = !memcmp(RF4(s_sigBoss.rva), s_sigBoss.b, sizeof s_sigBoss.b);
     if (!s_okBoss) mp_log("monsters: %s at +%X has unexpected bytes; bosses stay per PC", s_sigBoss.name, s_sigBoss.rva);
+    {   /* v4 */
+        uint8_t ok4[sizeof s_sigV4 / sizeof s_sigV4[0]];
+        for (i = 0; i < (int)(sizeof s_sigV4 / sizeof s_sigV4[0]); i++) {
+            ok4[i] = !memcmp(RF4(s_sigV4[i].rva), s_sigV4[i].b, sizeof s_sigV4[i].b);
+            if (!ok4[i]) mp_log("monsters: %s at +%X has unexpected bytes; its v4 feature is off", s_sigV4[i].name, s_sigV4[i].rva);
+        }
+        s_okDefeat = 0;
+        if (s_okBoss && ok4[0]) {
+            int h = hook_call(MON_RVA_DefeatSite_Dispatch, MON_RVA_Boss_BeginDefeatSequence, (void *)defeat_hook);
+            h += hook_call(MON_RVA_DefeatSite_Knockdown, MON_RVA_Boss_BeginDefeatSequence, (void *)defeat_hook);
+            s_okDefeat = h == 2;
+            if (h == 1) mp_log("monsters: only one of the two boss defeat jumps wrapped; story and chain defeats partly per PC");
+        }
+        s_okGrab = ok4[1] && ok4[2];
+        s_okThrow = s_okTame && ok4[9];
+        s_okVisFn[VISF_PHASE] = ok4[3] && ok4[8];
+        s_okVisFn[VISF_BONES] = ok4[4];
+        s_okVisFn[VISF_TINT] = ok4[5];
+        s_okVisFn[VISF_FLY] = ok4[6];
+        s_okVisFn[VISF_MOTION] = ok4[7];
+    }
     s_okWarp = 1;
     for (i = 0; i < (int)(sizeof s_sigWarp / sizeof s_sigWarp[0]); i++)
         if (memcmp(RF4(s_sigWarp[i].rva), s_sigWarp[i].b, sizeof s_sigWarp[i].b)) s_okWarp = 0;
@@ -3188,9 +3694,11 @@ int monsters_install(uint8_t msg_type, int pvp_ok)
     memset(s_trk, 0, sizeof s_trk);
     memset(s_mir, 0, sizeof s_mir);
     s_ok = 1;
-    mp_log("monsters: installed v%d (state %u B, gate %u B; adoption %s, solid mirrors %s, taming %s, maze %s, bosses %s)", MON_VER,
+    mp_log("monsters: installed v%d (state %u B, gate %u B; adoption %s, solid mirrors %s, taming %s, maze %s, bosses %s;"
+           " defeat routing %s, grabs %s, thrown food %s, visuals %d%d%d%d%d)", MON_VER,
            (unsigned)sizeof(MonState), (unsigned)sizeof(MonGate), s_okAdopt ? "on" : "off", s_okPush ? "on" : "off",
-           s_okTame ? "on" : "off", s_okMaze ? "on" : "off", s_okBoss ? "on" : "off");
+           s_okTame ? "on" : "off", s_okMaze ? "on" : "off", s_okBoss ? "on" : "off", s_okDefeat ? "on" : "off",
+           s_okGrab ? "on" : "off", s_okThrow ? "on" : "off", s_okVisFn[0], s_okVisFn[1], s_okVisFn[2], s_okVisFn[3], s_okVisFn[4]);
     return 1;
 }
 
@@ -3275,12 +3783,14 @@ void monsters_tick(void)
          * away), touch no actor */
     } else if (s_role == ROLE_AUTH) {
         trk_update();
+        grab_scan();
         trk_near_puppets();
         run_queue(s_inHit, &s_inHitHead, &s_inHitN, apply_player_hit, 1);
         run_tames();
         if (mp_map_others() > 0 || s_echo) {
             if (s_tick % SEND_EVERY == 0) capture_and_send(0);
             if (s_tick % GATES_EVERY == 0) capture_gates(0);
+            if (s_tick % VIS_EVERY == 1) capture_vis();
         }
         register_hurt_volumes();
     } else {
@@ -3334,7 +3844,10 @@ void monsters_world_unloading(void)
 void monsters_forget_player(int player)
 {
     int i;
-    if (player >= 0 && player < MON_PLAYERS) memset(&s_peers[player], 0, sizeof s_peers[player]);
+    if (player >= 0 && player < MON_PLAYERS) {
+        memset(&s_peers[player], 0, sizeof s_peers[player]);
+        memset(&s_peerRun[player], 0, sizeof s_peerRun[player]);
+    }
     if (player == s_streamFrom) { s_lastRx = s_tick - PEER_FRESH; s_roleSince = s_tick - SUCCESSION_GRACE; }   /* adopt now */
     for (i = 0; i < IN_Q; i++) if (s_inHit[i].from == player) s_inHit[i].h.version = 0;   /* dropped when applied */
 }
