@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 #define PUPPET_MAX_PEERS   3        /* peer index 1..3 (0 = this PC, never a puppet) */
-#define PUPPET_STATE_VER   2        /* 2: carried item, primary/secondary/tertiary held models, riding */
+#define PUPPET_STATE_VER   3        /* 2: carried item, held models, riding; 3: mount_char (companions.c seats the rider) */
 
 /* PuppetState.flags */
 #define PST_IN_FIELD   0x01   /* sender is in the field on `map` (not loading, no fade): show a body */
@@ -14,7 +14,7 @@
 #define PST_LEST       0x04   /* control_flags 0x8000000 (clear = Frey) */
 #define PST_ANIM_LOOP  0x08   /* model flags bit 0x4: current clip loops */
 #define PST_BUSY       0x10   /* sender runs a scene/event (g_currentScene != NULL) */
-#define PST_RIDING     0x20   /* actor +0x10 bit 0x4000: sender rides a monster (the puppet is hidden) */
+#define PST_RIDING     0x20   /* actor +0x10 bit 0x4000: sender rides a monster (seated on its companion puppet, else hidden) */
 
 /* PuppetState.equip_hide: the sender's held-item model is hidden this tick (MCModel +8 bit 0), so the
  * puppet's matching model is forced hidden too (Invisible Stone, or any game rule that hides it) */
@@ -51,7 +51,8 @@ typedef struct {
     uint16_t shield;       /* stats +182 secondary held-model item id; bit 15 = suppressed by dual blades */
     uint16_t accessory;    /* stats +184 tertiary held-model item id (category 0x23, head-bone model) */
     uint8_t  equip_hide;   /* PEQ_* */
-    uint8_t  reserved[5];  /* zero */
+    uint16_t mount_char;   /* v3: char id (actor +0x08) of the ridden monster (actor +0x108) while PST_RIDING, else 0 */
+    uint8_t  reserved[3];  /* zero */
 } PuppetState;
 #pragma pack(pop)
 
@@ -65,6 +66,15 @@ void puppet_world_unloading(void);                   /* title / world teardown: 
 void puppet_forget_peer(int peer);                   /* peer left: despawn its body */
 void *puppet_actor(int peer);                        /* peer 1..3 -> its live body (Actor_t*), or NULL */
 int  puppet_player_of(void *actor);                  /* Actor_t* -> peer index 1..3 whose body it is, or 0 */
+
+/* Mounts (companions.c owns the mount actor). While the peer's state says PST_RIDING and `mount` is
+ * set (and its char id matches mount_char), the body is seated on it the way
+ * Player_BeginMountTransitionAndInstallTickAndAnchor seats the player: body +0x10 |= 0x4000, body
+ * +0x108 = mount, node +128 = Sprite_RecomputeBillboardBasisFromAnchorMatrix (draws the body at the
+ * mount's signal-slot seat transform), node +152 = body. NULL / another actor unseats at once. */
+void puppet_set_mount(int peer, void *mount);
+/* The mount actor is being destroyed: unseat every body that sits on it (call from its destroy). */
+void puppet_mount_gone(void *mount);
 
 /* mode=local test helper: capture this PC's player, delay it `delay` ticks (0..60) and feed it to
  * peer 1 with x shifted by dx_q12. Call once per tick before puppet_tick(). */

@@ -44,6 +44,9 @@
 #define PUP_RVA_CarriedItem_TickSpriteFollowCarrier 0xEC520 /* node +136 callback of a carried item (stored, not called) */
 #define PUP_RVA_Cloth_RenderSegmented             0xEC8E0   /* node +144 callback of a carried item (stored, not called) */
 #define PUP_RVA_g_itemDiscoveredBitset            0xE94110  /* u32[]; Item_SpawnVisualTask sets the bit of ids 1025..1082 (save data) */
+/* mount seating (Player_BeginMountTransitionAndInstallTickAndAnchor +0xA4B70 installs it on the rider's node) */
+#define PUP_RVA_Sprite_RecomputeBillboardBasisFromAnchorMatrix 0xA4FC0 /* node +128 callback (stored, not called): node
+                                                     transform = (node+152)->+0x108 mount's signal slot +160 matrix / +196 pos */
 
 /* first bytes of each function we call or store (checked once by puppet_install) */
 static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; } s_sig[] = {
@@ -59,6 +62,7 @@ static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; 
     { PUP_RVA_Item_SpawnVisualTask,               10, {0x40,0x56,0x41,0x56,0x48,0x83,0xEC,0x28,0x4C,0x8B}, "Item_SpawnVisualTask" },
     { PUP_RVA_CarriedItem_TickSpriteFollowCarrier,16, {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xEC,0x70,0x48}, "CarriedItem_TickSpriteFollowCarrier" },
     { PUP_RVA_Cloth_RenderSegmented,              10, {0x41,0x54,0x41,0x56,0x41,0x57,0x48,0x81,0xEC,0x00}, "Cloth_RenderSegmented" },
+    { PUP_RVA_Sprite_RecomputeBillboardBasisFromAnchorMatrix, 16, {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x6C,0x24,0x18,0x57,0x48,0x81,0xEC,0xA0,0x00}, "Sprite_RecomputeBillboardBasisFromAnchorMatrix" },
 };
 
 /* ---------------------------------------------------------------- struct offsets */
@@ -98,6 +102,7 @@ static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; 
 #define I_ACTION_FLAGS      0x758  /* 0x40108 = input locked */
 
 #define N_FLAGS             0x008  /* node: bit 0 hidden, bit 2 paused, bit 0x4 loop (model), 0x8 clip ended */
+#define N_FLAG_MOUNTED      0x2000 /* set on the rider's node by Player_BeginMountTransitionAndInstallTickAndAnchor */
 #define M_RATE              384    /* float, frames per tick */
 #define M_TIME_PREV         388
 #define M_TIME              392    /* float, current clip time */
@@ -127,6 +132,7 @@ static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; 
 #define TASK_WORK           0xB0   /* Task_t +176: work buffer */
 #define EQW_ABILITY         32     /* equip task work +32: bit 0x20000 = model forced hidden (HeldItemSpriteTask_TickMain) */
 #define EQW_FORCE_HIDE      0x20000u
+#define NODE_CB_ANCHOR      128    /* node callbacks, run by the draw-list walk after the tick chain: +128 rider anchor */
 #define NODE_CB_TICK        136    /* scene node callbacks used by a carried item */
 #define NODE_CB_RENDER      144
 #define NODE_CB_OWNER       152
@@ -169,6 +175,10 @@ typedef struct {
     uint8_t *item;             /* its Actor_t, NULL = none (cleared by item_destroy) */
     uint16_t itemId;
     uint16_t itemFail;         /* id whose spawn failed (no icon); not retried */
+    /* mount: the companion puppet (companions.c) this body is seated on, NULL = not seated */
+    uint8_t *mount;
+    void    *savedOwner;       /* node +152 before seating */
+    int      setMountedBit;    /* we set N_FLAG_MOUNTED (cleared again on unseat) */
 } Body;
 
 static DestroyFn s_itemDestroyOrig;   /* the item task's original +0x50 (j_Actor_DestroyAndFreeResources) */
@@ -188,6 +198,7 @@ typedef struct {
     int      animDirty;        /* reapply the clip (new model) */
     int      hide;             /* sender hidden, or a scene runs here */
     uint32_t spawnFails;
+    uint8_t *mountWant;        /* companions.c: this peer's mount puppet (puppet_set_mount), NULL = none */
 } Peer;
 
 static int      s_ok;              /* puppet_install passed */
@@ -220,6 +231,50 @@ static Body *body_of(void *actor)
     int i;
     for (i = 0; i < MAX_BODIES; i++) if (actor && s_body[i].actor == actor) return &s_body[i];
     return NULL;
+}
+
+/* Rider seating, what Player_BeginMountTransitionAndInstallTickAndAnchor does to the rider's actor and
+ * node (minus its tick, clip and HUD parts): the draw-list walk (after the tick chain) calls node +128 =
+ * Sprite_RecomputeBillboardBasisFromAnchorMatrix(node), which reads (node+152)->+0x108 (the mount),
+ * requires +0x10 bit 0x4000, and writes the node's basis and translation from the mount's signal slot
+ * (+0x250) seat matrix (+160) and position (+196). It clears node +128 itself when either is gone. */
+static void unseat(Body *b)
+{
+    uint8_t *a = b->actor, *node;
+    if (!b->mount) return;
+    if (a) {
+        node = AT(uint8_t *, a, A_NODE);
+        if (AT(uint8_t *, a, A_HELD_ENTITY) == b->mount) AT(void *, a, A_HELD_ENTITY) = NULL;
+        AT(uint32_t, a, A_STATUS_FLAGS) &= ~SF_RIDING;
+        if (node) {
+            if (AT(void *, node, NODE_CB_ANCHOR) == RF4(PUP_RVA_Sprite_RecomputeBillboardBasisFromAnchorMatrix))
+                AT(void *, node, NODE_CB_ANCHOR) = NULL;
+            if (AT(void *, node, NODE_CB_OWNER) == (void *)a) AT(void *, node, NODE_CB_OWNER) = b->savedOwner;
+            if (b->setMountedBit) AT(uint32_t, node, N_FLAGS) &= ~N_FLAG_MOUNTED;
+        }
+    }
+    b->mount = NULL;
+    b->savedOwner = NULL;
+    b->setMountedBit = 0;
+    mp_log("puppet: rider unseated");
+}
+
+static void seat(Body *b, uint8_t *mount)
+{
+    uint8_t *a = b->actor, *node = a ? AT(uint8_t *, a, A_NODE) : NULL;
+    if (b->mount == mount) return;
+    unseat(b);
+    if (!a || !node || !mount || !AT(void *, mount, A_SIGNAL_SLOT)) return;   /* no seat transform: stays hidden */
+    if (AT(void *, a, A_HELD_ENTITY)) return;                                /* never overwrite a link we did not make */
+    b->savedOwner = AT(void *, node, NODE_CB_OWNER);
+    b->setMountedBit = !(AT(uint32_t, node, N_FLAGS) & N_FLAG_MOUNTED);
+    AT(void *, a, A_HELD_ENTITY) = mount;
+    AT(uint32_t, a, A_STATUS_FLAGS) |= SF_RIDING;
+    AT(void *, node, NODE_CB_OWNER) = a;
+    AT(uint32_t, node, N_FLAGS) |= N_FLAG_MOUNTED;
+    AT(void *, node, NODE_CB_ANCHOR) = RF4(PUP_RVA_Sprite_RecomputeBillboardBasisFromAnchorMatrix);
+    b->mount = mount;
+    mp_log("puppet: rider seated on char %u", AT(uint32_t, mount, 0x08));
 }
 
 static void keep_clip(Body *b, uint16_t id)
@@ -331,7 +386,7 @@ static void __fastcall puppet_destroy(void *actor, void *arg)
     uint8_t rec[100];
     Body *b = body_of(actor);
     int i;
-    if (b) drop_item(b);
+    if (b) { drop_item(b); unseat(b); }
     memcpy(pa, party(), sizeof pa);
     memcpy(pi, partyInner(), sizeof pi);
     memcpy(rec, RF4(PUP_RVA_g_playerEquipmentBonus), sizeof rec);
@@ -407,6 +462,7 @@ static void despawn_peer(Peer *p, const char *why)
     if (p->body < 0) return;
     b = &s_body[p->body];
     p->body = -1;
+    unseat(b);
     if (b->actor && !b->dying) {
         uint8_t *task = AT(uint8_t *, b->actor, A_TASK);
         if (task) AT(uint32_t, task, P_TASK_FLAGS) |= 0x100;   /* kill; puppet_destroy runs later */
@@ -683,7 +739,11 @@ int puppet_capture(PuppetState *o)
     o->outfit_base = (uint16_t)AT(int32_t, a, A_OUTFIT_BASE);
     o->outfit = AT(uint16_t, a, A_OUTFIT);
     o->scale = (uint16_t)AT(int32_t, a, A_SCALE_X);
-    if (AT(uint32_t, a, A_STATUS_FLAGS) & SF_RIDING) o->flags |= PST_RIDING;
+    if (AT(uint32_t, a, A_STATUS_FLAGS) & SF_RIDING) {
+        uint8_t *m = AT(uint8_t *, a, A_HELD_ENTITY);
+        o->flags |= PST_RIDING;
+        if (m) o->mount_char = (uint16_t)AT(uint32_t, m, 0x08);
+    }
     stats = AT(uint8_t *, a, A_STATS);
     if (stats) {
         uint8_t *slot = AT(uint8_t *, a, A_SIGNAL_SLOT), *ent = AT(uint8_t *, a, A_HELD_ENTITY);
@@ -733,6 +793,7 @@ void puppet_forget_peer(int peer)
     if (peer < 1 || peer > PUPPET_MAX_PEERS) return;
     p = &s_peer[peer];
     despawn_peer(p, "peer left");
+    p->mountWant = NULL;
     memset(p->have, 0, sizeof p->have);
     p->any = 0;
     p->playValid = 0;
@@ -753,6 +814,23 @@ int puppet_player_of(void *actor)
     for (i = 1; i <= PUPPET_MAX_PEERS; i++)
         if (s_peer[i].body >= 0 && s_body[s_peer[i].body].actor == actor && !s_body[s_peer[i].body].dying) return i;
     return 0;
+}
+
+void puppet_set_mount(int peer, void *mount)
+{
+    Peer *p;
+    if (!s_ok || peer < 1 || peer > PUPPET_MAX_PEERS) return;
+    p = &s_peer[peer];
+    p->mountWant = (uint8_t *)mount;
+    if (p->body >= 0 && s_body[p->body].mount && s_body[p->body].mount != (uint8_t *)mount) unseat(&s_body[p->body]);
+}
+
+void puppet_mount_gone(void *mount)
+{
+    int i;
+    if (!s_ok || !mount) return;
+    for (i = 0; i < MAX_BODIES; i++) if (s_body[i].mount == (uint8_t *)mount) unseat(&s_body[i]);
+    for (i = 1; i <= PUPPET_MAX_PEERS; i++) if (s_peer[i].mountWant == (uint8_t *)mount) s_peer[i].mountWant = NULL;
 }
 
 void puppet_tick(void)
@@ -798,8 +876,16 @@ void puppet_tick(void)
         apply_anim(p, &s_body[p->body], a, &c, animTime);
         apply_equipment(&s_body[p->body], a, &c);
         apply_carried(&s_body[p->body], a, (c.flags & PST_RIDING) ? 0 : c.carried);
-        /* riding: the mount is not replicated, so the rider (riding clip, floating) is hidden */
-        p->hide = (c.flags & (PST_HIDDEN | PST_RIDING)) || RF4V(void *, PUP_RVA_g_currentScene) != NULL;
+        /* riding: seated on the mount's companion puppet (companions.c) when there is one with the right
+         * char id, otherwise hidden (the riding clip would float in the air) */
+        {
+            Body *b = &s_body[p->body];
+            uint8_t *m = (c.flags & PST_RIDING) ? p->mountWant : NULL;
+            if (m && c.mount_char && (uint16_t)AT(uint32_t, m, 0x08) != c.mount_char) m = NULL;
+            if (m) seat(b, m); else unseat(b);
+            p->hide = (c.flags & PST_HIDDEN) || ((c.flags & PST_RIDING) && !b->mount)
+                   || RF4V(void *, PUP_RVA_g_currentScene) != NULL;
+        }
     }
 }
 
@@ -808,7 +894,7 @@ void puppet_world_unloading(void)
     int i;
     /* the task tree is torn down by the game; puppet_destroy still runs for each body and frees
      * its Body entry. Only drop the peer links here. */
-    for (i = 1; i <= PUPPET_MAX_PEERS; i++) { s_peer[i].body = -1; s_peer[i].playValid = 0; }
+    for (i = 1; i <= PUPPET_MAX_PEERS; i++) { s_peer[i].body = -1; s_peer[i].playValid = 0; s_peer[i].mountWant = NULL; }
     for (i = 0; i < MAX_BODIES; i++) if (s_body[i].actor) s_body[i].dying = 1;
     s_readyTicks = 0;
 }
