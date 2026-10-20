@@ -31,6 +31,7 @@
 #include "locks.h"
 #include "world.h"
 #include "hud.h"
+#include "events.h"
 
 uint8_t *g_base;
 
@@ -922,6 +923,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
 {
     if (len < 1 || peer < 0 || peer >= MAX_PEERS) return;
     if (locks_on_message(peer, msg, len)) return;
+    if (events_on_message(peer, msg, len)) return;
     switch (msg[0]) {
     case M_PLAYER:
         if (len >= (int)sizeof(MsgPlayer)) {
@@ -943,7 +945,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
         if (cfg.mode == MODE_HOST && len >= (int)sizeof(MsgLoaded)) {
             s_peer[peer].slotFile = ((MsgLoaded *)msg)->slotFile;
             s_peer[peer].synced = 0;
-            locks_player_left(peer);
+            locks_player_left(peer); events_player_left(peer);
             ss_peer_leave(peer - 1);
             ss_peer_join(peer - 1);
             mp_log("player %d %s", peer + 1, s_peer[peer].slotFile < 0 ? "is at the title" : "loaded a save");
@@ -1068,8 +1070,8 @@ static void pump_network(void)
         } else if (ev.type == NET_EV_DISCONNECT) {
             s_peer[i].connected = 0;
             s_peer[i].synced = 0;
-            if (cfg.mode == MODE_HOST && i > 0) { ss_peer_leave(i - 1); locks_player_left(i); }
-            if (i == 0) locks_reset();
+            if (cfg.mode == MODE_HOST && i > 0) { ss_peer_leave(i - 1); locks_player_left(i); events_player_left(i); }
+            if (i == 0) { locks_reset(); events_reset(); }
             puppet_forget_peer(puppet_slot(i));
             mp_log("player %d left (reason %d)", i + 1, ev.code);
             if (hud_player_name(i)[0]) hud_toastf("%s left", hud_player_name(i)); else hud_toastf("Player %d left", i + 1);
@@ -1093,6 +1095,7 @@ static void session_frame(void)
 
     pump_network();
     locks_tick();
+    events_tick();
     apply_options();
     world_tick();
     if (cfg.mode == MODE_HOST) host_morning();
@@ -1100,7 +1103,7 @@ static void session_frame(void)
         wasReady = ready;
         if (!ready) {   /* back at the title (or reloading) */
             puppet_world_unloading();
-            locks_reset();
+            locks_reset(); events_reset();
             ss_reset(); world_reset();
             s_guestSynced = 0;
             for (i = 0; i < MAX_PEERS; i++) s_peer[i].synced = 0;
@@ -1333,13 +1336,14 @@ static void local_frame(void)
 {
     static int wasReady;
     int ready = world_ready();
-    if (ready != wasReady) { wasReady = ready; if (!ready) puppet_world_unloading(); ss_reset(); world_reset(); }
+    if (ready != wasReady) { wasReady = ready; if (!ready) puppet_world_unloading(); ss_reset(); world_reset(); events_reset(); }
     if (ready && s_tick % (uint32_t)cfg.sync_every == 0) {
         int n = ss_collect(s_scratch, SCRATCH_BYTES);
         if (n > 0 && getenv("RF4MP_TRACE")) mp_log("frame %u: local world changes: %d bytes", s_tick, n);
     }
     apply_options();
     locks_tick();
+    events_tick();
     if (ready && options_get(OPT_SHOW_PLAYERS)) puppet_local_echo(30, 32 << 12);
     else puppet_world_unloading();
     puppet_tick();
@@ -1396,7 +1400,7 @@ static void __fastcall tick_hook(void *block)
         net_shutdown();
         s_netUp = 0;
         puppet_world_unloading();
-        locks_reset();
+        locks_reset(); events_reset();
         {   int j; for (j = 0; j < MAX_PEERS; j++) hud_player_left(j); }
         hud_toast("You left the session");
         memset(s_peer, 0, sizeof s_peer);
@@ -1489,6 +1493,7 @@ void mp_init(void)
     world_install();
     overlay_install();
     locks_install();
+    events_install();
     if (!pvp_install()) mp_log("friendly fire unavailable (unexpected code bytes)");
     if (!puppet_install()) mp_log("puppets disabled (unexpected code bytes)");
     sleep_install();

@@ -583,10 +583,11 @@ static int gate(uint8_t *vm, int site)
     if (s_park.on && s_park.vm == vm) s_park.on = 0;   /* the parked scene was replaced */
     if (!others() && !s_trace) return V_RUN;
     if (!classify(vm, &c)) {
-        if (s_trace) mp_log("events: site %X scene kind %d bank %d pc 0x%04X: ungated", site, c.kind, c.bank, c.pc);
+        if (s_trace) mp_log("events: %s scene kind %d bank %d pc 0x%04X: ungated", site ? "start" : "kick", c.kind, c.bank, c.pc);
         return V_RUN;
     }
-    if (s_trace) mp_log("events: site %X %s (%s)%s", site, key_name(c.key, k, sizeof k), c.why, c.hostOnly ? " host-only" : "");
+    if (s_trace) mp_log("events: %s scene %08X -> %s (%s)%s", site ? "start" : "kick", c.id,
+                        key_name(c.key, k, sizeof k), c.why, c.hostOnly ? " host-only" : "");
     if (!others()) return V_RUN;
     if (c.hostOnly && !mp_is_host()) {
         mp_log("events: %s is the host's (town-event morning scene); skipped here", key_name(c.id, k, sizeof k));
