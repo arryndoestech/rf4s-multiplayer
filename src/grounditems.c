@@ -75,6 +75,7 @@ static const struct { uint32_t site; const char *what; } s_dropSite[] = {
     { 0x18B50B, "tool hit" }, { 0x18B923, "tool hit" }, { 0x18BB68, "tool hit" }, { 0x18BD68, "tool hit" },
     { 0x18BF6E, "tool hit" }, { 0x18BFC3, "tool hit" },                     /* TileObject_ApplyToolHit */
     { 0x16652C, "chest" },                  { 0x16670C, "breakable" },      /* WorldObject_OnBreakDropLoot */
+    { 0xA96FF, "thrown crate" },                                            /* Actor_OnDefeatedCleanup, chars 141..143 */
     { 0x167E0F, "hand overflow" }, { 0x167E97, "hand overflow" },
     { 0x167F68, "hand overflow" }, { 0x167FAF, "hand overflow" },          /* Actor_ReconcileHeldAndEquipSlots (bag full) */
     { 0x1722AC, "hand swap" },                                              /* Player_AttachHeldItem: the old held stack */

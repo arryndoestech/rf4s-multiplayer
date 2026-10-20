@@ -445,7 +445,10 @@ typedef struct {
 typedef struct { MonHit h; int from; uint32_t t; } InHit;
 typedef struct { MonTame m; int from; uint32_t t; } InTame;
 typedef struct { int len; uint8_t b[sizeof(MonMsgHdr) + sizeof(MonHit)]; int reliable; } OutMsg;
-typedef struct { uint32_t rx; uint16_t room; uint8_t flags, stream; uint32_t place; uint8_t cell; } Peer;
+/* spRoom/spPlace: the place this peer last reported MPF_SPAWNED on. Sticky through its goodbye (a
+ * presence with flags 0), which used to wipe the bit just before the successor adopted: a room whose
+ * monsters were all killed then looked unspawned, and the adopter spawned it again (2026-10-21). */
+typedef struct { uint32_t rx; uint16_t room; uint8_t flags, stream; uint32_t place; uint8_t cell; uint16_t spRoom; uint32_t spPlace; } Peer;
 typedef struct { int valid; uint32_t epoch; MonGate g; } GateRec;
 
 static int       s_ok, s_okAdopt, s_okPush, s_okTame;
@@ -3105,7 +3108,9 @@ static void role_tick(void)
         {
             int s = successor(s_streamFrom);
             if (s == me) {
-                int spawned = s_streamFrom >= 0 && s_streamFrom < MON_PLAYERS && (s_peers[s_streamFrom].flags & MPF_SPAWNED);
+                int spawned = s_streamFrom >= 0 && s_streamFrom < MON_PLAYERS
+                           && ((s_peers[s_streamFrom].flags & MPF_SPAWNED)
+                               || (s_peers[s_streamFrom].spRoom == room_id() && s_peers[s_streamFrom].spPlace == place_now()));
                 mp_log("monsters: player %d stopped simulating room %u; adopting", s_streamFrom, room_id());
                 adopt_all(s_mirEpoch, spawned, 0);
             } else if (s >= 0 && s != s_streamFrom) {
@@ -3146,6 +3151,9 @@ static void handle(int from, const uint8_t *msg, int len, int echoSide)
                 s_peers[from].room = h->room;
                 s_peers[from].place = h->place;
                 s_peers[from].flags = p->flags;
+                if (p->flags & MPF_SPAWNED) { s_peers[from].spRoom = h->room; s_peers[from].spPlace = h->place; }
+                else if ((p->flags & MPF_AUTH) && s_peers[from].spRoom == h->room && s_peers[from].spPlace == h->place)
+                    s_peers[from].spRoom = 0, s_peers[from].spPlace = 0;   /* a new term there, not spawned yet */
                 s_peers[from].stream = p->stream;
                 s_peers[from].cell = p->cell;
             }

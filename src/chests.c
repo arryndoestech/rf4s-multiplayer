@@ -67,6 +67,11 @@ void mp_monster_send(int reliable, const void *msg, int len);
 #define RVA_Actor_SpawnFromSpawnDescriptor 0x1E9360   /* (desc {parent, 0, u16 char, u8 1, u16 x, u16 y}) -> actor */
 #define GM_KILL     0x10
 #define M_CHESTS    30
+#define RVA_Action_TriggerAttacker 0xB55B0   /* (task, kind, payload[112]) */
+#define RVA_Sfx_PlayAtWorldPos     0xA4770   /* (id, x_q12, y_q12, volume) */
+#define ACT_PUFF    0x26                     /* the open / break puff (WorldObject_OnBreakDropLoot, the crate's landing) */
+#define SFX_CHEST   0x10000E7
+#define SFX_CRATE   0x10000D2
 #define MAZE_MAX    16
 
 typedef void (__fastcall *InitFn)(void *actor, void *desc);
@@ -144,9 +149,24 @@ static void remember(uint8_t *a)
 static void __fastcall init_chest(void *a, void *d) { ((InitFn)RF4(RVA_InitChest))(a, d); __try { remember((uint8_t *)a); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
 static void __fastcall init_crate(void *a, void *d) { ((InitFn)RF4(RVA_InitCrate))(a, d); __try { remember((uint8_t *)a); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
 
+/* what the opener's game shows: the puff of WorldObject_OnBreakDropLoot (payload: x/y, depth, scale
+ * 1.5 at +40) and the open or break sound, at the object */
+static void break_fx(uint8_t *a, int crate)
+{
+    uint8_t payload[112];
+    memset(payload, 0, sizeof payload);
+    memcpy(payload, a + 0x58, 8);
+    AT(int32_t, payload, 8) = AT(int32_t, a, 0x60);
+    AT(float, payload, 40) = 1.5f;
+    ((void (__fastcall *)(void *, uint32_t, void *))RF4(RVA_Action_TriggerAttacker))(RF4V(void *, RVA_g_gameMainTask), ACT_PUFF, payload);
+    ((void (__fastcall *)(uint32_t, int32_t, int32_t, float))RF4(RVA_Sfx_PlayAtWorldPos))(crate ? SFX_CRATE : SFX_CHEST,
+        AT(int32_t, a, 0x58), AT(int32_t, a, 0x5C), 1.0f);
+}
+
 static void remove_obj(uint8_t *a, const char *why)
 {
     int f = AT(int16_t, AT(uint8_t *, a, A_STATS), ST_FLAG);
+    __try { break_fx(a, (AT(uint32_t, a, A_STATUS) & SF_CARRY) != 0); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     mp_log("chests: %s (flag %d) %s; removed here", (AT(uint32_t, a, A_STATUS) & SF_CARRY) ? "crate" : "chest", f, why);
     ((ActorFn)RF4(RVA_Task_MarkForDestruction))(a);
 }
@@ -200,6 +220,7 @@ static void remove_maze_chest(const MazeChest *c, const char *why)
     int i;
     for (i = 0; i < MAZE_MAX; i++)
         if (s_copy[i].actor && same(&s_copy[i].c, c) && !dying(s_copy[i].actor)) {
+            break_fx(s_copy[i].actor, 0);
             ((ActorFn)RF4(RVA_Task_MarkForDestruction))(s_copy[i].actor);
             mp_log("chests: maze chest %u at %d,%d %s; removed here", c->chr, c->x, c->y, why);
         }
@@ -208,6 +229,7 @@ static void remove_maze_chest(const MazeChest *c, const char *why)
         if (!maze_chest(a)) continue;
         key_of(a, &k);
         if (same(&k, c)) {
+            break_fx(a, 0);
             ((ActorFn)RF4(RVA_Task_MarkForDestruction))(a);
             mp_log("chests: maze chest %u at %d,%d %s; removed here", c->chr, c->x, c->y, why);
         }
