@@ -106,6 +106,11 @@ static void gather(ss_ctx *c, int i)
             else
                 for (e = 0; e < r->count; e++)
                     memcpy(dst + (size_t)e * r->size, bp + r->offset + (size_t)e * r->stride, r->size);
+            if (r->ign_mask && r->ign_period) {   /* local-only bits read as 0: never a change */
+                uint32_t k, base = b * s->block_bytes;
+                for (k = r->ign_off; k < s->block_bytes; k += r->ign_period)
+                    if ((base + k) % r->ign_period == r->ign_off) dst[k] &= (uint8_t)~r->ign_mask;
+            }
         }
         if ((uintptr_t)bp != s->lastptr[b]) {
             if (bp && s->lastptr[b]) c->st.rebinds++;
@@ -135,7 +140,15 @@ static void put_live(ss_ctx *c, int i, uint32_t off, uint32_t len)
             uint8_t *bp = block_ptr(c, r, b);
             if (bp) {
                 uint8_t *dst = bp + r->offset + (size_t)e * r->stride + eo;
-                if (!((r->flags & SSF_CUSTOM) && c->write &&
+                if (r->ign_mask && r->ign_period) {   /* keep this PC's own bits */
+                    uint32_t k;
+                    for (k = 0; k < n; k++) {
+                        uint8_t v = s->live[off + k];
+                        if ((off + k) % r->ign_period == r->ign_off)
+                            v = (uint8_t)((v & ~r->ign_mask) | (dst[k] & r->ign_mask));
+                        dst[k] = v;
+                    }
+                } else if (!((r->flags & SSF_CUSTOM) && c->write &&
                       c->write(c->write_ctx, i, off, dst, s->live + off, n)))
                     memcpy(dst, s->live + off, n);
             }

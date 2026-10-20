@@ -333,6 +333,12 @@ The write hook sees the old and new bytes of the `SSF_CUSTOM` regions, records w
 | scene context (+0xE98F68, +0xE98F98/+0xE98FA0), flag mirrors in the save | ephemeral or derived |
 | `rf4_sys.sav` (Rune Medals, achievements, slot names in `g_saveSlotMetadata` +0xE70990) | not part of the slot |
 
+### Allocation (`world.c`)
+
+Lists every PC fills "first free" collide when two PCs allocate in one sync window. **Crop tiles** (tilling at +0x189FEB, the host's daily debris at +0x186C7A, both → `Map_ForceSpawnAtFirstFreeSlot` +0x1878A0) and **furniture-registry slots** (`TileObject_AddToActiveTableAtTile` +0x191360 from the script op at +0x21AE07 and the wedding at +0x22913D) are host-arbitrated with `M_WALLOC` (24): a guest keeps a pool of entries the host reserved for it (up to 10 tiles of the field it stands on, 2 registry slots), renews them every 20 s, and takes the lowest pooled entry that is still free locally; the host grants from the high end, keeps the last 2 tiles of a field and the last 4 registry slots for itself, and skips reserved entries in its own allocations. A reservation ends when the host sees the entry filled, 10 s after the guest stops listing it, or after a 60 s lease; a leaving guest's reservations are freed. **Object records** (`Map_HandleSpecialTriggerEntity` +0x187A00 at +0x140017, +0x15250B `E9`, +0x21406E) start from a room-hashed index in a session, so the same room picks the same records and different rooms pick different ones. Verified with the bot: registry slots 63 and 62 granted, freed when it left.
+
+**Per-PC bits in a shared region:** `ss_region_t` can mark bits as this PC's own (`ign_period`, `ign_off`, `ign_mask`): they read as 0 when collecting and are never overwritten when applying. `monster_table` uses it for +32 bit 0x80 of every 36-byte record ("an actor of it exists on this PC"), so a second player entering a barn sees the monsters there.
+
 ### Known conflict risks
 
 1. **Two players in one box** would duplicate or lose items under HW; solved by the container locks (§9). Moving items between two different boxes is safe.
@@ -432,6 +438,10 @@ Unregistered body volumes mean no push, no damage, no interact checks (`HitTask_
 | 52 / 54 / 56 | u16 weapon / shield / accessory | stats +180 / +182 (bit 15 = suppressed) / +184 |
 | 58 | u8 equip_hide | `PEQ_HIDE_PRIMARY` 1, `_SECONDARY` 2, `_TERTIARY` 4 (MCModel +8 bit 0 of the signal slot's models) |
 | 59 | u8 reserved[5] | zero |
+
+### Barn monsters out with another player (`companions.c`)
+
+A barn monster is one record of `g_MonsterFarmTable` (+0xE98FB0, 36 B: +21 home room, +22 current room, +32 flags: 0x100 in a party, 0x80 has an actor here). `CompState` byte 54 carries the record + 1. While another player has record r out (party or mount), a barn actor of r on this PC (`g_farmMonsterMng` +0xE9ABE0, +256, 11 slots) is suspended: no tick, hidden, no hit volumes, destroy wrapped; it resumes when the record is put away, the player leaves, or its stream is 10 s old. Nothing is written to the monster table on the receiving side. When a guest leaves, the host returns the monsters it had out home in the shared table (`companions_return_monsters`), as the game's dismiss does.
 
 ## 8. Friendly fire (`pvp.c`)
 

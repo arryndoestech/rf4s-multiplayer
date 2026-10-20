@@ -72,6 +72,11 @@ typedef struct ss_region {
     uint32_t size;
     uint32_t count;
     uint32_t stride;
+    /* optional: bits that are this PC's own (never sent, never overwritten): in every logical byte k
+     * with k % ign_period == ign_off, the bits in ign_mask (ign_mask 0 = none) */
+    uint16_t ign_period;
+    uint16_t ign_off;
+    uint8_t  ign_mask;
 } ss_region_t;
 
 typedef int (*ss_ready_fn)(void *ctx);  /* 1 = world loaded, region memory may be read */

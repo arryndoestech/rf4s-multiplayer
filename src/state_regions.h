@@ -172,7 +172,9 @@ static const ss_region_t g_state_regions[] = {
 
     /* ---- barn / monsters ---- */
     /* g_MonsterFarmTable 200 x 36 B (+0xE98FB0, file +0x1BDB0) */
-    SSR_DIRECT("monster_table", 0xE98FB0, 7200, SS_HOST_WINS, 0, 0),
+    /* +32 bit 0x80 of each 36-byte record = "an actor of it exists on THIS PC" (set by FarmMonsterMng_Tick
+     * +0x1E4540, cleared by MonsterFarm_TickMonsterSlot +0x1E4A10 and at load): per PC, never synced */
+    { "monster_table", 0xE98FB0, 0, SS_HOST_WINS, 0, 0, 0, 1, 0, 0, 7200, 1, 0, 36, 32, 0x80 },
     /* barn monster equipment-bonus records 200 x 100 B (in place, file +0xB44) */
     SSR_DIRECT("monster_bonus", 0xE7343C, 20000, SS_HOST_WINS, 0, SSF_CUSTOM),
     /* g_farmMonsterMng (+0xE9ABE0, GameSystems_Init) +0..+249 barn names, +250 active count */

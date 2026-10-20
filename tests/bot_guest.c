@@ -19,6 +19,14 @@
  *       tile F S W0 W1 W2      set the 12 saved bytes of tile S on field F (three hex u32 words)
  *       till F X Y             first free tile of field F becomes tilled soil (kind 88) at X, Y
  *       clear F S              empty tile S on field F
+ *       ask P N                ask the host for a pool of N entries of pool P (0..8 crop field, 9 furniture
+ *                              registry; world.h M_WALLOC); the grant is logged and kept
+ *       give P                 give pool P back (WA_REQ with want 0)
+ *       pools                  log the pools held
+ *       ptill F X Y            till like a real guest: the lowest pooled tile of field F that is free here
+ *                              (fallback: the last free tile, logged); then asks for a refill
+ *       comp R C               stream a companion: char C (a monster) that is barn record R, standing 96
+ *                              units left of the host (M_COMPANIONS every 66 ms); "comp off" stops
  *       quit
  *     Tile edits go out as a crop_tiles delta (docs/35 section 7 has the 12-byte layout). */
 #define WIN32_LEAN_AND_MEAN
@@ -31,6 +39,7 @@
 #include "state_sync.h"
 #include "state_regions.h"
 #include "proto.h"
+#include "world.h"
 
 #define IMAGE_BYTES (16u << 20)
 /* crop tiles in the fake image: *(image + 0xE95D50) = map work, +72 + 8f = field f's 76 x 64 B tiles */
@@ -38,6 +47,14 @@
 #define FIELDS 9
 #define FIELD_TILES 76
 static uint8_t *s_tiles[FIELDS];
+/* host-arbitrated pools (world.h) */
+static uint8_t s_pool[WP_COUNT][WA_MAX];
+static int     s_poolN[WP_COUNT];
+static uint8_t s_poolSeq;
+/* companion stream test */
+static int      s_compOn, s_compRec, s_compChar;
+static PuppetState s_hostSt;
+static int      s_haveHostSt;
 
 static void logf_(const char *fmt, ...)
 {
@@ -74,6 +91,41 @@ static void dump_field(int f)
     logf_("field %d: %d tiles used", f, n);
 }
 
+static void send_ask(int p, int want)
+{
+    MsgWorldAlloc m;
+    memset(&m, 0, sizeof m);
+    m.type = M_WALLOC; m.op = WA_REQ; m.seq = ++s_poolSeq; m.pool = (uint8_t)p; m.want = (uint8_t)want;
+    m.n = (uint8_t)s_poolN[p];
+    memcpy(m.idx, s_pool[p], (size_t)s_poolN[p]);
+    net_send(0, 1, &m, sizeof m);
+    logf_("ask: pool %d want %d (holding %d)", p, want, s_poolN[p]);
+    if (!want) s_poolN[p] = 0;
+}
+
+static void log_pool(int p)
+{
+    char line[128] = "";
+    int k;
+    for (k = 0; k < s_poolN[p]; k++) sprintf(line + strlen(line), " %u", s_pool[p][k]);
+    logf_("pool %d:%s (%d)", p, line, s_poolN[p]);
+}
+
+static void send_companion(int me)
+{
+    MsgCompanions m;
+    static uint16_t seq;
+    if (!s_compOn || !s_haveHostSt) return;
+    memset(&m, 0, sizeof m);
+    m.type = M_COMPANIONS; m.from = (uint8_t)me; m.seq = (seq += COMP_SEND_EVERY); m.map = s_hostSt.map;
+    m.count = 1; m.version = COMP_VER;
+    m.e[0].slot = CSLOT_PARTY1; m.e[0].gen = 1; m.e[0].char_id = (uint16_t)s_compChar;
+    m.e[0].x = s_hostSt.x - (96 << 12); m.e[0].y = s_hostSt.y; m.e[0].z = s_hostSt.z; m.e[0].depth = s_hostSt.depth;
+    m.e[0].facing = s_hostSt.facing;
+    m.e[0].farm_slot_p1 = (uint8_t)(s_compRec + 1);
+    net_send(0, 0, &m, COMP_MSG_HDR + (int)sizeof(CompState));
+}
+
 /* Returns 0 to quit. */
 static int run_command(char *line, int *bed, int wallet, uint8_t *image)
 {
@@ -105,6 +157,35 @@ static int run_command(char *line, int *bed, int wallet, uint8_t *image)
             logf_("till: field %d tile %d at %d,%d", f, t, a, b);
             send_delta("till");
         }
+    } else if (!strcmp(cmd, "ask") && sscanf(line, "%*s %d %d", &f, &a) == 2 && f >= 0 && f < WP_COUNT && a >= 0 && a <= WA_MAX) {
+        send_ask(f, a);
+    } else if (!strcmp(cmd, "give") && sscanf(line, "%*s %d", &f) == 1 && f >= 0 && f < WP_COUNT) {
+        send_ask(f, 0);
+    } else if (!strcmp(cmd, "pools")) {
+        for (f = 0; f < WP_COUNT; f++) if (s_poolN[f]) log_pool(f);
+    } else if (!strcmp(cmd, "ptill") && sscanf(line, "%*s %d %d %d", &f, &a, &b) == 3 && f >= 0 && f < FIELDS) {
+        int t = -1, k, best = -1;
+        for (k = 0; k < s_poolN[f]; k++)
+            if (!(s_tiles[f][64 * s_pool[f][k]] & 0x7F) && (best < 0 || s_pool[f][k] < s_pool[f][best])) best = k;
+        if (best >= 0) {
+            t = s_pool[f][best];
+            memmove(s_pool[f] + best, s_pool[f] + best + 1, (size_t)(s_poolN[f] - best - 1));
+            s_poolN[f]--;
+        } else for (t = FIELD_TILES - 1; t >= 0 && (s_tiles[f][64 * t] & 0x7F); t--) {}
+        if (t < 0) logf_("field %d is full", f);
+        else {
+            uint32_t *w = (uint32_t *)(s_tiles[f] + 64 * t);
+            w[0] = 88; w[1] = 0; w[2] = ((uint32_t)a & 0x7FF) << 8 | ((uint32_t)b & 0x3FF) << 19;
+            logf_("ptill: field %d tile %d at %d,%d (%s)", f, t, a, b, best >= 0 ? "host-reserved" : "fallback, no pool");
+            send_delta("ptill");
+            send_ask(f, 10);
+        }
+    } else if (!strcmp(cmd, "comp") && sscanf(line, "%*s %d %d", &a, &b) == 2) {
+        s_compOn = 1; s_compRec = a; s_compChar = b;
+        logf_("companion stream on: char %d = barn record %d", b, a);
+    } else if (!strcmp(cmd, "comp")) {
+        s_compOn = 0;
+        logf_("companion stream off (the host's barn copy should come back)");
     } else logf_("unknown command: %s", line);
     return 1;
 }
@@ -208,6 +289,10 @@ int main(int argc, char **argv)
             }
             if (bedAt > 0 && t > (DWORD)bedAt * 1000) { bedAt = 0; bed = 1; logf_("bed 1 (BOT_BED_AT)"); }
             if (!poll_commands(cmdPath, &bed, wallet, image)) break;
+            {
+                static DWORD lastComp;
+                if (GetTickCount() - lastComp >= 66) { lastComp = GetTickCount(); send_companion(me); }
+            }
             Sleep(2);
             continue;
         }
@@ -234,6 +319,7 @@ int main(int argc, char **argv)
                 if ((m->flags ^ hostFlags) & (PF_IN_BED | PF_NIGHT))
                     logf_("host flags %02X -> %02X", hostFlags, m->flags);
                 hostFlags = m->flags;
+                s_hostSt = m->st; s_haveHostSt = 1;
                 if (bed && !night && (hostFlags & PF_NIGHT)) { night = 1; logf_("the host's night started; sleeping (PF_NIGHT)"); }
                 m->from = (uint8_t)me;
                 m->st.x -= 48 << 12;
@@ -243,6 +329,17 @@ int main(int argc, char **argv)
             break;
         case M_OPTIONS:
             logf_("host options: %08X", ev.len >= 5 ? *(uint32_t *)(ev.data + 1) : 0);
+            break;
+        case M_WALLOC:
+            if (ev.len >= (int)sizeof(MsgWorldAlloc) && ((MsgWorldAlloc *)ev.data)->op == WA_GRANT) {
+                MsgWorldAlloc *m = (MsgWorldAlloc *)ev.data;
+                if (m->pool < WP_COUNT && m->n <= WA_MAX) {
+                    s_poolN[m->pool] = m->n;
+                    memcpy(s_pool[m->pool], m->idx, m->n);
+                    logf_("grant (seq %u):", m->seq);
+                    log_pool(m->pool);
+                }
+            }
             break;
         case M_TEXT:
             logf_("host says: %.*s", ev.len - 1, (const char *)ev.data + 1);

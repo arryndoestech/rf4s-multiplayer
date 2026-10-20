@@ -13,7 +13,16 @@
  * PC (NPC record +0x40 set: standing on this map, or this player's own companion); it is despawned
  * (not hidden) while a scene runs here. Char ids shown: 1..47 (villagers), 48..199 and 359..391
  * (monsters); bosses 200..253 and the event/special ranges 254..358 are skipped (their spawn paths
- * switch BGM, register kill aggregates or join the party). */
+ * switch BGM, register kill aggregates or join the party).
+ *
+ * Barn monsters (CompState.farm_slot_p1, the g_MonsterFarmTable record) are one animal in a shared
+ * barn. While another player has record r out (party slot or mount), a barn actor of r on this PC
+ * (g_farmMonsterMng +256 slots) is "away": it is suspended (state tick empty, post-tick only hides
+ * the node: no AI, no movement, no hit volumes = no talk, push or damage; destroy wrapped) and comes
+ * back unchanged when the other player puts r away. A remote companion whose record is in THIS
+ * player's own party is not shown (both took it out in the same window). Nothing is written to the
+ * monster table or the save by the receiver. The host can return a leaving player's monsters to the
+ * barn (companions_return_monsters). */
 #pragma once
 #include <stdint.h>
 
@@ -57,7 +66,8 @@ typedef struct {
     uint8_t  flags;         /* CSF_* */
     uint8_t  equip_hide;    /* PEQ_* (puppet.h) of the actor's three held models */
     int8_t   tile_x, tile_y;/* actor +0xCC / +0xD0 */
-    uint8_t  reserved[2];
+    uint8_t  farm_slot_p1;  /* barn monsters: g_MonsterFarmTable record (actor +486) + 1; 0 = none (villager, wild) */
+    uint8_t  reserved;
 } CompState;                /* 56 bytes */
 
 typedef struct {
@@ -88,6 +98,13 @@ void companions_tick(void);
 void companions_world_unloading(void);
 /* Wherever puppet_forget_peer() is called. */
 void companions_forget_peer(int peer);
+/* Host only: player `peer` (puppet slot 1..3) disconnected or went back to the title (call it next to
+ * locks_player_left, BEFORE companions_forget_peer). The barn monsters it last had out go home in the
+ * shared monster table the way MonsterFarm_RecallCompanionAndRehome does it (flags &= ~0x970, home
+ * room, and "spawned here" 0x80 cleared when no actor of it exists on the host), so they do not stay
+ * "in a party" in the host's world and save. Records another player or the host has out are left alone.
+ * Needs the player's companion stream (show_players on). */
+void companions_return_monsters(int peer);
 /* mode=local: capture own companions, delay `delay` ticks (0..60) and feed them to peer 1 shifted
  * by dx_q12 (use the same delay/dx as puppet_local_echo so a mount lines up with the echo rider).
  * Call once per frame before companions_tick(). on = 0 removes the echo. */

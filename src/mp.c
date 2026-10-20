@@ -951,12 +951,14 @@ static void release_held(void)
 }
 
 void mp_lock_send(int peer, const void *msg, int len) { send_to(peer, 1, msg, len); }
+void mp_world_send(int peer, const void *msg, int len) { send_to(peer, 1, msg, len); }
 
 static void handle_msg(int peer, uint8_t *msg, int len)
 {
     if (len < 1 || peer < 0 || peer >= MAX_PEERS) return;
     if (locks_on_message(peer, msg, len)) return;
     if (events_on_message(peer, msg, len)) return;
+    if (world_on_message(peer, msg, len)) return;
     switch (msg[0]) {
     case M_PLAYER:
         if (len >= (int)sizeof(MsgPlayer)) {
@@ -979,6 +981,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             s_peer[peer].slotFile = ((MsgLoaded *)msg)->slotFile;
             s_peer[peer].synced = 0;
             locks_player_left(peer); events_player_left(peer);
+            world_player_left(peer); companions_return_monsters(puppet_slot(peer));
             ss_peer_leave(peer - 1);
             ss_peer_join(peer - 1);
             mp_log("player %d %s", peer + 1, s_peer[peer].slotFile < 0 ? "is at the title" : "loaded a save");
@@ -1128,9 +1131,10 @@ static void pump_network(void)
         } else if (ev.type == NET_EV_DISCONNECT) {
             s_peer[i].connected = 0;
             s_peer[i].synced = 0;
-            if (cfg.mode == MODE_HOST && i > 0) { ss_peer_leave(i - 1); locks_player_left(i); events_player_left(i); }
+            if (cfg.mode == MODE_HOST && i > 0) { ss_peer_leave(i - 1); locks_player_left(i); events_player_left(i); world_player_left(i); }
             if (i == 0) { locks_reset(); events_reset(); }
             puppet_forget_peer(puppet_slot(i));
+            if (cfg.mode == MODE_HOST && i > 0) companions_return_monsters(puppet_slot(i));
             companions_forget_peer(puppet_slot(i));
             monsters_forget_player(i);
             mp_log("player %d left (reason %d)", i + 1, ev.code);

@@ -38,6 +38,8 @@
 #define CMP_RVA_g_globalGameStateFlags   0xE94F6C
 #define CMP_RVA_g_currentRoomId          0x9EC578
 #define CMP_RVA_g_npcRecordTable         0xE9C490  /* g_gameGlobalsSlotTable.entries: -> NpcRecord*[48]; record +0x40 = its Actor_t* (on this map) */
+#define CMP_RVA_g_farmMonsterMng         0xE9ABE0  /* -> mng: +256 11 x slot work* (slot +0 Actor_t*, +21 record index) */
+#define CMP_RVA_g_MonsterFarmTable       0xE98FB0  /* 200 x 36 B: +21 u8 home room, +22 u16 current room, +26/+28 x/y, +32 u32 flags */
 
 #define CMP_RVA_Actor_SpawnAtPos                    0x15A4E0  /* (parent, char, mode, x_q12, y_q12) -> Task_t* */
 #define CMP_RVA_Npc_BuildCharNpcActorTask           0x15B340  /* called by it for char < 48 (checked, not called) */
@@ -150,6 +152,20 @@ typedef void *(__fastcall *EquipFn)(void *actor, int16_t item, float spawnTime, 
 #define KEEP_CLIPS     8
 #define MAX_ACT        12         /* live + waiting-for-destroy entries */
 #define SEQ_BASE       (1u << 20)
+#define HELD_STALE     600        /* a remote player's barn monsters count as "out" this long after its last message */
+#define MAX_SUSP       24         /* suspended barn actors (live + orphaned after a world teardown) */
+#define FARM_RECORDS   200
+#define MNG_SLOTS      11
+/* g_MonsterFarmTable record (MonsterFarmRecord_t) */
+#define MFR_SIZE       36
+#define MFR_HOME       21         /* u8 home barn room (level_proxy) */
+#define MFR_ROOM       22         /* u16 room it is in (species_alt): the barn spawns it when this == the room */
+#define MFR_X          26
+#define MFR_Y          28
+#define MFR_FLAGS      32         /* 0x1000 used, 0x800 spawn-as-companion request, 0x100 in a party, 0x80 has an
+                                     actor on this PC, 0x20 set on joining, 0x70 work state, 0x600 grazing area */
+#define MFF_IN_PARTY   0x100u
+#define MFF_SPAWNED    0x80u
 
 typedef struct {
     uint8_t  *actor;              /* NULL = free entry */
@@ -182,7 +198,18 @@ typedef struct {
     uint8_t *mountSet;            /* what we last gave puppet_set_mount */
     uint32_t spawnFails[COMP_MAX];
     uint16_t failChar[COMP_MAX];
+    uint8_t  held[COMP_MAX];      /* farm record + 1 of each entry of the newest message (0 = none) */
+    uint32_t heldTick;            /* s_tick of that message */
 } Peer;
+
+/* a barn actor suspended while another player has its monster out */
+typedef struct {
+    uint8_t  *actor, *task;       /* actor NULL = free entry */
+    void     *tick, *post;        /* originals */
+    DestroyFn destroy;
+    int16_t   slot;               /* farm record */
+    int       orphan;             /* world torn down: only the destroy chain is left */
+} Susp;
 
 static int      s_ok;
 static uint32_t s_tick;
@@ -192,6 +219,7 @@ static int      s_echo;
 /* sender */
 static uint8_t *s_capActor[COMP_MAX];
 static uint8_t  s_capGen[COMP_MAX];
+static Susp     s_susp[MAX_SUSP];
 
 static uint8_t **party(void)  { return (uint8_t **)RF4(CMP_RVA_g_playerActor); }
 static uint32_t gsf(void)     { return RF4V(uint32_t, CMP_RVA_g_globalGameStateFlags); }
@@ -488,6 +516,166 @@ static void peer_drop_all(Peer *p, int peer, const char *why)
     p->playValid = 0;
 }
 
+/* ---------------------------------------------------------------- barn monsters out with another player */
+
+static uint8_t *mfr(int slot) { return (uint8_t *)RF4(CMP_RVA_g_MonsterFarmTable) + MFR_SIZE * slot; }
+
+/* The farm records other (fresh) players have out, as a 200-entry map: owner puppet slot, 0 = none. */
+static void remote_held(uint8_t out[FARM_RECORDS])
+{
+    int i, k;
+    memset(out, 0, FARM_RECORDS);
+    for (i = 1; i <= PUPPET_MAX_PEERS; i++) {
+        Peer *p = &s_peer[i];
+        if (!p->any || s_tick - p->heldTick >= HELD_STALE) continue;
+        for (k = 0; k < COMP_MAX; k++) if (p->held[k] && p->held[k] <= FARM_RECORDS) out[p->held[k] - 1] = (uint8_t)i;
+    }
+}
+
+/* This player's own party / mount actor of farm record `slot`, or NULL. */
+static uint8_t *own_monster(int slot)
+{
+    uint8_t **pa = party(), *me = pa[0];
+    int k;
+    for (k = 1; k <= 2; k++)
+        if (pa[k] && !task_killed(pa[k]) && AT(uint32_t, pa[k], A_CHAR) >= 48 && AT(int16_t, pa[k], A_FARM_SLOT) == slot) return pa[k];
+    if (me && (AT(uint32_t, me, A_STATUS) & SF_RIDING) && AT(uint8_t *, me, A_HELD)) {
+        uint8_t *m = AT(uint8_t *, me, A_HELD);
+        if (!task_killed(m) && AT(int16_t, m, A_FARM_SLOT) == slot) return m;
+    }
+    return NULL;
+}
+
+static Susp *susp_of(const void *actor)
+{
+    int i;
+    for (i = 0; i < MAX_SUSP; i++) if (actor && s_susp[i].actor == actor) return &s_susp[i];
+    return NULL;
+}
+
+static void __fastcall susp_posttick(void *actor)
+{
+    uint8_t *a = (uint8_t *)actor, *node = AT(uint8_t *, a, A_NODE);
+    memset(a + A_VEL, 0, 12);
+    if (node) AT(uint32_t, node, N_FLAGS) |= 1;     /* hidden; the original post-tick (node sync, hit volumes) is not run */
+}
+
+static void __fastcall susp_destroy(void *actor, void *arg)
+{
+    Susp *e = susp_of(actor);
+    DestroyFn orig = (e && e->destroy) ? e->destroy : (DestroyFn)RF4(CMP_RVA_Actor_DestroyAndFreeResources);
+    if (e) {
+        uint8_t *t = e->task;
+        if (t && !e->orphan) {   /* put the hooks back before the original tears the task down */
+            AT(void *, t, T_TICK) = e->tick;
+            AT(void *, t, T_POST_TICK) = e->post;
+            AT(void *, t, T_DESTROY) = (void *)e->destroy;
+        }
+        memset(e, 0, sizeof *e);
+    }
+    orig(actor, arg);
+}
+
+static void suspend(uint8_t *a, int slot)
+{
+    uint8_t *t = AT(uint8_t *, a, A_TASK);
+    Susp *e = susp_of(a);
+    int i;
+    if (!t || task_killed(a) || AT(void *, t, T_DESTROY) == (void *)susp_destroy) return;
+    if (e) memset(e, 0, sizeof *e);   /* a stale orphan with the same address */
+    for (i = 0; i < MAX_SUSP && !e; i++) if (!s_susp[i].actor) e = &s_susp[i];
+    for (i = 0; i < MAX_SUSP && !e; i++) if (s_susp[i].orphan) { e = &s_susp[i]; memset(e, 0, sizeof *e); }
+    if (!e) return;
+    e->actor = a; e->task = t; e->slot = (int16_t)slot;
+    e->tick = AT(void *, t, T_TICK);
+    e->post = AT(void *, t, T_POST_TICK);
+    e->destroy = AT(DestroyFn, t, T_DESTROY);
+    AT(void *, t, T_TICK) = (void *)comp_noop;
+    AT(void *, t, T_POST_TICK) = (void *)susp_posttick;
+    AT(void *, t, T_DESTROY) = (void *)susp_destroy;
+    memset(a + A_VEL, 0, 12);
+    mp_log("companions: barn monster %d (char %u) is out with another player; local copy suspended", slot, AT(uint32_t, a, A_CHAR));
+}
+
+static void resume(Susp *e, const char *why)
+{
+    uint8_t *t = e->task;
+    if (!e->orphan && t && AT(void *, t, T_DESTROY) == (void *)susp_destroy) {
+        AT(void *, t, T_TICK) = e->tick;
+        AT(void *, t, T_POST_TICK) = e->post;
+        AT(void *, t, T_DESTROY) = (void *)e->destroy;
+        mp_log("companions: barn monster %d back (%s)", e->slot, why);
+    }
+    memset(e, 0, sizeof *e);
+}
+
+/* Every frame: suspend each barn actor here whose record another player has out; resume the rest. */
+static void barn_tick(void)
+{
+    uint8_t held[FARM_RECORDS], *mng, *live[MNG_SLOTS];
+    int j, i, nlive = 0;
+    if (!world_ok()) return;   /* during an arrival the actors are being rebuilt; keep the state as it is */
+    remote_held(held);
+    if (s_echo) memset(held, 0, sizeof held);   /* mode=local: the echo's monsters are this player's own */
+    mng = RF4V(uint8_t *, CMP_RVA_g_farmMonsterMng);
+    if (mng)
+        for (j = 0; j < MNG_SLOTS; j++) {
+            uint8_t *sw = AT(uint8_t *, mng, 256 + 8 * j), *a;
+            int16_t fs;
+            if (!sw || !(a = AT(uint8_t *, sw, 0)) || task_killed(a)) continue;
+            fs = AT(int16_t, a, A_FARM_SLOT);
+            if (fs < 0 || fs >= FARM_RECORDS || own_monster(fs) == a) continue;   /* this player's own companion */
+            live[nlive++] = a;
+            if (held[fs] && !susp_of(a)) suspend(a, fs);
+        }
+    for (i = 0; i < MAX_SUSP; i++) {
+        Susp *e = &s_susp[i];
+        int inMng = 0;
+        if (!e->actor || e->orphan) continue;
+        for (j = 0; j < nlive; j++) if (live[j] == e->actor) inMng = 1;
+        /* No longer in the barn list but not destroyed (susp_destroy would have dropped the entry), so
+         * the task is still there: give its hooks back. */
+        if (!inMng) { resume(e, "left the barn list"); continue; }
+        if (!held[e->slot]) resume(e, "put away by the other player");
+    }
+}
+
+void companions_return_monsters(int peer)
+{
+    uint8_t held[FARM_RECORDS], *mng;
+    Peer *p;
+    int k, j;
+    if (!s_ok || peer < 1 || peer > PUPPET_MAX_PEERS) return;
+    p = &s_peer[peer];
+    remote_held(held);
+    mng = RF4V(uint8_t *, CMP_RVA_g_farmMonsterMng);
+    for (k = 0; k < COMP_MAX; k++) {
+        int slot = p->held[k] - 1, here = 0;
+        uint8_t *r;
+        uint32_t f;
+        if (!p->held[k] || slot >= FARM_RECORDS) continue;
+        if ((held[slot] && held[slot] != peer) || own_monster(slot)) continue;   /* someone else has it out */
+        r = mfr(slot);
+        f = AT(uint32_t, r, MFR_FLAGS);
+        if (!(f & 0x1000) || !(f & MFF_IN_PARTY)) continue;
+        if (mng)
+            for (j = 0; j < MNG_SLOTS; j++) {
+                uint8_t *sw = AT(uint8_t *, mng, 256 + 8 * j), *a = sw ? AT(uint8_t *, sw, 0) : NULL;
+                if (a && !task_killed(a) && AT(int16_t, a, A_FARM_SLOT) == slot) here = 1;
+            }
+        f &= ~0x970u;                                     /* MonsterFarm_RecallCompanionAndRehome: ~0x900, ~0x70 */
+        if (!here) f &= ~MFF_SPAWNED;                     /* no actor of it on this PC: the barn may spawn it */
+        AT(uint32_t, r, MFR_FLAGS) = f;
+        if (AT(uint16_t, r, MFR_ROOM) != AT(uint8_t, r, MFR_HOME)) {
+            AT(uint16_t, r, MFR_ROOM) = AT(uint8_t, r, MFR_HOME);
+            AT(uint16_t, r, MFR_X) = 106 + 64;            /* the recall picks a random spot in 106..233 x 170..232 */
+            AT(uint16_t, r, MFR_Y) = 170 + 31;
+        }
+        mp_log("companions: barn monster %d of player %d returned home (flags %08X)", slot, peer + 1, f);
+    }
+    memset(p->held, 0, sizeof p->held);
+}
+
 /* ---------------------------------------------------------------- API */
 
 int companions_install(void)
@@ -541,6 +729,10 @@ static void capture_one(CompState *o, uint8_t *a, int slot, int isMount)
     o->outfit = AT(uint16_t, a, A_OUTFIT);
     o->tile_x = (int8_t)(tx > 127 ? 127 : tx < -128 ? -128 : tx);
     o->tile_y = (int8_t)(ty > 127 ? 127 : ty < -128 ? -128 : ty);
+    if (o->char_id >= 48) {
+        int16_t fs = AT(int16_t, a, A_FARM_SLOT);
+        if (fs >= 0 && fs < FARM_RECORDS) o->farm_slot_p1 = (uint8_t)(fs + 1);
+    }
     if (stats && o->char_id < 48) {
         uint8_t *ss = AT(uint8_t *, a, A_SIGNAL_SLOT);
         int k;
@@ -603,7 +795,12 @@ void companions_on_message(int peer, const MsgCompanions *m, int len)
     n->count = m->count;
     n->map = m->map;
     memcpy(n->e, m->e, m->count * sizeof(CompState));
-    if (!p->any || d > 0) { p->newest = m->seq; p->newestU = su; p->rxTick = s_tick; p->map = m->map; }
+    if (!p->any || d > 0) {
+        p->newest = m->seq; p->newestU = su; p->rxTick = s_tick; p->map = m->map;
+        memset(p->held, 0, sizeof p->held);
+        for (i = 0; i < m->count && i < COMP_MAX; i++) p->held[i] = m->e[i].farm_slot_p1;
+        p->heldTick = s_tick;
+    }
     p->any = 1;
 }
 
@@ -639,6 +836,8 @@ void companions_tick(void)
             if (!char_supported(c.char_id)) skip = "unsupported char";
             else if (c.char_id < 48 && scene) skip = "scene";
             else if (c.char_id < 48 && !s_echo && villager_here(c.char_id)) skip = "villager present here";
+            else if (c.farm_slot_p1 && c.farm_slot_p1 <= FARM_RECORDS && !s_echo && own_monster(c.farm_slot_p1 - 1))
+                skip = "barn monster in this player's own party";
             if (e && (e->gen != c.gen || e->chr != c.char_id || e->dying || !e->actor)) { despawn(p, k, "slot changed"); e = NULL; }
             if (skip) {
                 if (e) despawn(p, k, skip);
@@ -669,6 +868,7 @@ void companions_tick(void)
         }
         if (mountNow != p->mountSet) { p->mountSet = mountNow; puppet_set_mount(i, mountNow); }
     }
+    barn_tick();
 }
 
 void companions_world_unloading(void)
@@ -681,6 +881,7 @@ void companions_world_unloading(void)
         s_peer[i].mountSet = NULL;
     }
     for (i = 0; i < MAX_ACT; i++) if (s_act[i].actor) s_act[i].dying = 1;
+    for (i = 0; i < MAX_SUSP; i++) if (s_susp[i].actor) s_susp[i].orphan = 1;   /* susp_destroy still chains */
     memset(s_capActor, 0, sizeof s_capActor);
 }
 
@@ -693,6 +894,7 @@ void companions_forget_peer(int peer)
     peer_drop_all(p, peer, "peer left");
     for (i = 0; i < RING; i++) p->ring[i].have = 0;
     p->any = 0;
+    memset(p->held, 0, sizeof p->held);   /* its monsters stop counting as out: barn_tick resumes them */
 }
 
 /* ---------------------------------------------------------------- mode=local echo */

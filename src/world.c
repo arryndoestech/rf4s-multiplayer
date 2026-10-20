@@ -16,7 +16,10 @@
  *      room/x/y from its own position every frame, so a new record needs a visual
  *      (TileObject_SpawnFurnitureVisualTask), a moved one needs its actor moved, and a record that
  *      left this room or changed item needs its actor removed.
- *    - tilling: a guest fills a field's free tiles from the end, the host from the start.
+ *    - allocation (1e): crop tiles (tilling, the host's daily debris) and furniture-registry slots
+ *      are host-arbitrated: a guest allocates from a small pool of entries the host reserved for it
+ *      (WA_REQ / WA_GRANT), the host skips reserved entries; new field_objects records start at a
+ *      room-hashed index, so different rooms do not take the same record.
  *    - field work: on a guest in a session, barn monsters' tool hits and the weather's field effects
  *      (rain watering, storm debris, ore erosion) do nothing; the host's do the work.
  * 2. Loaded villagers and monsters carry their 100-byte record in stats+416 and write it back on
@@ -73,6 +76,14 @@
 #define RVA_Map_ForceSpawnAtFirstFreeSlot 0x1878A0 /* (field, sub_id, x, y) -> 1 spawned */
 #define RVA_Map_PopulateEntitySlot     0x1876F0   /* (tile, field, sub_id, x, y) */
 #define RVA_Tile_GetAttrAt             0x1933D0   /* (tile_x, tile_y) -> map ATTR cell */
+#define RVA_DailySite_ForceSpawn       0x186C7A   /* E8 Map_ForceSpawnAtFirstFreeSlot in Map_SpawnDailyRandomEntities */
+#define RVA_TileObject_AddToActiveTable 0x191360  /* TileObject_AddToActiveTableAtTile(item, ctx, x, y) -> 1 added */
+#define RVA_GiveSite_Script            0x21AE07   /* E8 it, in Script_VMOp_TryGiveTileObjectAndPlayDrop */
+#define RVA_GiveSite_Wedding           0x22913D   /* E8 it, in Marriage_FinalizeOnceAndBroadcastWedding */
+#define RVA_Map_HandleSpecialTrigger   0x187A00   /* Map_HandleSpecialTriggerEntity(type, mobj cfg): forage objects */
+#define RVA_ObjSite_SpawnAll           0x140017   /* E8 it, in Map_SpawnAllEntities (map load) */
+#define RVA_ObjSite_Sprite             0x15250B   /* E9 it (tail jump), in Sprite_PlaceFromTransformStruct */
+#define RVA_ObjSite_Script             0x21406E   /* E8 it, in ScriptVMOp_SpawnMapEntityByTypeIdDispatchTable */
 #define RVA_TileObject_ApplyToolHit    0x18A7D0   /* (tile, actor, tool, effect, hitter, field, seed) */
 #define RVA_MonsterSweep_ToolHitSite   0x1807EB   /* E8 TileObject_ApplyToolHit in FarmMonster_TickFieldSweepToolUse */
 #define RVA_Weather_TickFieldEffects   0x19E780   /* Weather_TickFieldEffects_RainWaterStormDebris(weather, tick) */
@@ -131,6 +142,8 @@ typedef uint32_t (__fastcall *AttrFn)(int x, int y);
 typedef uint64_t (__fastcall *ToolHitFn)(int *tile, void *actor, int16_t tool, int16_t effect, void *hitter,
                                          int field, uint16_t seed);
 typedef void     (__fastcall *WeatherFieldFn)(void *weather, int tick);
+typedef char     (__fastcall *AddTableFn)(uint16_t item, int ctx, int x, int y);
+typedef uint64_t (__fastcall *SpecialTriggerFn)(uint16_t type, void *cfg);
 
 static int s_rgCrop = -1, s_rgObj = -1, s_rgReg = -1, s_rgNpcRec = -1, s_rgMonRec = -1;
 static int s_installed, s_furnOk;
@@ -273,25 +286,316 @@ static void tick_crops(void)
     s_cropPending = left;
 }
 
-/* Tilling takes the FIRST free tile of the field (Map_ForceSpawnAtFirstFreeSlot). Two players tilling
- * in the same window then fill the same tile with different places and host_wins keeps one. A guest
- * in a session takes the LAST free tile instead, so host and guest fill the field from opposite ends.
- * Same gate as the original: the field shown here needs map ATTR bit 0x20 at the spot. */
-static uint64_t __fastcall till_spawn_hook(int16_t field, int16_t sub, int16_t x, int16_t y)
+/* ------------------------------------------------------------------ 1e. host-arbitrated allocation */
+
+/* Crop tiles and furniture-registry slots are handed out "first free" by every PC on its own; two
+ * PCs allocating in one sync window take the same entry and host_wins keeps one of them (a tilled
+ * patch or a delivered piece of furniture disappears). The host owns the allocation: a guest keeps a
+ * small pool of entries the host reserved for it (refilled by WA_REQ / WA_GRANT, renewed every
+ * WP_RENEW frames), allocates only from that pool, and the host skips every entry reserved for a
+ * guest in its own allocations. A reservation ends when the host sees the entry filled (the guest's
+ * bytes arrived), when the guest no longer lists it (after WP_GRACE, its bytes may still be in
+ * flight), or when its lease runs out. Guests fill from the pool's low end, the host grants from
+ * the list's high end and takes its own from the low end. */
+#define WP_TILE_POOL   10     /* tiles of the field this guest stands on (a charged hoe tills up to 9 at once) */
+#define WP_REG_POOL    2      /* registry slots, kept while synced */
+#define WP_REG_FIRST   4      /* TileObject_AddToActiveTableAtTile scans slots 4..63 */
+#define WP_LEASE       3600   /* host: a grant expires after 60 s without renewal */
+#define WP_RENEW       1200   /* guest: renew every 20 s */
+#define WP_GRACE       600    /* host: an entry the guest no longer lists stays reserved 10 s */
+#define WP_RETRY       300    /* guest: re-ask after 5 s without an answer */
+#define WP_TILE_KEEP   2      /* host: never reserve the last free tiles of a field */
+#define WP_REG_KEEP    4      /* ... nor the last free registry slots */
+#define REG_MARK       0xFFFFu   /* temporary "active, room 0x7FFF" registry low word */
+#define OBJ_MARK       0xFFFFu   /* temporary "used, room 0x3FF" object record */
+
+static struct { uint8_t owner; uint32_t until; } s_resv[WP_COUNT][FIELD_TILES];   /* host; owner = guest peer */
+static struct { uint8_t idx[WA_MAX]; int n; uint8_t seq; int pending, holdsAny; uint32_t sentAt, grantAt; } s_pool[WP_COUNT];   /* guest */
+
+static int pool_size(int p) { return p == WP_REGISTRY ? 64 : FIELD_TILES; }
+
+static uint8_t *field_tiles(int f)
+{
+    uint8_t *hdr = map_tiles();
+    return (hdr && f >= 0 && f < FIELDS) ? *(uint8_t **)(hdr + MT_FIELD_TILES + 8 * f) : NULL;
+}
+
+/* -1 unknown (no live list), 0 used, 1 free */
+static int entry_free(int p, int i)
+{
+    if (p == WP_REGISTRY) {
+        uint32_t *reg = (uint32_t *)RF4(RVA_g_mapEntityRegistry);
+        return i >= WP_REG_FIRST && i < 64 && !(reg[2 * i] & 0x8000);
+    } else {
+        uint8_t *t = field_tiles(p);
+        if (!t) return -1;
+        return i >= 0 && i < FIELD_TILES && !(t[TILE_SIZE * i] & 0x7F);
+    }
+}
+
+static int reserved_for_other(int p, int i, int me)
+{
+    return s_resv[p][i].owner && s_resv[p][i].owner != me && (int32_t)(s_resv[p][i].until - mp_tick()) > 0;
+}
+
+static void pool_remove(int p, int k)
+{
+    s_pool[p].n--;
+    memmove(s_pool[p].idx + k, s_pool[p].idx + k + 1, (size_t)(s_pool[p].n - k));
+}
+
+/* Guest: the lowest pool entry of p that is still free here (removed from the pool), else -1. */
+static int pool_take(int p)
+{
+    int k, best = -1;
+    for (k = 0; k < s_pool[p].n; k++)
+        if (entry_free(p, s_pool[p].idx[k]) == 1 && (best < 0 || s_pool[p].idx[k] < s_pool[p].idx[best])) best = k;
+    if (best < 0) return -1;
+    k = s_pool[p].idx[best];
+    pool_remove(p, best);
+    return k;
+}
+
+static void log_pool_empty(int p)
+{
+    static uint32_t last;
+    if (mp_tick() - last < 60) return;
+    last = mp_tick();
+    mp_log("world: no host-reserved %s left; allocating from the far end (may collide)", p == WP_REGISTRY ? "registry slot" : "tile");
+}
+
+static void send_req(int p, int want)
+{
+    MsgWorldAlloc m;
+    memset(&m, 0, sizeof m);
+    m.type = M_WALLOC; m.op = WA_REQ; m.seq = ++s_pool[p].seq; m.pool = (uint8_t)p; m.want = (uint8_t)want;
+    m.n = (uint8_t)s_pool[p].n;
+    memcpy(m.idx, s_pool[p].idx, (size_t)s_pool[p].n);
+    mp_world_send(0, &m, sizeof m);
+}
+
+static int guest_want(int p)
+{
+    uint8_t *hdr = map_tiles();
+    if (!guest_in_session()) return 0;
+    if (p == WP_REGISTRY) return WP_REG_POOL;
+    return (hdr && *(int16_t *)(hdr + MT_FIELD_INDEX) == p && field_tiles(p)) ? WP_TILE_POOL : 0;
+}
+
+static void tick_pools_guest(void)
+{
+    uint32_t now = mp_tick();
+    int p, k;
+    if (mp_is_host() || now % 10) return;
+    for (p = 0; p < WP_COUNT; p++) {
+        int want = guest_want(p);
+        for (k = s_pool[p].n - 1; k >= 0; k--)
+            if (entry_free(p, s_pool[p].idx[k]) == 0) pool_remove(p, k);   /* filled by someone (synced) */
+        if (!want) {
+            if (s_pool[p].holdsAny && guest_in_session()) send_req(p, 0);  /* give the rest back */
+            s_pool[p].n = 0; s_pool[p].pending = 0; s_pool[p].holdsAny = 0;
+            continue;
+        }
+        if (s_pool[p].pending && now - s_pool[p].sentAt < WP_RETRY) continue;
+        if ((s_pool[p].n < want && (!s_pool[p].holdsAny || now - s_pool[p].grantAt >= 120)) || now - s_pool[p].grantAt > WP_RENEW) {
+            send_req(p, want);
+            s_pool[p].pending = 1; s_pool[p].sentAt = now; s_pool[p].holdsAny = 1;
+        }
+    }
+}
+
+/* Host: an answer to one guest request. */
+static void host_on_req(int g, const MsgWorldAlloc *m)
+{
+    MsgWorldAlloc r;
+    uint8_t lists[FIELD_TILES];
+    uint32_t now = mp_tick();
+    int p = m->pool, size = pool_size(p), i, k, have = 0, freeUnres = 0, keep;
+    if (p >= WP_COUNT || g < 1 || g > 3) return;
+    memset(lists, 0, sizeof lists);
+    for (k = 0; k < m->n && k < WA_MAX; k++) if (m->idx[k] < size) lists[m->idx[k]] = 1;
+    memset(&r, 0, sizeof r);
+    r.type = M_WALLOC; r.op = WA_GRANT; r.seq = m->seq; r.pool = (uint8_t)p;
+    for (i = 0; i < size; i++) {
+        int fr = entry_free(p, i);
+        if (s_resv[p][i].owner == g) {
+            if (lists[i] && fr == 1 && m->want && have < WA_MAX) {      /* still the guest's: renew */
+                s_resv[p][i].until = now + WP_LEASE;
+                r.idx[have++] = (uint8_t)i;
+            } else if (lists[i] || fr == 0) {
+                s_resv[p][i].owner = 0;                                  /* given back, or filled */
+            } else if ((int32_t)(s_resv[p][i].until - (now + WP_GRACE)) > 0) {
+                s_resv[p][i].until = now + WP_GRACE;                     /* used: its bytes are on their way */
+            }
+        } else if (lists[i] && fr == 1 && m->want && have < WA_MAX && !reserved_for_other(p, i, g)) {
+            s_resv[p][i].owner = (uint8_t)g;                             /* lease lapsed here; still free */
+            s_resv[p][i].until = now + WP_LEASE;
+            r.idx[have++] = (uint8_t)i;
+        }
+    }
+    if (!m->want) return;                                                /* a release gets no answer */
+    for (i = 0; i < size; i++) if (entry_free(p, i) == 1 && !reserved_for_other(p, i, 0)) freeUnres++;
+    keep = p == WP_REGISTRY ? WP_REG_KEEP : WP_TILE_KEEP;
+    for (i = size - 1; i >= (p == WP_REGISTRY ? WP_REG_FIRST : 0) && have < m->want && have < WA_MAX && freeUnres > keep; i--) {
+        if (entry_free(p, i) != 1 || reserved_for_other(p, i, 0)) continue;
+        s_resv[p][i].owner = (uint8_t)g;
+        s_resv[p][i].until = now + WP_LEASE;
+        r.idx[have++] = (uint8_t)i;
+        freeUnres--;
+    }
+    r.n = (uint8_t)have;
+    mp_world_send(g, &r, sizeof r);
+}
+
+static void guest_on_grant(const MsgWorldAlloc *m)
+{
+    int p = m->pool, k;
+    if (p >= WP_COUNT || m->seq != s_pool[p].seq) return;                /* an answer to an older request */
+    s_pool[p].n = 0;
+    for (k = 0; k < m->n && k < WA_MAX; k++)
+        if (entry_free(p, m->idx[k]) == 1) s_pool[p].idx[s_pool[p].n++] = m->idx[k];
+    s_pool[p].pending = 0;
+    s_pool[p].grantAt = mp_tick();
+}
+
+static void tick_pools_host(void)
+{
+    uint32_t now = mp_tick();
+    int p, i;
+    if (!mp_is_host() || now % 30) return;
+    for (p = 0; p < WP_COUNT; p++)
+        for (i = 0; i < pool_size(p); i++) {
+            if (!s_resv[p][i].owner) continue;
+            if (entry_free(p, i) == 0 || (int32_t)(now - s_resv[p][i].until) > 0) s_resv[p][i].owner = 0;
+        }
+}
+
+int world_on_message(int peer, const uint8_t *msg, int len)
+{
+    const MsgWorldAlloc *m = (const MsgWorldAlloc *)msg;
+    if (len < 1 || msg[0] != M_WALLOC) return 0;
+    if (len < (int)sizeof *m || !s_installed) return 1;
+    if (mp_is_host() && m->op == WA_REQ) host_on_req(peer, m);
+    else if (!mp_is_host() && m->op == WA_GRANT) guest_on_grant(m);
+    return 1;
+}
+
+void world_player_left(int peer)
+{
+    int p, i, n = 0;
+    if (peer < 1 || peer > 3) return;
+    for (p = 0; p < WP_COUNT; p++)
+        for (i = 0; i < FIELD_TILES; i++)
+            if (s_resv[p][i].owner == peer) { s_resv[p][i].owner = 0; n++; }
+    if (n) mp_log("world: %d reservation(s) of player %d freed", n, peer + 1);
+}
+
+/* Tilling (and the host's daily debris) take the FIRST free tile of the field
+ * (Map_ForceSpawnAtFirstFreeSlot). A guest in a session takes the lowest tile of its pool for that
+ * field (fallback: the last free tile); the host takes the first free tile no guest holds. Same gate
+ * as the original: on the displayed field the spot needs map ATTR bit 0x20. */
+static uint64_t till_alloc(int16_t field, int16_t sub, int16_t x, int16_t y, int asGuest)
 {
     uint8_t *hdr = map_tiles(), *tiles;
-    int i;
-    if (!guest_in_session()) return ((TillSpawnFn)RF4(RVA_Map_ForceSpawnAtFirstFreeSlot))(field, sub, x, y);
+    int i = -1;
     if (!hdr || field < 0 || field >= FIELDS) return 0;
     if (*(int16_t *)(hdr + MT_FIELD_INDEX) == field && !(((AttrFn)RF4(RVA_Tile_GetAttrAt))(x >> 3, y >> 3) & 0x20))
         return 0;
     if (!(tiles = *(uint8_t **)(hdr + MT_FIELD_TILES + 8 * field))) return 0;
-    for (i = FIELD_TILES - 1; i >= 0; i--)
-        if (!(tiles[TILE_SIZE * i] & 0x7F)) {
-            ((PopulateFn)RF4(RVA_Map_PopulateEntitySlot))(tiles + TILE_SIZE * i, field, sub, x, y);
-            return 1;
+    if (asGuest) {
+        if ((i = pool_take(field)) < 0) {
+            /* just arrived on the field: the first grant is one round trip away; the far end of the
+             * list is where the host grants the other guests' pools, so wait a second instead */
+            if (s_pool[field].pending && mp_tick() - s_pool[field].sentAt < 60) return 0;
+            log_pool_empty(field);
+            for (i = FIELD_TILES - 1; i >= 0 && (tiles[TILE_SIZE * i] & 0x7F); i--) ;
         }
-    return 0;
+    } else {
+        for (i = 0; i < FIELD_TILES && ((tiles[TILE_SIZE * i] & 0x7F) || reserved_for_other(field, i, 0)); i++) ;
+        if (i >= FIELD_TILES) i = -1;
+    }
+    if (i < 0) return 0;
+    ((PopulateFn)RF4(RVA_Map_PopulateEntitySlot))(tiles + TILE_SIZE * i, field, sub, x, y);
+    return 1;
+}
+
+static uint64_t __fastcall till_spawn_hook(int16_t field, int16_t sub, int16_t x, int16_t y)
+{
+    if (guest_in_session()) return till_alloc(field, sub, x, y, 1);
+    if (mp_is_host() && mp_session_running()) return till_alloc(field, sub, x, y, 0);
+    return ((TillSpawnFn)RF4(RVA_Map_ForceSpawnAtFirstFreeSlot))(field, sub, x, y);
+}
+
+static uint64_t __fastcall daily_spawn_hook(int16_t field, int16_t sub, int16_t x, int16_t y)
+{
+    if (mp_is_host() && mp_session_running()) return till_alloc(field, sub, x, y, 0);
+    return ((TillSpawnFn)RF4(RVA_Map_ForceSpawnAtFirstFreeSlot))(field, sub, x, y);
+}
+
+/* TileObject_AddToActiveTableAtTile takes the first registry slot 4..63 without 0x8000. To make it
+ * take slot `want`, the free slots before it are marked active with room 0x7FFF for the duration of
+ * the call (TileObject_CountActiveInContext only counts real rooms, so its cap of 16 is unchanged),
+ * then put back. Nothing else runs in between (game thread, no sync collect inside the call). */
+static char __fastcall give_tile_object_hook(uint16_t item, int ctx, int x, int y)
+{
+    AddTableFn orig = (AddTableFn)RF4(RVA_TileObject_AddToActiveTable);
+    uint32_t *reg = (uint32_t *)RF4(RVA_g_mapEntityRegistry), saved[64];
+    uint8_t marked[64];
+    int want = -1, i, fromPool = 0, asGuest = guest_in_session();
+    char r;
+    if (item == 328 || (!asGuest && !(mp_is_host() && mp_session_running()))) return orig(item, ctx, x, y);  /* 328 reuses the 327 slot */
+    if (asGuest) {
+        if ((want = pool_take(WP_REGISTRY)) >= 0) fromPool = 1;
+        else {
+            log_pool_empty(WP_REGISTRY);
+            for (want = 63; want >= WP_REG_FIRST && (reg[2 * want] & 0x8000); want--) ;
+        }
+    } else {
+        for (want = WP_REG_FIRST; want < 64 && ((reg[2 * want] & 0x8000) || reserved_for_other(WP_REGISTRY, want, 0)); want++) ;
+        if (want >= 64) { mp_log("world: every free furniture slot is reserved by a guest; not added"); return 0; }
+    }
+    if (want < WP_REG_FIRST) return orig(item, ctx, x, y);   /* no free slot: the original says so */
+    memset(marked, 0, sizeof marked);
+    for (i = WP_REG_FIRST; i < want; i++)
+        if (!(reg[2 * i] & 0x8000)) { saved[i] = reg[2 * i]; reg[2 * i] = (reg[2 * i] & 0xFFFF0000u) | REG_MARK; marked[i] = 1; }
+    r = orig(item, ctx, x, y);
+    for (i = WP_REG_FIRST; i < want; i++) if (marked[i] && (reg[2 * i] & 0xFFFF) == REG_MARK) reg[2 * i] = saved[i];
+    if (!r && fromPool && s_pool[WP_REGISTRY].n < WA_MAX) s_pool[WP_REGISTRY].idx[s_pool[WP_REGISTRY].n++] = (uint8_t)want;
+    if (r) mp_log("world: furniture %u added in registry slot %d (%s)", item, want, asGuest ? (fromPool ? "host-reserved" : "fallback") : "host");
+    return r;
+}
+
+/* Map_HandleSpecialTriggerEntity binds the k-th forage spawner of a room (map work +11) to the k-th
+ * object record of that room, or, the first time today, to the FIRST free record. Two PCs entering
+ * two different new rooms in one sync window take the same record (the loser's object is detached,
+ * section 1b). In a session the first record is taken from a room-hashed start instead: two PCs
+ * entering the SAME room still pick the same records (same bytes, no conflict), different rooms
+ * start far apart. Free records before the start are marked "used by room 0x3FF" during the call.
+ * Records stay ascending within a room (the k-th lookup walks the table in order); when nothing is
+ * free from the start up, the original runs unchanged. */
+static int obj_start(uint16_t room) { return (int)(((room * 2654435761u) >> 20) % 448u); }
+
+static uint64_t __fastcall obj_spawn_hook(uint16_t type, void *cfg)
+{
+    SpecialTriggerFn orig = (SpecialTriggerFn)RF4(RVA_Map_HandleSpecialTrigger);
+    uint8_t *hdr = map_tiles();
+    uint16_t *rec, room, saved[OBJ_RECORDS];
+    static uint8_t marked[OBJ_RECORDS];
+    int i, have = 0, want = -1;
+    uint64_t r;
+    if (!mp_session_running() || type >= 9 || !hdr || !(rec = *(uint16_t **)(hdr + MT_OBJ_RECORDS))) return orig(type, cfg);
+    room = *(uint16_t *)(hdr + 2) & 0x3FF;
+    if (room == 0x3FF) return orig(type, cfg);
+    for (i = 0; i < OBJ_RECORDS; i++) if ((rec[i] & 1) && ((rec[i] >> 1) & 0x3FF) == room) have++;
+    if (have > hdr[11]) return orig(type, cfg);                   /* its record exists: no allocation */
+    for (i = obj_start(room); i < OBJ_RECORDS; i++) if (!(rec[i] & 1)) { want = i; break; }
+    if (want < 0) return orig(type, cfg);
+    for (i = 0; i < want; i++)
+        if (!(rec[i] & 1)) { saved[i] = rec[i]; rec[i] = (uint16_t)OBJ_MARK; marked[i] = 1; }
+    r = orig(type, cfg);
+    for (i = 0; i < want; i++)
+        if (marked[i]) { if (rec[i] == (uint16_t)OBJ_MARK) rec[i] = saved[i]; marked[i] = 0; }
+    return r;
 }
 
 /* ------------------------------------------------------------------ 1d. field work by monsters and weather */
@@ -593,6 +897,8 @@ void world_tick(void)
     tick_day();
     tick_event_bit();
     tick_records();
+    tick_pools_host();
+    tick_pools_guest();
     if (!map_settled()) return;      /* map objects wait until the map is in place */
     tick_furniture();
     tick_objects();
@@ -609,6 +915,8 @@ void world_reset(void)
     s_cropPending = s_objPending = s_regPending = s_recPending = 0;
     s_hostDayPending = 0;
     s_eventBad = 0;
+    memset(s_resv, 0, sizeof s_resv);
+    memset(s_pool, 0, sizeof s_pool);
 }
 
 void world_install(void)
@@ -627,10 +935,16 @@ void world_install(void)
     ok += patch_cal_call(RVA_CalCall_6am, "6:00 calendar callbacks");
     ok += patch_cal_call(RVA_CalCall_Hourly, "hourly calendar callbacks");
     ok += hook_call(RVA_TillSite_ForceSpawn, RVA_Map_ForceSpawnAtFirstFreeSlot, (void *)till_spawn_hook);
+    ok += hook_call(RVA_DailySite_ForceSpawn, RVA_Map_ForceSpawnAtFirstFreeSlot, (void *)daily_spawn_hook);
+    ok += hook_call(RVA_GiveSite_Script, RVA_TileObject_AddToActiveTable, (void *)give_tile_object_hook);
+    ok += hook_call(RVA_GiveSite_Wedding, RVA_TileObject_AddToActiveTable, (void *)give_tile_object_hook);
+    ok += hook_call(RVA_ObjSite_SpawnAll, RVA_Map_HandleSpecialTrigger, (void *)obj_spawn_hook);
+    ok += hook_call(RVA_ObjSite_Sprite, RVA_Map_HandleSpecialTrigger, (void *)obj_spawn_hook);
+    ok += hook_call(RVA_ObjSite_Script, RVA_Map_HandleSpecialTrigger, (void *)obj_spawn_hook);
     ok += hook_call(RVA_MonsterSweep_ToolHitSite, RVA_TileObject_ApplyToolHit, (void *)monster_toolhit_hook);
     ok += hook_call(RVA_WeatherSite_TimeAndWind, RVA_Weather_TickFieldEffects, (void *)weather_field_hook);
     ok += hook_call(RVA_WeatherSite_TaskTick, RVA_Weather_TickFieldEffects, (void *)weather_field_hook);
     s_installed = 1;
-    mp_log("world: %d/9 hooks; regions crop %d objects %d furniture %d npc %d monster %d",
+    mp_log("world: %d/15 hooks; regions crop %d objects %d furniture %d npc %d monster %d",
            ok, s_rgCrop, s_rgObj, s_rgReg, s_rgNpcRec, s_rgMonRec);
 }
