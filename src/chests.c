@@ -28,7 +28,15 @@
  * - whoever opens one (WorldObject_OnBreakDropLoot through open_hook) tells the room (kind 1): every
  *   PC removes its chest with that char and position and remembers it as opened on this place.
  * An adopting authority sends its copies as the place's chests. Mimics (104/105) are monsters and
- * shared by monsters.c. */
+ * shared by monsters.c.
+ *
+ * Crates carried by another player: picking one up (this PC's player +0x108 = a remembered crate) tells
+ * the room (kind 2, the crate's flag in c[0].chr); every other PC takes its own copy of that crate out
+ * of play (its tick parked, its post-tick only syncs the scene node, so nobody can pick it up there)
+ * and keeps it above the carrying player's puppet. Putting it down (kind 3, with x/y) puts it back in
+ * play there; breaking it sets its flag, which removes it with the puff as before. The game's own
+ * carry tick (Actor_TickHeldItem_FollowOrThrowOrDrop) is not used on a puppet: its slip and busy paths
+ * call Player_DecrementItemStackAfterUse on this PC's item pages. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
@@ -64,6 +72,8 @@ void mp_monster_send(int reliable, const void *msg, int len);
 #define SF_CARRY    0x2000000  /* a crate (carry / throw object) */
 #define GSF_NO_WORLD 0x401000u
 #define RVA_g_activeKillAggregateList 0xE9ABE8   /* -> gate_mng work: +0x10 = 10 x Actor_t* kill list */
+#define RVA_Actor_SyncSceneNode 0xA0F60   /* Actor_SyncSceneNodeTransformAndAnim (actor) */
+#define T_POST      0x40
 #define RVA_Actor_SpawnFromSpawnDescriptor 0x1E9360   /* (desc {parent, 0, u16 char, u8 1, u16 x, u16 y}) -> actor */
 #define GM_KILL     0x10
 #define M_CHESTS    30
@@ -95,6 +105,13 @@ static DWORD     s_listAt;
 static uint32_t  s_place;
 static int       s_sentTick;
 static void maze_opened_here(const MazeChest *c);
+void *puppet_actor(int peer);
+int   puppet_slot_of_player(int player);
+/* crates another player carries here; this PC's own carried crate */
+#define CARRY_MAX 4
+static struct { uint8_t *actor; int slot; void *origTick, *origPost; } s_carry[CARRY_MAX];
+static uint8_t *s_myCrate;            /* the crate this PC's player carries (told to the room) */
+static int16_t  s_myCrateFlag;
 
 static int flag_set(int id)
 {
@@ -127,6 +144,8 @@ static void __fastcall obj_destroy(void *actor, void *arg)
     DestroyFn orig = i >= 0 ? s_obj[i].orig : NULL;
     if (i >= 0) s_obj[i].actor = NULL;
     for (i = 0; i < MAZE_MAX; i++) if (s_copy[i].actor == actor) { if (!orig) orig = s_copy[i].orig; s_copy[i].actor = NULL; }
+    for (i = 0; i < CARRY_MAX; i++) if (s_carry[i].actor == actor) s_carry[i].actor = NULL;
+    if (s_myCrate == actor) s_myCrate = NULL;
     if (orig) orig(actor, arg);
 }
 
@@ -316,6 +335,123 @@ static void maze_tick(void)
         }
 }
 
+/* ---------------------------------------------------------------- crates another player carries */
+
+static int16_t __fastcall crate_noop(void *a) { (void)a; return 0; }
+
+static int carry_of(const uint8_t *a)
+{
+    int i;
+    for (i = 0; i < CARRY_MAX; i++) if (s_carry[i].actor == a) return i;
+    return -1;
+}
+
+/* the parked crate's post-tick: above the carrier's head, then the scene node */
+static void __fastcall crate_post(void *actor)
+{
+    uint8_t *a = (uint8_t *)actor, *p;
+    int i = carry_of(a);
+    if (i >= 0 && (p = (uint8_t *)puppet_actor(s_carry[i].slot)) != NULL) {
+        int head = AT(uint16_t, p, 0xAC) / 2 + 6;              /* units: half the puppet's height, a bit above */
+        AT(int32_t, a, 0x58) = AT(int32_t, p, 0x58);
+        AT(int32_t, a, 0x5C) = AT(int32_t, p, 0x5C);
+        AT(int32_t, a, 0x60) = AT(int32_t, p, 0x60);
+        AT(int32_t, a, 0x50) = -(head << 12);
+    }
+    ((ActorFn)RF4(RVA_Actor_SyncSceneNode))(a);
+}
+
+static void carry_start(uint8_t *a, int slot)
+{
+    uint8_t *t = AT(uint8_t *, a, 0);
+    int i, f = -1;
+    if (!t || carry_of(a) >= 0) return;
+    for (i = 0; i < CARRY_MAX; i++) if (!s_carry[i].actor) { f = i; break; }
+    if (f < 0) return;
+    s_carry[f].actor = a;
+    s_carry[f].slot = slot;
+    s_carry[f].origTick = AT(void *, t, T_TICK);
+    s_carry[f].origPost = AT(void *, t, T_POST);
+    AT(void *, t, T_TICK) = (void *)crate_noop;   /* non-NULL, or the scheduler skips pre/post too */
+    AT(void *, t, T_POST) = (void *)crate_post;
+}
+
+/* back in play; put = set it down at x/y (Q12) */
+static void carry_end(uint8_t *a, int put, int32_t x, int32_t y)
+{
+    int i = carry_of(a);
+    uint8_t *t;
+    if (i < 0) return;
+    t = AT(uint8_t *, a, 0);
+    if (t && !dying(a)) {
+        if (AT(void *, t, T_TICK) == (void *)crate_noop) AT(void *, t, T_TICK) = s_carry[i].origTick;
+        if (AT(void *, t, T_POST) == (void *)crate_post) AT(void *, t, T_POST) = s_carry[i].origPost;
+        AT(int32_t, a, 0x50) = 0;
+        if (put) { AT(int32_t, a, 0x58) = x; AT(int32_t, a, 0x5C) = y; }
+    }
+    s_carry[i].actor = NULL;
+}
+
+static uint8_t *crate_by_flag(int16_t flag)
+{
+    int i;
+    for (i = 0; i < MAX_OBJ; i++)
+        if (s_obj[i].actor && s_obj[i].flag == flag && (AT(uint32_t, s_obj[i].actor, A_STATUS) & SF_CARRY) && !dying(s_obj[i].actor))
+            return s_obj[i].actor;
+    return NULL;
+}
+
+static void send_carry(int kind, int16_t flag, int32_t x, int32_t y)
+{
+    MazeChest c;
+    c.chr = (uint16_t)flag;
+    c.x = (int16_t)(x >> 12);
+    c.y = (int16_t)(y >> 12);
+    send_chests(kind, &c, 1, 1);
+}
+
+static void carry_message(int from, int kind, const MazeChest *c)
+{
+    uint8_t *a;
+    int slot;
+    if (!c || (int16_t)c->chr <= 0 || !(a = crate_by_flag((int16_t)c->chr))) return;
+    if (kind == 2) {
+        slot = puppet_slot_of_player(from);
+        if (slot < 1 || !puppet_actor(slot)) return;
+        carry_start(a, slot);
+        mp_log("chests: player %d picked up crate (flag %d); shown above its head here", from + 1, (int16_t)c->chr);
+    } else {
+        carry_end(a, 1, (int32_t)c->x << 12, (int32_t)c->y << 12);
+        mp_log("chests: player %d put crate (flag %d) down at %d,%d", from + 1, (int16_t)c->chr, c->x, c->y);
+    }
+}
+
+/* every frame: what this PC's player carries; puppets that went away let go of their crates */
+static void carry_tick(void)
+{
+    uint8_t *me = RF4V(uint8_t *, RVA_g_playerActor), *held = me ? AT(uint8_t *, me, A_CARRIED) : NULL;
+    int i;
+    if (held && held != s_myCrate && AT(uint32_t, held, A_CHAR) == CHAR_TREASURE && (AT(uint32_t, held, A_STATUS) & SF_CARRY)
+        && slot_of(held) >= 0) {
+        s_myCrate = held;
+        s_myCrateFlag = AT(int16_t, AT(uint8_t *, held, A_STATS), ST_FLAG);
+        send_carry(2, s_myCrateFlag, 0, 0);
+    } else if (s_myCrate && held != s_myCrate) {
+        /* thrown and broken: its flag tells the others; set down whole: tell them where */
+        if (!dying(s_myCrate) && !flag_set(s_myCrateFlag)) send_carry(3, s_myCrateFlag, AT(int32_t, s_myCrate, 0x58), AT(int32_t, s_myCrate, 0x5C));
+        s_myCrate = NULL;
+    }
+    for (i = 0; i < CARRY_MAX; i++)
+        if (s_carry[i].actor && !puppet_actor(s_carry[i].slot)) carry_end(s_carry[i].actor, 0, 0, 0);
+}
+
+static void carry_reset(void)
+{
+    int i;
+    for (i = 0; i < CARRY_MAX; i++) if (s_carry[i].actor) carry_end(s_carry[i].actor, 0, 0, 0);
+    s_myCrate = NULL;
+}
+
 void chests_on_message(int from, const uint8_t *msg, int len)
 {
     const MsgChests *m = (const MsgChests *)msg;
@@ -323,7 +459,9 @@ void chests_on_message(int from, const uint8_t *msg, int len)
     if (!s_ok || len < (int)offsetof(MsgChests, c) || !mp_world_ready()) return;
     n = m->n > MAZE_MAX ? MAZE_MAX : m->n;
     if (len < (int)(offsetof(MsgChests, c) + sizeof(MazeChest) * n)) return;
-    if (m->room != RF4V(uint16_t, RVA_g_currentRoomId) || !s_place || m->place != s_place) return;
+    if (m->room != RF4V(uint16_t, RVA_g_currentRoomId)) return;
+    if (m->kind == 2 || m->kind == 3) { __try { carry_message(from, m->kind, n ? &m->c[0] : NULL); } __except (EXCEPTION_EXECUTE_HANDLER) {} return; }
+    if (!s_place || m->place != s_place) return;
     __try {
         if (m->kind == 0) {
             memcpy(s_list, m->c, sizeof(MazeChest) * n);
@@ -376,7 +514,9 @@ void chests_tick(void)
 {
     uint8_t *me;
     int i;
-    if (!s_ok || ++s_tick % 6 || !mp_world_ready() || !mp_others_present()) return;
+    if (!s_ok || !mp_world_ready() || !mp_others_present()) { if (s_ok) carry_reset(); return; }
+    __try { carry_tick(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    if (++s_tick % 6) return;
     maze_tick();
     me = RF4V(uint8_t *, RVA_g_playerActor);
     for (i = 0; i < MAX_OBJ; i++) {
@@ -385,6 +525,7 @@ void chests_tick(void)
         if (dying(a)) continue;                                   /* its destroy wrapper forgets it */
         if (!flag_set(s_obj[i].flag)) continue;
         if (me && AT(uint8_t *, me, A_CARRIED) == a) continue;     /* carried here: this player throws it */
+        carry_end(a, 0, 0, 0);                                     /* carried by a puppet: back first */
         remove_obj(a, "was opened by another player");
     }
 }

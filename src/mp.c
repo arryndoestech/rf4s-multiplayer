@@ -1164,6 +1164,7 @@ static void apply_options(void)
 /* puppet.c numbers remote players 1..3. On a guest the host (player index 0) takes this guest's own
  * index, which no other player uses. */
 static int puppet_slot(int player) { return player == 0 ? s_me : player; }
+int puppet_slot_of_player(int player) { return puppet_slot(player); }   /* chests.c */
 static int player_of_slot(int slot) { return cfg.mode == MODE_GUEST && slot == s_me ? 0 : slot; }
 
 /* Friendly fire: a message for player `to` goes straight there from the host, through the host from
