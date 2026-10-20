@@ -178,7 +178,7 @@ The first byte of every message is its type. All little-endian, packed. Types 1.
 | `JoinBlob` (CONNECT blob) | g→h | — | u32 proto, u32 exe_stamp, u32 exe_size, u64 guest_id |
 | `JoinReply` (ACCEPT/REJECT blob) | h→g | — | u32 proto, u8 accepted, u8 you (peer id), char why[64] |
 | `M_SAVES` 1 | h→g | rel | u32 count, count × {char name[48], u32 size, u64 last-write FILETIME}, then the files' data (≤ 16 MB; `savepack.c`); on connect and on `M_SAVESREQ` |
-| `M_PLAYER` 2 | both (host relays) | unrel | u8 from, u8 flags (`PF_IN_WORLD` 1, `PF_IN_BED` 2, `PF_NIGHT` 4), i16 slot_file, `PuppetState` (64 B v3, §7) |
+| `M_PLAYER` 2 | both (host relays) | unrel | u8 from, u8 flags (`PF_IN_WORLD` 1, `PF_IN_BED` 2, `PF_NIGHT` 4), i16 slot_file, `PuppetState` (64 B v4, §7) |
 | `M_LOADED` 3 | g→h | rel | i16 slot_file (−1 = title); also "send me a full snapshot" |
 | `M_DELTA` 4 | both | rel | a state-sync delta (§5) |
 | `M_FULL` 5 | h→g | rel | u8 has_payload, u32 night, then a state-sync full snapshot |
@@ -490,7 +490,11 @@ Unregistered body volumes mean no push, no damage, no interact checks (`HitTask_
 
 **Held models.** Weapon, tool, shield, second dual blade and head accessory are MCModels owned by "equip" child tasks of the actor. When the received (weapon, shield, accessory) triple differs from the one built: kill the three equip tasks, clear stats +248/+256/+264, the signal slot (actor +0x250) +224/+232/+240 and stats +180/+182/+184, then `Actor_EquipStartingItemByNpcParam(body, id, 0, NULL, 0)` (+0xD4630) for weapon, shield (or just stored when bit 15 says dual blades suppress it) and accessory. Every tick bit 0x20000 of each equip task's work +32 mirrors `equip_hide`. `Player_OnEquipChanged` is not used (it would read the local player's pages and change the local HUD).
 
-**Carried item.** When `carried` changes: kill the old item and spawn `Item_SpawnVisualTask(body task, record{id})` (+0xE9A20) as a child of the body's task, linked like the game's carry link (item +0x108 = carrier, node +136 = `CarriedItem_TickSpriteFollowCarrier` +0xEC520, node +144 = `Cloth_RenderSegmented` +0xEC8E0, node +152 = item, flags `& ~0x125 | 0x120`). Its hooks are replaced: tick = copy x, y, depth, room (+0x54), facing (+0x9E) and control flag 0x4 from the body; post-tick = transform sync only (no hit volume, no pickup); destroy = forget + original. `Item_SpawnVisualTask` marks ids 1025..1082 discovered in `g_itemDiscoveredBitset` (+0xE94110); that word is saved and restored around the call. Ids ≥ 0x454 have no icon and are not retried.
+**Carried item (held up).** Every way of taking an item in hand ends in `Player_AttachHeldItem` (+0x172170): the bag's Hold (`Inventory_OnContextMenuConfirm` +0xE57D0 spawns the visual with `Item_SpawnVisualTask` and calls `Player_OnNewToolEquippedPlayDrawAnim` +0x171FD0), picking up from the ground or a harvest (`Player_PickUpOrCarry` +0x1720E0), a fishing catch, script gives, and the respawn after a load or stats reapply (`Actor_ReapplyEquipmentAndRecomputeStats` +0x16CF80, which re-spawns the visual from equipment slot 0). It sets actor +0x108 = the item's visual actor (status +0x10 bit 0x10, record +380 = a copy of equipment slot 0) and stats +178 = its id; a carried non-item actor (status without 0x10) gets stats +178 = 1108 and is not shown. The hold ends when +0x108 goes (a throw, `Player_TickThrowItem` +0x172CC0) or both go (last unit used, `Player_DecrementItemStackAfterUse` +0x16D1D0, which also lowers the quantity of a stack in both records). Equipment slot 0 alone is not used: it is the record, not whether a visual is in hand. The visual is a sprite (the item icon, `Resource_AttachToTask` mode 2), not a model; `CarriedItem_TickSpriteFollowCarrier` (+0xEC520, node +136, run by the draw-list walk after the tick chain) hides it while the carrier's node is hidden, its control flag 0x4 is set, its +0x1CC is 24/25 or the task pool's pause level (task +0x18 → +0x70) is ≥ 4, and otherwise sets its node translation to the midpoint of the carrier's signal-slot R hand (+0x64) and L hand (+0x34) translations, 8 units up (R hand only while +0x1CC is 17/19); `Cloth_RenderSegmented` (+0xEC8E0, node +144) draws one more icon layer per unit of quantity above 1 (record word bits 11..15).
+
+Sender: `carried` = the visual's record word (+380: id | quantity << 11) while stats +178 ≠ 0, +0x108 is an item visual and the sender is not riding. Receiver: when the id changes, kill the old item and spawn `Item_SpawnVisualTask(body task, record{word})` (+0xE9A20) as a child of the body's task, linked like `Actor_BeginCarryingHeldEntityWithCloth` (+0xEBBC0) links it (item +0x108 = carrier, node +136 = `CarriedItem_TickSpriteFollowCarrier`, node +144 = `Cloth_RenderSegmented`, node +152 = item, control flags `& ~0x124 | 0x160`); a quantity change only rewrites the item's +380 word. Its hooks are replaced: tick = copy x, y, depth, room (+0x54), facing (+0x9E) and control flag 0x4 from the body (not `Actor_TickHeldItem_FollowOrThrowOrDrop` +0xEBD90: it rolls the RNG for a slip, decrements the carrier's stack and throws); post-tick = transform sync only (no hit volume, no pickup); destroy = forget + original. `Item_SpawnVisualTask` marks ids 1025..1082 discovered in `g_itemDiscoveredBitset` (+0xE94110); that word is saved and restored around the call. Ids ≥ 0x454 have no icon and are not retried.
+
+**Hands of an own-rig body.** The signal slot's hand translations are written only by `rf3CharNodeCallBackSignalSlot__CalculateWorld_CaptureAttachBones` (+0x9E4A0), only for a bone whose index (slot +0xD0 L hand, +0xD4 R hand) is ≥ 0, and `Resource_ResolveBoneNames` (+0xA5F00) stores −1 for a missing Bip01 name: every own-rig monster costume. So a puppet in such a costume placed the item at whatever its fresh slot held (never a hand, never on screen). This is why both items held in the 2026-10-20 test (Onion Ghost and Elefun costumes) were invisible. Every tick a body with an item and no R hand bone gets both hand translations written by `place_hands`: the topmost skeleton joint (model +352 → +32 world matrices, +80 count, translation floats 9..11, the space of node +80; −y is up) over the feet (node x/z), so the callback draws the item 8 units above the body's top; without a usable joint 24 × scale units above the feet. A body with an R hand but no L hand gets the L translation copied from the R one. Nothing else reads the translations of a bone the model lacks (CalculateWorld only pushes captured matrices into the held models). The local player in an own-rig costume has the same gap for their own item (not handled here). Not verified in game, neither this nor the human-rig path (the game's own placement).
 
 **Mount seating.** The game seats a rider in `Player_BeginMountTransitionAndInstallTickAndAnchor` (+0xA4B70): rider +0x10 |= 0x4000, rider +0x108 = mount, node +128 = `Sprite_RecomputeBillboardBasisFromAnchorMatrix` (+0xA4FC0), node +152 = rider, node flags |= 0x2000. The draw-list walk (after the tick chain) calls node +128, which reads (node+152)->+0x108, requires rider status 0x4000, and sets the node's translation to the mount's signal slot (+0x250) floats +196..+204 and its basis to the slot's +160 matrix; it clears node +128 itself when the mount or the bit is gone. While the state has `PST_RIDING` and the companion puppet that `companions.c` named the mount (`puppet_set_mount`) has char id `mount_char`, the body is seated the same way (old node +152 kept, 0x2000 cleared again only if this code set it); the rider's streamed clip is already the riding pose. Unseat (riding ends, mount changes, mount or body destroyed: `puppet_mount_gone`) reverses all of it. A rider without a mount puppet (char skipped, stream missing, mount without a signal slot) is hidden.
 
@@ -500,14 +504,14 @@ Unregistered body volumes mean no push, no damage, no interact checks (`HitTask_
 
 **Face and effect belts.** The player body has no material (face) animation to copy: `Actor_BindMaterialAnimation` (+0x1B6770) is called by `Actor_SpawnByCharId`, `Npc_SpawnCharEventActor`, `ActionTask_LoadArchivesAndApplyEffects` and a decoration spawner, not by `Player_CreatePlayerActorTask`, so a puppet looks like the local player outside scenes (puppets are hidden in scenes). The effect belts the creator makes are left as created: they belong to the body's task and go with it (not verified beyond that).
 
-### `PuppetState` (64 bytes, `PUPPET_STATE_VER` 3)
+### `PuppetState` (64 bytes, `PUPPET_STATE_VER` 4)
 
 | Offset | Field | Source |
 |---|---|---|
 | 0 | u16 seq | capture counter |
 | 2 | u16 map | `g_currentRoomId` |
 | 4 | u8 flags | `PST_IN_FIELD` 1, `PST_HIDDEN` 2, `PST_LEST` 4, `PST_ANIM_LOOP` 8, `PST_BUSY` 0x10 (the sender runs a scene; not read by anyone), `PST_RIDING` 0x20 |
-| 5 | u8 version | 3 (other versions are ignored) |
+| 5 | u8 version | 4 (other versions are ignored) |
 | 6 / 7 | i8 tile_x / tile_y | actor +0xCC / +0xD0 |
 | 8 / 12 | i32 x / y | actor +0x58 / +0x5C |
 | 16 / 20 | i32 z / depth | actor +0x50 / +0x60 |
@@ -517,7 +521,7 @@ Unregistered body volumes mean no push, no damage, no interact checks (`HitTask_
 | 36 | i16 anim_rate_q8 | model +384 × 256 |
 | 38..47 | u16 model_res, model_base, anim_base, outfit_base, outfit | actor +0x1D8, +0x220, +0x222, +0x22C, +0x1E8 |
 | 48 | u16 scale | actor +0x88 |
-| 50 | u16 carried | `actor+0x108` +380 & 0x7FF, when stats +178 ≠ 0, the entity is an item (+0x10 bit 0x10) and not riding |
+| 50 | u16 carried | v4: `actor+0x108` +380 word (id bits 0..10, quantity bits 11..15), when stats +178 ≠ 0, the entity is an item visual (+0x10 bit 0x10) and not riding; 0 = none |
 | 52 / 54 / 56 | u16 weapon / shield / accessory | stats +180 / +182 (bit 15 = suppressed) / +184 |
 | 58 | u8 equip_hide | `PEQ_HIDE_PRIMARY` 1, `_SECONDARY` 2, `_TERTIARY` 4 (MCModel +8 bit 0 of the signal slot's models) |
 | 59 | u16 mount_char | char id (actor +0x08) of the ridden monster (actor +0x108) while `PST_RIDING`, else 0 |
@@ -1084,11 +1088,12 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | `MiniMap_BuildInitialIcons` / `Minimap_UpdateNpcIcons` / `MiniMap_Render` (read, not called) | +0x139160 / +0x13C680 / +0x13C630 | icon setup, placement transform, minimap destroy | puppet.c |
 | `Actor_ApplyNpcOutfitVariant(actor, variant)` | +0xA49B0 | entry detoured (below); the original runs through the trampoline | charmodel.c |
 | `Actor_BindMaterialAnimation` (read, not called) | +0x1B6770 | callers checked: no player binder | puppet.c |
-| signal slot `rf3CharNodeCallBackSignalSlot` (filled by +0x9E4A0) | actor +0x250 | +0x70 Bip01_Head world matrix (translation floats 9..11), +0x102 u8 head captured | hud.cpp |
-| skeleton instance | model +352 | +32 → bone world matrices (48 B each), +80 u16 count | hud.cpp |
+| signal slot `rf3CharNodeCallBackSignalSlot` (filled by +0x9E4A0) | actor +0x250 | +0x10 L hand / +0x40 R hand / +0x70 Bip01_Head / +0xA0 pelvis world matrices (48 B, translation floats 9..11), +0xD0/+0xD4/+0xD8/+0xFC i32 bone indices (−1 = the model lacks it, matrix never written), +0x100/+0x101/+0x102 u8 L hand / R hand / head captured; puppet.c writes the hand translations (+0x34, +0x64) of a puppet without hand bones while it holds an item | hud.cpp, puppet.c |
+| skeleton instance | model +352 | +32 → bone world matrices (48 B each), +80 u16 count | hud.cpp, puppet.c |
 | `Input_ReadTouchStateFromUi` / `Input_TickPadStickPointerAndMotion` / `MCRenderDevice_OpenGL3_setRenderTarget` (read, not called) | +0x3D1670 / +0x1C1780 / +0x281760 | evidence for the HUD's image placement | hud.cpp |
 | `Actor_EquipStartingItemByNpcParam` | +0xD4630 | `48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57` | puppet.c, companions.c |
 | `Item_SpawnVisualTask` | +0xE9A20 | `40 56 41 56 48 83 EC 28 4C 8B` | puppet.c |
+| `Player_AttachHeldItem` (read only, not called) | +0x172170 | sets player +0x108 = item visual, stats +178 = id (1108 for a non-item), slot 0 = the record; the capture mirrors its result | puppet.c |
 | `CarriedItem_TickSpriteFollowCarrier` / `Cloth_RenderSegmented` (stored only) | +0xEC520 / +0xEC8E0 | `48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 70 48` / `41 54 41 56 41 57 48 81 EC 00` | puppet.c |
 | `Sprite_RecomputeBillboardBasisFromAnchorMatrix` (stored only) | +0xA4FC0 | node +128 of a seated rider (16 bytes checked) | puppet.c |
 | `Actor_SpawnAtPos(parent, char, mode, x, y)` | +0x15A4E0 | `40 55 57 48 83 EC 58 48 89 74` | monsters.c, companions.c |

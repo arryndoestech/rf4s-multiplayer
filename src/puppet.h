@@ -6,7 +6,8 @@
 #include <stdint.h>
 
 #define PUPPET_MAX_PEERS   3        /* peer index 1..3 (0 = this PC, never a puppet) */
-#define PUPPET_STATE_VER   3        /* 2: carried item, held models, riding; 3: mount_char (companions.c seats the rider) */
+#define PUPPET_STATE_VER   4        /* 2: carried item, held models, riding; 3: mount_char (companions.c seats the rider);
+                                       4: carried = the whole record word (id + quantity) */
 
 /* PuppetState.flags */
 #define PST_IN_FIELD   0x01   /* sender is in the field on `map` (not loading, no fade): show a body */
@@ -45,8 +46,9 @@ typedef struct {
     uint16_t outfit_base;  /* actor +0x22C (= base model + 1) */
     uint16_t outfit;       /* actor +0x1E8 outfit variant */
     uint16_t scale;        /* actor +0x88 scale_x, Q12 (4096 Lest, 3904 Frey) */
-    uint16_t carried;      /* item id held up / carried (carried entity +380 & 0x7FF; 0 = none). Sent only
-                              while stats +178 != 0, not riding, and actor +0x108 is an item (+0x10 bit 0x10) */
+    uint16_t carried;      /* v4: item held up = word 0 of the held item's record (actor +0x108 -> +380: id in
+                              bits 0..10, quantity in 11..15; 0 = none). Sent only while stats +178 != 0, not
+                              riding, and actor +0x108 is an item visual (+0x10 bit 0x10) */
     uint16_t weapon;       /* stats +180 primary held-model item id (weapon / tool; dual blades spawn 2 models) */
     uint16_t shield;       /* stats +182 secondary held-model item id; bit 15 = suppressed by dual blades */
     uint16_t accessory;    /* stats +184 tertiary held-model item id (category 0x23, head-bone model) */

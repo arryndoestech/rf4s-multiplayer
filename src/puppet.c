@@ -14,6 +14,7 @@
 #include <windows.h>
 #include <string.h>
 #include <math.h>
+#include <float.h>
 #include <stdlib.h>
 #include "rf4s.h"
 #include "patch.h"
@@ -140,6 +141,18 @@ static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; 
 #define SS_MODEL_SECONDARY  224    /* signal slot: MCModel of held role 0 / 1 / 2 */
 #define SS_MODEL_PRIMARY    232
 #define SS_MODEL_TERTIARY   240
+/* signal slot bone captures (rf3CharNodeCallBackSignalSlot__CalculateWorld_CaptureAttachBones +0x9E4A0 copies
+ * a bone's 48-byte world matrix in only while its index is >= 0; Resource_ResolveBoneNames stores -1 for a
+ * missing Bip01 name, which is every own-rig monster model) */
+#define SS_HAND_L           0x10   /* L hand matrix (translation = floats 9..11, +0x34) */
+#define SS_HAND_R           0x40   /* R hand matrix (translation +0x64) */
+#define SS_IDX_L            0xD0   /* i32 bone index, -1 = none */
+#define SS_IDX_R            0xD4
+#define MTX_T               36     /* translation offset in a 48-byte matrix */
+#define M_SKELETON          352    /* model -> skeleton instance */
+#define SK_WORLD            32     /* -> bone world matrices, 48 B each, same space as node +80 */
+#define SK_COUNT            80     /* u16 bone count */
+#define NODE_TRANS          80     /* float x, y, z (render units, -y is up) */
 
 #define STATS_HELD          178    /* u16 carried item id (1108 = carrying a non-item); Player_AttachHeldItem */
 #define STATS_WEAPON        180    /* u16 primary held-model id   (Actor_EquipStartingItemByNpcParam) */
@@ -192,8 +205,9 @@ typedef struct {
     uint8_t *eqTask[3];        /* primary (+248), secondary (+256), tertiary (+264) */
     /* carried item: an "item" task (child of the body's task) linked to the body as its carrier */
     uint8_t *item;             /* its Actor_t, NULL = none (cleared by item_destroy) */
-    uint16_t itemId;
+    uint16_t itemWord;         /* record word 0 it was spawned from (id | quantity << 11) */
     uint16_t itemFail;         /* id whose spawn failed (no icon); not retried */
+    int      itemAnchor;       /* how the hands were found: 0 not yet, 1 hand bones, 2 top joint, 3 feet */
     /* mount: the companion puppet (companions.c) this body is seated on, NULL = not seated */
     uint8_t *mount;
     void    *savedOwner;       /* node +152 before seating */
@@ -345,9 +359,13 @@ static void __fastcall puppet_posttick(void *actor)
  * Actor_TickHeldItem_FollowOrThrowOrDrop: it follows the carrier but also rolls the MMIX RNG for
  * "slipped from the hand", calls Player_DecrementItemStackAfterUse on the carrier (= the LOCAL
  * equipment page for a puppet), throws, and its default post-tick registers hit volumes (pickup).
- * The puppet's item gets only the follow part; the hand position comes from the node callback
- * CarriedItem_TickSpriteFollowCarrier (reads the carrier's signal-slot hand bones and hides the
- * item unless the carrier's action_state is 14/16). */
+ * The puppet's item gets only the follow part; the drawn position comes from the node callback
+ * CarriedItem_TickSpriteFollowCarrier (run by the draw-list walk after the tick chain): for an item it
+ * hides it while the carrier's node is hidden, its control flag 0x4 is set, its +0x1CC is 24/25 or the
+ * task pool's pause level (+0x18 -> +0x70) is >= 4; otherwise node translation = midpoint of the
+ * carrier's signal-slot R hand (+0x64) and L hand (+0x34) translations, 8 units up (R hand only while
+ * +0x1CC is 17/19). Those translations are only ever written for bones the model has, see
+ * place_hands(). */
 
 static void __fastcall item_tick(void *actor)
 {
@@ -372,7 +390,7 @@ static void __fastcall item_posttick(void *actor)
 static void __fastcall item_destroy(void *actor, void *arg)
 {
     int i;
-    for (i = 0; i < MAX_BODIES; i++) if (s_body[i].item == actor) { s_body[i].item = NULL; s_body[i].itemId = 0; }
+    for (i = 0; i < MAX_BODIES; i++) if (s_body[i].item == actor) { s_body[i].item = NULL; s_body[i].itemWord = 0; }
     if (s_itemDestroyOrig) s_itemDestroyOrig(actor, arg);
 }
 
@@ -390,8 +408,10 @@ static void drop_item(Body *b)
     }
     task = AT(uint8_t *, it, A_TASK);
     if (task) AT(uint32_t, task, P_TASK_FLAGS) |= 0x100;
+    mp_log("puppet: carried item %u put away", b->itemWord & 0x7FF);
     b->item = NULL;
-    b->itemId = 0;
+    b->itemWord = 0;
+    b->itemAnchor = 0;
 }
 
 /* destroy: Player_DestroyPlayerActorTask zeroes g_playerActor[inner+8] (a companion's slot, or
@@ -593,18 +613,27 @@ static void apply_equipment(Body *b, uint8_t *a, const PuppetState *s)
 
 /* What Player_AttachHeldItem + Actor_BeginCarryingHeldEntityWithCloth do to link an item to a
  * carrier, minus: the carrier's state change, the old item being dropped into the world, the equipment
- * page slot 0 write, the pickup sound (ItemFx_PlayDeliveredToContainerById) and the follow tick. */
-static void apply_carried(Body *b, uint8_t *a, uint16_t id)
+ * page slot 0 write, the pickup sound (ItemFx_PlayDeliveredToContainerById) and the follow tick.
+ * `word` is the item record's first u16 (id in bits 0..10, quantity in 11..15: Cloth_RenderSegmented
+ * draws one extra icon layer per unit above 1, as for the sender). */
+static void apply_carried(Body *b, uint8_t *a, uint16_t word)
 {
     uint8_t rec[32], *task, *it, *node, *ptask = AT(uint8_t *, a, A_TASK);
     uint32_t *disc, discSave = 0;
-    id &= 0x7FF;
-    if (id == b->itemId && (id == 0 || b->item)) return;
+    uint16_t id = word & 0x7FF;
+    if (!id) word = 0;
+    if (word == b->itemWord && (word == 0 || b->item)) return;
+    if (b->item && id == (b->itemWord & 0x7FF)) {   /* only the quantity changed (a unit used): the record */
+        AT(uint16_t, b->item, I_ITEM_RECORD) = word;  /* word Cloth_RenderSegmented reads, as the sender's */
+        b->itemWord = word;
+        return;
+    }
     if (b->item) drop_item(b);
-    b->itemId = 0;
+    b->itemWord = 0;
+    b->itemAnchor = 0;
     if (!id || id == b->itemFail || !ptask) return;
     memset(rec, 0, sizeof rec);
-    *(uint16_t *)rec = id;
+    *(uint16_t *)rec = word;
     /* Item_SpawnVisualTask marks ids 1025..1082 as discovered in the save buffer: undo that */
     disc = (uint32_t *)RF4(PUP_RVA_g_itemDiscoveredBitset) + (id >> 5);
     discSave = *disc;
@@ -642,8 +671,60 @@ static void apply_carried(Body *b, uint8_t *a, uint16_t id)
         AT(uint32_t, it, A_CONTROL_FLAGS) = (cf & 0xFFFFFEDBu) | 0x120u;
     }
     b->item = it;
-    b->itemId = id;
-    mp_log("puppet: carrying item %u", id);
+    b->itemWord = word;
+    mp_log("puppet: carrying item %u (x%u)", id, word >> 11);
+}
+
+/* CarriedItem_TickSpriteFollowCarrier places the item between the carrier's signal-slot hand
+ * translations. A model without Bip01 hand bones (every own-rig monster costume: Resource_ResolveBoneNames
+ * stores index -1 and CalculateWorld never writes those matrices) leaves them unset, so the item was
+ * placed at whatever the fresh slot held: never a hand, never on screen. For such a body, write the
+ * two hand translations ourselves each tick: the topmost skeleton joint (the joints' world matrices
+ * from the last draw, the space the node translation is in; -y is up), horizontally over the feet, so
+ * the callback draws the item 8 units above the body's top like the game's lifted pose. A body with
+ * only an R hand gets its L hand copied from it. Nothing else reads the translations of a bone the
+ * model lacks: CalculateWorld only pushes captured matrices into the held models. */
+static void place_hands(Body *b)
+{
+    uint8_t *a = b->actor, *slot, *node, *model, *sk;
+    const float *m;
+    float p[3] = { 0, 0, 0 };
+    int n, i, have = 0, mode;
+    if (!b->item || !a) return;
+    slot = AT(uint8_t *, a, A_SIGNAL_SLOT);
+    node = AT(uint8_t *, a, A_NODE);
+    if (!slot || !node) return;
+    if (AT(int32_t, slot, SS_IDX_R) >= 0) {
+        if (AT(int32_t, slot, SS_IDX_L) < 0) memcpy(slot + SS_HAND_L + MTX_T, slot + SS_HAND_R + MTX_T, 12);
+        mode = 1;
+    } else {
+        __try {
+            model = AT(uint8_t *, a, A_MODEL);
+            sk = model ? AT(uint8_t *, model, M_SKELETON) : NULL;
+            m = sk ? AT(const float *, sk, SK_WORLD) : NULL;
+            n = sk ? AT(uint16_t, sk, SK_COUNT) : 0;
+            if (m && n > 0 && n <= 512)
+                for (i = 0; i < n; i++) {
+                    const float *t = m + 12 * i + MTX_T / 4;
+                    if (!_finite(t[0]) || !_finite(t[1]) || !_finite(t[2]) || fabsf(t[0]) > 1e6f || fabsf(t[1]) > 1e6f) continue;
+                    if (!have || t[1] < p[1]) p[1] = t[1];
+                    have = 1;
+                }
+        } __except (EXCEPTION_EXECUTE_HANDLER) { have = 0; }
+        p[0] = AT(float, node, NODE_TRANS);
+        p[2] = AT(float, node, NODE_TRANS + 8);
+        if (!have || p[1] >= AT(float, node, NODE_TRANS + 4)) {   /* no usable joint: a player's height above the feet */
+            p[1] = AT(float, node, NODE_TRANS + 4) - 24.0f * (float)AT(int32_t, a, A_SCALE_X + 4) / 4096.0f;
+            mode = 3;
+        } else mode = 2;
+        memcpy(slot + SS_HAND_L + MTX_T, p, 12);
+        memcpy(slot + SS_HAND_R + MTX_T, p, 12);
+    }
+    if (mode != b->itemAnchor) {
+        b->itemAnchor = mode;
+        mp_log("puppet: carried item %u drawn %s", b->itemWord & 0x7FF,
+               mode == 1 ? "between the hand bones" : mode == 2 ? "above the top joint (no hand bones)" : "above the feet (no skeleton)");
+    }
 }
 
 /* ---------------------------------------------------------------- interpolation */
@@ -931,11 +1012,19 @@ int puppet_capture(PuppetState *o)
                 uint8_t *m = AT(uint8_t *, slot, s_slotOff[k]);
                 if (m && (AT(uint32_t, m, N_FLAGS) & 1)) o->equip_hide |= s_hideBit[k];
             }
-        /* the carried item (actor +0x1F0, DESIGN's "held item", is the eaten-food record, not this):
-         * Player_AttachHeldItem sets stats +178 and actor +0x108 = the item actor (+0x10 bit 0x10);
-         * while riding +0x108 is the mount */
-        if (AT(uint16_t, stats, STATS_HELD) && ent && !(o->flags & PST_RIDING) && (AT(uint32_t, ent, A_STATUS_FLAGS) & SF_ITEM))
-            o->carried = AT(uint16_t, ent, I_ITEM_RECORD) & 0x7FF;
+        /* the item held up (actor +0x1F0 is the eaten-food record, not this). Every way of taking an item
+         * in hand ends in Player_AttachHeldItem (+0x172170): the bag's Hold (Inventory_OnContextMenuConfirm ->
+         * Item_SpawnVisualTask + Player_OnNewToolEquippedPlayDrawAnim), picking one up from the ground or a
+         * harvest (Player_PickUpOrCarry), a fishing catch, script gives, and the respawn after a load or a
+         * stats reapply (Actor_ReapplyEquipmentAndRecomputeStats). It sets actor +0x108 = the item's visual
+         * actor (+0x10 bit 0x10, record at +380 = equipment slot 0) and stats +178 = its id; a carried
+         * non-item actor gets stats +178 = 1108 and is not sent. It ends when either goes: a throw
+         * (Player_TickThrowItem +0x172CC0) zeroes +0x108, using up the last unit
+         * (Player_DecrementItemStackAfterUse +0x16D1D0) zeroes both, a used unit of a stack lowers the
+         * quantity in both records. While riding +0x108 is the mount. */
+        if (AT(uint16_t, stats, STATS_HELD) && ent && !(o->flags & PST_RIDING) && (AT(uint32_t, ent, A_STATUS_FLAGS) & SF_ITEM)
+            && (AT(uint16_t, ent, I_ITEM_RECORD) & 0x7FF))
+            o->carried = AT(uint16_t, ent, I_ITEM_RECORD);   /* id | quantity << 11 */
     }
     charmodel_capture_anim(o);   /* an own-rig costume: the monster clip actually drawn, not the human one */
     return o->map;
@@ -1051,6 +1140,7 @@ void puppet_tick(void)
         apply_anim(p, &s_body[p->body], a, &c, animTime);
         apply_equipment(&s_body[p->body], a, &c);
         apply_carried(&s_body[p->body], a, (c.flags & PST_RIDING) ? 0 : c.carried);
+        place_hands(&s_body[p->body]);
         /* riding: seated on the mount's companion puppet (companions.c) when there is one with the right
          * char id, otherwise hidden (the riding clip would float in the air) */
         {
