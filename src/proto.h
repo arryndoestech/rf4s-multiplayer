@@ -1,0 +1,19 @@
+/* Session messages (mp.c), carried by net.c. First byte = message type. See DESIGN.md section 4. */
+#pragma once
+#include <stdint.h>
+#include "puppet.h"
+
+#define PROTO 4
+enum { M_SAVES = 1, M_PLAYER, M_LOADED, M_DELTA, M_FULL, M_PAYLOAD, M_TEXT };
+#define PF_IN_WORLD 0x01   /* arrived in the field of a loaded world */
+#define PF_IN_BED   0x02   /* waiting in bed for the night (sleep.c) */
+#define PF_NIGHT    0x04   /* the night is being processed */
+#define MAX_PEERS   4      /* peer 0 = host, 1..3 = guests */
+
+#pragma pack(push, 1)
+typedef struct { uint32_t proto, exeStamp, exeSize; uint64_t guestId; } JoinBlob;
+typedef struct { uint32_t proto; uint8_t accepted; uint8_t you; char why[64]; } JoinReply;
+typedef struct { uint8_t type; uint8_t from; uint8_t flags; int16_t slotFile; PuppetState st; } MsgPlayer;
+typedef struct { uint8_t type; int16_t slotFile; } MsgLoaded;
+typedef struct { uint8_t type; uint8_t hasPayload; uint32_t night; } MsgFull;            /* + snapshot */
+#pragma pack(pop)
