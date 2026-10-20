@@ -29,6 +29,7 @@
 #include "overlay.h"
 #include "pvp.h"
 #include "locks.h"
+#include "world.h"
 
 uint8_t *g_base;
 
@@ -733,10 +734,25 @@ static int clock_write_hook(void *ctx, int region, uint32_t off, void *dst, cons
     memcpy(cur, (uint8_t *)dst - off, sizeof cur);   /* dst is the run's start inside the element */
     memcpy(want, cur, sizeof want);
     memcpy((uint8_t *)want + off, src, len);
-    if (want[2] != cur[2] || want[3] != cur[3] || want[4] != cur[4]) return 0;   /* another day: copy */
+    if (want[2] != cur[2] || want[3] != cur[3] || want[4] != cur[4]) {
+        /* another day. A guest copies it (its daily work is skipped; the host's world follows).
+         * The host runs it through the calendar, so every crossed hour fires its callbacks, 6:00
+         * (the day's work) included; world.c then sends the new day to everyone. */
+        uint32_t t[6];
+        if (cfg.mode != MODE_HOST) return 0;
+        t[0] = 0; memcpy(t + 1, want, sizeof want);
+        ((void (__fastcall *)(uint32_t *))RF4(RVA_Calendar_SetAbsoluteDateTimeAndAdvance))(t);
+        mp_log("clock: a guest's later day reached the host (%u-%u-%u %u:%02u)", want[4], want[3], want[2] + 1, want[1], want[0]);
+        return 1;
+    }
     if (want[1] > cur[1]) { want[1] = cur[1]; want[0] = 59; }
     memcpy((uint8_t *)dst - off, want, sizeof want);
     return 1;
+}
+
+static int write_hook(void *ctx, int region, uint32_t off, void *dst, const void *src, uint32_t len)
+{
+    return clock_write_hook(ctx, region, off, dst, src, len) || world_write_hook(ctx, region, off, dst, src, len);
 }
 
 /* ShippingBin_ProcessOvernight (+0x5F000) turns the bin into gold, points and records; its callers
@@ -918,6 +934,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             s_applyingFull = 1;
             ss_apply_full(msg + sizeof *m, len - (int)sizeof *m);
             s_applyingFull = 0;
+            world_on_full_applied();
             s_night = m->night;
             s_guestSynced = 1;
             if (s_inNight) { s_inNight = 0; s_nightDoneLocal = 0; s_myFlags &= (uint8_t)~(PF_IN_BED | PF_NIGHT); mp_log("night %u: the host's morning applied", s_night); }
@@ -1006,18 +1023,19 @@ static void session_frame(void)
     pump_network();
     locks_tick();
     apply_options();
+    world_tick();
     if (cfg.mode == MODE_HOST) host_morning();
     if (ready != wasReady) {
         wasReady = ready;
         if (!ready) {   /* back at the title (or reloading) */
             puppet_world_unloading();
             locks_reset();
-            ss_reset();
+            ss_reset(); world_reset();
             s_guestSynced = 0;
             for (i = 0; i < MAX_PEERS; i++) s_peer[i].synced = 0;
         } else {
             s_arrivedAt = s_tick;
-            ss_reset();
+            ss_reset(); world_reset();
         }
         if (cfg.mode == MODE_GUEST) {
             MsgLoaded m = { M_LOADED, (int16_t)(ready ? s_curSlotFile : -1) };
@@ -1153,6 +1171,17 @@ void mp_night_end(void)
     }
 }
 
+/* world.c: the host's own day changed during play (staying up past 6:00, a scripted time skip, a
+ * guest's later clock): everyone gets the new day in full. */
+void mp_host_day_advanced(void)
+{
+    int i;
+    if (cfg.mode != MODE_HOST || s_inNight || s_morningPending || !world_ready()) return;
+    ss_rebaseline();
+    for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_full(i);
+    mp_log("the host's new day was sent to everyone");
+}
+
 /* Host, every frame: send the morning when the guests that were in bed have run their nights. */
 static void host_morning(void)
 {
@@ -1207,7 +1236,7 @@ static void local_frame(void)
 {
     static int wasReady;
     int ready = world_ready();
-    if (ready != wasReady) { wasReady = ready; if (!ready) puppet_world_unloading(); ss_reset(); }
+    if (ready != wasReady) { wasReady = ready; if (!ready) puppet_world_unloading(); ss_reset(); world_reset(); }
     if (ready && s_tick % (uint32_t)cfg.sync_every == 0) {
         int n = ss_collect(s_scratch, SCRATCH_BYTES);
         if (n > 0 && getenv("RF4MP_TRACE")) mp_log("frame %u: local world changes: %d bytes", s_tick, n);
@@ -1322,7 +1351,7 @@ void mp_init(void)
     s_scratch = (uint8_t *)malloc(SCRATCH_BYTES);
     net_init(mp_log);
     ss_init(cfg.mode != MODE_GUEST, g_base, NULL, 0, ss_ready, NULL);
-    ss_set_write_hook(clock_write_hook, NULL);
+    ss_set_write_hook(write_hook, NULL);
     mp_log("rf4mp loaded: mode %s, exe %08X/%u", cfg.mode == MODE_HOST ? "host" : cfg.mode == MODE_GUEST ? "guest" : "local",
            s_exeStamp, s_exeSize);
 
@@ -1349,6 +1378,7 @@ void mp_init(void)
     if (!hook_call(RVA_ShipSite_HourTick, RVA_ShippingBin_ProcessOvernight, (void *)shipping_hook)
         || !hook_call(RVA_ShipSite_Sleep, RVA_ShippingBin_ProcessOvernight, (void *)shipping_hook))
         mp_log("shipping hooks failed; a guest's PC would add shipping income again");
+    world_install();
     overlay_install();
     locks_install();
     if (!pvp_install()) mp_log("friendly fire unavailable (unexpected code bytes)");

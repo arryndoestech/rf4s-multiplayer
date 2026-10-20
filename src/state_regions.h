@@ -106,9 +106,9 @@ static const ss_region_t g_state_regions[] = {
      * once per world by Game_BootMainWorld). +72: 9 pointers to 76 tiles x 64 B; the saved part
      * of a tile is qword +0 and dword +8 (file +0x1AEA4). +144: 9 pointers to 18 soil records x
      * 16 B (file +0x1AEB4). +216: pointer to 8 x 128 B dynamic tile objects (file +0x1B8D4). */
-    SSR_PTR2("crop_tiles",    0xE95D50, 72,  9, 8, 0, 12,   76, 64, SS_HOST_WINS, 0, 0),
+    SSR_PTR2("crop_tiles",    0xE95D50, 72,  9, 8, 0, 12,   76, 64, SS_HOST_WINS, 0, SSF_CUSTOM),
     SSR_PTR2("soil_records",  0xE95D50, 144, 9, 8, 0, 288,  1,  0,  SS_HOST_WINS, 0, 0),
-    SSR_PTR2("field_objects", 0xE95D50, 216, 1, 0, 0, 1024, 1,  0,  SS_HOST_WINS, 0, 0),
+    SSR_PTR2("field_objects", 0xE95D50, 216, 1, 0, 0, 1024, 1,  0,  SS_HOST_WINS, 0, SSF_CUSTOM),
     /* today's collected search spots: g_gameGlobalsSlotTable.entries[1] (+0xE9C498) -> 220 B (file +0x1BCD4) */
     SSR_PTR("search_spots_today", 0xE9C498, 0, 220, SS_BITS, 0, 0),
     /* crop_best_quality: best shipped quality per crop link 38..92 (persisted in place, file
@@ -132,7 +132,7 @@ static const ss_region_t g_state_regions[] = {
      * loaded: persisted in place at file +0xB8, read by Equipment_ApplyBonuses, written by
      * Save_SerializePlayerEquipment / Sleep_RestPlayerAndVillagers. A loaded NPC holds its own
      * copy in actor stats+416 until it despawns. */
-    SSR_DIRECT("npc_bonus", 0xE729B0, 2700, SS_HOST_WINS, 0, 0),
+    SSR_DIRECT("npc_bonus", 0xE729B0, 2700, SS_HOST_WINS, 0, SSF_CUSTOM),
     /* NPC equipment (27 x 9 Save_Item_t, gifts of gear), persisted in place at file +0x1EC04 */
     SSR_DIRECT("npc_equipment", 0xE914FC, 6804, SS_HOST_WINS, 0, 0),
     /* card bits for children 24..26 are written here directly; 1..23 mirror npc_cards on save */
@@ -150,7 +150,9 @@ static const ss_region_t g_state_regions[] = {
     /* ---- requests / orders / town ---- */
     /* g_npcDailyRequestArray (+0xE9AC50) 0x534 B: 24 request slots, reward popup record, throw
      * templates, sub-event words (file +0x1E028) */
-    SSR_DIRECT("requests", 0xE9AC50, 0x534, SS_HOST_WINS, 0, 0),
+    /* the first word holds the town-event bits (0x4 = a town event was started): merged per bit */
+    SSR_DIRECT("request_word", 0xE9AC50, 2, SS_BITS, 0, 0),
+    SSR_DIRECT("requests", 0xE9AC52, 0x532, SS_HOST_WINS, 0, 0),
     SSR_DIRECT("today_request_npc", 0xE98DE4, 4, SS_HOST_WINS, 0, SSF_HOST_ONLY),
     /* PrincePointMenuState_t (+0xE9AC08, file +0x20710): +0 prince points, +4 tourists (counters,
      * concurrently earned/spent), +8 rank, +9 daily counter, +0xC license bits, rest */
@@ -164,7 +166,7 @@ static const ss_region_t g_state_regions[] = {
     /* script-owned dword (+0xE9AC40, file +0x20748; ScriptTask_FirstTimeInit) */
     SSR_DIRECT("script_dword", 0xE9AC40, 4, SS_HOST_WINS, 0, 0),
     /* furniture / tile-object registry 64 x 8 B (+0xE95D60, file +0x1E6A6) */
-    SSR_DIRECT("entity_registry", 0xE95D60, 512, SS_HOST_WINS, 0, 0),
+    SSR_DIRECT("entity_registry", 0xE95D60, 512, SS_HOST_WINS, 0, SSF_CUSTOM),
     /* recent taming items ring u16[3] (+0xE956A0 dword + +0xE956A4 word, file +0x1E6A0) */
     SSR_DIRECT("tame_ring", 0xE956A0, 6, SS_HOST_WINS, 0, 0),
 
@@ -172,7 +174,7 @@ static const ss_region_t g_state_regions[] = {
     /* g_MonsterFarmTable 200 x 36 B (+0xE98FB0, file +0x1BDB0) */
     SSR_DIRECT("monster_table", 0xE98FB0, 7200, SS_HOST_WINS, 0, 0),
     /* barn monster equipment-bonus records 200 x 100 B (in place, file +0xB44) */
-    SSR_DIRECT("monster_bonus", 0xE7343C, 20000, SS_HOST_WINS, 0, 0),
+    SSR_DIRECT("monster_bonus", 0xE7343C, 20000, SS_HOST_WINS, 0, SSF_CUSTOM),
     /* g_farmMonsterMng (+0xE9ABE0, GameSystems_Init) +0..+249 barn names, +250 active count */
     SSR_PTR("barn_names", 0xE9ABE0, 0, 251, SS_HOST_WINS, 0, 0),
     /* +252 u16 fodder bin (file +0x48) */

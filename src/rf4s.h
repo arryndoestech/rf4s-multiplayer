@@ -76,6 +76,7 @@
 #define RVA_ShipSite_HourTick           0x85710   /* E8 in Calendar_TimeAdvance (clock passes 8:00) */
 #define RVA_ShipSite_Sleep              0x1EF780  /* E8 in Player_SleepInBed */
 #define RVA_g_currentRoomId             0x9EC578  /* u16 base room id */
+#define RVA_Calendar_SetAbsoluteDateTimeAndAdvance 0x19C1F0  /* (u32 t[6]: sec, min, hour, day, season, year) */
 
 /* guest items and record */
 #define RVA_g_playerEquipmentBonus      0xE7294C  /* 100-byte player record (save file 0x54) */
