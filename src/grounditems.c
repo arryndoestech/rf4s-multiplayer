@@ -21,7 +21,15 @@
  *   - copies (not the sharer's own item) never expire locally (+580 held at its full value), so
  *     expiry follows the sharer's game;
  *   - a copy that vanishes on its own (expiry, water, eaten by a barn monster) is reported and removed
- *     everywhere; leaving the map removes nothing (the host drops items of places nobody is on).
+ *     everywhere;
+ *   - item actors are children of g_gameMainTask and outlive a map change: an item keeps its room
+ *     (actor +84), Actor_RecomputePerFrameVisibilityFlags (+0x9FA70) marks it "other map" while the
+ *     player is elsewhere, and it is there again on return (also after a night). So copies and the
+ *     sharer's own items stay tracked per place across map changes, and the host keeps every entry
+ *     until it is taken, gone or its owner leaves the session;
+ *   - after every full snapshot (join, resync, the host's morning, a day change) a guest re-announces
+ *     its own items and asks for the host's whole list; every tracked item not on it (copies and the
+ *     guest's own items alike) is removed, so the guest's ground follows the host's world.
  * Nothing is patched beyond E8 redirects. */
 #include <windows.h>
 #include <string.h>
@@ -107,7 +115,6 @@ static const struct { uint32_t site; const char *what; } s_dropSite[] = {
 #define ECHO_DX         (32 << 12)
 #define SPAWNS_PER_TICK 4
 #define PAUSE_MAX       600        /* guest: sharing pauses this long while unsynced (a resync) before it ends */
-#define PURGE_AFTER     1800       /* host: an item on a place nobody has been on this long is dropped */
 #define REMOVED_RING    512        /* host: ids taken or gone (a late re-announce of one is answered with a despawn) */
 
 typedef void *(__fastcall *DropFn)(void *record, int x, int y, char exact);
@@ -117,9 +124,10 @@ typedef void  (__fastcall *DestroyFn)(void *actor, void *arg);
 
 #define AT(T, p, off) (*(T *)((uint8_t *)(p) + (off)))
 
-typedef struct { uint64_t id; uint8_t *actor; uint8_t used, origin, echo, gone, goneCounts; uint32_t goneAt, seenAt; } Copy;
+/* room/place: where the item lies (the sharer's place when shared, the message's for a copy) */
+typedef struct { uint64_t id; uint8_t *actor; uint8_t used, origin, echo, gone, goneCounts; uint16_t room; uint32_t place, goneAt, seenAt; } Copy;
 typedef struct { uint8_t *actor; uint8_t used, rest; uint32_t since; } Watch;
-typedef struct { uint64_t id; uint16_t room; uint32_t place; int32_t x, y; uint8_t rec[28]; int claimBy; uint32_t claimAt, seenOn; uint8_t used; } Entry;
+typedef struct { uint64_t id; uint16_t room; uint32_t place; int32_t x, y; uint8_t rec[28]; int claimBy; uint32_t claimAt; uint8_t used; } Entry;
 typedef struct { MsgGround m; uint32_t at; uint8_t used, echo; } Pending;
 
 static int      s_ok;                 /* installed */
@@ -138,6 +146,10 @@ static int      s_enterValid;         /* guest: GI_ENTER sent for (s_enterRoom, 
 static uint16_t s_enterRoom;
 static uint32_t s_enterPlace;
 static uint32_t s_enterAt;            /* guest: when GI_ENTER went out (copies not listed since are stale) */
+static uint32_t s_enterSeq;           /* guest: serial of the last GI_ENTER (the host echoes it in the closing one) */
+static int      s_enterAll;           /* guest: the last GI_ENTER asked for every place (GIE_ALL) */
+static int      s_allWanted;          /* guest: a full snapshot was applied; reconcile every place */
+static int      s_allPending;         /* guest: a GIE_ALL request is not answered yet (a newer GI_ENTER keeps its scope) */
 
 static Copy     s_copy[MAX_COPIES];
 static Watch    s_watch[MAX_WATCH];
@@ -183,7 +195,10 @@ static void forget_actor(uint8_t *a)
             s_copy[i].actor = NULL;
             s_copy[i].gone = 1;
             s_copy[i].goneAt = tick();
-            s_copy[i].goneCounts = (uint8_t)field_ok();   /* a map unload runs behind a fade: not counted */
+            /* items outlive map changes, so a loss with the field up is the game's own (expiry, water,
+             * eaten, a script), also on another place; behind a fade or a world unload it is not counted
+             * (the host still lists the item, and this PC gets a copy back when it enters that place) */
+            s_copy[i].goneCounts = (uint8_t)field_ok();
         }
 }
 
@@ -215,6 +230,14 @@ static Copy *copy_by_id(uint64_t id, int echo)
     int i;
     for (i = 0; i < MAX_COPIES; i++)
         if (s_copy[i].used && s_copy[i].id == id && s_copy[i].echo == echo) return &s_copy[i];
+    return NULL;
+}
+/* A copy whose actor is still there (a vanished one may wait for its report). */
+static Copy *copy_live(uint64_t id, int echo)
+{
+    int i;
+    for (i = 0; i < MAX_COPIES; i++)
+        if (s_copy[i].used && !s_copy[i].gone && s_copy[i].id == id && s_copy[i].echo == echo) return &s_copy[i];
     return NULL;
 }
 static Copy *copy_new(void)
@@ -367,7 +390,6 @@ static int host_spawn(int from, const MsgGround *m)
     e->used = 1; e->id = id; e->room = m->room; e->place = m->place; e->x = m->x; e->y = m->y;
     memcpy(e->rec, m->item, sizeof e->rec);
     e->claimBy = -1;
-    e->seenOn = tick();
     {
         MsgGround out;
         entry_msg(e, &out, GI_SPAWN);
@@ -378,15 +400,17 @@ static int host_spawn(int from, const MsgGround *m)
     return 1;
 }
 
-/* Player p arrived on (room, place): every live item there goes to it (p = 0: this PC's copies). */
-static void host_enter(int p, uint16_t room, uint32_t place)
+/* Player p arrived on (room, place): every live item there goes to it (p = 0: this PC's copies).
+ * all (a guest after a full snapshot): every live item of every place, so it can drop the ones the
+ * host no longer has. */
+static void host_enter(int p, uint16_t room, uint32_t place, int all)
 {
     int i;
     if (p > 0 && p < 4) { s_pOn[p] = room != 0xFFFF; s_pRoom[p] = room; s_pPlace[p] = place; }
-    if (room == 0xFFFF) return;
+    if (room == 0xFFFF && !all) return;
     for (i = 0; i < MAX_ENTRIES; i++) {
         MsgGround m;
-        if (!s_ent[i].used || s_ent[i].room != room || s_ent[i].place != place) continue;
+        if (!s_ent[i].used || (!all && (s_ent[i].room != room || s_ent[i].place != place))) continue;
         entry_msg(&s_ent[i], &m, GI_SPAWN);
         if (p == 0) { queue_spawn(&m, 0); if (s_echo) queue_spawn(&m, 1); }
         else mp_ground_send(p, &m, sizeof m);
@@ -425,24 +449,15 @@ static void host_gone(int p, uint64_t id)
     remove_entry(e, p, GID_GONE, 1);
 }
 
+/* Entries of places nobody is on stay: the game keeps item actors across map changes and nights
+ * (each PC that has the item still has it there), so an entry ends only when it is taken, gone, or
+ * its owner leaves the session. */
 static void host_tick(void)
 {
     int i, p;
     for (p = 1; p < 4; p++) if (!mp_peer_synced(p)) s_pOn[p] = 0;
     for (i = 0; i < MAX_ENTRIES; i++)
         if (s_ent[i].used && s_ent[i].claimBy >= 0 && tick() - s_ent[i].claimAt > CLAIM_TIMEOUT) s_ent[i].claimBy = -1;
-    if (tick() % 60 == 0) {   /* items of places nobody is on are dropped (nobody has a copy) */
-        int dropped = 0;
-        for (i = 0; i < MAX_ENTRIES; i++) {
-            int on;
-            if (!s_ent[i].used) continue;
-            on = s_haveRoom && s_room == s_ent[i].room && s_place == s_ent[i].place;
-            for (p = 1; p < 4 && !on; p++) on = peer_on(p, s_ent[i].room, s_ent[i].place);
-            if (on) s_ent[i].seenOn = tick();
-            else if (tick() - s_ent[i].seenOn > PURGE_AFTER) { s_ent[i].used = 0; dropped++; }
-        }
-        if (dropped) mp_log("ground items: %d item(s) on places nobody was on for %d s were dropped", dropped, PURGE_AFTER / 60);
-    }
 }
 
 /* ---------------------------------------------------------------- sharing and pickup */
@@ -478,7 +493,7 @@ static void share(uint8_t *a)
     if (!c) { mp_log("ground items: too many shared items here; item %u stays local", AT(uint16_t, a, A_RECORD) & 0x7FF); return; }
     if (!++s_serial) ++s_serial;
     id = ((uint64_t)(uint8_t)s_me << 32) | s_serial;
-    c->id = id; c->actor = a; c->origin = 1;
+    c->id = id; c->actor = a; c->origin = 1; c->room = s_room; c->place = s_place;
     msg_init(&m, GI_SPAWN, id);
     m.room = s_room; m.place = s_place;
     m.x = AT(int32_t, a, A_X); m.y = AT(int32_t, a, A_Y);
@@ -579,7 +594,7 @@ static void claim_tick(void)
         if (tick() - s_claim.sentAt > REPLY_WAIT) s_claim.active = 0;
         return;
     }
-    c = copy_by_id(s_claim.id, 0);
+    c = copy_live(s_claim.id, 0);
     if (!c || c->gone || !c->actor) { send_host(GI_RELEASE, s_claim.id, 0); s_claim.active = 0; return; }
     if (pickup_gates(c->actor)) {
         uint8_t *a = c->actor;
@@ -693,13 +708,13 @@ static void run_pending(void)
         if (q->m.room != s_room || q->m.place != s_place) { if (tick() - q->at > PENDING_TTL) q->used = 0; continue; }
         id = msg_id(&q->m);
         q->used = 0;
-        if (copy_by_id(id, q->echo)) continue;
+        if (copy_live(id, q->echo)) continue;
         if (!mp_is_host() && q->echo) continue;
         if (mp_is_host() && !entry_find(id)) continue;   /* removed meanwhile */
         n++;
         if (!(c = copy_new())) continue;
         if (!(a = spawn_copy(&q->m, q->echo ? ECHO_DX : 0))) { c->used = 0; mp_log("ground items: could not spawn item %u", *(uint16_t *)q->m.item & 0x7FF); continue; }
-        c->id = id; c->actor = a; c->echo = q->echo;
+        c->id = id; c->actor = a; c->echo = q->echo; c->room = q->m.room; c->place = q->m.place;
         mp_log("ground items: spawned %u/%u (item %u x%u)%s", (unsigned)(id >> 32), (unsigned)id, *(uint16_t *)q->m.item & 0x7FF,
                *(uint16_t *)q->m.item >> 11, q->echo ? " as the echo" : "");
     }
@@ -707,19 +722,71 @@ static void run_pending(void)
 
 /* ---------------------------------------------------------------- place */
 
+/* Leaving a place: the claim ends; items (copies and this player's own) stay tracked, since the game
+ * keeps their actors (in their room) until it destroys them; the destroy wrapper forgets them then.
+ * Watches go, except the carried item (scan_hand watches it again): a watched item resting on the
+ * old place must not be shared under the new one. */
 static void place_changed(void)
 {
+    int i;
+    uint8_t *p = player(), *h = p ? AT(uint8_t *, p, A_CARRIER) : NULL;
     if (s_claim.active) {
         if (s_claim.granted) report_release(s_claim.id);
         s_claim.active = 0;
     }
-    clear_local(1);
+    for (i = 0; i < MAX_WATCH; i++) if (s_watch[i].used && s_watch[i].actor != h) s_watch[i].used = 0;
 }
 
 static void arrived(void)
 {
-    if (mp_is_host()) host_enter(0, s_room, s_place);
+    if (mp_is_host()) host_enter(0, s_room, s_place, 0);
     else s_enterValid = 0;
+}
+
+/* Guest: this player's own items to the host again, then GI_ENTER. Reliable and ordered, so the host
+ * has taken (or refused) the re-announced items before it lists; a re-announce of an item the host
+ * removed is answered with a GI_DESPAWN. all: every place (after a full snapshot), else this one. */
+static void send_enter(int all)
+{
+    MsgGround m;
+    int i;
+    for (i = 0; i < MAX_COPIES; i++) {
+        Copy *c = &s_copy[i];
+        if (!c->used || !c->origin || c->gone || !c->actor || !resting(c->actor) || dying(c->actor)) continue;
+        if (!all && (c->room != s_room || c->place != s_place)) continue;
+        msg_init(&m, GI_SPAWN, c->id);
+        m.room = c->room; m.place = c->place;
+        m.x = AT(int32_t, c->actor, A_X); m.y = AT(int32_t, c->actor, A_Y);
+        memcpy(m.item, c->actor + A_RECORD, sizeof m.item);
+        mp_ground_send(0, &m, sizeof m);
+    }
+    msg_init(&m, GI_ENTER, 0);
+    m.room = s_room; m.place = s_place;
+    m.arg = (uint8_t)(all ? GIE_ALL : 0);
+    if (!++s_enterSeq) ++s_enterSeq;
+    m.serial = s_enterSeq;
+    mp_ground_send(0, &m, sizeof m);
+    s_enterValid = 1; s_enterRoom = s_room; s_enterPlace = s_place; s_enterAt = tick(); s_enterAll = all;
+    if (all) { s_allWanted = 0; s_allPending = 1; }
+}
+
+/* Guest: the host's closing GI_ENTER for the last request. Everything tracked on the listed place (or
+ * on any place, GIE_ALL) that the host did not list since the request went out is gone in the host's
+ * world: removed here, this player's own items included. */
+static void enter_answered(int all)
+{
+    int i, n = 0;
+    for (i = 0; i < MAX_COPIES; i++) {
+        Copy *c = &s_copy[i];
+        if (!c->used || c->gone || c->seenAt > s_enterAt) continue;
+        if (!all && (c->room != s_enterRoom || c->place != s_enterPlace)) continue;
+        local_despawn(c->id, 0);
+        n++;
+    }
+    for (i = 0; i < MAX_PENDING; i++)
+        if (s_pend[i].used && s_pend[i].at <= s_enterAt && (all || (s_pend[i].m.room == s_enterRoom && s_pend[i].m.place == s_enterPlace)))
+            s_pend[i].used = 0;
+    if (n) mp_log("ground items: %d item(s) the host no longer has were removed here (%s)", n, all ? "every place" : "this place");
 }
 
 static void track_place(void)
@@ -746,7 +813,7 @@ static void end_sharing(int destroyCopies)
     memset(s_ent, 0, sizeof s_ent);
     memset(s_pOn, 0, sizeof s_pOn);
     memset(&s_claim, 0, sizeof s_claim);
-    s_enterValid = 0;
+    s_enterValid = s_enterAll = s_allPending = 0;
     s_haveRoom = s_settled = s_settle = 0;
 }
 
@@ -796,23 +863,9 @@ void grounditems_tick(int local_echo)
     s_me = mp_player_index();
     track_place();
     if (!s_settled) return;
-    if (!mp_is_host() && (!s_enterValid || s_enterRoom != s_room || s_enterPlace != s_place)) {
-        MsgGround m;
-        int i;
-        msg_init(&m, GI_ENTER, 0);
-        m.room = s_room; m.place = s_place;
-        mp_ground_send(0, &m, sizeof m);
-        s_enterValid = 1; s_enterRoom = s_room; s_enterPlace = s_place; s_enterAt = tick();
-        for (i = 0; i < MAX_COPIES; i++) {   /* my own items here again (the host may have dropped them meanwhile) */
-            Copy *c = &s_copy[i];
-            if (!c->used || !c->origin || c->gone || !c->actor || !resting(c->actor)) continue;
-            msg_init(&m, GI_SPAWN, c->id);
-            m.room = s_room; m.place = s_place;
-            m.x = AT(int32_t, c->actor, A_X); m.y = AT(int32_t, c->actor, A_Y);
-            memcpy(m.item, c->actor + A_RECORD, sizeof m.item);
-            mp_ground_send(0, &m, sizeof m);
-        }
-    }
+    /* a newer request replaces an unanswered one; one asking for every place keeps that scope */
+    if (!mp_is_host() && (s_allWanted || !s_enterValid || s_enterRoom != s_room || s_enterPlace != s_place))
+        send_enter(s_allWanted || s_allPending);
     scan_copies();
     scan_hand();
     scan_watches();
@@ -832,10 +885,10 @@ int grounditems_on_message(int peer, const uint8_t *msg, int len)
         MsgGround r;
         if (peer < 1 || peer > 3 || !mp_peer_synced(peer)) return 1;
         switch (m->kind) {
-        case GI_ENTER:   /* every live item there, then this marker: the list is complete */
-            host_enter(peer, m->room, m->place);
+        case GI_ENTER:   /* every live item there (GIE_ALL: everywhere), then this marker: the list is complete */
+            host_enter(peer, m->room, m->place, m->arg == GIE_ALL);
             msg_init(&r, GI_ENTER, 0);
-            r.from = 0; r.room = m->room; r.place = m->place;
+            r.from = 0; r.room = m->room; r.place = m->place; r.arg = m->arg; r.serial = m->serial;
             mp_ground_send(peer, &r, sizeof r);
             break;
         case GI_SPAWN:
@@ -869,17 +922,16 @@ int grounditems_on_message(int peer, const uint8_t *msg, int len)
     }
     if (peer != 0 || !s_active) return 1;
     switch (m->kind) {
-    case GI_SPAWN: {
-        Copy *c = copy_by_id(id, 0);
-        if (c) c->seenAt = tick(); else queue_spawn(m, 0);
+    case GI_SPAWN: {   /* a copy I have is still live; a new one is spawned when it lies on my place */
+        Copy *c = copy_live(id, 0);
+        if (c) c->seenAt = tick();
+        else if (s_haveRoom && m->room == s_room && m->place == s_place) queue_spawn(m, 0);
         break;
     }
-    case GI_ENTER:   /* the host listed my place: copies (and queued spawns) it did not list are gone */
-        if (s_enterValid && m->room == s_room && m->place == s_place) {
-            int i;
-            for (i = 0; i < MAX_COPIES; i++)
-                if (s_copy[i].used && !s_copy[i].origin && !s_copy[i].gone && s_copy[i].seenAt <= s_enterAt) local_despawn(s_copy[i].id, 1);
-            for (i = 0; i < MAX_PENDING; i++) if (s_pend[i].used && s_pend[i].at <= s_enterAt) s_pend[i].used = 0;
+    case GI_ENTER:   /* the host's list for my last request is complete */
+        if (s_enterValid && m->serial == s_enterSeq) {
+            enter_answered(s_enterAll);
+            if (s_enterAll) s_allPending = 0;
         }
         break;
     case GI_GRANT:
@@ -903,9 +955,9 @@ void grounditems_player_left(int peer, int disconnected)
 {
     int i;
     if (!s_ok || !mp_is_host() || peer < 1 || peer > 3) return;
-    if (disconnected && s_pOn[peer])   /* its own items on its place stay on its PC as plain items: remove the shared copies */
+    if (disconnected)   /* its own items (on every place: they outlive map changes) stay on its PC as plain items: remove the shared copies */
         for (i = 0; i < MAX_ENTRIES; i++)
-            if (s_ent[i].used && (int)(s_ent[i].id >> 32) == peer && s_ent[i].room == s_pRoom[peer] && s_ent[i].place == s_pPlace[peer])
+            if (s_ent[i].used && (int)(s_ent[i].id >> 32) == peer)
                 remove_entry(&s_ent[i], peer, GID_OWNER_LEFT, 1);
     s_pOn[peer] = 0;
     for (i = 0; i < MAX_ENTRIES; i++) if (s_ent[i].used && s_ent[i].claimBy == peer) s_ent[i].claimBy = -1;
@@ -924,4 +976,10 @@ void grounditems_reset(void)
     if (!s_ok) return;
     end_sharing(0);
     s_active = s_paused = 0;
+}
+
+void grounditems_on_full_applied(void)
+{
+    if (!s_ok || mp_is_host()) return;
+    s_allWanted = 1;   /* sent from grounditems_tick once sharing runs and this PC is settled */
 }

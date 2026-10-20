@@ -1249,6 +1249,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             ss_apply_full(msg + sizeof *m, len - (int)sizeof *m);
             s_applyingFull = 0;
             world_on_full_applied();
+            grounditems_on_full_applied();   /* its ground follows the host's list (DESIGN.md section 5, Ground items) */
             ship_pending_bin();
             s_night = m->night;
             s_guestSynced = 1;

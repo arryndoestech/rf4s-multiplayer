@@ -8,6 +8,9 @@
  * to every player on the same place (room + monsters_place_key), whose PCs spawn the same item with
  * the game's own ItemDrop_SpawnInWorld at the same spot.
  *
+ * Item actors outlive map changes and nights (they keep their room), so items stay tracked per place
+ * and the host's entries last until taken, gone or their owner leaves.
+ *
  * Pickup is arbitrated by the host: the pickup press on a shared item asks the host first (the host's
  * own press is answered at once); the first claim wins, the winner's PC runs the game's pickup, and
  * every other copy is removed. Expiry or any other loss of a copy on the PC that has it removes it
@@ -17,12 +20,13 @@
 #include <stdint.h>
 
 #define M_GROUND   27      /* message type; clear of proto.h (1..15, 23, 25, 26), locks.h (16..19), events.h (20..22), world.h (24) */
-#define GI_VER     1
+#define GI_VER     2       /* 2: entries outlive map changes (no purge), GI_ENTER carries GIE_ALL and a serial */
 
 /* MsgGround.kind */
 enum {
     GI_ENTER = 1,   /* guest -> host: I am settled on (room, place); room 0xFFFF = nowhere. The host answers with a
-                       GI_SPAWN for every live item there */
+                       GI_SPAWN for every live item there (arg GIE_ALL: on every place), then a GI_ENTER with the
+                       same serial and arg: the list is complete */
     GI_SPAWN,       /* owner -> host -> players on the place: a shared item at (x, y) with this record */
     GI_CLAIM,       /* guest -> host: may I pick up item (owner, serial)? */
     GI_GRANT,       /* host -> guest: the answer (arg = GIG_*) */
@@ -32,6 +36,7 @@ enum {
     GI_DESPAWN      /* host -> guests: remove your copy (arg = GID_*) */
 };
 enum { GIG_GONE = 0, GIG_GRANTED = 1, GIG_CLAIMED = 2 };          /* GI_GRANT.arg */
+enum { GIE_PLACE = 0, GIE_ALL = 1 };                               /* GI_ENTER.arg */
 enum { GID_TAKEN = 1, GID_GONE = 2, GID_OWNER_LEFT = 3,           /* GI_DESPAWN.arg */
        GID_UNSHARED = 4 };     /* to the owner only: the host's table is full; keep it as a plain local item */
 
@@ -40,11 +45,11 @@ typedef struct {
     uint8_t  type;          /* M_GROUND */
     uint8_t  kind;          /* GI_* */
     uint8_t  from;          /* sender's player index (the host checks it against the peer) */
-    uint8_t  arg;           /* GI_GRANT: GIG_*; GI_DESPAWN: GID_* */
+    uint8_t  arg;           /* GI_GRANT: GIG_*; GI_DESPAWN: GID_*; GI_ENTER: GIE_* */
     uint16_t room;          /* g_currentRoomId of the item (GI_ENTER: of the sender; 0xFFFF = nowhere) */
     uint16_t ver;           /* GI_VER */
     uint32_t place;         /* monsters_place_key() (0 outside the maze) */
-    uint32_t serial;        /* network id = (owner, serial) */
+    uint32_t serial;        /* network id = (owner, serial); GI_ENTER: request serial (echoed in the answer) */
     uint8_t  owner;         /* player index that shared the item */
     uint8_t  reserved[3];
     int32_t  x, y;          /* actor +0x58 / +0x5C (Q12), after landing (tile-snapped by the game) */
@@ -63,8 +68,12 @@ void grounditems_tick(int local_echo);
 /* Feed every message here first (host: peer = the guest 1..3; guest: 0). Returns 1 if it was M_GROUND. */
 int  grounditems_on_message(int peer, const uint8_t *msg, int len);
 /* Host: a guest left the place it was on (M_LOADED: disconnected = 0) or the session (disconnected = 1:
- * its own items on its place are removed everywhere, its PC keeps them as plain local items). */
+ * its own items, on every place, are removed everywhere; its PC keeps them as plain local items). */
 void grounditems_player_left(int peer, int disconnected);
+/* Guest: a full snapshot of the host's world was applied (join, resync, the host's morning, a day
+ * change). Its own items are announced again and the host's whole list is asked for; every tracked
+ * item (copies and this player's own) the host no longer has is removed here. */
+void grounditems_on_full_applied(void);
 /* This PC stops sharing (Shift+F10, the host left): copies of other players' items are removed here,
  * this PC's own items stay as plain items. */
 void grounditems_session_end(void);

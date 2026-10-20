@@ -11,6 +11,8 @@
  *    - field_objects: the per-map object records (u16: bit 0 used, bits 1..10 room, bits 11..15 hits
  *      left) behind the dynamic tiles of non-field maps (g_currentMapTiles +224, count +9, tile +16
  *      -> record). A record destroyed elsewhere destroys the local tile; fewer hits left lowers it.
+ *      After a full snapshot on a guest, and on any PC when the daily reset clears the records of
+ *      objects on display, the map's forage objects are built again from the records (as a map load).
  *    - entity_registry: placed furniture (64 x {u16 room|0x8000, u16 item, u16 x, u16 y}). Each
  *      "furniture" actor despawns itself when its record loses 0x8000 and rewrites the record's
  *      room/x/y from its own position every frame, so a new record needs a visual
@@ -97,7 +99,8 @@
 /* g_currentMapTiles work */
 #define MT_FIELD_INDEX     4      /* i16 displayed field, -1 none */
 #define MT_FLAGS           6      /* u16 bit 0: tiles on display */
-#define MT_DYN_COUNT       9      /* u8 dynamic tiles in use */
+#define MT_DYN_COUNT       9      /* u8 dynamic tiles in use (+10: u8 forage roll counter) */
+#define MT_KTH             11     /* u8 forage spawners placed so far (the k-th record of the room) */
 #define MT_FIELD_TILES     72     /* 9 x ptr -> 76 x 64 B */
 #define MT_OBJ_RECORDS     216    /* ptr -> 512 x u16 */
 #define MT_DYN_TILES       224    /* ptr -> 32 x 64 B */
@@ -111,6 +114,10 @@
 #define TILE_FIELD         47
 #define SPRITE_FADE        964    /* u32, bits 16..20 alpha level (Map_PopulateEntitySlot starts it at 1) */
 #define OBJ_RECORDS        512
+
+/* g_currentMapTask work (Map_SpawnAllEntities) */
+#define MAPWORK_MOBJ_COUNT 652    /* i16 MOBJ records */
+#define MAPWORK_MOBJ_PTRS  280    /* int32_t *[]: 64-byte MOBJ records, dword 0 = type */
 
 /* furniture actor */
 #define FURN_SLOT          560    /* u16 registry slot */
@@ -153,6 +160,7 @@ static uint8_t  s_cropDirty[FIELDS][FIELD_TILES];   /* 1 changed, 2 kind or plac
 static int      s_cropPending;
 static uint8_t  s_objDirty[OBJ_RECORDS];
 static int      s_objPending;
+static int      s_forageRespawn;       /* build the map's forage objects again from the records (1b) */
 static uint8_t  s_regDirty[64];
 static int      s_regPending;
 static uint8_t  s_npcDirty[NPC_RECORDS], s_monDirty[MON_RECORDS];
@@ -643,6 +651,71 @@ static void __fastcall weather_field_hook(void *weather, int tick)
 
 /* ------------------------------------------------------------------ 1b. map objects (non-field maps) */
 
+/* The forage objects of the map on display, built again from the object records: what a map load
+ * does for them. Scene_RebuildFarmTileDisplay (+0x187FC0) releases every dynamic tile's sprite and
+ * hit link (FarmTile_QueueSpriteForDeferredRelease) and zeroes map work +9 (tiles in use), +10 (roll
+ * counter) and +11 (k-th record counter); Map_SpawnAllEntities (+0x13FE70) then hands each MOBJ record
+ * of the map task's work (+652 u16 count, +280 record pointers, 64 bytes each, copied) with a type
+ * below 9 to Map_HandleSpecialTriggerEntity (here through obj_spawn_hook, so new records start at the
+ * room-hashed index). Only Map_HandleSpecialTriggerEntity fills the dynamic tiles. The rolls use the
+ * daily seed and save/restore g_mmixRandomState, so every PC builds the same objects from the same
+ * records: an object whose record says "destroyed today" stays away, a fresh day's records (cleared
+ * by the host's Crop_AdvanceAllTilesForSleep) bring every object of the new day back. */
+static int respawn_forage(void)
+{
+    uint8_t *hdr = map_tiles(), *mtask = RF4V(uint8_t *, RVA_g_currentMapTask), *mw, *dyn;
+    int i, n, spawners = 0, made = 0;
+    if (!hdr || !mtask || !(mw = *(uint8_t **)(mtask + TASK_WORK_BUFFER)) || !(dyn = *(uint8_t **)(hdr + MT_DYN_TILES))
+        || !*(uint16_t **)(hdr + MT_OBJ_RECORDS) || (*(uint16_t *)(hdr + 2) & 0x3FF) == 0x3FF) return -1;
+    if ((uint16_t)(RF4V(uint16_t, RVA_g_currentRoomId) - 442) <= 11) return -1;   /* maze floors: Dungeon_PopulateRoomDoorsAndPortals places more */
+    n = *(int16_t *)(mw + MAPWORK_MOBJ_COUNT);
+    for (i = 0; i < n; i++) {
+        int32_t *r = *(int32_t **)(mw + MAPWORK_MOBJ_PTRS + 8 * i);
+        if (r && (uint16_t)r[0] < 9) spawners++;
+    }
+    if (!spawners) return -1;
+    for (i = 0; i < hdr[MT_DYN_COUNT] && i < 32; i++) ((TileFn)RF4(RVA_FarmTile_QueueSpriteRelease))(dyn + TILE_SIZE * i);
+    *(uint16_t *)(hdr + MT_DYN_COUNT) = 0;   /* +9 and +10 */
+    hdr[MT_KTH] = 0;
+    for (i = 0; i < n; i++) {
+        int32_t *r = *(int32_t **)(mw + MAPWORK_MOBJ_PTRS + 8 * i), cfg[16];
+        if (!r || (uint16_t)r[0] >= 9) continue;
+        memcpy(cfg, r, sizeof cfg);
+        if (obj_spawn_hook((uint16_t)cfg[0], cfg)) made++;
+    }
+    return made;
+}
+
+/* Every 30 frames: a live forage tile whose record lost its "used" bit means the records were reset
+ * for a new day while this map is up (the host's Crop_AdvanceAllTilesForSleep at 6:00, or a full
+ * snapshot carrying it). Such a tile no longer writes its pickup or hits into a record
+ * (Tile_ResolvePickupAndAwardItem_FishingAndGeneric +0x189D78 only writes a used record), so nothing
+ * would sync until the map reloads: the map's objects are built again for the new day instead. */
+static int forage_records_reset(void)
+{
+    uint8_t *hdr = map_tiles(), *dyn;
+    uint16_t *rec;
+    int i;
+    if (!hdr || !(dyn = *(uint8_t **)(hdr + MT_DYN_TILES)) || !(rec = *(uint16_t **)(hdr + MT_OBJ_RECORDS))) return 0;
+    for (i = 0; i < hdr[MT_DYN_COUNT] && i < 32; i++) {
+        uint8_t *tile = dyn + TILE_SIZE * i;
+        uint16_t *r = *(uint16_t **)(tile + TILE_RECORD);
+        if ((tile[0] & 0x7F) && r >= rec && r < rec + OBJ_RECORDS && !(*r & 1)) return 1;
+    }
+    return 0;
+}
+
+static void tick_forage_respawn(void)
+{
+    int made;
+    if (!mp_session_running() || RF4V(void *, RVA_g_currentScene)) return;
+    if (!s_forageRespawn && (mp_tick() % 30 || !forage_records_reset())) return;
+    s_forageRespawn = 0;
+    s_objPending = 0;                        /* the rebuild reads every record as it is now */
+    memset(s_objDirty, 0, sizeof s_objDirty);
+    if ((made = respawn_forage()) >= 0) mp_log("world: forage objects of room %d built again from the records (%d)", RF4V(uint16_t, RVA_g_currentRoomId), made);
+}
+
 static void tick_objects(void)
 {
     uint8_t *hdr = map_tiles(), *dyn;
@@ -662,7 +735,7 @@ static void tick_objects(void)
         k = (int)(r - rec);
         if (!s_objDirty[k]) continue;
         v = *r;
-        if (!(v & 1)) continue;                              /* cleared (the night's reset) */
+        if (!(v & 1)) { s_forageRespawn = 1; continue; }     /* cleared (a new day): the map's objects are built again */
         if (((v >> 1) & 0x3FF) != room) {                    /* the record now belongs to another map */
             *(uint16_t **)(tile + TILE_RECORD) = NULL;       /* stop this tile writing into it */
             mp_log("world: object record %d was reused for room %d; local object detached", k, (v >> 1) & 0x3FF);
@@ -902,6 +975,7 @@ static void tick_day(void)
 void world_on_full_applied(void)
 {
     if (s_dayPending) { s_dayPending = 0; refresh_schedules("host snapshot"); }
+    s_forageRespawn = 1;   /* the map's forage objects as the host's records say (1b) */
 }
 
 /* ------------------------------------------------------------------ 4. town-event bit */
@@ -937,6 +1011,7 @@ void world_tick(void)
     tick_pools_guest();
     if (!map_settled()) return;      /* map objects wait until the map is in place */
     tick_furniture();
+    tick_forage_respawn();
     tick_objects();
     tick_crops();
 }
@@ -949,6 +1024,7 @@ void world_reset(void)
     memset(s_npcDirty, 0, sizeof s_npcDirty);
     memset(s_monDirty, 0, sizeof s_monDirty);
     s_cropPending = s_objPending = s_regPending = s_recPending = 0;
+    s_forageRespawn = 0;
     s_hostDayPending = 0;
     s_eventBad = 0;
     memset(s_resv, 0, sizeof s_resv);
