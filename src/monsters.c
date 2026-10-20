@@ -3520,6 +3520,13 @@ int monsters_boss_fight_state(void)
     return 0;
 }
 
+int monsters_place_role(int *stream_from)
+{
+    int on = s_ok && !s_echo && mp_world_ready();
+    if (stream_from) *stream_from = (on && s_role == ROLE_MIRROR) ? s_streamFrom : -1;
+    return on ? s_role : ROLE_OFF;
+}
+
 uint32_t monsters_place_key(void)
 {
     return (s_ok && mp_world_ready()) ? place_now() : 0;

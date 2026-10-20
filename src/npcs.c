@@ -1,0 +1,1167 @@
+/* npcs.c: villagers shared per map. See npcs.h and DESIGN.md ("Villagers").
+ *
+ * Game structures (RF4S.exe IDB, read-only):
+ *   NPC record = *(*(+0xE9C490) + 8 * c), c 1..47 (NpcFriendshipEntry_t, 272 B). It is the WORK
+ *   BUFFER of the villager's schedule task (NpcSchedule_TaskCtor +0x22B520 allocates 0x110 B; record
+ *   +176 = that task). The task's tick (+0x38) is NpcSchedule_Tick (+0x22BAF0, no actor: steps
+ *   record +192/+196 toward the move target, re-plans per time slice) or, once an actor exists,
+ *   NpcSchedule_TickActorBehavior (+0x22B580: spawn/place, greetings, chat, daily navigation, and
+ *   NpcSchedule_StepTowardMoveTarget +0x22BC10 -> Monster_TryStepWithCollision +0x23A900, which only
+ *   writes the actor's velocity +0x70/+0x74). Both start with NpcSchedule_TickActorSpawnAndPlace
+ *   (+0x22BDF0): word +20 bit 0x20 = "record room +188 is g_currentRoomId"; no actor and bit 0x20 ->
+ *   Actor_SpawnAtPos(g_gameMainTask, c) at record +192/+196 (dword +48 bit 0x20000000 = script
+ *   hidden: no spawn unless the pool is paused); word +20 bit 4 set -> g_currentTask->flags |= 0x100
+ *   (never call it from outside a task with that bit set).
+ *   Record: +20 u16 flags (4 remove, 8 moving, 0x20 on this room), +48 u32 flags (4 recruited,
+ *   0x20000000 hidden), +64 Actor_t* on this map (party companions too: actor status 0x200),
+ *   +72..+91 the move command (Npc_StartMoveTowards +0x225A90), +176 the schedule task, +188 u16
+ *   room, +192/+196 x/y Q12 (record position while no actor), +212 u16 move delay.
+ *   Villager actor ("char_npc", Npc_BuildCharNpcActorTask +0x15B340, Actor_AllocTask +0x9EBD0):
+ *   task +0x40 = Actor_PostTickEnvironmentalAndStatusDamage (+0xA0530: velocity, push, body and
+ *   interaction volumes, node sync), state tick +0x38 = Actor_StateTick_Idle (+0x15FA70, for villagers through a wrapper at +0x15FA50; it turns
+ *   velocity into a walk), cb_anim_end = Npc_FinalizeTeleportAndNotify (+0x15EB80: back to the idle
+ *   state and clip). +0x1CC action state, +0x1D0 clip (one archive ref: Actor_ClearCurrentAnimAndReset
+ *   releases it), +0x9C facing, +0x9E target facing (Npc_SetTargetFacingTowardPlayer writes it),
+ *   +0x238 control (0x4 hidden by Script_VMOp_SetNpcVisibility, 0x40000000 not on this room: Actor_RecomputePerFrameVisibilityFlags +0x9FA70).
+ *   Scene context +0xE3CB10: +0x08 the scene VM (+0x70 state, 1 idle), +0x20 the actor the player
+ *   last interacted with (Npc_OnInteract_QueueEventByStoryGate +0x1F4170 writes it before queueing
+ *   game event 4; gifts write it too; cleared only when that actor dies).
+ *   Party: g_playerActor[1..2] (+0xE15080 = g_companion1Actor[2]); Companion_SyncToScene(k)
+ *   (+0x1EA160, used by Player_SleepInBed and the "leave party" script ops) removes companion k and,
+ *   for a villager, runs Companion_DismissNpcAndRestoreSchedule (+0x228540: schedule restored).
+ *   Recruiting (Npc_RecruitAsCompanionAndStateClean +0x2282F0) writes no shared "in a party" field:
+ *   record +48 bit 4 is per PC (not a synced region), +26 / date bits are synced but not a claim.
+ * Nothing is patched: the villager actor's post-tick and destroy pointers are swapped at runtime, and
+ * the schedule task's tick while a remote player talks to the authority's villager. */
+#include <windows.h>
+#include <string.h>
+#include <stdlib.h>
+#include "rf4s.h"
+#include "patch.h"
+#include "puppet.h"
+#include "hud.h"
+#include "npcs.h"
+
+/* ---------------------------------------------------------------- RF4S.exe RVAs */
+#define NPC_RVA_g_playerActor            0xE15078  /* Actor_t*[3] */
+#define NPC_RVA_g_currentMapTask         0xE15188
+#define NPC_RVA_g_currentScene           0xE98FA8
+#define NPC_RVA_g_globalGameStateFlags   0xE94F6C
+#define NPC_RVA_g_currentRoomId          0x9EC578
+#define NPC_RVA_g_npcRecordTable         0xE9C490  /* g_gameGlobalsSlotTable.entries[0] -> record*[48] */
+#define NPC_RVA_g_currentSceneContext    0xE3CB10  /* +0x08 VM*, +0x20 interaction actor* */
+
+#define NPC_RVA_Actor_PostTickEnvironmental       0xA0530   /* default actor post-tick (expected, chained) */
+#define NPC_RVA_Actor_DestroyAndFreeResources     0x9EDC0   /* default actor destroy (fallback) */
+#define NPC_RVA_NpcSchedule_Tick                  0x22BAF0  /* schedule task tick, no actor (compared) */
+#define NPC_RVA_NpcSchedule_TickActorBehavior     0x22B580  /* schedule task tick, actor present (compared) */
+#define NPC_RVA_NpcSchedule_TickActorSpawnAndPlace 0x22BDF0 /* (checked only: its spawn rule is relied on) */
+#define NPC_RVA_Npc_FinalizeTeleportAndNotify     0x15EB80  /* (actor): idle state + idle clip */
+#define NPC_RVA_Math_Atan2_Q12                    0x1B1900  /* (dx, dy) -> u16 angle (facing convention) */
+#define NPC_RVA_nsFileArchive_Load                0x241A50
+#define NPC_RVA_nsFileArchive_Release             0x241B80
+#define NPC_RVA_Actor_ApplyAnimArchiveToWidget    0x1B6390
+#define NPC_RVA_Companion_SyncToScene             0x1EA160  /* (u8 k): companion k leaves the party */
+
+static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; } s_sig[] = {
+    { NPC_RVA_Actor_PostTickEnvironmental,   16, {0x40,0x57,0x48,0x83,0xEC,0x40,0xF6,0x81,0x3C,0x02,0x00,0x00,0x04,0x48,0x8B,0xF9}, "Actor_PostTickEnvironmentalAndStatusDamage" },
+    { NPC_RVA_Actor_DestroyAndFreeResources, 16, {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x57}, "Actor_DestroyAndFreeResources" },
+    { NPC_RVA_NpcSchedule_Tick,              15, {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xEC,0x20}, "NpcSchedule_Tick" },
+    { NPC_RVA_NpcSchedule_TickActorBehavior, 10, {0x40,0x53,0x55,0x56,0x48,0x83,0xEC,0x50,0x48,0x8B}, "NpcSchedule_TickActorBehavior" },
+    { NPC_RVA_NpcSchedule_TickActorSpawnAndPlace, 16, {0x40,0x55,0x53,0x57,0x48,0x8D,0x6C,0x24,0xB9,0x48,0x81,0xEC,0xE0,0x00,0x00,0x00}, "NpcSchedule_TickActorSpawnAndPlace" },
+    { NPC_RVA_Npc_FinalizeTeleportAndNotify, 9,  {0x48,0x85,0xC9,0x0F,0x84,0xC8,0x0A,0x00,0x00}, "Npc_FinalizeTeleportAndNotify" },
+    { NPC_RVA_Math_Atan2_Q12,                10, {0x45,0x33,0xD2,0x85,0xC9,0x7E,0x5E,0x85,0xD2,0x7E}, "Math_Atan2_Q12" },
+    { NPC_RVA_nsFileArchive_Load,            10, {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C,0x24,0x10}, "nsFileArchive_Load" },
+    { NPC_RVA_nsFileArchive_Release,         10, {0x40,0x53,0x57,0x41,0x56,0x48,0x83,0xEC,0x40,0x48}, "nsFileArchive_Release" },
+    { NPC_RVA_Actor_ApplyAnimArchiveToWidget,10, {0x48,0x85,0xC9,0x0F,0x84,0x6B,0x03,0x00,0x00,0x55}, "Actor_ApplyAnimArchiveToWidget" },
+};
+static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; } s_sigDismiss =
+    { NPC_RVA_Companion_SyncToScene,         9,  {0x40,0x53,0x48,0x83,0xEC,0x20,0x0F,0xB6,0xC1}, "Companion_SyncToScene" };
+
+/* ---------------------------------------------------------------- struct offsets */
+#define T_FLAGS        0x20       /* Task_t: 0x100 kill */
+#define T_POOL         0x18       /* -> pool: +112 / +116 paused */
+#define T_TICK         0x38
+#define T_POST_TICK    0x40
+#define T_DESTROY      0x50
+#define T_WORK         0xB0
+#define TF_KILL        0x100u
+
+#define A_TASK         0x000
+#define A_CHAR         0x008
+#define A_STATUS       0x010      /* 0x200 party (companion) */
+#define A_NODE         0x018      /* scene node: +8 bit 0 hidden, bit 2 loop (Npc_FinalizeTeleportAndNotify) */
+#define A_MODEL        0x020      /* +384 rate, +392 time */
+#define A_Z            0x050
+#define A_X            0x058
+#define A_Y            0x05C
+#define A_DEPTH        0x060
+#define A_PREV         0x064
+#define A_VEL          0x070      /* x, y, z velocity (Monster_TryStepWithCollision writes x/y) */
+#define A_DRIFT        0x07C      /* push accumulators */
+#define A_SCALE        0x088
+#define A_FACING       0x09C
+#define A_FACING_TGT   0x09E      /* target facing (Npc_SetTargetFacingTowardPlayer) */
+#define A_MODEL_YAW    0x0A2
+#define A_ACTION_STATE 0x1CC
+#define A_ANIM_ID      0x1D0
+#define A_MODEL_RES    0x1D8
+#define A_CONTROL      0x238      /* 0x4 hidden (script), 0x40 range-cull exempt, 0x40000000 not on this room */
+#define SF_PARTY       0x200u
+#define N_FLAGS        0x008
+#define M_RATE         384
+#define M_TIME         392
+#define N_LOOP         0x4u
+
+#define R_FLAGS20      20         /* u16: 4 remove (spawn-and-place kills g_currentTask), 8 moving, 0x20 on this room */
+#define R_FLAGS48      48         /* u32: 4 recruited, 0x20000000 hidden */
+#define R_ACTOR        64
+#define R_TASK         176
+#define R_ROOM         188
+#define R_X            192
+#define R_Y            196
+#define R_ROOM_AWAY    871        /* the schedule's "not on any map" room (NpcSchedule_Tick skips it) */
+
+#define CTX_VM         0x08
+#define CTX_INTERACT   0x20
+#define VM_STATE       0x70
+
+#define GSF_FADE_      0x8000000u
+#define GSF_ARRIVING_  0x800000u
+#define GSF_NOT_GAME   0x401000u
+#define GSF_MENU_      0x800u
+
+#define AT(T, p, off) (*(T *)((uint8_t *)(p) + (off)))
+
+typedef void     (__fastcall *ActorFn)(void *actor);
+typedef void     (__fastcall *DestroyFn)(void *actor, void *arg);
+typedef void     (__fastcall *ApplyAnimFn)(void *model, void *archive);
+typedef void    *(__fastcall *LoadFn)(int index, int flags, int64_t a3, int64_t a4);
+typedef void     (__fastcall *ReleaseFn)(int index, int a2);
+typedef uint16_t (__fastcall *Atan2Fn)(int dx, int dy);
+typedef void     (__fastcall *SyncSceneFn)(uint8_t k);
+
+/* ---------------------------------------------------------------- tuning */
+#define NPC_SEND_EVERY  3         /* authority ticks between NK_STATES (20 Hz) */
+#define NPC_FULL_EVERY  30        /* every villager re-sent this often */
+#define INTERP_DELAY    6         /* mirrors play this many authority ticks behind the newest stamp */
+#define RING            8
+#define STREAM_FRESH    45        /* no NK_STATES for this long: the stream counts as gone */
+#define STREAM_SETTLE   30        /* ticks of a stream before absence hides anything */
+#define ABSENT_HIDE     20        /* not in the roster this long: hidden here */
+#define TELEPORT_Q12    (64 << 12)
+#define KEEP_CLIPS      6
+#define MAX_HOOK        32
+#define BUSY_LINGER     30        /* a talk counts this long after it ended (the villager stays turned) */
+#define BUSY_RESEND     60
+#define HOLD_TIMEOUT    240       /* authority: a hold not refreshed this long ends */
+#define SPAWN_GAP       120
+#define SPAWN_TRIES     4
+#define PARTY_RESEND    300
+#define DISMISS_GAP     60
+#define TURN_STEP       0x0C00    /* hold: facing turn per tick */
+
+enum { MODE_PASS = 0, MODE_FOLLOW, MODE_HIDE, MODE_HOLD };
+
+typedef struct {
+    uint8_t  *actor, *task;       /* actor NULL = free entry */
+    void     *origPost;
+    DestroyFn origDestroy;
+    int       orphan;             /* world torn down: only the destroy chain is left */
+    uint8_t   chr;
+    int       mode;
+    uint16_t  keep[KEEP_CLIPS];
+    int       nkeep;
+    uint32_t  appliedStamp;       /* newest stamp whose clip time was written */
+    /* hold (authority) */
+    uint8_t  *schedTask;
+    void     *schedTick;          /* the schedule task's tick while it is parked */
+    int32_t   holdX, holdY;
+    int       holdFace;           /* player index to face */
+    /* authority: exempt from the range freeze while a puppet is near (as monsters.c's trk_near_puppets) */
+    uint8_t   forcedNear, hadNear;
+} Hook;
+
+typedef struct { uint32_t stamp; uint8_t have; NpcState s; } Ent;
+
+typedef struct {
+    Ent      ring[RING];
+    uint32_t absentSince;         /* s_tick it left the roster (0 = in it) */
+    uint32_t spawnAt;
+    uint8_t  spawnTries;
+    /* authority */
+    NpcState last;
+    uint8_t  lastValid;
+    int8_t   heldBy;              /* player whose talk holds it, -1 none */
+    uint32_t heldRx;
+} Chr;
+
+static int       s_ok, s_okDismiss, s_spawnOn = 1;
+static uint8_t   s_msgType;
+static uint32_t  s_tick;
+static Hook      s_hook[MAX_HOOK];
+static Chr       s_chr[NPC_CHARS];
+static uint16_t  s_room;
+static uint32_t  s_place;
+static int       s_role;
+/* mirror stream */
+static int       s_src = -1;          /* player index whose stream the entries hold */
+static uint32_t  s_srcSince;
+static uint32_t  s_newest;
+static int       s_haveNewest;
+static double    s_play;
+static int       s_playValid;
+static uint32_t  s_lastRx;
+static uint64_t  s_roster;
+static int       s_rosterValid;
+/* authority */
+static uint32_t  s_lastFull;
+/* local talk */
+static uint8_t   s_busyChar;          /* villager my player talks with now (0 none) */
+static uint32_t  s_busyEnd;           /* s_tick the talk ended (linger) */
+static uint8_t   s_busySentChar;
+static uint32_t  s_busySentAt, s_busySeq;
+static int       s_busySentTo = -1;
+static int       s_menuFromTalk;
+/* parties */
+static uint64_t  s_myParty;
+static uint16_t  s_partySeq;
+static uint16_t  s_claimSeq[NPC_CHARS];
+static uint32_t  s_partySentAt;
+static uint8_t   s_owner[NPC_CHARS];
+static uint16_t  s_ack[4];
+static int       s_ownersValid;
+static uint32_t  s_dismissAt;
+/* host */
+static uint64_t  s_pmask[4];
+static uint16_t  s_pseq[4];
+static int       s_ownersDirty;
+static uint32_t  s_ownersSentAt;
+
+/* ---------------------------------------------------------------- helpers */
+
+static uint8_t **party(void)  { return (uint8_t **)RF4(NPC_RVA_g_playerActor); }
+static uint32_t gsf(void)     { return RF4V(uint32_t, NPC_RVA_g_globalGameStateFlags); }
+static uint16_t room_id(void) { return RF4V(uint16_t, NPC_RVA_g_currentRoomId); }
+static int scene_on(void)     { return RF4V(void *, NPC_RVA_g_currentScene) != NULL; }
+static int me(void)           { return mp_player_index(); }
+static int slot_of_player(int p) { int m = me(); return (p == 0 && m != 0) ? m : p; }
+
+static int field_ok(void)
+{
+    return mp_world_ready() && party()[0] && RF4V(void *, NPC_RVA_g_currentMapTask)
+        && !(gsf() & (GSF_ARRIVING_ | GSF_NOT_GAME | GSF_FADE_));
+}
+
+static uint8_t *record(int c)
+{
+    uint8_t **tbl = RF4V(uint8_t **, NPC_RVA_g_npcRecordTable);
+    return (tbl && c > 0 && c < NPC_CHARS) ? tbl[c] : NULL;
+}
+
+static int task_killed(const uint8_t *a)
+{
+    const uint8_t *t = a ? AT(uint8_t *, a, A_TASK) : NULL;
+    return !t || (AT(uint32_t, t, T_FLAGS) & TF_KILL);
+}
+
+static int pool_paused(const uint8_t *task)
+{
+    uint8_t *pool = task ? AT(uint8_t *, task, T_POOL) : NULL;
+    return !pool || AT(uint32_t, pool, 112) || AT(uint32_t, pool, 116);
+}
+
+static int in_my_party(const uint8_t *a)
+{
+    uint8_t **pa = party();
+    return a && (a == pa[1] || a == pa[2]);
+}
+
+/* The villager actor of char c on this map that the sync may drive: record +64, alive, not a party
+ * member (a companion is companions.c's), on this room. */
+static uint8_t *town_actor(int c)
+{
+    uint8_t *r = record(c), *a = r ? AT(uint8_t *, r, R_ACTOR) : NULL;
+    if (!a || task_killed(a) || in_my_party(a)) return NULL;
+    if ((AT(uint32_t, a, A_STATUS) & SF_PARTY) || (AT(uint32_t, a, A_CONTROL) & 0x40000000u)) return NULL;
+    if ((uint32_t)AT(uint32_t, a, A_CHAR) != (uint32_t)c) return NULL;
+    return a;
+}
+
+static int remote_party(int c)
+{
+    return s_ownersValid && c > 0 && c < NPC_CHARS && s_owner[c] != NPC_NOBODY && s_owner[c] != me();
+}
+
+static Hook *hook_of(const void *actor)
+{
+    int i;
+    if (!actor) return NULL;
+    for (i = 0; i < MAX_HOOK; i++) if (s_hook[i].actor == actor) return &s_hook[i];
+    return NULL;
+}
+
+static void keep_clip(Hook *h, uint16_t id)
+{
+    int i;
+    for (i = 0; i < h->nkeep; i++) if (h->keep[i] == id) return;
+    if (h->nkeep == KEEP_CLIPS) {
+        ((ReleaseFn)RF4(NPC_RVA_nsFileArchive_Release))(h->keep[0], 0);
+        memmove(h->keep, h->keep + 1, sizeof h->keep[0] * (KEEP_CLIPS - 1));
+        h->nkeep--;
+    }
+    ((LoadFn)RF4(NPC_RVA_nsFileArchive_Load))(id, 0x40, 0, 0);
+    h->keep[h->nkeep++] = id;
+}
+
+static void release_clips(Hook *h)
+{
+    int i;
+    for (i = 0; i < h->nkeep; i++) ((ReleaseFn)RF4(NPC_RVA_nsFileArchive_Release))(h->keep[i], 0);
+    h->nkeep = 0;
+}
+
+static void send_room(int reliable, const void *msg, int len) { mp_monster_send(reliable, msg, len); }
+
+static void fill_hdr(NpcMsgHdr *h, uint8_t kind, int to, uint8_t count)
+{
+    memset(h, 0, sizeof *h);
+    h->type = s_msgType;
+    h->kind = kind;
+    h->from = (uint8_t)me();
+    h->to = (uint8_t)to;
+    h->room = room_id();
+    h->count = count;
+    h->version = NPC_VER;
+    h->place = monsters_place_key();
+}
+
+/* ---------------------------------------------------------------- hold (authority): park the schedule */
+
+static void hold_end(Hook *h, const char *why)
+{
+    uint8_t *r = record(h->chr);
+    if (h->schedTask && !h->orphan && !(AT(uint32_t, h->schedTask, T_FLAGS) & TF_KILL) && h->schedTick
+        && r && AT(uint8_t *, r, R_TASK) == h->schedTask)
+        AT(void *, h->schedTask, T_TICK) = h->schedTick;   /* the schedule continues from where it stopped */
+    if (h->mode == MODE_HOLD) mp_log("npcs: villager %u released (%s)", h->chr, why);
+    h->schedTask = NULL;
+    h->schedTick = NULL;
+}
+
+static void __fastcall sched_parked(void *work) { (void)work; }
+
+static void hold_begin(Hook *h, int player)
+{
+    uint8_t *a = h->actor, *r = record(h->chr), *t = r ? AT(uint8_t *, r, R_TASK) : NULL;
+    h->holdX = AT(int32_t, a, A_X);
+    h->holdY = AT(int32_t, a, A_Y);
+    h->holdFace = player;
+    if (t && AT(uint8_t *, t, T_WORK) == r && !(AT(uint32_t, t, T_FLAGS) & TF_KILL)) {
+        void *tick = AT(void *, t, T_TICK);
+        if (tick == RF4(NPC_RVA_NpcSchedule_Tick) || tick == RF4(NPC_RVA_NpcSchedule_TickActorBehavior)) {
+            h->schedTask = t;
+            h->schedTick = tick;
+            AT(void *, t, T_TICK) = (void *)sched_parked;
+        }
+    }
+    memset(a + A_VEL, 0, 12);
+    ((ActorFn)RF4(NPC_RVA_Npc_FinalizeTeleportAndNotify))(a);   /* the game's "stop and stand" */
+    mp_log("npcs: villager %u held for player %d (schedule %s)", h->chr, player + 1, h->schedTask ? "parked" : "not parked");
+}
+
+/* ---------------------------------------------------------------- the wrapped post-tick */
+
+static int sample(int c, NpcState *out, float *animTime, uint32_t *stampA, int *bracketed);
+
+static void apply_follow(Hook *h, uint8_t *a)
+{
+    NpcState s;
+    float animTime;
+    uint32_t stampA;
+    int bracketed;
+    uint8_t *model = AT(uint8_t *, a, A_MODEL), *node = AT(uint8_t *, a, A_NODE);
+    float rate;
+    if (!sample(h->chr, &s, &animTime, &stampA, &bracketed)) return;
+    memcpy(a + A_PREV, a + A_X, 8);
+    AT(int32_t, a, A_X) = s.x;
+    AT(int32_t, a, A_Y) = s.y;
+    AT(int32_t, a, A_Z) = s.z;
+    AT(int32_t, a, A_DEPTH) = s.depth;
+    AT(uint16_t, a, A_FACING) = AT(uint16_t, a, A_FACING_TGT) = s.facing;
+    AT(uint16_t, a, A_MODEL_YAW) = s.model_yaw;
+    if (!model) return;
+    if (s.anim && s.anim < 0x8000 && s.anim != (uint16_t)AT(uint32_t, a, A_ANIM_ID)) {
+        uint32_t cur = AT(uint32_t, a, A_ANIM_ID);
+        void *arc = ((LoadFn)RF4(NPC_RVA_nsFileArchive_Load))(s.anim, 0x40, 0, 0);
+        if (arc) {   /* +0x1D0 owns one ref: take the new one, give back the old (as the game's reset does) */
+            AT(uint32_t, a, A_ANIM_ID) = s.anim;
+            ((ApplyAnimFn)RF4(NPC_RVA_Actor_ApplyAnimArchiveToWidget))(model, arc);
+            if (cur) ((ReleaseFn)RF4(NPC_RVA_nsFileArchive_Release))((int)cur, 0);
+            keep_clip(h, s.anim);
+            h->appliedStamp = 0;   /* write the time below */
+        }
+    }
+    AT(uint32_t, a, A_ACTION_STATE) = s.action_state;
+    if (node) {
+        if (s.flags & NSF_LOOP) AT(uint32_t, node, N_FLAGS) |= N_LOOP;
+        else AT(uint32_t, node, N_FLAGS) &= ~N_LOOP;
+    }
+    rate = s.rate_q8 / 256.0f;
+    if (rate == 0.0f) rate = 1.0f / 1024;
+    AT(float, model, M_RATE) = rate;
+    /* the clip time is written while samples bracket the play clock, and once per new sample; between
+     * samples of an idle villager (only changes are sent) the clip runs on by itself */
+    if (bracketed || stampA != h->appliedStamp) {
+        AT(float, model, M_TIME) = animTime - rate;   /* the post-tick's advance lands on animTime */
+        h->appliedStamp = stampA;
+    }
+}
+
+static void apply_hold(Hook *h, uint8_t *a)
+{
+    uint8_t *p = (h->holdFace >= 0 && h->holdFace != me()) ? (uint8_t *)puppet_actor(slot_of_player(h->holdFace)) : NULL;
+    AT(int32_t, a, A_X) = h->holdX;
+    AT(int32_t, a, A_Y) = h->holdY;
+    if (p && !task_killed(p)) {
+        uint16_t want = ((Atan2Fn)RF4(NPC_RVA_Math_Atan2_Q12))(AT(int32_t, p, A_X) - h->holdX, AT(int32_t, p, A_Y) - h->holdY);
+        uint16_t f = AT(uint16_t, a, A_FACING);
+        int16_t d = (int16_t)(want - f);
+        if (d > TURN_STEP) d = TURN_STEP;
+        if (d < -TURN_STEP) d = -TURN_STEP;
+        AT(uint16_t, a, A_FACING) = (uint16_t)(f + d);
+        AT(uint16_t, a, A_FACING_TGT) = want;
+    }
+}
+
+static void __fastcall npc_posttick(void *actor)
+{
+    uint8_t *a = (uint8_t *)actor;
+    Hook *h = hook_of(a);
+    ActorFn orig = (ActorFn)((h && h->origPost) ? h->origPost : RF4(NPC_RVA_Actor_PostTickEnvironmental));
+    if (!h || h->orphan || task_killed(a) || (AT(uint32_t, a, A_STATUS) & SF_PARTY)) { orig(actor); return; }
+    switch (h->mode) {
+    case MODE_HIDE: {   /* invisible and inert: no node sync, no body or interaction volume, no motion */
+        uint8_t *node = AT(uint8_t *, a, A_NODE);
+        memset(a + A_VEL, 0, 12);
+        memset(a + A_DRIFT, 0, 12);
+        if (node) AT(uint32_t, node, N_FLAGS) |= 1;
+        return;
+    }
+    case MODE_FOLLOW:
+        memset(a + A_VEL, 0, 12);
+        memset(a + A_DRIFT, 0, 12);
+        apply_follow(h, a);
+        break;
+    case MODE_HOLD:
+        memset(a + A_VEL, 0, 12);
+        memset(a + A_DRIFT, 0, 12);
+        apply_hold(h, a);
+        break;
+    default:
+        break;
+    }
+    orig(actor);
+}
+
+static void __fastcall npc_destroy(void *actor, void *arg);
+
+static void unhook(Hook *h, const char *why)
+{
+    uint8_t *t = h->task;
+    hold_end(h, why);
+    if (!h->orphan && h->forcedNear && !h->hadNear && h->actor) AT(uint32_t, h->actor, A_CONTROL) &= ~0x40u;
+    h->forcedNear = 0;
+    if (!h->orphan && t && !(AT(uint32_t, t, T_FLAGS) & TF_KILL)) {
+        if (h->mode == MODE_HIDE) {
+            uint8_t *node = AT(uint8_t *, h->actor, A_NODE);
+            if (node && !(AT(uint32_t, h->actor, A_CONTROL) & 4)) AT(uint32_t, node, N_FLAGS) &= ~1u;   /* the next sync shows it */
+        }
+        if (AT(void *, t, T_POST_TICK) == (void *)npc_posttick) AT(void *, t, T_POST_TICK) = h->origPost;
+        if (AT(void *, t, T_DESTROY) == (void *)npc_destroy) AT(void *, t, T_DESTROY) = (void *)h->origDestroy;
+    }
+    release_clips(h);
+    if (!h->orphan && t && (AT(uint32_t, t, T_FLAGS) & TF_KILL) && AT(void *, t, T_DESTROY) == (void *)npc_destroy) {
+        h->orphan = 1;   /* its destroy is pending: keep the entry so npc_destroy calls the original */
+        return;
+    }
+    memset(h, 0, sizeof *h);
+}
+
+static void __fastcall npc_destroy(void *actor, void *arg)
+{
+    Hook *h = hook_of(actor);
+    DestroyFn orig = (h && h->origDestroy) ? h->origDestroy : (DestroyFn)RF4(NPC_RVA_Actor_DestroyAndFreeResources);
+    if (h) {
+        uint8_t *t = h->task;
+        hold_end(h, "destroyed");
+        if (t && !h->orphan) {   /* the originals back before the original tears the task down */
+            AT(void *, t, T_POST_TICK) = h->origPost;
+            AT(void *, t, T_DESTROY) = (void *)h->origDestroy;
+        }
+        release_clips(h);
+        memset(h, 0, sizeof *h);
+    }
+    orig(actor, arg);
+}
+
+static Hook *hook_actor(uint8_t *a, int c)
+{
+    uint8_t *t = AT(uint8_t *, a, A_TASK);
+    Hook *h = hook_of(a);
+    int i;
+    if (h && h->orphan) { memset(h, 0, sizeof *h); h = NULL; }   /* a stale orphan with the same address */
+    if (h) return h;
+    if (!t) return NULL;
+    for (i = 0; i < MAX_HOOK && !h; i++) if (!s_hook[i].actor) h = &s_hook[i];
+    for (i = 0; i < MAX_HOOK && !h; i++) if (s_hook[i].orphan) { h = &s_hook[i]; memset(h, 0, sizeof *h); }
+    if (!h) return NULL;
+    h->actor = a;
+    h->task = t;
+    h->chr = (uint8_t)c;
+    h->mode = MODE_PASS;
+    h->holdFace = -1;
+    h->origPost = AT(void *, t, T_POST_TICK);
+    if (h->origPost == (void *)npc_posttick) h->origPost = RF4(NPC_RVA_Actor_PostTickEnvironmental);
+    h->origDestroy = AT(DestroyFn, t, T_DESTROY);
+    if (h->origDestroy == (DestroyFn)npc_destroy || !h->origDestroy) h->origDestroy = (DestroyFn)RF4(NPC_RVA_Actor_DestroyAndFreeResources);
+    AT(void *, t, T_POST_TICK) = (void *)npc_posttick;
+    AT(void *, t, T_DESTROY) = (void *)npc_destroy;
+    return h;
+}
+
+/* the game may install another post-tick on the actor (none known for villagers): wrap that one */
+static void hook_refresh(Hook *h)
+{
+    uint8_t *t = h->task;
+    if (!t || h->orphan || (AT(uint32_t, t, T_FLAGS) & TF_KILL)) return;
+    if (AT(void *, t, T_POST_TICK) != (void *)npc_posttick) {
+        h->origPost = AT(void *, t, T_POST_TICK);
+        AT(void *, t, T_POST_TICK) = (void *)npc_posttick;
+    }
+    if (AT(void *, t, T_DESTROY) != (void *)npc_destroy) {
+        h->origDestroy = AT(DestroyFn, t, T_DESTROY);
+        AT(void *, t, T_DESTROY) = (void *)npc_destroy;
+    }
+}
+
+static void set_mode(Hook *h, int mode, int holdFor)
+{
+    if (h->mode == mode && (mode != MODE_HOLD || h->holdFace == holdFor)) return;
+    if (h->mode == MODE_HOLD) hold_end(h, mode == MODE_PASS ? "talk over" : "mode change");
+    if (h->mode == MODE_HIDE && mode != MODE_HIDE) {
+        uint8_t *node = AT(uint8_t *, h->actor, A_NODE);
+        if (node && !(AT(uint32_t, h->actor, A_CONTROL) & 4)) AT(uint32_t, node, N_FLAGS) &= ~1u;
+    }
+    if (mode == MODE_HOLD) hold_begin(h, holdFor);
+    if (mode == MODE_FOLLOW) h->appliedStamp = 0;
+    if ((h->mode == MODE_HIDE) != (mode == MODE_HIDE))
+        mp_log("npcs: villager %u %s", h->chr, mode == MODE_HIDE ? "hidden here" : "shown again");
+    h->mode = mode;
+}
+
+/* Actor_RecomputePerFrameVisibilityFlags (+0x9FA70) sets control 0x20000000 (outside the player's
+ * +-200 x +-120 unit box) and the actor stops; control 0x40 skips the test (and the u16 timer +0x38
+ * it decrements, done here instead). The authority keeps its villagers near another player's puppet
+ * running. */
+static int near_puppet(const uint8_t *a)
+{
+    int k;
+    for (k = 1; k <= PUPPET_MAX_PEERS; k++) {
+        uint8_t *p = (uint8_t *)puppet_actor(k);
+        int32_t dx, dy;
+        if (!p || task_killed(p)) continue;
+        dx = (AT(int32_t, a, A_X) - AT(int32_t, p, A_X)) >> 12;
+        dy = (AT(int32_t, a, A_Y) - AT(int32_t, p, A_Y)) >> 12;
+        if (dx > -200 && dx < 200 && dy > -120 && dy < 120) return 1;
+    }
+    return 0;
+}
+
+static void set_near(Hook *h, int isNear)
+{
+    uint8_t *a = h->actor;
+    if (isNear && !h->forcedNear) {
+        h->hadNear = (AT(uint32_t, a, A_CONTROL) & 0x40) != 0;
+        AT(uint32_t, a, A_CONTROL) |= 0x40;
+        h->forcedNear = 1;
+    } else if (!isNear && h->forcedNear) {
+        if (!h->hadNear) AT(uint32_t, a, A_CONTROL) &= ~0x40u;
+        h->forcedNear = 0;
+    }
+    if (h->forcedNear && !h->hadNear && AT(uint16_t, a, 0x38)) AT(uint16_t, a, 0x38)--;
+}
+
+static void unhook_all(const char *why)
+{
+    int i;
+    for (i = 0; i < MAX_HOOK; i++) if (s_hook[i].actor && !s_hook[i].orphan) unhook(&s_hook[i], why);
+}
+
+/* ---------------------------------------------------------------- mirror stream */
+
+static void stream_reset(int src)
+{
+    int c;
+    for (c = 0; c < NPC_CHARS; c++) { memset(s_chr[c].ring, 0, sizeof s_chr[c].ring); s_chr[c].absentSince = 0; }
+    s_src = src;
+    s_srcSince = s_tick;
+    s_haveNewest = 0;
+    s_playValid = 0;
+    s_rosterValid = 0;
+    s_roster = 0;
+}
+
+static void advance_clock(void)
+{
+    double target, err;
+    if (!s_haveNewest) return;
+    target = (double)s_newest - INTERP_DELAY;
+    if (!s_playValid) { s_play = target; s_playValid = 1; return; }
+    s_play += 1.0;
+    err = target - s_play;
+    if (err > 30.0 || err < -30.0) s_play = target;
+    else s_play += err * 0.05;
+    if (s_play > (double)s_newest) s_play = (double)s_newest;
+}
+
+/* A = the newest sample at or before the play clock (else the oldest), B = the next one. */
+static int sample(int c, NpcState *out, float *animTime, uint32_t *stampA, int *bracketed)
+{
+    const Ent *A = NULL, *B = NULL;
+    int i;
+    float t;
+    if (c <= 0 || c >= NPC_CHARS || !s_playValid) return 0;
+    for (i = 0; i < RING; i++) {
+        const Ent *e = &s_chr[c].ring[i];
+        if (!e->have) continue;
+        if ((double)e->stamp <= s_play) { if (!A || (int32_t)(e->stamp - A->stamp) > 0) A = e; }
+        else if (!B || (int32_t)(e->stamp - B->stamp) < 0) B = e;
+    }
+    *bracketed = 0;
+    if (!A) { A = B; B = NULL; }
+    if (!A) return 0;
+    *out = A->s;
+    *animTime = A->s.anim_time;
+    *stampA = A->stamp;
+    if (!B) return 1;
+    t = (float)((s_play - (double)A->stamp) / (double)(B->stamp - A->stamp));
+    if (t < 0) t = 0;
+    if (t > 1) t = 1;
+    *bracketed = 1;
+    if (abs(B->s.x - A->s.x) > TELEPORT_Q12 || abs(B->s.y - A->s.y) > TELEPORT_Q12) {
+        if (t >= 0.5f) { *out = B->s; *animTime = B->s.anim_time; *stampA = B->stamp; }
+        return 1;
+    }
+    if (t >= 0.5f) *out = B->s;
+    out->x = A->s.x + (int32_t)((float)(B->s.x - A->s.x) * t);
+    out->y = A->s.y + (int32_t)((float)(B->s.y - A->s.y) * t);
+    out->z = A->s.z + (int32_t)((float)(B->s.z - A->s.z) * t);
+    out->depth = A->s.depth + (int32_t)((float)(B->s.depth - A->s.depth) * t);
+    out->facing = (uint16_t)(A->s.facing + (int16_t)((float)(int16_t)(B->s.facing - A->s.facing) * t));
+    if (A->s.anim == B->s.anim && B->s.anim_time >= A->s.anim_time) *animTime = A->s.anim_time + (B->s.anim_time - A->s.anim_time) * t;
+    else *animTime = (t >= 0.5f) ? B->s.anim_time : A->s.anim_time;
+    return 1;
+}
+
+static int stream_fresh(void) { return s_src >= 0 && s_haveNewest && s_tick - s_lastRx < STREAM_FRESH; }
+
+static void on_states(int from, const uint8_t *msg, int len)
+{
+    const NpcMsgHdr *h = (const NpcMsgHdr *)msg;
+    const NpcStatesHead *hd = (const NpcStatesHead *)(msg + sizeof *h);
+    const NpcState *st = (const NpcState *)(msg + sizeof *h + sizeof *hd);
+    int i, c, streamFrom = -1;
+    if (len < (int)(sizeof *h + sizeof *hd) || len < (int)(sizeof *h + sizeof *hd) + h->count * (int)sizeof(NpcState)) return;
+    if (monsters_place_role(&streamFrom) != 2 || from != streamFrom) return;   /* only the place's authority */
+    if (from != s_src) stream_reset(from);
+    if (s_haveNewest && (int32_t)(hd->tick - s_newest) < -600) stream_reset(from);   /* the authority restarted its clock */
+    if (!s_haveNewest || (int32_t)(hd->tick - s_newest) > 0) { s_newest = hd->tick; s_haveNewest = 1; }
+    s_lastRx = s_tick;
+    s_roster = hd->roster;
+    s_rosterValid = 1;
+    for (c = 1; c < NPC_CHARS; c++) {
+        if (s_roster & (1ull << c)) s_chr[c].absentSince = 0;
+        else if (!s_chr[c].absentSince) s_chr[c].absentSince = s_tick ? s_tick : 1;
+    }
+    for (i = 0; i < h->count; i++) {
+        Ent *slot = NULL;
+        int k;
+        c = st[i].char_id;
+        if (c <= 0 || c >= NPC_CHARS) continue;
+        for (k = 0; k < RING; k++) {   /* a duplicate stamp, a free entry, else the oldest */
+            Ent *e = &s_chr[c].ring[k];
+            if (e->have && e->stamp == hd->tick) { slot = e; break; }
+        }
+        for (k = 0; k < RING && !slot; k++) if (!s_chr[c].ring[k].have) slot = &s_chr[c].ring[k];
+        if (!slot) {
+            slot = &s_chr[c].ring[0];
+            for (k = 1; k < RING; k++) if ((int32_t)(s_chr[c].ring[k].stamp - slot->stamp) < 0) slot = &s_chr[c].ring[k];
+        }
+        slot->stamp = hd->tick;
+        slot->have = 1;
+        slot->s = st[i];
+    }
+}
+
+/* ---------------------------------------------------------------- authority: capture and send */
+
+static void capture(int c, uint8_t *a, NpcState *o, int busyWith)
+{
+    uint8_t *model = AT(uint8_t *, a, A_MODEL), *node = AT(uint8_t *, a, A_NODE);
+    memset(o, 0, sizeof *o);
+    o->char_id = (uint8_t)c;
+    o->busy_with = NPC_NOBODY;
+    o->x = AT(int32_t, a, A_X);
+    o->y = AT(int32_t, a, A_Y);
+    o->z = AT(int32_t, a, A_Z);
+    o->depth = AT(int32_t, a, A_DEPTH);
+    o->facing = AT(uint16_t, a, A_FACING);
+    o->model_yaw = AT(uint16_t, a, A_MODEL_YAW);
+    o->anim = (uint16_t)AT(uint32_t, a, A_ANIM_ID);
+    o->action_state = (uint16_t)AT(uint32_t, a, A_ACTION_STATE);
+    if (model) {
+        float r = AT(float, model, M_RATE) * 256.0f;
+        o->anim_time = AT(float, model, M_TIME);
+        o->rate_q8 = (int16_t)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
+    }
+    if (node && (AT(uint32_t, node, N_FLAGS) & N_LOOP)) o->flags |= NSF_LOOP;
+    if ((node && (AT(uint32_t, node, N_FLAGS) & 1)) || (AT(uint32_t, a, A_CONTROL) & 4)) o->flags |= NSF_HIDDEN;
+    if (busyWith >= 0) { o->flags |= NSF_BUSY; o->busy_with = (uint8_t)busyWith; }
+    o->scale = (uint16_t)AT(int32_t, a, A_SCALE);
+    o->model_res = (uint16_t)AT(uint32_t, a, A_MODEL_RES);
+}
+
+static int changed(const NpcState *a, const NpcState *b)
+{
+    int16_t df = (int16_t)(a->facing - b->facing);
+    return abs(a->x - b->x) > 256 || abs(a->y - b->y) > 256 || abs(a->z - b->z) > 1024 || df > 0x80 || df < -0x80
+        || a->anim != b->anim || a->action_state != b->action_state || a->flags != b->flags || a->busy_with != b->busy_with
+        || a->rate_q8 != b->rate_q8 || a->model_res != b->model_res;
+}
+
+static void auth_send(void)
+{
+    uint8_t buf[NPC_MSG_MAX];
+    NpcMsgHdr *h = (NpcMsgHdr *)buf;
+    NpcStatesHead *hd = (NpcStatesHead *)(buf + sizeof *h);
+    NpcState *st = (NpcState *)(buf + sizeof *h + sizeof *hd);
+    int c, n = 0, full = s_tick - s_lastFull >= NPC_FULL_EVERY;
+    uint64_t roster = 0;
+    for (c = 1; c < NPC_CHARS; c++) {
+        uint8_t *a = town_actor(c);
+        Hook *hk;
+        NpcState s;
+        int busyWith = -1;
+        if (!a || remote_party(c)) { s_chr[c].lastValid = 0; continue; }
+        hk = hook_of(a);
+        if (hk && hk->mode == MODE_HIDE) { s_chr[c].lastValid = 0; continue; }
+        roster |= 1ull << c;
+        if (s_chr[c].heldBy >= 0) busyWith = s_chr[c].heldBy;
+        else if (s_busyChar == c) busyWith = me();
+        capture(c, a, &s, busyWith);
+        if (!full && s_chr[c].lastValid && !changed(&s, &s_chr[c].last)) continue;
+        if (n < NPC_MAX_STATES) { st[n++] = s; s_chr[c].last = s; s_chr[c].lastValid = 1; }
+    }
+    if (full) s_lastFull = s_tick;
+    fill_hdr(h, NK_STATES, NPC_NOBODY, (uint8_t)n);
+    memset(hd, 0, sizeof *hd);
+    hd->tick = s_tick;
+    hd->roster = roster;
+    hd->full = (uint8_t)full;
+    send_room(0, buf, (int)(sizeof *h + sizeof *hd) + n * (int)sizeof(NpcState));
+}
+
+/* ---------------------------------------------------------------- local talk */
+
+static int talk_char_now(void)
+{
+    uint8_t *ctx = (uint8_t *)RF4(NPC_RVA_g_currentSceneContext);
+    uint8_t *vm = AT(uint8_t *, ctx, CTX_VM), *a = AT(uint8_t *, ctx, CTX_INTERACT);
+    int running = vm && AT(uint32_t, vm, VM_STATE) != 1;
+    uint32_t c;
+    if (!a || task_killed(a)) return 0;
+    c = AT(uint32_t, a, A_CHAR);
+    if (c == 0 || c >= NPC_CHARS) return 0;
+    if (running) { s_menuFromTalk = 0; return (int)c; }
+    /* a screen opened from the talk (shop, request board): GSF 0x800 rose while the talk ran */
+    if ((gsf() & GSF_MENU_) && (s_menuFromTalk || s_busyChar == c)) { s_menuFromTalk = 1; return (int)c; }
+    s_menuFromTalk = 0;
+    return 0;
+}
+
+static void send_busy(int c, int on, int to)
+{
+    uint8_t buf[sizeof(NpcMsgHdr) + sizeof(NpcBusy)];
+    NpcBusy *b = (NpcBusy *)(buf + sizeof(NpcMsgHdr));
+    fill_hdr((NpcMsgHdr *)buf, NK_BUSY, to, 1);
+    memset(b, 0, sizeof *b);
+    b->char_id = (uint8_t)c;
+    b->on = (uint8_t)on;
+    b->seq = ++s_busySeq;
+    send_room(1, buf, sizeof buf);
+}
+
+static void busy_tick(int role, int streamFrom)
+{
+    int c = field_ok() ? talk_char_now() : 0;
+    int want;
+    if (c) { s_busyChar = (uint8_t)c; s_busyEnd = 0; }
+    else if (s_busyChar) {
+        if (!s_busyEnd) s_busyEnd = s_tick ? s_tick : 1;
+        if (s_tick - s_busyEnd >= BUSY_LINGER) { s_busyChar = 0; s_busyEnd = 0; }
+    }
+    want = (role == 2 && streamFrom >= 0) ? s_busyChar : 0;
+    if (s_busySentChar && (s_busySentChar != want || s_busySentTo != streamFrom)) {
+        if (s_busySentTo >= 0) send_busy(s_busySentChar, 0, s_busySentTo);
+        s_busySentChar = 0;
+        s_busySentTo = -1;
+    }
+    if (want && (s_busySentChar != want || s_tick - s_busySentAt >= BUSY_RESEND)) {
+        if (!s_busySentChar) mp_log("npcs: talking with villager %d; asking player %d to hold it", want, streamFrom + 1);
+        send_busy(want, 1, streamFrom);
+        s_busySentChar = (uint8_t)want;
+        s_busySentTo = streamFrom;
+        s_busySentAt = s_tick;
+    }
+}
+
+static void on_busy(int from, const uint8_t *msg, int len)
+{
+    const NpcMsgHdr *h = (const NpcMsgHdr *)msg;
+    const NpcBusy *b = (const NpcBusy *)(msg + sizeof *h);
+    if (len < (int)(sizeof *h + sizeof *b) || h->to != me() || b->char_id == 0 || b->char_id >= NPC_CHARS) return;
+    if (monsters_place_role(NULL) != 1) return;
+    if (b->on) {
+        if (s_chr[b->char_id].heldBy != from) mp_log("npcs: player %d talks with villager %u", from + 1, b->char_id);
+        s_chr[b->char_id].heldBy = (int8_t)from;
+        s_chr[b->char_id].heldRx = s_tick;
+    } else if (s_chr[b->char_id].heldBy == from) {
+        s_chr[b->char_id].heldBy = -1;
+    }
+}
+
+/* ---------------------------------------------------------------- parties (host arbitration) */
+
+static void host_party_update(int p, uint64_t mask, uint16_t seq)
+{
+    uint64_t old;
+    int c, q;
+    if (p < 0 || p >= 4) return;
+    old = s_pmask[p];
+    s_pmask[p] = mask;
+    s_pseq[p] = seq;
+    for (c = 1; c < NPC_CHARS; c++) {
+        uint64_t bit = 1ull << c;
+        if ((mask & bit) && s_owner[c] == NPC_NOBODY) {
+            s_owner[c] = (uint8_t)p;
+            mp_log("npcs: villager %d is in player %d's party", c, p + 1);
+        }
+        if ((old & bit) && !(mask & bit) && s_owner[c] == p) {
+            s_owner[c] = NPC_NOBODY;
+            for (q = 0; q < 4; q++) if (q != p && (s_pmask[q] & bit)) { s_owner[c] = (uint8_t)q; break; }
+            mp_log("npcs: villager %d left player %d's party%s", c, p + 1, s_owner[c] != NPC_NOBODY ? " (another player has it)" : "");
+        }
+    }
+    s_ack[p] = seq;
+    s_ownersDirty = 1;
+}
+
+static void send_owners(void)
+{
+    uint8_t buf[sizeof(NpcMsgHdr) + sizeof(NpcOwners)];
+    NpcOwners *o = (NpcOwners *)(buf + sizeof(NpcMsgHdr));
+    fill_hdr((NpcMsgHdr *)buf, NK_OWNERS, NPC_NOBODY, 0);
+    memcpy(o->owner, s_owner, sizeof o->owner);
+    memcpy(o->ack, s_ack, sizeof o->ack);
+    mp_npc_send_all(buf, sizeof buf);
+    s_ownersSentAt = s_tick;
+    s_ownersDirty = 0;
+}
+
+static void on_party(int from, const uint8_t *msg, int len)
+{
+    const NpcParty *p = (const NpcParty *)(msg + sizeof(NpcMsgHdr));
+    if (len < (int)(sizeof(NpcMsgHdr) + sizeof *p) || me() != 0 || from <= 0 || from >= 4) return;
+    host_party_update(from, p->mask & ~1ull, p->seq);
+}
+
+static void on_owners(int from, const uint8_t *msg, int len)
+{
+    const NpcOwners *o = (const NpcOwners *)(msg + sizeof(NpcMsgHdr));
+    if (len < (int)(sizeof(NpcMsgHdr) + sizeof *o) || from != 0 || me() == 0) return;
+    memcpy(s_owner, o->owner, sizeof s_owner);
+    memcpy(s_ack, o->ack, sizeof s_ack);
+    s_owner[0] = NPC_NOBODY;
+    s_ownersValid = 1;
+}
+
+static uint64_t my_party_mask(void)
+{
+    uint8_t **pa = party();
+    uint64_t m = 0;
+    int k;
+    for (k = 1; k <= 2; k++) {
+        uint8_t *a = pa[k];
+        uint32_t c;
+        if (!a || task_killed(a) || !(AT(uint32_t, a, A_STATUS) & SF_PARTY)) continue;
+        c = AT(uint32_t, a, A_CHAR);
+        if (c > 0 && c < NPC_CHARS) m |= 1ull << c;
+    }
+    return m;
+}
+
+/* this PC recruited a villager the host gave to another player first: send it home the game's way */
+static void dismiss_lost(void)
+{
+    uint8_t **pa = party(), *ctx = (uint8_t *)RF4(NPC_RVA_g_currentSceneContext), *vm = AT(uint8_t *, ctx, CTX_VM);
+    int k, m = me();
+    if (!s_okDismiss || !s_ownersValid || s_tick - s_dismissAt < DISMISS_GAP) return;
+    if (!field_ok() || scene_on() || (vm && AT(uint32_t, vm, VM_STATE) != 1) || (gsf() & GSF_MENU_) || pool_paused(AT(uint8_t *, pa[0], A_TASK))) return;
+    for (k = 1; k <= 2; k++) {
+        uint8_t *a = pa[k], *r;
+        uint32_t c;
+        if (!a || task_killed(a) || !(AT(uint32_t, a, A_STATUS) & SF_PARTY)) continue;
+        c = AT(uint32_t, a, A_CHAR);
+        if (c == 0 || c >= NPC_CHARS || s_owner[c] == NPC_NOBODY || s_owner[c] == m) continue;
+        if ((uint16_t)(s_ack[m] - s_claimSeq[c]) >= 0x8000) continue;   /* the host has not seen my claim yet */
+        r = record((int)c);
+        if (r && (AT(uint16_t, r, R_FLAGS20) & 4)) continue;   /* spawn-and-place would kill g_currentTask */
+        s_dismissAt = s_tick;
+        mp_log("npcs: villager %u is already in player %d's party; leaving mine (Companion_SyncToScene(%d))", c, s_owner[c] + 1, k - 1);
+        hud_toastf("This villager is already with Player %d", s_owner[c] + 1);
+        ((SyncSceneFn)RF4(NPC_RVA_Companion_SyncToScene))((uint8_t)(k - 1));
+        return;   /* one per call; the party arrays changed */
+    }
+}
+
+static void party_tick(int session)
+{
+    uint64_t mask = my_party_mask();
+    int c, m = me();
+    if (mask != s_myParty) {
+        s_partySeq++;
+        for (c = 1; c < NPC_CHARS; c++) if ((mask & (1ull << c)) && !(s_myParty & (1ull << c))) s_claimSeq[c] = s_partySeq;
+        s_myParty = mask;
+        s_partySentAt = 0xFFFFFFFFu - PARTY_RESEND;   /* send now */
+        if (m == 0) host_party_update(0, mask, s_partySeq);
+    }
+    if (!session) return;
+    if (m != 0) {
+        if (s_tick - s_partySentAt >= PARTY_RESEND) {
+            uint8_t buf[sizeof(NpcMsgHdr) + sizeof(NpcParty)];
+            NpcParty *p = (NpcParty *)(buf + sizeof(NpcMsgHdr));
+            fill_hdr((NpcMsgHdr *)buf, NK_PARTY, 0, 0);
+            memset(p, 0, sizeof *p);
+            p->mask = s_myParty;
+            p->seq = s_partySeq;
+            mp_npc_send_all(buf, sizeof buf);
+            s_partySentAt = s_tick;
+        }
+    } else {
+        s_ownersValid = 1;
+        if (s_ownersDirty || s_tick - s_ownersSentAt >= PARTY_RESEND) send_owners();
+    }
+    if (s_myParty) dismiss_lost();
+}
+
+/* ---------------------------------------------------------------- per-villager mode */
+
+static void try_spawn(int c, uint16_t room)
+{
+    Chr *ch = &s_chr[c];
+    uint8_t *r = record(c), *t;
+    NpcState s;
+    float at;
+    uint32_t st;
+    int br;
+    if (!s_spawnOn || !r || AT(uint8_t *, r, R_ACTOR) || remote_party(c) || scene_on()) return;
+    if (ch->spawnTries >= SPAWN_TRIES || (ch->spawnAt && s_tick - ch->spawnAt < SPAWN_GAP)) return;
+    if (AT(uint16_t, r, R_FLAGS20) & 4) return;                     /* being removed */
+    if (AT(uint32_t, r, R_FLAGS48) & (4u | 0x20000000u)) return;     /* recruited / hidden by a script here */
+    if (AT(uint16_t, r, R_ROOM) == R_ROOM_AWAY) return;             /* not on any map in this PC's schedule */
+    t = AT(uint8_t *, r, R_TASK);
+    if (!t || AT(uint8_t *, t, T_WORK) != r || (AT(uint32_t, t, T_FLAGS) & TF_KILL)) return;
+    if (!sample(c, &s, &at, &st, &br) || (s.flags & NSF_HIDDEN)) return;
+    /* The game's own spawn: the schedule task's next tick (NpcSchedule_TickActorSpawnAndPlace) sees
+     * record room == this room and spawns the actor at record +192/+196, as a script stream-in does. */
+    ch->spawnAt = s_tick;
+    ch->spawnTries++;
+    mp_log("npcs: villager %d is here on player %d's map but not on mine (record room %u); spawning it (try %u)",
+           c, s_src + 1, AT(uint16_t, r, R_ROOM), ch->spawnTries);
+    AT(int32_t, r, R_X) = s.x;
+    AT(int32_t, r, R_Y) = s.y;
+    AT(uint16_t, r, R_ROOM) = room;
+}
+
+static void modes_tick(int role, int fok, uint16_t room)
+{
+    int c, i, scene = scene_on();
+    int follow = role == 2 && stream_fresh();
+    /* hook every town villager on this map; forget hooks whose actor is no longer one */
+    for (i = 0; i < MAX_HOOK; i++) {
+        Hook *h = &s_hook[i];
+        if (!h->actor || h->orphan) continue;
+        if (town_actor(h->chr) != h->actor) unhook(h, "no longer a town villager here");
+        else hook_refresh(h);
+    }
+    for (c = 1; c < NPC_CHARS; c++) {
+        uint8_t *a = town_actor(c);
+        Hook *h;
+        int mode = MODE_PASS, holdFor = -1;
+        Chr *ch = &s_chr[c];
+        if (role == 1 && ch->heldBy >= 0) {   /* holds end without refresh, or when the talker is gone */
+            int slot = slot_of_player(ch->heldBy);
+            if (s_tick - ch->heldRx >= HOLD_TIMEOUT || !puppet_actor(slot)) { mp_log("npcs: hold of villager %d by player %d timed out", c, ch->heldBy + 1); ch->heldBy = -1; }
+        } else if (role != 1) ch->heldBy = -1;
+        if (!a) {
+            if (follow && fok && s_rosterValid && (s_roster & (1ull << c)) && !scene) try_spawn(c, room);
+            continue;
+        }
+        if (!fok) continue;   /* fade or arrival: keep whatever mode it has */
+        if (remote_party(c) && !(s_busyChar == c) && !scene) mode = MODE_HIDE;
+        else if (s_busyChar == c || scene) mode = MODE_PASS;   /* my talk / my cutscene: the local game drives it */
+        else if (role == 1 && ch->heldBy >= 0) { mode = MODE_HOLD; holdFor = ch->heldBy; }
+        else if (follow) {
+            if (s_roster & (1ull << c)) {
+                NpcState s; float at; uint32_t st; int br;
+                if (sample(c, &s, &at, &st, &br)) mode = (s.flags & NSF_HIDDEN) ? MODE_HIDE : MODE_FOLLOW;
+            } else if (ch->absentSince && s_tick - ch->absentSince >= ABSENT_HIDE && s_tick - s_srcSince >= STREAM_SETTLE) {
+                mode = MODE_HIDE;   /* the authority does not have it on this map */
+            }
+        }
+        {
+            int isNear = role == 1 && near_puppet(a);
+            h = hook_of(a);
+            if (!h && mode == MODE_PASS && !isNear) continue;   /* nothing to do: leave the actor untouched */
+            if (!h) h = hook_actor(a, c);
+            if (!h) continue;
+            set_mode(h, mode, holdFor);
+            set_near(h, isNear);
+        }
+    }
+}
+
+/* ---------------------------------------------------------------- API */
+
+int npcs_install(uint8_t msg_type)
+{
+    int i;
+    char v[8];
+    s_ok = 0;
+    for (i = 0; i < (int)(sizeof s_sig / sizeof s_sig[0]); i++) {
+        if (memcmp(RF4(s_sig[i].rva), s_sig[i].b, s_sig[i].n)) {
+            mp_log("npcs: %s at +%X has unexpected bytes; villager sync disabled", s_sig[i].name, s_sig[i].rva);
+            return 0;
+        }
+    }
+    s_okDismiss = !memcmp(RF4(s_sigDismiss.rva), s_sigDismiss.b, s_sigDismiss.n);
+    if (!s_okDismiss) mp_log("npcs: %s at +%X has unexpected bytes; a doubly recruited villager stays in both parties", s_sigDismiss.name, s_sigDismiss.rva);
+    if (GetEnvironmentVariableA("RF4MP_NPC_NOSPAWN", v, sizeof v) > 0) s_spawnOn = 0;
+    s_msgType = msg_type;
+    memset(s_hook, 0, sizeof s_hook);
+    memset(s_chr, 0, sizeof s_chr);
+    for (i = 0; i < NPC_CHARS; i++) s_chr[i].heldBy = -1;
+    memset(s_owner, NPC_NOBODY, sizeof s_owner);
+    s_ok = 1;
+    mp_log("npcs: installed (state %u bytes, message up to %d; spawning %s)", (unsigned)sizeof(NpcState), NPC_MSG_MAX, s_spawnOn ? "on" : "off");
+    return 1;
+}
+
+void npcs_tick(void)
+{
+    int role, streamFrom = -1, fok, session;
+    uint16_t room;
+    uint32_t place;
+    if (!s_ok) return;
+    s_tick++;
+    if (!mp_world_ready()) {
+        if (s_room) npcs_world_unloading();
+        return;
+    }
+    room = room_id();
+    place = monsters_place_key();
+    if (room != s_room || place != s_place) {
+        int c;
+        unhook_all("room changed");   /* the transition destroyed the old actors; survivors get their hooks back */
+        stream_reset(-1);
+        for (c = 0; c < NPC_CHARS; c++) { s_chr[c].spawnTries = 0; s_chr[c].spawnAt = 0; s_chr[c].lastValid = 0; s_chr[c].heldBy = -1; }
+        s_room = room;
+        s_place = place;
+    }
+    session = mp_others_present();
+    party_tick(session);
+    if (!session) {
+        int i, any = 0;
+        for (i = 0; i < MAX_HOOK; i++) any |= s_hook[i].actor && !s_hook[i].orphan;
+        if (any) unhook_all("nobody shares the world");
+        s_ownersValid = 0;
+        stream_reset(-1);
+        return;
+    }
+    role = monsters_place_role(&streamFrom);
+    if (role != s_role) {
+        mp_log("npcs: room %u villager role %s", room, role == 1 ? "authority" : role == 2 ? "mirror" : "off");
+        s_role = role;
+    }
+    if (role != 2 || streamFrom != s_src) { if (s_src >= 0 || s_haveNewest) stream_reset(role == 2 ? streamFrom : -1); }
+    fok = field_ok();
+    busy_tick(role, streamFrom);
+    if (role == 2) advance_clock();
+    modes_tick(role, fok, room);
+    if (role == 1 && fok && mp_map_others() > 0 && s_tick % NPC_SEND_EVERY == 0) auth_send();
+}
+
+void npcs_on_message(int from_player, const uint8_t *msg, int len)
+{
+    const NpcMsgHdr *h = (const NpcMsgHdr *)msg;
+    if (!s_ok || !msg || len < (int)sizeof *h || h->version != NPC_VER || !mp_world_ready()) return;
+    if (from_player < 0 || from_player >= 4 || from_player == me()) return;
+    switch (h->kind) {
+    case NK_PARTY:  on_party(from_player, msg, len); return;
+    case NK_OWNERS: on_owners(from_player, msg, len); return;
+    default: break;
+    }
+    if (h->room != room_id() || h->place != monsters_place_key()) return;   /* another place */
+    switch (h->kind) {
+    case NK_STATES: on_states(from_player, msg, len); break;
+    case NK_BUSY:   on_busy(from_player, msg, len); break;
+    default: break;
+    }
+}
+
+void npcs_world_unloading(void)
+{
+    /* the game tears the task tree down; npc_destroy still runs per actor and frees its entry */
+    int i, c;
+    for (i = 0; i < MAX_HOOK; i++) if (s_hook[i].actor) { s_hook[i].orphan = 1; s_hook[i].schedTask = NULL; }
+    stream_reset(-1);
+    for (c = 0; c < NPC_CHARS; c++) { s_chr[c].heldBy = -1; s_chr[c].lastValid = 0; s_chr[c].spawnTries = 0; s_chr[c].spawnAt = 0; }
+    s_room = 0;
+    s_place = 0;
+    s_role = 0;
+    s_busyChar = 0;
+    s_busySentChar = 0;
+    s_busySentTo = -1;
+    s_partySentAt = s_tick - PARTY_RESEND;   /* re-announce the party at once after the next load (the
+                                                host forgets a guest's claims when it loads) */
+}
+
+void npcs_forget_player(int player)
+{
+    int c;
+    if (!s_ok || player < 0 || player >= 4) return;
+    for (c = 0; c < NPC_CHARS; c++) if (s_chr[c].heldBy == player) s_chr[c].heldBy = -1;
+    if (player == s_src) stream_reset(-1);
+    if (me() == 0 && player != 0) host_party_update(player, 0, s_pseq[player]);
+    if (me() != 0 && player == 0) { s_ownersValid = 0; memset(s_owner, NPC_NOBODY, sizeof s_owner); }
+}
+
+int npcs_villager_hidden(uint16_t c)
+{
+    uint8_t *r, *a;
+    Hook *h;
+    if (!s_ok || c == 0 || c >= NPC_CHARS || !(r = record(c)) || !(a = AT(uint8_t *, r, R_ACTOR))) return 0;
+    h = hook_of(a);
+    return h && !h->orphan && h->mode == MODE_HIDE;
+}

@@ -332,6 +332,11 @@ void monsters_on_place(int from_player, const uint8_t *msg, int len);
  * room's intro scene runs without its cutscene part when this is > 0. */
 int  monsters_boss_fight_state(void);
 
+/* npcs.c: this PC's role on its current place, which is also its villager role: 0 = off (arriving,
+ * fading, no world, echo test), 1 = authority, 2 = mirror; *stream_from = the player index a mirror
+ * follows (-1 otherwise). */
+int  monsters_place_role(int *stream_from);
+
 /* ---------------------------------------------------------------- needed from mp.c (existing) */
 int  mp_map_authority(void);    /* 1: no lower player index on this map (v2: only RF4MP_MON_FORCE_MIRROR uses it) */
 int  mp_map_others(void);       /* number of OTHER players in the field on this PC's current map */

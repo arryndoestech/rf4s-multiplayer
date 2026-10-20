@@ -238,13 +238,20 @@ static int char_supported(uint16_t c)
     return (c >= 1 && c < 48) || (c >= 48 && c < 200) || (c >= 359 && c < 392);
 }
 
-/* The villager has its own actor on this PC (standing on this map, or this player's companion). */
+/* npcs.c: 1 = this PC's town copy of villager c is hidden by the villager sync (another player has
+ * it in its party, or the map authority does not have it here). Without npcs.c it links to 0. */
+int npcs_villager_hidden(uint16_t c);
+int companions_npcs_hidden_fallback(uint16_t c) { (void)c; return 0; }
+#pragma comment(linker, "/alternatename:npcs_villager_hidden=companions_npcs_hidden_fallback")
+
+/* The villager has its own visible actor on this PC (standing on this map, or this player's
+ * companion). A town copy that npcs.c hides does not count: the remote companion is the one shown. */
 static int villager_here(uint16_t c)
 {
     uint8_t **tbl = RF4V(uint8_t **, CMP_RVA_g_npcRecordTable), *rec;
     if (!tbl || c >= 48) return 0;
     rec = tbl[c];
-    return rec && AT(void *, rec, 0x40) != NULL;
+    return rec && AT(void *, rec, 0x40) != NULL && !npcs_villager_hidden(c);
 }
 
 static int task_killed(const uint8_t *a)

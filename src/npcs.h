@@ -1,0 +1,134 @@
+/* npcs.c: villagers (NPC record actors) shared per map. See DESIGN.md ("Villagers").
+ *
+ * Every PC runs its own villager schedules from the shared clock and flags. On each place the monster
+ * authority (monsters.c, monsters_place_role) is also the NPC authority: it streams the state of every
+ * villager actor it has on the map (NPC record +0x40, char ids 1..47, not in a party): position,
+ * facing, clip (absolute file index + time + rate), hidden, busy. The other PCs on that place keep
+ * their own villager actors (talk, gifts, shops and requests stay the game's own) but drive their
+ * transform and clip from the stream through a wrapped post-tick; a villager the authority does not
+ * have is hidden here, one it has and this PC lacks is spawned by the game's own schedule spawn.
+ *
+ * Talking: while this PC's player talks to (or gives to) a villager, that villager is left to the
+ * local game, and the authority is told (NK_BUSY); the authority freezes its villager (schedule task
+ * parked, idle pose, turned toward the talker's puppet) until the talk ends, so every PC sees it stop.
+ *
+ * Parties: a villager in a player's party is that player's companion (companions.c shows it to the
+ * others). The host keeps one owner per villager (NK_PARTY in, NK_OWNERS out); every PC hides its own
+ * town copy of a villager another player owns; a PC that recruited a villager someone else already
+ * owned sends it home with the game's own party removal (Companion_SyncToScene). */
+#pragma once
+#include <stdint.h>
+
+#define NPC_VER        1
+#define NPC_CHARS      48      /* record table size; villagers are 1..47 */
+#define NPC_MAX_STATES 24      /* per NK_STATES message */
+
+/* message kinds (NpcMsgHdr.kind); every NPC message travels as ONE proto type (M_NPC) */
+enum { NK_STATES = 1,          /* authority -> place, unreliable */
+       NK_BUSY,                /* talker -> authority (to), reliable */
+       NK_PARTY,               /* guest -> host, reliable: my party's villagers */
+       NK_OWNERS };            /* host -> every guest, reliable: who has which villager */
+
+/* NpcState.flags */
+#define NSF_HIDDEN     0x01    /* node hidden / control 0x4 (a script hid it) */
+#define NSF_LOOP       0x02    /* node flags 0x4: the clip loops */
+#define NSF_BUSY       0x04    /* talking with a player (busy_with), or held for one */
+
+#define NPC_NOBODY     0xFF
+
+#pragma pack(push, 1)
+typedef struct {
+    uint8_t  type;       /* M_NPC */
+    uint8_t  kind;       /* NK_* */
+    uint8_t  from;       /* sender's player index (the host rewrites it when relaying) */
+    uint8_t  to;         /* addressee's player index, NPC_NOBODY = everyone it reaches */
+    uint16_t room;       /* sender's g_currentRoomId (mp.c relays NK_STATES / NK_BUSY by it, offset 4) */
+    uint8_t  count;      /* NK_STATES: records that follow */
+    uint8_t  version;    /* NPC_VER */
+    uint32_t place;      /* sender's monsters_place_key() */
+} NpcMsgHdr;             /* 12 bytes, the layout of MonMsgHdr */
+
+/* NK_STATES = hdr + NpcStatesHead + count x NpcState. Sent every NPC_SEND_EVERY ticks while another
+ * player is on the place, with the villagers whose state changed; every NPC_FULL_EVERY ticks all. */
+typedef struct {
+    uint32_t tick;       /* authority tick (stamp) */
+    uint64_t roster;     /* bit c = villager c is on the map on the authority (streamed) */
+    uint8_t  full;       /* 1 = every rostered villager is in this message */
+    uint8_t  reserved[3];
+} NpcStatesHead;         /* 16 bytes */
+
+typedef struct {
+    uint8_t  char_id;    /* record index 1..47 = actor +0x08 */
+    uint8_t  flags;      /* NSF_* */
+    uint8_t  busy_with;  /* player index (NSF_BUSY), else NPC_NOBODY */
+    uint8_t  reserved;
+    int32_t  x, y;       /* actor +0x58 / +0x5C, Q12 */
+    int32_t  z;          /* actor +0x50 height, Q12 */
+    int32_t  depth;      /* actor +0x60, Q12 */
+    uint16_t facing;     /* actor +0x9C */
+    uint16_t model_yaw;  /* actor +0xA2 */
+    uint16_t anim;       /* actor +0x1D0: current clip (absolute file index) */
+    uint16_t action_state; /* actor +0x1CC */
+    float    anim_time;  /* model +392 */
+    int16_t  rate_q8;    /* model +384 x 256 */
+    uint16_t scale;      /* actor +0x88 (informational) */
+    uint16_t model_res;  /* actor +0x1D8 (informational: outfits follow the local schedule) */
+    uint16_t reserved2;
+} NpcState;              /* 40 bytes */
+
+/* NK_BUSY (to = the authority) = hdr + NpcBusy: my player talks with villager char_id (on 1), or
+ * stopped (on 0). Re-sent every 60 ticks while it lasts. */
+typedef struct {
+    uint8_t  char_id;
+    uint8_t  on;
+    uint16_t reserved;
+    uint32_t seq;
+} NpcBusy;               /* 8 bytes */
+
+/* NK_PARTY (guest -> host) = hdr + NpcParty: the villagers in my party (g_playerActor[1..2], char
+ * 1..47, status 0x200). On every change and every 300 ticks. */
+typedef struct {
+    uint64_t mask;       /* bit c */
+    uint16_t seq;        /* +1 per change */
+    uint16_t reserved;
+} NpcParty;              /* 12 bytes */
+
+/* NK_OWNERS (host -> every synced guest) = hdr + NpcOwners. On change and every 300 ticks. */
+typedef struct {
+    uint8_t  owner[NPC_CHARS];  /* player index with villager c in its party, NPC_NOBODY = none */
+    uint16_t ack[4];            /* newest NpcParty.seq the host applied, per player (host = its own) */
+} NpcOwners;             /* 56 bytes */
+#pragma pack(pop)
+
+typedef char npc_hdr_size_check[(sizeof(NpcMsgHdr) == 12) ? 1 : -1];
+typedef char npc_head_size_check[(sizeof(NpcStatesHead) == 16) ? 1 : -1];
+typedef char npc_state_size_check[(sizeof(NpcState) == 40) ? 1 : -1];
+typedef char npc_owners_size_check[(sizeof(NpcOwners) == 56) ? 1 : -1];
+#define NPC_MSG_MAX (int)(sizeof(NpcMsgHdr) + sizeof(NpcStatesHead) + NPC_MAX_STATES * sizeof(NpcState))   /* 988 */
+
+/* ---------------------------------------------------------------- API (mp.c) */
+/* Once, after monsters_install(), puppet_install() and companions_install(). msg_type = M_NPC.
+ * Checks the code bytes of every function used; 0 = villager sync disabled. */
+int  npcs_install(uint8_t msg_type);
+/* Every frame on the game thread, in session_frame after monsters_tick() (not in mode=local). */
+void npcs_tick(void);
+/* An M_NPC message arrived; from_player = the original sender's player index. */
+void npcs_on_message(int from_player, const uint8_t *msg, int len);
+/* Wherever monsters_world_unloading() is called: forget everything, touch nothing. */
+void npcs_world_unloading(void);
+/* A player left the session or went back to the title (host: its party claims end). */
+void npcs_forget_player(int player);
+
+/* companions.c: 1 = this PC's own town copy of villager c is hidden by the sync (another player has c
+ * in its party, or the map authority does not have c on this map): show the remote companion. */
+int  npcs_villager_hidden(uint16_t c);
+
+/* ---------------------------------------------------------------- needed (existing) */
+int  monsters_place_role(int *stream_from);   /* monsters.c: 0 off, 1 authority, 2 mirror (+ whose stream) */
+uint32_t monsters_place_key(void);
+int  mp_player_index(void);
+int  mp_world_ready(void);
+int  mp_map_others(void);
+void mp_monster_send(int reliable, const void *msg, int len);   /* to the players on the header's room */
+/* mp.c (new): a guest sends to the host; the host sends to every synced guest. Reliable. */
+void mp_npc_send_all(const void *msg, int len);

@@ -747,6 +747,32 @@ This PC is the authority and also mirrors its own stream 48 units to the right; 
 - Map-object spawners (sealed rooms), scripted spawns, barn and companion monsters stay per PC.
 - A thrown item's own effect (heal, thrown damage) on a mirror is not applied on the authority.
 
+## 10b. Villagers (`npcs.c`, `NPC_VER` 1)
+
+Every PC runs its villager schedules from the shared clock and flags; positions, wandering, walk paths, clips and who stops for a talk would differ. On each place the monster authority (§10, `monsters_place_role`) is also the villager authority. Nothing is patched: the villager actor's post-tick and destroy pointers are swapped at runtime, and the schedule task's tick while a hold runs.
+
+**How the game runs a villager.** The NPC record (`*(*(+0xE9C490) + 8·c)`, c 1..47) is the work buffer of the villager's schedule task (`NpcSchedule_TaskCtor` +0x22B520, 0x110 B; record +176 = the task). Its tick is `NpcSchedule_Tick` (+0x22BAF0, no actor) or `NpcSchedule_TickActorBehavior` (+0x22B580); both first run `NpcSchedule_TickActorSpawnAndPlace` (+0x22BDF0), which spawns the actor at record +192/+196 when record room +188 is `g_currentRoomId`, and, with record word +20 bit 4, kills `g_currentTask` (never reached from our hooks with that bit set). Movement: `NpcSchedule_StepTowardMoveTarget` (+0x22BC10) → `Monster_TryStepWithCollision` (+0x23A900) writes velocity +0x70/+0x74; `Actor_StateTick_Idle` (+0x15FA70) turns it into a walk; the post-tick `Actor_PostTickEnvironmentalAndStatusDamage` (+0xA0530) integrates it and registers the body and interaction volumes (talk, gifts).
+
+**Authority.** `NK_STATES` every 3 ticks while another player is on the place (unreliable): u32 tick, u64 roster (bit c = villager c on the map, not in a party, not hidden for a remote party), count × `NpcState` (40 B) for the villagers that changed (all every 30 ticks). Villagers near a puppet get control 0x40, so `Actor_RecomputePerFrameVisibilityFlags` (+0x9FA70) does not freeze them.
+
+**Mirror.** Each villager actor here is in one mode, applied by its wrapped post-tick:
+
+| Mode | When | What |
+|---|---|---|
+| FOLLOW | in the roster | before the original post-tick: position, height, depth, facing (+0x9C and the target +0x9E), clip (load new, apply, release old: +0x1D0 owns one reference), loop bit, rate, time; velocity and push drift zeroed. Played 6 authority ticks behind, interpolated. The local schedule keeps running (spawns, outfits and shops follow the shared clock) but cannot move it. Talk, gifts, shops and requests work locally. |
+| HIDE | not in the roster for 20 ticks (after 30 ticks of stream), streamed hidden, or in another player's party | node hidden, no post-tick (no volumes: no talk, no push), no motion |
+| PASS | this player talks with it (scene VM +0xE3CB18 running and scene context +0x20 = it, +30 ticks), a cutscene runs here, the stream is stale, or this PC is not a mirror | the game's own |
+
+A villager the authority has and this PC lacks is spawned the game's own way: record room = this room and +192/+196 = the streamed position, so the next schedule tick spawns it (not while the record is being removed, recruited or script-hidden here, in room 871, or during a scene; 4 tries per visit, 120 ticks apart; `RF4MP_NPC_NOSPAWN=1` turns it off).
+
+**Talking.** A mirror whose player talks with a villager sends `NK_BUSY` {char, on} to the authority (reliable, re-sent every 60 ticks, off at the end). The authority holds that villager: the schedule task's tick is parked (restored on release, so the schedule continues where it stopped), `Npc_FinalizeTeleportAndNotify` (+0x15EB80) puts it into its idle state, the position is held and it turns toward the talker's puppet (`Math_Atan2_Q12` +0x1B1900). Released on `off`, 240 ticks without a refresh, the talker's puppet gone, or a role change. Its states carry `NSF_BUSY` and the talker, so every PC sees it stop and face that player.
+
+**Parties.** A villager in a party is a companion (`g_playerActor[1..2]`): never streamed, never driven. Recruiting (`Npc_RecruitAsCompanionAndStateClean` +0x2282F0 via `Companion_AddOrSyncWithMarriageTrigger` +0x1E9FD0) writes no shared field (record +48 bit 4 is per PC), so the host arbitrates: each PC sends `NK_PARTY` (mask, seq) to the host; the host keeps one owner per villager (first claimant) and sends `NK_OWNERS` (owner[48], ack[4]) to every guest on change and every 300 ticks. Every PC hides its town copy of a villager another player owns; companions.c then shows that player's companion copy (its villager rule hides the copy only while a local actor exists that npcs.c is not hiding). A PC that recruited a villager someone else already owned, once the host has acknowledged its claim, removes it with the game's own `Companion_SyncToScene(k)` (+0x1EA160 → `Companion_DismissNpcAndRestoreSchedule` +0x228540) and a toast. A player who leaves or goes to the title loses its claims (`npcs_forget_player`); dismissing clears the claim; the town copies reappear on their local schedules. Nothing in the shared world records a party.
+
+**Events and festivals.** A cutscene here puts every villager here into PASS; when it ends they snap back to the stream. When the authority runs a scene, its villagers stream what the scene does. Pause handoff applies (§10). Festival contests are not specially handled.
+
+**Not handled.** Villagers' held items and outfits come from the local schedule. Proximity greetings and NPC-to-NPC chats run on every PC. A hidden town copy still shows on the minimap and still counts for "is X here" script checks. Non-record NPCs (travellers gated by flags, event actors 254+, festival crowds) are not synced. Not run in game yet.
+
 ## 11. Friendly fire (`pvp.c`)
 
 Off by default; session option `friendly_fire`. With it on, this PC's attacks hit the other players' puppets here, and the victim takes the hit on its own PC through the game's own `Combat_ResolveHit` (+0xA2A50): defence, element, crit, status procs, flinch, knockback, i-frames and KO.

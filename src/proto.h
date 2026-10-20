@@ -5,8 +5,10 @@
 #include "pvp.h"
 #include "monsters.h"
 #include "companions.h"
+#include "npcs.h"
 
-#define PROTO 16
+#define PROTO 17
+#define M_NPC 40      /* both, see npcs.h (NpcMsgHdr.kind NK_*) */
 enum { M_SAVES = 1, M_PLAYER, M_LOADED, M_DELTA, M_FULL, M_PAYLOAD, M_TEXT, M_OPTIONS, M_PVP_HIT, M_PVP_RESULT, M_NAME, M_VITALS, M_MONSTER, M_COMPANIONS, M_PLACE };
 #define M_SAVED     23     /* g->h, reliable, type byte only: the guest used its save menu (its character was just sent) */
 #define M_HOSTSTATE 25     /* h->g, reliable: MsgHostState, on connect and whenever it changes (quick join) */

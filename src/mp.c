@@ -1177,6 +1177,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             s_peer[peer].place = 0;
             locks_player_left(peer); events_player_left(peer);
             world_player_left(peer); companions_return_monsters(puppet_slot(peer));
+            npcs_forget_player(peer);
             grounditems_player_left(peer, 0);
             ss_peer_leave(peer - 1);
             ss_peer_join(peer - 1);
@@ -1263,6 +1264,20 @@ static void handle_msg(int peer, uint8_t *msg, int len)
                 for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 1, m, len);
             }
             monsters_on_place(from, msg, len);
+        }
+        break;
+    case M_NPC:
+        if (len >= (int)sizeof(NpcMsgHdr)) {
+            int from = cfg.mode == MODE_HOST ? peer : msg[2], i;
+            uint16_t room = *(uint16_t *)(msg + 4);
+            if (cfg.mode == MODE_HOST) {
+                msg[2] = (uint8_t)peer;
+                if (!s_peer[peer].synced) break;
+                if (msg[1] == NK_STATES || msg[1] == NK_BUSY)   /* by room, on the channel it came on; NK_PARTY is for the host only */
+                    for (i = 1; i < MAX_PEERS; i++)
+                        if (i != peer && s_peer[i].synced && s_peer[i].room == room) send_to(i, s_msgReliable, msg, len);
+            } else if (!s_guestSynced) break;
+            npcs_on_message(from, msg, len);
         }
         break;
     case M_COMPANIONS:
@@ -1391,6 +1406,7 @@ static void pump_network(void)
             if (cfg.mode == MODE_HOST && i > 0) companions_return_monsters(puppet_slot(i));
             companions_forget_peer(puppet_slot(i));
             monsters_forget_player(i);
+            npcs_forget_player(i);
             mp_log("player %d left (reason %d)", i + 1, ev.code);
             if (hud_player_name(i)[0]) hud_toastf("%s left", hud_player_name(i)); else hud_toastf("Player %d left", i + 1);
             hud_player_left(i);
@@ -1444,7 +1460,7 @@ static void session_frame(void)
     if (ready != wasReady) {
         wasReady = ready;
         if (!ready) {   /* back at the title (or reloading) */
-            puppet_world_unloading(); monsters_world_unloading(); companions_world_unloading();
+            puppet_world_unloading(); monsters_world_unloading(); companions_world_unloading(); npcs_world_unloading();
             locks_reset(); events_reset(); grounditems_reset();
             ss_reset(); world_reset();
             s_guestSynced = 0;
@@ -1486,6 +1502,7 @@ static void session_frame(void)
     GUARDED("companions", companions_tick());
     GUARDED("pvp", pvp_frame());
     GUARDED("monsters", monsters_tick());
+    GUARDED("npcs", npcs_tick());
     GUARDED("grounditems", grounditems_tick(0));
     {   /* maze places (monsters.c) */
         MsgPlace pm;
@@ -1670,6 +1687,14 @@ int mp_players_on_my_map(void);
 int mp_map_others(void) { return mp_players_on_my_map(); }
 
 /* monsters.c: to every other player on my map (a guest goes through the host, which relays). */
+/* npcs.c: a guest sends to the host; the host sends to every synced guest (reliable) */
+void mp_npc_send_all(const void *msg, int len)
+{
+    int i;
+    if (cfg.mode == MODE_GUEST) { if (s_guestSynced) send_to(0, 1, msg, len); return; }
+    for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_to(i, 1, msg, len);
+}
+
 void mp_monster_send(int reliable, const void *msg, int len)
 {
     int i;
@@ -1798,7 +1823,7 @@ static void __fastcall tick_hook(void *block)
         mp_log("Shift+F10: leaving the session");
         net_shutdown();
         s_netUp = 0;
-        puppet_world_unloading(); monsters_world_unloading(); companions_world_unloading();
+        puppet_world_unloading(); monsters_world_unloading(); companions_world_unloading(); npcs_world_unloading();
         locks_reset(); events_reset(); grounditems_session_end();
         {   int j; for (j = 0; j < MAX_PEERS; j++) hud_player_left(j); }
         hud_toast("You left the session");
@@ -1903,6 +1928,7 @@ void mp_init(void)
     }
     if (!puppet_install()) mp_log("puppets disabled (unexpected code bytes)");
     if (!companions_install()) mp_log("companion puppets disabled (unexpected code bytes)");
+    if (!npcs_install(M_NPC)) mp_log("villager sync disabled (unexpected code bytes)");
     if (!grounditems_install()) mp_log("shared ground items disabled");
     charmodel_install();
     sleep_install();
