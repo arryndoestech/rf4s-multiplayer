@@ -1589,6 +1589,34 @@ static void log_region_traffic(void)
     if (pos) mp_log("world traffic, last minute (runs out/in):%s", line);
 }
 
+/* Diagnostics: zone-2 game flags (bits 4096.., SetFlagBit / map flag ids) that changed on this PC,
+ * sampled every 30 frames while a session runs, with whether a scene runs here; the other PC's log
+ * shows the same bit arriving. */
+#define RVA_g_gameFlagsBuffer_mp 0xE9E4B0   /* -> {u32 zone2_base, u32 zone2_bits, u8 *bits} */
+static void log_zone2_changes(void)
+{
+    static uint8_t prev[320];
+    static int have;
+    uint8_t *gb = RF4V(uint8_t *, RVA_g_gameFlagsBuffer_mp), *bits;
+    char line[400];
+    int k, b, pos = 0;
+    if (!gb || !world_ready() || !mp_others_present()) { have = 0; return; }
+    __try {
+        uint32_t base = *(uint32_t *)gb;
+        bits = *(uint8_t **)(gb + 8);
+        if (!bits || base != 4096) return;
+        bits += 512;
+        if (!have) { memcpy(prev, bits, sizeof prev); have = 1; return; }
+        for (k = 0; k < (int)sizeof prev && pos < (int)sizeof line - 32; k++) {
+            uint8_t d = (uint8_t)(bits[k] ^ prev[k]);
+            for (b = 0; d && b < 8; b++) if (d & (1 << b))
+                pos += snprintf(line + pos, sizeof line - pos, " %d%s", k * 8 + b, (bits[k] >> b) & 1 ? "+" : "-");
+        }
+        memcpy(prev, bits, sizeof prev);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return; }
+    if (pos) mp_log("map flags changed (%s):%s", RF4V(void *, RVA_g_currentScene) ? "a scene runs here" : "no scene here", line);
+}
+
 /* Called every frame from the tick hook, before the game's tick. */
 static void session_frame(void)
 {
@@ -1598,6 +1626,7 @@ static void session_frame(void)
 
     pump_network();
     guest_leave_world_tick();
+    if (s_tick % 30 == 0) GUARDED("zone2 log", log_zone2_changes());
     GUARDED("locks", locks_tick());
     GUARDED("events", events_tick());
     apply_options();

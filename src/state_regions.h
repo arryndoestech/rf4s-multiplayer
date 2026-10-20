@@ -86,7 +86,12 @@ static const ss_region_t g_state_regions[] = {
      * the serializer copies 4*((nA+nB+31)>>5) = 832 B to file +0x1E8C4. Calendar_TimeAdvance
      * clears ranges (PackedFlags_ClearRange24) and REG_ fields are multi-bit, so SS_BITS (merges
      * set and clear per bit) instead of OR. NULL after Game_OnSceneUnload_TeardownNpcAiAndSceneState. */
-    SSR_PTR("game_flags", 0xE9E4B0, 16, 832, SS_BITS, 0, 0),
+    /* Per PC: zone-2 flag 99 (bit 4096 + 99 = byte 524, 0x08), "this player is locked in a fight in
+     * the room it is in": every boss and arena entry sets it (SetFlagBit(99, 1)), every leave and
+     * defeat scene clears it, and 33 maps' barriers (MOBJ type 48, f13 = 99) stand while it is set.
+     * Shared, one player's fight raised the barriers in the other players' rooms and its leave
+     * dropped them under a fight (2026-10-20). */
+    { "game_flags", 0xE9E4B0, 1, SS_BITS, 0, 0, 0, 1, 0, 16, 832, 1, 0, 832, 524, 0x08, 0 },
 
     /* ---- calendar / clock / weather ---- */
     /* Clock: g_calendarTask (Task_t*) -> work buffer at +0xB0 (Game_BootMainWorld +0x82EBB spawns

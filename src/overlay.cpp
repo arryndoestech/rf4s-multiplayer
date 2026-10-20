@@ -276,18 +276,18 @@ static int name_matches(const char *name, const char *filter)
     return 0;
 }
 
-/* "My character" (charmodel.c): the model this PC's player wears; the others see it too */
+/* "Model" (charmodel.c): the model this PC's player wears; the others see it too */
 static void draw_character_combo(void)
 {
     static char filter[32];
     int n = charmodel_count(), cur = charmodel_get(), i, lastKind = -1;
-    if (n <= 0) { ImGui::TextDisabled("My character: available once a save is loaded"); return; }
+    if (n <= 0) { ImGui::TextDisabled("Model: available once a save is loaded"); return; }
     {   /* names come from the game's text (any language): their glyphs, once per list */
         static int noted;
         if (noted != n) { for (i = 0; i < n; i++) overlay_note_text(charmodel_name(i)); noted = n; }
     }
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
-    if (ImGui::BeginCombo("My character", charmodel_name_of(cur), ImGuiComboFlags_HeightLarge)) {
+    if (ImGui::BeginCombo("Model", charmodel_name_of(cur), ImGuiComboFlags_HeightLarge)) {
         if (ImGui::IsWindowAppearing()) { filter[0] = 0; ImGui::SetKeyboardFocusHere(); }
         ImGui::InputTextWithHint("##charfilter", "search", filter, sizeof filter);
         for (i = 0; i < n; i++) {
@@ -351,6 +351,8 @@ static void draw_panel(void)
     if (mp_quickjoin_line(line, sizeof line)) { overlay_note_text(line); ImGui::TextUnformatted(line); }
     if (mp_scripts_line(line, sizeof line)) ImGui::TextDisabled("%s", line);
     for (i = 0; i < 4; i++) if (mp_player_row(i, line, sizeof line)) { overlay_note_text(line); ImGui::BulletText("%s", line); }
+    ImGui::Spacing();
+    draw_character_combo();   /* the others see it, so it is with the session */
     ImGui::Separator();
     ImGui::TextDisabled(guest ? "Session (set by the host)" : "Session (sent to every player)");
     for (i = 0; i < OPT_COUNT; i++) {
@@ -364,8 +366,6 @@ static void draw_panel(void)
     ImGui::EndTabItem();
     }
     if (ImGui::BeginTabItem("This PC")) {
-        draw_character_combo();
-        ImGui::Spacing();
         for (i = 0; i < OPT_COUNT; i++) {
             bool v;
             if (options_is_session(i)) continue;
