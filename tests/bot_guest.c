@@ -86,7 +86,7 @@ int main(int argc, char **argv)
     if (!exe_identity(argv[1], &b.exeStamp, &b.exeSize)) { printf("cannot read %s\n", argv[1]); return 2; }
     image = (uint8_t *)VirtualAlloc(NULL, IMAGE_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     ss_init(0, image, NULL, 0, ready, NULL);
-    for (i = 0; i < STATE_REGION_COUNT; i++) if (!strcmp(g_state_regions[i].name, "wallet")) wallet = i;
+    for (i = 0; i < STATE_REGION_COUNT; i++) if (!strcmp(g_state_regions[i].name, "gold")) wallet = i;
 
     net_init(logf_);
     memset(&r, 0, sizeof r);

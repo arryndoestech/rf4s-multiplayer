@@ -1,0 +1,22 @@
+/* Session and per-PC options, runtime toggleable (options.c). */
+#pragma once
+#include <stdint.h>
+
+enum {
+    OPT_SHARED_GOLD,       /* session: gold is one shared purse (off: per player, kept in the sidecar) */
+    OPT_SHARED_MATERIALS,  /* session: lumber, stone and compost shared (off: per player) */
+    OPT_FRIENDLY_FIRE,     /* session: player attacks hurt other players */
+    OPT_SLEEP_TOGETHER,    /* session: the night needs everyone in bed (off: the host's bed decides) */
+    OPT_SHOW_PLAYERS,      /* this PC: show the other players' puppets */
+    OPT_COUNT
+};
+
+void options_load(const char *ini, int isGuest);
+int  options_get(int id);
+void options_set(int id, int on);
+int  options_version(void);          /* changes whenever any option changes */
+int  options_is_session(int id);
+const char *options_key(int id);
+uint32_t options_session_bits(void);
+void options_apply_session_bits(uint32_t bits);
+void options_toggle_window(void);    /* F9 */

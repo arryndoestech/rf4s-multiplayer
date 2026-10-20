@@ -108,6 +108,8 @@ void ssx_rebaseline(ss_ctx *c);
 const ss_stats *ssx_stats(ss_ctx *c);
 int  ssx_region_count(ss_ctx *c);
 uint32_t ssx_region_bytes(ss_ctx *c, int region);  /* logical size */
+void ssx_set_region_enabled(ss_ctx *c, int region, int on);
+int  ssx_region_index(ss_ctx *c, const char *name);  /* -1 if unknown */
 
 /* ---- global API (one engine per process) ---- */
 /* table NULL = the built-in g_state_regions catalogue */
@@ -140,3 +142,6 @@ int  ss_need_full(void);          /* guest: dropped data or a block re-bound; as
  * snapshot that follows the day change) */
 void ss_rebaseline(void);
 const ss_stats *ss_get_stats(void);
+/* runtime options: stop / resume syncing a region (the host then sends a full snapshot) */
+void ss_set_region_enabled(int region, int on);
+int  ss_region_index(const char *name);

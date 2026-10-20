@@ -25,6 +25,10 @@
 #include "puppet.h"
 #include "sleep.h"
 #include "proto.h"
+#include "options.h"
+#ifdef MP_PVP
+#include "pvp.h"
+#endif
 
 uint8_t *g_base;
 
@@ -280,7 +284,8 @@ static void track_arrival(void)
  * {u32 level, u32 xp} behind actor+0x138, the held item (actor+496, 28 B), outfit (actor+488), gender
  * (actor+568 bit 0x8000000), watering-can charges (ActorInner+1855), and the item records of the
  * equipment (11), bag (60) and rune (30) pages of *g_itemDatabase. */
-#define GUEST_PAYLOAD_VERSION 2
+#define GUEST_PAYLOAD_VERSION 3
+#define PAYLOAD_V2_BYTES 3312       /* version 2 = version 3 without the wallet */
 #define ITEM_REC   28                  /* the 28-byte item record at the start of every 48-byte slot */
 #define SLOT_SIZE  48
 #define PAGE_HDR   24
@@ -300,6 +305,7 @@ typedef struct {
     uint8_t  equip[EQUIP_SLOTS][ITEM_REC];   /* 0 carried, 1 weapon/tool, 2 shield, 3 accessory, 4 body, 5 helm, 6 boots, 7..10 spells */
     uint8_t  bag[BAG_SLOTS][ITEM_REC];
     uint8_t  rune[RUNE_SLOTS][ITEM_REC];
+    uint32_t wallet[4];                      /* v3: gold, lumber, stone, compost (used when not shared) */
 } GuestPayload;
 #pragma pack(pop)
 
@@ -328,11 +334,20 @@ static int capture_self(GuestPayload *g)
     for (i = 0; i < BAG_SLOTS; i++) memcpy(g->bag[i], pb + PAGE_HDR + SLOT_SIZE * i, ITEM_REC);
     for (i = 0; i < RUNE_SLOTS; i++) memcpy(g->rune[i], pr + PAGE_HDR + SLOT_SIZE * i, ITEM_REC);
     g->bag_slot_count = *(uint16_t *)(pb + 8);
+    memcpy(g->wallet, RF4(RVA_g_goldAndMaterials), sizeof g->wallet);
     return 1;
 }
 
 /* Puts a payload onto this PC's own player (slot 0). g == NULL: a new guest keeps the host's
  * character as its starting point, minus the bag, the carried item and the spells. */
+/* Gold / materials that are not shared are each player's own: put this player's back. */
+static void apply_own_wallet(const GuestPayload *g)
+{
+    uint32_t *w = (uint32_t *)RF4(RVA_g_goldAndMaterials);
+    if (!options_get(OPT_SHARED_GOLD)) w[0] = g->wallet[0];
+    if (!options_get(OPT_SHARED_MATERIALS)) memcpy(w + 1, g->wallet + 1, 12);
+}
+
 static void apply_self(const GuestPayload *g)
 {
     uint8_t *actor = (uint8_t *)party()[0], *stats, *skills, *inner, *pe = item_page(0), *pb = item_page(1), *pr = item_page(2);
@@ -360,6 +375,7 @@ static void apply_self(const GuestPayload *g)
         memcpy(actor + ACTOR_HELD_ITEM, g->held, 28);
         *(uint16_t *)(actor + ACTOR_OUTFIT) = g->outfit;
         if (inner) inner[INNER_WATERING_CAN] = g->watering_can;
+        if (g->version >= 3) apply_own_wallet(g);
         if (g->is_frey != ((*(uint32_t *)(actor + ACTOR_CONTROL_FLAGS) & 0x8000000) == 0))
             mp_log("note: your saved character is %s but this world's player is the other one; the model stays",
                    g->is_frey ? "Frey" : "Lest");
@@ -634,8 +650,9 @@ static void note_loaded_region(unsigned region)
     s_haveFilePayload = s_haveHostPayload = s_selfApplied = 0;
     if (cfg.mode != MODE_GUEST) return;
     sidecar_path(path, sizeof path, n);
+    memset(&s_filePayload, 0, sizeof s_filePayload);
     if (sidecar_load(path, cfg.guest_id, (uint8_t *)&s_filePayload, sizeof s_filePayload, &len)
-        && len == sizeof s_filePayload && s_filePayload.version == GUEST_PAYLOAD_VERSION) {
+        && ((len == sizeof s_filePayload && s_filePayload.version == 3) || (len == PAYLOAD_V2_BYTES && s_filePayload.version == 2))) {
         s_haveFilePayload = 1;
         mp_log("slot file %d: your character was found in the sidecar (level %u)", n,
                (unsigned)*(uint16_t *)(s_filePayload.record + (STATS_LEVEL - STATS_RECORD)) + 1);
@@ -777,6 +794,34 @@ static void guest_apply_self_now(void)
 }
 
 static void handle_msg(int peer, uint8_t *msg, int len);
+static void host_morning(void);
+
+/* Options changed (F9 window or the host's M_OPTIONS): apply them on the game thread. */
+static void apply_options(void)
+{
+    static int applied = -1, wasGold = -1, wasMat = -1, wasShow = -1;
+    static uint32_t sentBits = 0xFFFFFFFF;
+    int gold = options_get(OPT_SHARED_GOLD), mat = options_get(OPT_SHARED_MATERIALS), show = options_get(OPT_SHOW_PLAYERS), i;
+    int resync = 0;
+    if (options_version() == applied) return;
+    applied = options_version();
+    if (gold != wasGold) { ss_set_region_enabled(ss_region_index("gold"), gold); resync |= gold && wasGold == 0; }
+    if (mat != wasMat) { ss_set_region_enabled(ss_region_index("materials"), mat); resync |= mat && wasMat == 0; }
+    if (show != wasShow && !show) for (i = 1; i <= PUPPET_MAX_PEERS; i++) puppet_forget_peer(i);
+    wasGold = gold; wasMat = mat; wasShow = show;
+#ifdef MP_PVP
+    pvp_set_enabled(options_get(OPT_FRIENDLY_FIRE));
+#endif
+    if (cfg.mode == MODE_HOST && options_session_bits() != sentBits) {
+        MsgOptions m;
+        m.type = M_OPTIONS;
+        m.bits = sentBits = options_session_bits();
+        for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].connected) send_to(i, 1, &m, sizeof m);
+        mp_log("options: gold %s, materials %s, friendly fire %s, sleep together %s", gold ? "shared" : "own",
+               mat ? "shared" : "own", options_get(OPT_FRIENDLY_FIRE) ? "on" : "off", options_get(OPT_SLEEP_TOGETHER) ? "on" : "off");
+        if (resync && world_ready()) for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_full(i);   /* sharing again: the host's amount */
+    }
+}
 
 /* puppet.c numbers remote players 1..3. On a guest the host (player index 0) takes this guest's own
  * index, which no other player uses. */
@@ -805,7 +850,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
                 for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 0, m, len);
                 if (!s_peer[peer].synced) break;
             } else if (!s_guestSynced) break;
-            puppet_update(puppet_slot(from), &m->st);
+            if (options_get(OPT_SHOW_PLAYERS)) puppet_update(puppet_slot(from), &m->st);
         }
         break;
     case M_LOADED:
@@ -860,6 +905,13 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             ss_apply(msg + 1, len - 1, 1);
         }
         break;
+    case M_OPTIONS:
+        if (cfg.mode == MODE_GUEST && len >= (int)sizeof(MsgOptions)) {
+            options_apply_session_bits(((MsgOptions *)msg)->bits);
+            apply_options();   /* before any snapshot that follows */
+            mp_log("host options received (%08X)", ((MsgOptions *)msg)->bits);
+        }
+        break;
     case M_TEXT:
         mp_log("host: %.*s", len - 1, (const char *)msg + 1);
         if (cfg.mode == MODE_GUEST) s_guestSynced = 0;
@@ -883,6 +935,11 @@ static void pump_network(void)
             s_peer[i].slotFile = -1;
             ss_peer_join(i - 1);
             mp_log("player %d joined (id %016llX)", i + 1, (unsigned long long)s_peer[i].guestId);
+            {
+                MsgOptions mo;
+                mo.type = M_OPTIONS; mo.bits = options_session_bits();
+                send_to(i, 1, &mo, sizeof mo);
+            }
             if ((pack = pack_host_saves(&n)) != NULL) { send_to(i, 1, pack, n); free(pack); }
         } else if (ev.type == NET_EV_DISCONNECT) {
             s_peer[i].connected = 0;
@@ -906,6 +963,8 @@ static void session_frame(void)
     int ready = world_ready();
 
     pump_network();
+    apply_options();
+    if (cfg.mode == MODE_HOST) host_morning();
     if (ready != wasReady) {
         wasReady = ready;
         if (!ready) {   /* back at the title (or reloading) */
@@ -972,18 +1031,17 @@ void mp_set_in_bed(int on)
     if (on) s_myFlags |= PF_IN_BED; else if (!s_inNight) s_myFlags &= (uint8_t)~PF_IN_BED;
 }
 
-/* Everyone who shares this world is waiting in bed (or already processing the night). */
+/* May this PC's bed start the night now?
+ * Host: with "sleep together", once every guest sharing the world waits in bed; otherwise at once.
+ * Guest: when the host's night has started (its PF_NIGHT stays up until the morning is sent). */
 int mp_all_in_bed(void)
 {
     int i;
     if (!(s_myFlags & PF_IN_BED)) return 0;
-    for (i = 0; i < MAX_PEERS; i++) {
-        if (i == s_me || !s_peer[i].connected) continue;
-        if (cfg.mode == MODE_HOST && !s_peer[i].synced) continue;
-        if (cfg.mode == MODE_GUEST && (i != 0 && !(s_peer[i].flags & PF_IN_WORLD))) continue;
-        if (cfg.mode == MODE_GUEST && !s_guestSynced) continue;
-        if (!(s_peer[i].flags & (PF_IN_BED | PF_NIGHT))) return 0;
-    }
+    if (cfg.mode == MODE_GUEST) return s_guestSynced && (s_peer[0].flags & PF_NIGHT);
+    if (!options_get(OPT_SLEEP_TOGETHER)) return 1;
+    for (i = 1; i < MAX_PEERS; i++)
+        if (s_peer[i].synced && !(s_peer[i].flags & (PF_IN_BED | PF_NIGHT))) return 0;
     return 1;
 }
 
@@ -995,23 +1053,38 @@ int mp_others_present(void)
     return 0;
 }
 
-/* A night everyone slept through: deltas stop and the host's morning replaces ours. A night only
- * this PC sleeps (a story sleep, SleepInBed(0)): on the host it is the world's night all the same;
- * on a guest the host's world is fetched again afterwards, undoing the private day change. */
+/* The night, in order:
+ *  1. the host's bed waits until the guests are in bed (mp_all_in_bed);
+ *  2. the host runs its night and keeps PF_NIGHT up, holding the morning back;
+ *  3. each guest in bed sees PF_NIGHT, runs its own night (PF_NIGHT up until the morning arrives)
+ *     and holds back any world update;
+ *  4. once every guest that was in bed reports PF_NIGHT (or after 10 s), the host sends the morning
+ *     as a full snapshot; it replaces whatever the guests' own nights computed.
+ * Deltas stop meanwhile. A night only a guest sleeps (a story sleep) is undone by fetching the host's
+ * world again; the host's own story sleep is the world's night like any other. */
 static int s_loneNight;
+static int s_morningPending;          /* host: night done, morning not sent yet */
+static uint32_t s_morningSince;
+static uint8_t s_inBedAtNight;        /* host: guests (bit = player index) that were in bed */
+
 void mp_night_begin(void)
 {
+    int i;
     if (!mp_others_present()) return;
     if (cfg.mode == MODE_GUEST && !mp_all_in_bed()) { s_loneNight = 1; mp_log("a night only you slept; the host's world is fetched again afterwards"); return; }
     s_inNight = 1;
     s_nightDoneLocal = 0;
     s_myFlags |= PF_NIGHT;
-    mp_log("night %u: everyone is in bed; the night runs", s_night + 1);
+    if (cfg.mode == MODE_HOST) {
+        s_inBedAtNight = 0;
+        for (i = 1; i < MAX_PEERS; i++)
+            if (s_peer[i].synced && (s_peer[i].flags & (PF_IN_BED | PF_NIGHT))) s_inBedAtNight |= (uint8_t)(1 << i);
+    }
+    mp_log("night %u begins", s_night + 1);
 }
 
 void mp_night_end(void)
 {
-    int i;
     if (s_loneNight) {
         MsgLoaded m = { M_LOADED, (int16_t)s_curSlotFile };
         s_loneNight = 0;
@@ -1019,20 +1092,38 @@ void mp_night_end(void)
         send_to(0, 1, &m, sizeof m);
         return;
     }
-    if (cfg.mode == MODE_HOST && !s_inNight && mp_others_present()) s_inNight = 1;   /* the host's own story sleep */
+    if (cfg.mode == MODE_HOST && !s_inNight && mp_others_present()) {   /* the host's own story sleep */
+        s_inNight = 1;
+        s_inBedAtNight = 0;
+        s_myFlags |= PF_NIGHT;
+    }
     if (!s_inNight) return;
     if (cfg.mode == MODE_HOST) {
-        s_night++;
-        s_inNight = 0;
-        s_myFlags &= (uint8_t)~(PF_IN_BED | PF_NIGHT);
-        ss_rebaseline();   /* the new morning is the baseline; each guest gets it in full */
-        for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_full(i);
-        mp_log("night %u done; the morning was sent to everyone", s_night);
+        s_morningPending = 1;
+        s_morningSince = s_tick;
+        mp_log("night done here; the morning goes out once the guests in bed have slept");
     } else {
         s_nightDoneLocal = 1;   /* the host's morning replaces ours when it arrives */
         mp_log("night done here; waiting for the host's morning");
         release_held();
     }
+}
+
+/* Host, every frame: send the morning when the guests that were in bed have run their nights. */
+static void host_morning(void)
+{
+    int i, ready = 1;
+    if (!s_morningPending) return;
+    for (i = 1; i < MAX_PEERS; i++)
+        if ((s_inBedAtNight >> i & 1) && s_peer[i].synced && !(s_peer[i].flags & PF_NIGHT)) ready = 0;
+    if (!ready && s_tick - s_morningSince < 600) return;
+    s_morningPending = 0;
+    s_night++;
+    s_inNight = 0;
+    s_myFlags &= (uint8_t)~(PF_IN_BED | PF_NIGHT);
+    ss_rebaseline();   /* the new morning is the baseline; each guest gets it in full */
+    for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_full(i);
+    mp_log("night %u: the morning was sent to everyone%s", s_night, ready ? "" : " (some guests did not sleep in time)");
 }
 
 /* ------------------------------------------------------------------ shared state for feature files (patch.h) */
@@ -1054,7 +1145,8 @@ static void local_frame(void)
         int n = ss_collect(s_scratch, SCRATCH_BYTES);
         if (n > 0 && getenv("RF4MP_TRACE")) mp_log("frame %u: local world changes: %d bytes", s_tick, n);
     }
-    if (ready) puppet_local_echo(30, 32 << 12);
+    apply_options();
+    if (ready && options_get(OPT_SHOW_PLAYERS)) puppet_local_echo(30, 32 << 12);
     else puppet_world_unloading();
     puppet_tick();
 }
@@ -1077,6 +1169,12 @@ static void __fastcall tick_hook(void *block)
         }
     }
     track_arrival();
+    {
+        static int f9;
+        int k = key_down(VK_F9) != 0;
+        if (k && !f9) options_toggle_window();
+        f9 = k;
+    }
     if (cfg.mode == MODE_LOCAL) local_frame();
     else session_frame();
     sleep_tick();
@@ -1133,6 +1231,7 @@ void mp_init(void)
         s_log = fopen(path, "w");
         snprintf(path, sizeof path, "%s\\rf4mp.ini", s_dir);
         fixes_apply(path);
+        options_load(path, cfg.mode == MODE_GUEST);
     }
     if (cfg.mode == MODE_OFF) { mp_log("multiplayer off"); return; }
     nt = (IMAGE_NT_HEADERS *)(g_base + ((IMAGE_DOS_HEADER *)g_base)->e_lfanew);

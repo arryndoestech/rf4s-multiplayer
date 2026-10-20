@@ -3,8 +3,8 @@
 #include <stdint.h>
 #include "puppet.h"
 
-#define PROTO 4
-enum { M_SAVES = 1, M_PLAYER, M_LOADED, M_DELTA, M_FULL, M_PAYLOAD, M_TEXT };
+#define PROTO 5
+enum { M_SAVES = 1, M_PLAYER, M_LOADED, M_DELTA, M_FULL, M_PAYLOAD, M_TEXT, M_OPTIONS };
 #define PF_IN_WORLD 0x01   /* arrived in the field of a loaded world */
 #define PF_IN_BED   0x02   /* waiting in bed for the night (sleep.c) */
 #define PF_NIGHT    0x04   /* the night is being processed */
@@ -16,4 +16,5 @@ typedef struct { uint32_t proto; uint8_t accepted; uint8_t you; char why[64]; } 
 typedef struct { uint8_t type; uint8_t from; uint8_t flags; int16_t slotFile; PuppetState st; } MsgPlayer;
 typedef struct { uint8_t type; int16_t slotFile; } MsgLoaded;
 typedef struct { uint8_t type; uint8_t hasPayload; uint32_t night; } MsgFull;            /* + snapshot */
+typedef struct { uint8_t type; uint32_t bits; } MsgOptions;                  /* host's session options */
 #pragma pack(pop)
