@@ -105,8 +105,14 @@ static DWORD WINAPI window_thread(LPVOID unused)
 {
     WNDCLASSA wc;
     MSG msg;
-    HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-    int i, y = 12;
+    HFONT font;
+    HDC dc = GetDC(NULL);
+    int dpi = dc ? GetDeviceCaps(dc, LOGPIXELSY) : 96, i, y;
+    RECT rc;
+#define S(v) MulDiv((v), dpi, 96)
+    if (dc) ReleaseDC(NULL, dc);
+    font = CreateFontA(-MulDiv(9, dpi, 72), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, "Segoe UI");
+    y = S(12);
     (void)unused;
     memset(&wc, 0, sizeof wc);
     wc.lpfnWndProc = wndproc;
@@ -115,18 +121,21 @@ static DWORD WINAPI window_thread(LPVOID unused)
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     wc.lpszClassName = "RF4MPOptions";
     RegisterClassA(&wc);
+    rc.left = rc.top = 0; rc.right = S(500); rc.bottom = S(12 + 28 * OPT_COUNT + 8 + 40);
+    AdjustWindowRectEx(&rc, WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_TOOLWINDOW | WS_EX_TOPMOST);
     s_wnd = CreateWindowExA(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wc.lpszClassName, "Multiplayer options (F9)",
-                            WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 470, 60 + 26 * (OPT_COUNT + 2),
+                            WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
                             NULL, NULL, wc.hInstance, NULL);
     for (i = 0; i < OPT_COUNT; i++) {
-        if (i > 0 && s_desc[i].session != s_desc[i - 1].session) y += 8;
+        if (i > 0 && s_desc[i].session != s_desc[i - 1].session) y += S(8);
         s_box[i] = CreateWindowA("BUTTON", s_desc[i].label, WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
-                                 14, y, 440, 22, s_wnd, (HMENU)(INT_PTR)(100 + i), wc.hInstance, NULL);
+                                 S(14), y, S(476), S(24), s_wnd, (HMENU)(INT_PTR)(100 + i), wc.hInstance, NULL);
         SendMessageA(s_box[i], WM_SETFONT, (WPARAM)font, TRUE);
-        y += 26;
+        y += S(28);
     }
     s_note = CreateWindowA("STATIC", s_isGuest ? "Greyed options are set by the host." : "Your choices are sent to every player.",
-                           WS_CHILD | WS_VISIBLE, 14, y + 6, 440, 20, s_wnd, NULL, wc.hInstance, NULL);
+                           WS_CHILD | WS_VISIBLE, S(14), y + S(6), S(476), S(22), s_wnd, NULL, wc.hInstance, NULL);
+#undef S
     SendMessageA(s_note, WM_SETFONT, (WPARAM)font, TRUE);
     refresh_window();
     ShowWindow(s_wnd, SW_SHOWNOACTIVATE);

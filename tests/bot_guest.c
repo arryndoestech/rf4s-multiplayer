@@ -137,6 +137,9 @@ int main(int argc, char **argv)
                 net_send(0, 0, m, sizeof *m);
             }
             break;
+        case M_OPTIONS:
+            logf_("host options: %08X", ev.len >= 5 ? *(uint32_t *)(ev.data + 1) : 0);
+            break;
         case M_TEXT:
             logf_("host says: %.*s", ev.len - 1, (const char *)ev.data + 1);
             break;
