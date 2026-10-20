@@ -584,7 +584,7 @@ static uint8_t *resolve_owner(uint8_t *a, int *projectile)   /* as Combat_Resolv
     /* a spell whose caster is already gone can leave a stale task pointer behind (crash at the
      * task's +0x58 read, 2026-10-20): such an attack has no owner */
     __try {
-        for (i = 0; i < 2 && a && (AT(uint32_t, a, A_FLAGS) & 0x100); i++) {
+        for (i = 0; i < 4 && a && (AT(uint32_t, a, A_FLAGS) & 0x100); i++) {   /* 4: an effect's effect still resolves to a mirror */
             uint8_t *task = AT(uint8_t *, a, A_TASK), *parent = task ? AT(uint8_t *, task, T_PARENT) : NULL;
             *projectile = 1;
             a = parent ? AT(uint8_t *, parent, T_WORK) : NULL;
@@ -825,12 +825,88 @@ static uint8_t *slot_actor(uint8_t *gm, int s)
     return w ? AT(uint8_t *, w, GW_ACTOR) : NULL;
 }
 
+static Mir *mir_live(int id);
+
+/* ---------------------------------------------------------------- monster effects (projectiles)
+ * A monster's ranged attack is its attack timeline's op 43 (AnimEvent_Op43_TriggerEffectKind +0xAC940)
+ * calling Effect_ApplyByKindAndSpawn(task, kind, level) (+0xECEC0) at +0xACC14: the kind handler
+ * spawns the projectile as a child task of the caster, along the caster's facing +0x9E (12 units
+ * ahead, sometimes with an RNG spread). A mirror never binds the timeline, so the other players saw
+ * the attack animation without the projectile. On the authority the call is forwarded for a tracked
+ * monster (MK_EFFECT: kind, level, both facing words, the RNG state); the mirror replays it 6 ticks
+ * later (its playback runs that far behind) on its own task with the authority's RNG for the call.
+ * The projectile it spawns is visual only: mon_pair_cb rejects every volume whose owner chain leads
+ * to a mirror, and the real damage arrives as MK_ATTACK. Kinds 46/47 (alerts that broadcast to every
+ * hostile here) are not forwarded. */
+#define MON_RVA_Effect_ApplyByKindAndSpawn 0xECEC0
+#define MON_SITE_Op43_Effect               0xACC14
+#define MON_RVA_g_mmixRandomState          0xE980A8
+#define FX_DELAY  6
+#define FX_Q      16
+typedef void (__fastcall *EffectFn)(void *task, uint16_t kind, int16_t level);
+static struct { MonEffect e; uint32_t at; } s_fxq[FX_Q];
+static int s_fxN, s_okFx;
+
 static int trk_id_of(const uint8_t *a)      /* live (not yet reported) tracked actor */
 {
     int i;
     if (!a) return -1;
     for (i = 0; i < MON_IDS; i++) if (s_trk[i].actor == a && !s_trk[i].killSent) return i;
     return -1;
+}
+
+static void send_msg(const void *msg, int len, int reliable, int queue);
+static void fill_hdr(MonMsgHdr *h, uint8_t kind, int to, int from);
+static int me_player(void);
+
+/* authority: op 43's effect call (inside the tick chain: the message is queued) */
+static void __fastcall effect_hook(void *task, uint16_t kind, int16_t level)
+{
+    __try {
+        uint8_t *caster = task ? AT(uint8_t *, task, 0xB0) : NULL;
+        int id;
+        if (s_ok && s_okFx && s_role == ROLE_AUTH && caster && kind != 46 && kind != 47 && (id = trk_id_of(caster)) >= 0) {
+            uint8_t buf[sizeof(MonMsgHdr) + sizeof(MonEffect)];
+            MonEffect *e = (MonEffect *)(buf + sizeof(MonMsgHdr));
+            fill_hdr((MonMsgHdr *)buf, MK_EFFECT, MON_NOBODY, me_player());
+            e->id = (uint8_t)id; e->gen = s_trk[id].gen; e->kind = kind; e->level = level;
+            e->face9c = AT(uint16_t, caster, 0x9C); e->face9e = AT(uint16_t, caster, 0x9E);
+            e->rng = RF4V(uint64_t, MON_RVA_g_mmixRandomState);
+            send_msg(buf, sizeof buf, 1, 1);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    ((EffectFn)RF4(MON_RVA_Effect_ApplyByKindAndSpawn))(task, kind, level);
+}
+
+/* mirror: queue it; fx_tick casts it on the mirror when its playback reaches the moment */
+static void on_effect(const uint8_t *msg, int len)
+{
+    if (len < (int)(sizeof(MonMsgHdr) + sizeof(MonEffect)) || s_fxN >= FX_Q) return;
+    s_fxq[s_fxN].e = *(const MonEffect *)(msg + sizeof(MonMsgHdr));
+    s_fxq[s_fxN].at = s_tick + FX_DELAY;
+    s_fxN++;
+}
+
+static void fx_tick(void)
+{
+    int i, j = 0;
+    for (i = 0; i < s_fxN; i++) {
+        const MonEffect *e = &s_fxq[i].e;
+        Mir *m;
+        uint8_t *a, *task;
+        if ((int32_t)(s_tick - s_fxq[i].at) < 0) { s_fxq[j++] = s_fxq[i]; continue; }
+        m = e->id < MON_IDS ? mir_live(e->id) : NULL;
+        if (!m || m->gen != e->gen || !(a = m->actor) || actor_gone(a) || !(task = AT(uint8_t *, a, A_TASK))) continue;
+        __try {
+            uint64_t rng = RF4V(uint64_t, MON_RVA_g_mmixRandomState);
+            AT(uint16_t, a, 0x9C) = e->face9c;
+            AT(uint16_t, a, 0x9E) = e->face9e;
+            RF4V(uint64_t, MON_RVA_g_mmixRandomState) = e->rng;
+            ((EffectFn)RF4(MON_RVA_Effect_ApplyByKindAndSpawn))(task, e->kind, e->level);
+            RF4V(uint64_t, MON_RVA_g_mmixRandomState) = rng;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    s_fxN = j;
 }
 static int trk_any_of(const uint8_t *a)
 {
@@ -853,6 +929,7 @@ static int is_boss_id(int id) { return id >= MON_BOSS_ID0 && id < MON_IDS; }
 /* ---------------------------------------------------------------- bosses (v3) */
 
 static Mir *mir_by_actor(const uint8_t *a);
+
 static int boss_char(uint32_t c) { return c >= 200 && c <= 253; }
 
 /* a live boss actor of this PC (not one of our mirrors): char 200..253 with the boss-class flag 0x800
@@ -3203,6 +3280,9 @@ static void handle(int from, const uint8_t *msg, int len, int echoSide)
     case MK_VIS:
         if (s_role == ROLE_MIRROR || echoSide) on_vis(msg, len);
         break;
+    case MK_EFFECT:
+        if (s_role == ROLE_MIRROR || echoSide) on_effect(msg, len);
+        break;
     case MK_HANDOFF:
         /* the authority stopped (paused): it no longer streams; role_tick elects the successor now */
         if (!echoSide && len >= (int)(sizeof *h + sizeof(MonHandoff)) && from >= 0 && from < MON_PLAYERS) {
@@ -3720,6 +3800,8 @@ int monsters_install(uint8_t msg_type, int pvp_ok)
         }
         s_okGrab = ok4[1] && ok4[2];
         s_okThrow = s_okTame && ok4[9];
+        s_okFx = hook_call(MON_SITE_Op43_Effect, MON_RVA_Effect_ApplyByKindAndSpawn, (void *)effect_hook);
+        if (!s_okFx) mp_log("monsters: effect call site not hooked; mirrors show no projectiles");
         s_okVisFn[VISF_PHASE] = ok4[3] && ok4[8];
         s_okVisFn[VISF_BONES] = ok4[4];
         s_okVisFn[VISF_TINT] = ok4[5];
@@ -3799,6 +3881,7 @@ void monsters_tick(void)
     s_mazeHold = maze_room(room) && s_okMaze && !s_echo
               && (s_role == ROLE_OFF || (s_role == ROLE_MIRROR && !s_placeStream));
     if (fok && s_role == ROLE_MIRROR && maze_room(room)) maze_cell_sync();
+    if (fok && (s_role == ROLE_MIRROR || s_echo)) fx_tick(); else s_fxN = 0;
     if (s_role == ROLE_AUTH && s_settle >= SETTLE_TICKS) { rearm_spawner(); s_spawned = 1; }
 
     /* presence: every PRESENCE_EVERY ticks and on a change (also while paused or fading: the others

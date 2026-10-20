@@ -55,7 +55,13 @@
 /* message kinds (MonMsgHdr.kind); every monster message travels as ONE proto type (M_MONSTER) */
 enum { MK_STATES = 1, MK_EVENT, MK_HIT, MK_ATTACK, MK_RESULT,
        MK_PRESENCE, MK_GATES, MK_HANDOFF, MK_TAME, MK_TAME_RESULT,
-       MK_VIS };                   /* v4: species visual state of tracked monsters (MonVis) */
+       MK_VIS,                     /* v4: species visual state of tracked monsters (MonVis) */
+       MK_EFFECT };                /* a tracked monster cast an effect (MonEffect): projectiles on mirrors */
+
+#pragma pack(push, 1)
+/* MK_EFFECT: Effect_ApplyByKindAndSpawn(monster, kind, level) on the authority, replayed on the mirror */
+typedef struct { uint8_t id, gen; uint16_t kind; int16_t level; uint16_t face9c, face9e; uint64_t rng; } MonEffect;
+#pragma pack(pop)
 
 /* MonState.flags */
 #define MSF_GATE        0x01   /* a gate actor (id 10/11) */
