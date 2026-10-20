@@ -6,7 +6,7 @@
 #include "monsters.h"
 #include "companions.h"
 
-#define PROTO 13
+#define PROTO 14
 enum { M_SAVES = 1, M_PLAYER, M_LOADED, M_DELTA, M_FULL, M_PAYLOAD, M_TEXT, M_OPTIONS, M_PVP_HIT, M_PVP_RESULT, M_NAME, M_VITALS, M_MONSTER, M_COMPANIONS, M_PLACE };
 #define M_SAVED     23     /* g->h, reliable, type byte only: the guest used its save menu (its character was just sent) */
 #define PF_IN_WORLD 0x01   /* arrived in the field of a loaded world */

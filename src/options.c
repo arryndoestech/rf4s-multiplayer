@@ -24,6 +24,7 @@ static const OptDesc s_desc[OPT_COUNT] = {
     { "show_player_list", "Show player list",                         0, 1 },
     { "killer_loot",      "Monster drops only for the player who lands the kill", 1, 0 },
     { "shared_supplies",  "Shared compost and fodder",                1, 1 },
+    { "shared_bin",       "Shared shipping bin",                      1, 1 },
 };
 
 static volatile LONG s_val[OPT_COUNT];

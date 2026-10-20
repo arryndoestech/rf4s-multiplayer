@@ -314,7 +314,9 @@ static void track_arrival(void)
  * The item in hand is equipment slot 0 (Player_TickConsumeHeldItemAndApplyEffect reads it there).
  * v2 (3,312 B) = v3 without the wallet; v3 (3,328 B) = v4 without the timer and medals. In v2/v3 the
  * 28 bytes at +452 were called "held item"; they are the food buff, restored only with its timer. */
-#define GUEST_PAYLOAD_VERSION 5   /* v5 = v4 with the spare word carrying the barn's fodder */
+#define GUEST_PAYLOAD_VERSION 6   /* v6 = v5 + this player's own shipping bin */
+#define PAYLOAD_V5_BYTES 3340      /* v4 / v5 */
+#define SHIP_SLOTS 300
 #define PAYLOAD_V2_BYTES 3312
 #define PAYLOAD_V3_BYTES 3328
 #define ITEM_REC   28                  /* the 28-byte item record at the start of every 48-byte slot */
@@ -340,8 +342,9 @@ typedef struct {
     uint32_t food_timer;                     /* v4: actor +528 */
     uint32_t rune_medals;                    /* v4: rf4_sys.sav +0x2C, this player's own */
     uint32_t fodder;                         /* v5: the barn's fodder bin (*(+0xE9ABE0) +252, u16); v4: 0 */
+    uint8_t  ship_bin[SHIP_SLOTS][ITEM_REC]; /* v6: page 9 records (used when the bin is not shared) */
 } GuestPayload;
-typedef char guest_payload_size_check[(sizeof(GuestPayload) == 3340) ? 1 : -1];
+typedef char guest_payload_size_check[(sizeof(GuestPayload) == PAYLOAD_V5_BYTES + SHIP_SLOTS * ITEM_REC) ? 1 : -1];   /* 11,740 B */
 #pragma pack(pop)
 
 static uint8_t *item_page(int which)   /* 0 equip, 1 bag, 2 rune */
@@ -368,6 +371,10 @@ static int capture_self(GuestPayload *g)
         uint8_t *mng = RF4V(uint8_t *, RVA_g_farmMonsterMng);
         g->fodder = mng ? *(uint16_t *)(mng + FARM_FODDER) : 0;
     }
+    {
+        uint8_t *bin = item_page(9);
+        if (bin) for (i = 0; i < SHIP_SLOTS; i++) memcpy(g->ship_bin[i], bin + PAGE_HDR + SLOT_SIZE * i, ITEM_REC);
+    }
     g->outfit = (uint16_t)charmodel_real_outfit(*(uint16_t *)(actor + ACTOR_OUTFIT));
     g->is_frey = (*(uint32_t *)(actor + ACTOR_CONTROL_FLAGS) & 0x8000000) == 0;
     if (inner) g->watering_can = inner[INNER_WATERING_CAN];
@@ -391,6 +398,13 @@ static void apply_own_wallet(const GuestPayload *g)
         uint8_t *mng = RF4V(uint8_t *, RVA_g_farmMonsterMng);
         w[3] = g->wallet[3];                                                     /* compost */
         if (mng && g->version >= 5) *(uint16_t *)(mng + FARM_FODDER) = (uint16_t)(g->fodder > 9999 ? 9999 : g->fodder);
+    }
+    if (!options_get(OPT_SHARED_BIN)) {   /* this player's own shipping bin (empty for an older record) */
+        uint8_t *bin = item_page(9);
+        int i;
+        if (bin) for (i = 0; i < SHIP_SLOTS; i++)
+            if (g->version >= 6) memcpy(bin + PAGE_HDR + SLOT_SIZE * i, g->ship_bin[i], ITEM_REC);
+            else memset(bin + PAGE_HDR + SLOT_SIZE * i, 0, ITEM_REC);
     }
 }
 
@@ -728,7 +742,7 @@ static void note_loaded_region(unsigned region)
     sidecar_path(path, sizeof path, n);
     memset(&s_filePayload, 0, sizeof s_filePayload);
     if (sidecar_load(path, cfg.guest_id, (uint8_t *)&s_filePayload, sizeof s_filePayload, &len)
-        && ((len == sizeof s_filePayload && (s_filePayload.version == 4 || s_filePayload.version == 5)) || (len == PAYLOAD_V3_BYTES && s_filePayload.version == 3)
+        && ((len == sizeof s_filePayload && s_filePayload.version == 6) || (len == PAYLOAD_V5_BYTES && (s_filePayload.version == 4 || s_filePayload.version == 5)) || (len == PAYLOAD_V3_BYTES && s_filePayload.version == 3)
             || (len == PAYLOAD_V2_BYTES && s_filePayload.version == 2))) {
         s_haveFilePayload = 1;
         mp_log("slot file %d: your character was found in the sidecar (level %u)", n,
@@ -876,10 +890,40 @@ static int write_hook(void *ctx, int region, uint32_t off, void *dst, const void
  * add the returned gold. The bin and gold are shared, so only the host runs it: on a guest in a
  * session the call returns 0 and leaves the bin alone (the host empties it and the change syncs). */
 typedef uint64_t (__fastcall *ShipFn)(void *page);
+static void *s_shipPending;   /* guest, own bin: shipped once the host's morning has arrived */
+
+/* 8:00 during play (Calendar_TimeAdvance): with its own bin a guest ships it like solo play; the
+ * gold and records it changes reach the host as ordinary deltas. */
 static uint64_t __fastcall shipping_hook(void *page)
 {
-    if (cfg.mode == MODE_GUEST && s_guestSynced) { mp_log("shipping: left to the host"); return 0; }
+    if (cfg.mode == MODE_GUEST && s_guestSynced && options_get(OPT_SHARED_BIN)) { mp_log("shipping: left to the host"); return 0; }
     return ((ShipFn)RF4(RVA_ShippingBin_ProcessOvernight))(page);
+}
+
+/* The night (Player_SleepInBed): the host's morning snapshot would overwrite whatever a guest's own
+ * shipping adds now, so a guest with its own bin ships it after that snapshot (ship_pending_bin). */
+static uint64_t __fastcall shipping_sleep_hook(void *page)
+{
+    if (cfg.mode == MODE_GUEST && s_guestSynced) {
+        if (options_get(OPT_SHARED_BIN)) { mp_log("shipping: left to the host"); return 0; }
+        s_shipPending = page;
+        mp_log("shipping: your own bin ships when the host's morning arrives");
+        return 0;
+    }
+    return ((ShipFn)RF4(RVA_ShippingBin_ProcessOvernight))(page);
+}
+
+static void ship_pending_bin(void)
+{
+    uint32_t *gold = (uint32_t *)RF4(RVA_g_goldAndMaterials);
+    uint64_t got;
+    void *page = s_shipPending;
+    s_shipPending = NULL;
+    if (!page || !world_ready()) return;
+    got = ((ShipFn)RF4(RVA_ShippingBin_ProcessOvernight))(page);
+    *gold = (uint32_t)(*gold + got > 2000000000ull ? 2000000000ull : *gold + got);   /* the loader's cap */
+    mp_log("shipping: your bin earned %llu G", (unsigned long long)got);
+    if (got) hud_toastf("Shipping: %llu G", (unsigned long long)got);
 }
 
 static void send_full(int peer)
@@ -938,6 +982,8 @@ static void apply_options(void)
     int gold = options_get(OPT_SHARED_GOLD), mat = options_get(OPT_SHARED_MATERIALS), show = options_get(OPT_SHOW_PLAYERS), i;
     int sup = options_get(OPT_SHARED_SUPPLIES);
     static int wasSup = -1;
+    int bin = options_get(OPT_SHARED_BIN);
+    static int wasBin = -1;
     int resync = 0;
     if (options_version() == applied) return;
     applied = options_version();
@@ -949,6 +995,11 @@ static void apply_options(void)
         resync |= sup && wasSup == 0;
         wasSup = sup;
     }
+    if (bin != wasBin) {
+        ss_set_region_enabled(ss_region_index("shipping_bin"), bin);
+        resync |= bin && wasBin == 0;
+        wasBin = bin;
+    }
     if (show != wasShow && !show) for (i = 1; i <= PUPPET_MAX_PEERS; i++) { puppet_forget_peer(i); companions_forget_peer(i); }
     wasGold = gold; wasMat = mat; wasShow = show;
     pvp_set_enabled(options_get(OPT_FRIENDLY_FIRE));
@@ -958,8 +1009,8 @@ static void apply_options(void)
         m.type = M_OPTIONS;
         m.bits = sentBits = options_session_bits();
         for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].connected) send_to(i, 1, &m, sizeof m);
-        mp_log("options: gold %s, lumber/stone %s, compost/fodder %s, friendly fire %s, sleep together %s", gold ? "shared" : "own",
-               mat ? "shared" : "own", sup ? "shared" : "own", options_get(OPT_FRIENDLY_FIRE) ? "on" : "off", options_get(OPT_SLEEP_TOGETHER) ? "on" : "off");
+        mp_log("options: gold %s, lumber/stone %s, compost/fodder %s, bin %s, friendly fire %s, sleep together %s", gold ? "shared" : "own",
+               mat ? "shared" : "own", sup ? "shared" : "own", bin ? "shared" : "own", options_get(OPT_FRIENDLY_FIRE) ? "on" : "off", options_get(OPT_SLEEP_TOGETHER) ? "on" : "off");
         if (resync && world_ready()) for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_full(i);   /* sharing again: the host's amount */
     }
 }
@@ -1104,6 +1155,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             ss_apply_full(msg + sizeof *m, len - (int)sizeof *m);
             s_applyingFull = 0;
             world_on_full_applied();
+            ship_pending_bin();
             s_night = m->night;
             s_guestSynced = 1;
             if (s_inNight) { s_inNight = 0; s_nightDoneLocal = 0; s_myFlags &= (uint8_t)~(PF_IN_BED | PF_NIGHT); mp_log("night %u: the host's morning applied", s_night); }
@@ -1740,7 +1792,7 @@ void mp_init(void)
     if (!hook_call(RVA_SaveSysCallSite, RVA_rf3BackupSaveInit, (void *)sys_save_hook))
         mp_log("system-save hook failed; a guest's save menu would write the replica's rf4_sys.sav");
     if (!hook_call(RVA_ShipSite_HourTick, RVA_ShippingBin_ProcessOvernight, (void *)shipping_hook)
-        || !hook_call(RVA_ShipSite_Sleep, RVA_ShippingBin_ProcessOvernight, (void *)shipping_hook))
+        || !hook_call(RVA_ShipSite_Sleep, RVA_ShippingBin_ProcessOvernight, (void *)shipping_sleep_hook))
         mp_log("shipping hooks failed; a guest's PC would add shipping income again");
     world_install();
     overlay_install();

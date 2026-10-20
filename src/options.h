@@ -12,6 +12,7 @@ enum {
     OPT_SHOW_PLAYER_LIST,  /* this PC: the small player list under the HP panel (hud.cpp) */
     OPT_KILLER_LOOT,       /* session: a shared monster's drops and XP go only to the player who lands the kill */
     OPT_SHARED_SUPPLIES,   /* session: compost (fertilizer) and the barn's fodder shared (off: per player) */
+    OPT_SHARED_BIN,        /* session: one shipping bin for everyone (off: each player ships their own) */
     OPT_COUNT
 };
 

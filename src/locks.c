@@ -10,6 +10,7 @@
 #include "rf4s.h"
 #include "locks.h"
 #include "hud.h"
+#include "options.h"
 
 /* ------------------------------------------------------------------ RF4S.exe addresses */
 
@@ -161,6 +162,10 @@ static int vm_arg(const uint8_t *vm, int k, int *out)
     return 1;
 }
 
+/* Containers that are each player's own right now (option "shared shipping bin" off): never locked,
+ * deposits go straight in. */
+static uint16_t private_mask(void) { return options_get(OPT_SHARED_BIN) ? 0 : LK_BIT(LK_SHIPPING); }
+
 /* OpenMenu id (docs/21 table, cross-checked with World_DispatchInteractionEvent +0x1F75B0) -> boxes */
 static uint16_t mask_for_menu(int id, int *any)
 {
@@ -172,7 +177,7 @@ static uint16_t mask_for_menu(int id, int *any)
     case 54: return LK_BIT(LK_WEAPONS);     /* _04 -> page 6 */
     case 55: return LK_BIT(LK_WARDROBE);    /* _05 -> page 7 */
     case 56: return LK_BIT(LK_TOOLS);       /* _06 -> page 8 */
-    case 53: return LK_BIT(LK_SHIPPING);    /* _07 -> page 9 */
+    case 53: return (uint16_t)(LK_BIT(LK_SHIPPING) & ~private_mask());    /* _07 -> page 9 */
     case 74: return LK_BIT(LK_SHOPBOX);     /* _08 -> page 10 */
     }
     /* craft stations (actions 32..55, CraftStationMenuTask): ingredients come from every box
@@ -437,7 +442,7 @@ static void host_deposit(int c, int from, const uint8_t *item)
 static char __fastcall deposit_hook(uint8_t *slot, void *page)
 {
     int c;
-    if (!slot || !others() || (c = container_of(page)) < LK_FRIDGE || !item_count(slot))
+    if (!slot || !others() || (c = container_of(page)) < LK_FRIDGE || !item_count(slot) || (private_mask() & LK_BIT(c)))
         return s_origAdd(slot, page);
     if (mp_is_host()) {
         if (s_owner[c] < 0 || s_owner[c] == 0) return s_origAdd(slot, page);
