@@ -826,6 +826,8 @@ static uint8_t *slot_actor(uint8_t *gm, int s)
 }
 
 static Mir *mir_live(int id);
+static void tame_reaction_show(const MonTameResult *r);
+static void tame_reaction_tick(void);
 
 /* ---------------------------------------------------------------- monster effects (projectiles)
  * A monster's ranged attack is its attack timeline's op 43 (AnimEvent_Op43_TriggerEffectKind +0xAC940)
@@ -3306,10 +3308,48 @@ static void handle(int from, const uint8_t *msg, int len, int echoSide)
     case MK_TAME_RESULT:
         if (len >= (int)(sizeof *h + sizeof(MonTameResult))) {
             const MonTameResult *r = (const MonTameResult *)(msg + sizeof *h);
+            if (r->roll >= 0) tame_reaction_show(r);   /* the heart the authority's monster shows */
             if (r->roll > 180 && s_tameOkN < 4) s_tameOk[s_tameOkN++] = *r;
             else mp_log("monsters: tame of id %d %s (roll %d)", r->id, r->roll < 0 ? "not possible" : "refused", r->roll);
         }
         break;
+    }
+}
+
+/* The tame reaction's visible part on the feeder's PC: MonsterTame_StashRollResultAndBeginReaction
+ * (+0x15E770) shows emote 27 (the popping heart, Actor_ShowEmote +0xA52E0) for every attempt and holds
+ * the monster for `roll` frames; MonsterTame_TickReactionAndFinalize then plays the shake-off sound
+ * 0x10022CB on a failure (a success is finished here by the tame path). The authority's real monster
+ * does all of it there; the mirror here showed nothing. */
+#define MON_RVA_Actor_ShowEmote 0xA52E0
+#define TAME_FAIL_SFX           0x10022CBu
+static struct { uint8_t id, gen, fail, on; uint32_t at; } s_tameShow[4];
+static void tame_reaction_show(const MonTameResult *r)
+{
+    Mir *m = r->id < MON_IDS ? mir_live(r->id) : NULL;
+    int i;
+    if (!m || m->gen != r->gen || !m->actor || actor_gone(m->actor)) return;
+    __try { ((void (__fastcall *)(void *, int))RF4(MON_RVA_Actor_ShowEmote))(m->actor, 27); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    for (i = 0; i < 4; i++) if (!s_tameShow[i].on) break;
+    if (i == 4) return;
+    s_tameShow[i].on = 1; s_tameShow[i].id = r->id; s_tameShow[i].gen = r->gen;
+    s_tameShow[i].fail = r->roll <= 180;
+    s_tameShow[i].at = s_tick + (r->roll < 24 ? 24 : r->roll);
+}
+static void tame_reaction_tick(void)
+{
+    int i;
+    for (i = 0; i < 4; i++) {
+        Mir *m;
+        if (!s_tameShow[i].on || (int32_t)(s_tick - s_tameShow[i].at) < 0) continue;
+        s_tameShow[i].on = 0;
+        m = mir_live(s_tameShow[i].id);
+        if (!m || m->gen != s_tameShow[i].gen || !m->actor || actor_gone(m->actor)) continue;
+        __try {
+            ((void (__fastcall *)(void *, int))RF4(MON_RVA_Actor_ShowEmote))(m->actor, 0);
+            if (s_tameShow[i].fail)
+                ((SfxFn)RF4(MON_RVA_Sfx_PlayAtWorldPos))(TAME_FAIL_SFX, AT(int32_t, m->actor, A_X), AT(int32_t, m->actor, A_Y), 1.0f);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
 }
 
@@ -3882,6 +3922,7 @@ void monsters_tick(void)
               && (s_role == ROLE_OFF || (s_role == ROLE_MIRROR && !s_placeStream));
     if (fok && s_role == ROLE_MIRROR && maze_room(room)) maze_cell_sync();
     if (fok && (s_role == ROLE_MIRROR || s_echo)) fx_tick(); else s_fxN = 0;
+    if (fok) tame_reaction_tick();
     if (s_role == ROLE_AUTH && s_settle >= SETTLE_TICKS) { rearm_spawner(); s_spawned = 1; }
 
     /* presence: every PRESENCE_EVERY ticks and on a change (also while paused or fading: the others
