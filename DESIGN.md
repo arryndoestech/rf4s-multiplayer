@@ -8,7 +8,11 @@ All addresses are `RF4S.exe+RVA`. "file +0xNNNN" is a field's offset in `rf4_sNN
 
 ## 1. Goal
 
-Up to 3 players on separate PCs share one world over the internet. The host's save is the world; there is no dedicated server (§19 is the future plan). Each player runs their own game: players can be on different maps, and menus, dialogue, the HUD and the camera are their own. Players on the same map see each other, each other's companions and mounts, and the same monsters.
+Up to 4 players (the host and 3 guests) on separate PCs share one world over the internet. The host's save is the world; there is no dedicated server (§19 is the future plan). Each player runs their own game: players can be on different maps, and menus, dialogue, the HUD and the camera are their own. Players on the same map see each other, each other's companions and mounts, and the same monsters.
+
+### Loading (`launcher.c`, `proxy.c`)
+
+`rf4mp.exe` starts RF4S.exe suspended, reads the image base from the PEB (+0x10), finds the import descriptor named `emotedriver.dll` and overwrites that name with `rf4mpdriver.dll` (same length) in the new process only (`VirtualProtectEx` on the string, `WriteProcessMemory`), then resumes it. The loader maps `rf4mpdriver.dll`, whose 19 exports forward to the game's own `emotedriver.dll`; its `DllMain` runs `mp_init` before any game code, as the earlier in-place proxy did. No game file is replaced: RF4S.exe started directly is the unmodded game. `--game <folder>` points the launcher at another folder; other arguments go to RF4S.exe. `install.py` copies the two files and undoes the earlier in-place install (`emotedriver_orig.dll` renamed back).
 
 ## 2. Architecture
 
@@ -899,7 +903,7 @@ All drawing goes to ImGui's background draw list from the `SDL_GL_SwapWindow` ho
 
 | # | Milestone | State |
 |---|---|---|
-| S0 | Proxy DLL, exe check, tick hook, log, fixes, fault guards | done |
+| S0 | Launcher (`rf4mp.exe`) + mod DLL (`rf4mpdriver.dll`), exe check, tick hook, log, fixes, fault guards | done |
 | S1 | UDP transport (`net.c`), UPnP / NAT-PMP | done, unit-tested; UPnP not reachable on the dev VM |
 | S2 | State-sync engine + catalogue, per-PC bits | done, unit-tested; verified with the bot |
 | S3 | Join: storage redirect, save-folder transfer, options at join, slot check, full snapshot, deltas | done; verified host + bot |

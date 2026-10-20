@@ -17,6 +17,12 @@ lower CPU use) and the fix for the intermittent crash on Return to Title.
     cmd //c "C:\path\to\multiplayer\build.bat"
     python install.py "C:\path\to\game folder"
 
+`install.py` copies two files into the game folder: `rf4mp.exe` (the launcher) and
+`rf4mpdriver.dll` (the mod). No game file is replaced. **Start the game with `rf4mp.exe`** to play
+with the mod; `RF4S.exe` on its own is the unmodded game. The launcher starts RF4S.exe and points its
+import of `emotedriver.dll` at `rf4mpdriver.dll` in memory only; the mod forwards every call to the
+game's own `emotedriver.dll`. `python install.py "<game folder>" --remove` deletes the two files.
+
 Then edit `rf4mp.ini` next to RF4S.exe: `mode=host` on one PC, and on the others `mode=guest` with
 `host=<host ip>`. The host's router is asked to forward UDP 47774 automatically (UPnP / NAT-PMP); the F9 panel shows
 the join address to give the guests, or what to forward by hand if the router refuses.
@@ -30,4 +36,3 @@ the join address to give the guests, or what to forward by hand if the router re
 
 Logs are written to `rf4mp_host.log`, `rf4mp_guest.log` or `rf4mp_solo.log` next to the exe.
 
-    python install.py "C:\path\to\game folder" --remove
