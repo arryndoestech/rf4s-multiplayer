@@ -320,13 +320,30 @@ static char open_now(OpFn orig, void *ctx, void *vm)
     return r;
 }
 
+/* The diary (save screen) is the host's: a guest plays the host's world, and its save menu would
+ * write nothing anyway (mp.c). OpenMenu id 1 is World_DispatchInteractionEvent's Trigger_SaveMenu
+ * (+0x1F7727); the camp menu's save is Player_OpenMenuByKind(player, 5) (+0x16CEB0) from
+ * FMenu_HandleBagButtonPress (+0xDE268). Both are refused on a guest before anything opens. */
+#define OPENMENU_SAVE        1
+#define RVA_Player_OpenMenuByKind 0x16CEB0
+#define SITE_FMENU_OPEN      0xDE268
+int mp_guest_in_host_world(void);
+static void diary_refused(void) { toast("Only the host can write in the diary."); mp_log("locks: diary refused (a guest plays the host's world)"); }
+static void __fastcall open_menu_kind_hook(void *player, int kind)
+{
+    if (kind == 5 && mp_guest_in_host_world()) { diary_refused(); return; }
+    ((void (__fastcall *)(void *, int))RF4(RVA_Player_OpenMenuByKind))(player, kind);
+}
+
 static char menu_op(OpFn orig, void *ctx, void *vm, int argk)
 {
     int id, any, res;
     uint16_t need, got;
-    if (!active() || (((uint8_t *)ctx)[CTX_OP_STATE] & 7)) return orig(ctx, vm);
+    if ((((uint8_t *)ctx)[CTX_OP_STATE] & 7)) return orig(ctx, vm);
     if (!vm_arg((const uint8_t *)vm, argk, &id)) return orig(ctx, vm);
     id &= 0xFF;
+    if (argk == 1 && id == OPENMENU_SAVE && mp_guest_in_host_world()) { diary_refused(); return 0; }   /* op done, nothing opened */
+    if (!active()) return orig(ctx, vm);
     if (!(need = mask_for_menu(id, &any))) return orig(ctx, vm);
     if (s_menu.phase == MS_OPENING && s_menu.id == id) return open_now(orig, ctx, vm);
     if (s_menu.phase != MS_NONE) {   /* an older screen never reported closing: hand it back first */
@@ -631,6 +648,8 @@ void locks_install(void)
         ok += hook_call(k_depositSites[i], RVA_Inventory_AddItemToPage, (void *)deposit_hook);
     if (ok != (int)(sizeof k_depositSites / sizeof k_depositSites[0]))
         mp_log("locks: deposit hooks %d/%d", ok, (int)(sizeof k_depositSites / sizeof k_depositSites[0]));
+    if (!hook_call(SITE_FMENU_OPEN, RVA_Player_OpenMenuByKind, (void *)open_menu_kind_hook))
+        mp_log("locks: camp-menu save not hooked; a guest can open the save screen there");
     s_installed = 1;
     mp_log("locks installed (toast %s)", s_toastOn ? "on" : "off");
 }

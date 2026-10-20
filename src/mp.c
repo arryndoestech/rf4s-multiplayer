@@ -789,6 +789,7 @@ static int guest_plays_host_world(void)
 {
     return cfg.mode == MODE_GUEST && s_effStorage[0] && strcmp(s_effStorage, s_realStorage) != 0;
 }
+int mp_guest_in_host_world(void) { return guest_plays_host_world(); }   /* locks.c: the diary is the host's */
 
 /* The guest's game writes its options (volume, keys, display) into the redirected folder's
  * Settings.plist, which the next join overwrites with the real one. Copy it back to the guest's real

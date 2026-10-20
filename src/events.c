@@ -141,7 +141,8 @@ static struct { int on; uint8_t *vm; uint8_t *slot; uint32_t pc; EvClass c; uint
 static struct { int on; EvClass c; int room; uint32_t t, next, grantAt; int granted; } s_def;
 static uint8_t  s_busyMask;      /* players noted busy (from notes / the host's table) */
 /* boss rooms (v4): a late joiner's intro scene runs without its cutscene part */
-static struct { int on; uint8_t *vm; uint32_t id; } s_skip;
+static struct { int on; uint8_t *vm; uint32_t id; uint32_t pc, pcAt, kicks; } s_skip;
+static struct { int on; uint8_t *vm; EvClass c; } s_bossRun;   /* a boss intro running in full here */
 static struct { int on; uint8_t *vm; uint8_t *slot; uint32_t pc; EvClass c; uint32_t t; } s_bhold;
 static int      s_skipTest;      /* RF4MP_TEST_INTRO_SKIP=1: every map-entry scene that spawns event actors runs skipped */
 #define BHOLD_MAX 120            /* frames a boss-room intro waits for monsters.c to know whether a fight runs */
@@ -636,6 +637,7 @@ static void skip_begin(uint8_t *vm, const EvClass *c, int state)
 {
     char k[64];
     s_skip.on = 1; s_skip.vm = vm; s_skip.id = c->id;
+    s_skip.pc = *(uint32_t *)(vm + VM_PC); s_skip.pcAt = now(); s_skip.kicks = 0;
     if (s_def.on && s_def.c.id == c->id) s_def.on = 0;   /* it runs now */
     mp_log("events: %s: %s; its intro runs without the cutscene", key_name(c->id, k, sizeof k),
            state == 2 ? "the boss was already defeated here" : "another player's boss fight is running here");
@@ -704,6 +706,7 @@ static int gate(uint8_t *vm, int site)
     /* v4: a boss room's entry scene while another player's fight runs here: no token, no intro */
     if (s_skipOk && (others() || s_skipTest) && boss_intro(vm, &c)) {
         int b = s_skipTest ? 1 : monsters_boss_fight_state();
+        s_bossRun.vm = vm; s_bossRun.c = c; s_bossRun.on = 1;   /* runs in full now: watched by tick_skip */
         if (b == 3) { boss_room_cleared(&c); return V_DENY; }
         if (b > 0) { skip_begin(vm, &c, b); return V_RUN; }
         if (b < 0) {   /* just arrived: wait (parked) until monsters.c has heard the others' presence */
@@ -815,12 +818,41 @@ static void tick_bhold(void)
     s_park.on = 1; s_park.vm = vm; s_park.slot = s_bhold.slot; s_park.pc = s_bhold.pc; s_park.c = s_bhold.c; s_park.t = now();
 }
 
+/* A skipped intro that stays on one statement for 90 frames waits on something the skip does not
+ * cover (an op not in k_skipOps, e.g. a wait on this PC's own boss, which is a mirror here and never
+ * finishes its animation): it is ended (END as the next step, repeated every 30 frames while it still
+ * sits there, since an END inside a CALL only returns from it), and the statement is logged so the op
+ * can be added. A late joiner was frozen until the boss died or the first player left (2026-10-21). */
+#define SKIP_STUCK  90
 static void tick_skip(void)
 {
-    if (s_skip.on && (!s_skip.vm || vm_state(s_skip.vm) == 1 || vm_state(s_skip.vm) == 5)) {
+    uint8_t *vm = s_skip.vm;
+    uint32_t pc;
+    /* a boss intro that ran in full, and meanwhile the fight became another player's (this PC's boss
+     * was bound as a mirror of it): from now on it runs as a skipped intro */
+    if (s_bossRun.on && !s_skip.on) {
+        uint8_t *bv = s_bossRun.vm;
+        if (!bv || vm_state(bv) == 1 || vm_state(bv) == 5) s_bossRun.on = 0;
+        else if (monsters_boss_fight_state() == 1) {
+            s_bossRun.on = 0;
+            skip_begin(bv, &s_bossRun.c, 1);
+            vm = s_skip.vm;
+        }
+    }
+    if (!s_skip.on) return;
+    if (!vm || vm_state(vm) == 1 || vm_state(vm) == 5) {
         mp_log("events: skipped intro %08X finished", s_skip.id);
         s_skip.on = 0;
+        return;
     }
+    pc = *(uint32_t *)(vm + VM_PC);
+    if (pc != s_skip.pc) { s_skip.pc = pc; s_skip.pcAt = now(); return; }
+    if (!elapsed(s_skip.pcAt, SKIP_STUCK + 30 * s_skip.kicks)) return;
+    s_skip.kicks++;
+    mp_log("events: skipped intro %08X stuck at pc 0x%04X (state %d) for %u frames; ended", s_skip.id, pc & 0xFFFF,
+           vm_state(vm), (unsigned)(SKIP_STUCK + 30 * (s_skip.kicks - 1)));
+    vm[VM_REPLAY] = 1;
+    *(uint32_t *)(vm + VM_WAIT) = 0;
 }
 
 /* the game would pop a game event now: no scene, vm idle, nothing queued */
