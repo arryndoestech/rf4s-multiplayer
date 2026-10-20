@@ -34,6 +34,7 @@ int  mp_join_line(char *buf, int n);              /* host: join address */
 int  mp_forward_line(char *buf, int n);           /* host: port forwarding result */
 int  mp_hint_line(char *buf, int n);              /* host: what to forward by hand */
 int  mp_quickjoin_line(char *buf, int n);         /* guest at the title: what Story Mode does */
+int  mp_scripts_line(char *buf, int n);           /* guest: whose scripts are running */
 }
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -348,6 +349,7 @@ static void draw_panel(void)
     if (mp_forward_line(line, sizeof line)) ImGui::TextDisabled("%s", line);
     if (mp_hint_line(line, sizeof line)) { ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30); ImGui::TextDisabled("%s", line); ImGui::PopTextWrapPos(); }
     if (mp_quickjoin_line(line, sizeof line)) { overlay_note_text(line); ImGui::TextUnformatted(line); }
+    if (mp_scripts_line(line, sizeof line)) ImGui::TextDisabled("%s", line);
     for (i = 0; i < 4; i++) if (mp_player_row(i, line, sizeof line)) { overlay_note_text(line); ImGui::BulletText("%s", line); }
     ImGui::Separator();
     ImGui::TextDisabled(guest ? "Session (set by the host)" : "Session (sent to every player)");

@@ -49,11 +49,17 @@
  *   +32 0x70 farm-work state, 0x10 phase marker (FarmMonster_TickFarmWorkStateMachine +0x17F8F0)
  *   +32 0x80 an actor of it exists here (FarmMonsterMng_Tick +0x1E4540 / TickMonsterSlot)
  *   +34 0x01 (= flags 0x10000) "out working today" (the same state machine)
- * The rest (+0 name, +20 species, +21 home room, +24 affinity, flags 0x100 party, 0x200/0x400
- * work orders, 0x800 companion request, 0x1000 used, 0x20000 seeded, 0x40000 plant) stays shared. */
+ *   +33 0x01 (= flags 0x100) "in a party": each PC runs its own party; shared, a guest sending back
+ *         a monster cleared the host's record under the host's live companion (its send-back crashed)
+ *   +33 0x08 (= flags 0x800) "spawn as a companion": FarmMonsterMng_Tick (+0x1E4540) on every PC that
+ *         sees it spawns the monster and puts it into ITS party (Companion_AddOrSyncWithMarriageTrigger),
+ *         so the host's companions joined every guest's party while it was shared
+ *   +34 0x10 (= flags 0x100000) "spawn at the saved x/y" (read and cleared with 0x800)
+ * The rest (+0 name, +20 species, +21 home room, +24 affinity, 0x200/0x400 work orders,
+ * 0x1000 used, 0x20000 seeded, 0x40000 plant) stays shared. */
 static const uint8_t k_monsterTableOwn[36] = {
     [22] = 0xFF, [23] = 0xFF, [26] = 0xFF, [27] = 0xFF, [28] = 0xFF, [29] = 0xFF,
-    [32] = 0xF0, [34] = 0x01,
+    [32] = 0xF0, [33] = 0x09, [34] = 0x11,
 };
 /* rf4_sys.sav fields live at +0xE704A0 (the system save buffer; Save_UserSlot_Init writes the whole
  * buffer to rf4_sys.sav at every slot save). Region sys_flags = sys +0x10..+0x23:

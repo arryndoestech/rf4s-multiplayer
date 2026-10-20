@@ -575,11 +575,15 @@ static uint8_t *resolve_owner(uint8_t *a, int *projectile)   /* as Combat_Resolv
 {
     int i;
     *projectile = 0;
-    for (i = 0; i < 2 && a && (AT(uint32_t, a, A_FLAGS) & 0x100); i++) {
-        uint8_t *task = AT(uint8_t *, a, A_TASK), *parent = task ? AT(uint8_t *, task, T_PARENT) : NULL;
-        *projectile = 1;
-        a = parent ? AT(uint8_t *, parent, T_WORK) : NULL;
-    }
+    /* a spell whose caster is already gone can leave a stale task pointer behind (crash at the
+     * task's +0x58 read, 2026-10-20): such an attack has no owner */
+    __try {
+        for (i = 0; i < 2 && a && (AT(uint32_t, a, A_FLAGS) & 0x100); i++) {
+            uint8_t *task = AT(uint8_t *, a, A_TASK), *parent = task ? AT(uint8_t *, task, T_PARENT) : NULL;
+            *projectile = 1;
+            a = parent ? AT(uint8_t *, parent, T_WORK) : NULL;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { a = NULL; }
     return a;
 }
 static uint32_t dist_units(uint8_t *a, uint8_t *b)

@@ -38,6 +38,7 @@
 #include "savepack.h"
 #include "quickjoin.h"
 #include "joinwin.h"
+#include "scriptsync.h"
 #include "grounditems.h"
 #include "version.h"
 
@@ -286,6 +287,9 @@ static int      s_wasArriving;
 static uint32_t s_tick;                /* frames since boot (local, not shared) */
 static int      s_curSlotFile = -1;    /* save file number (1..40) of the world being played */
 
+#define RVA_g_MonsterFarmTable 0xE98FB0   /* 200 x 36 B, +32 u32 flags (state_regions.h k_monsterTableOwn) */
+static int guest_plays_host_world(void);
+
 /* rf3BackupLoadDataApply returns a value its callers test: rf3BackupLoadDataBuild tail-jumps into it,
  * and a zero from there means "corrupt slot" to the load menu, which then runs SaveSlot_Clear on the
  * slot's listing in rf4_sys.sav. The hook must pass the return value through unchanged. */
@@ -294,6 +298,15 @@ static uint64_t __fastcall load_apply_hook(char isContinue)
 {
     uint64_t r = ((LoadApplyFn)RF4(RVA_rf3BackupLoadDataApply))(isContinue);
     s_worldLoaded = 1;
+    if (guest_plays_host_world()) {   /* the host's save asks to respawn the HOST's companions: not into this party */
+        uint8_t *t = (uint8_t *)RF4(RVA_g_MonsterFarmTable);
+        int i, n = 0;
+        for (i = 0; i < 200; i++) {
+            uint32_t *f = (uint32_t *)(t + 36 * i + 32);
+            if (*f & 0x900) { *f &= ~0x100900u; n++; }   /* 0x100 in a party, 0x800 respawn as one */
+        }
+        if (n) mp_log("the host's save had %d monster companion%s out: not added to your party", n, n > 1 ? "s" : "");
+    }
     mp_log("frame %u: save applied (continue=%d) -> %llu", s_tick, isContinue, (unsigned long long)r);
     return r;
 }
@@ -413,6 +426,26 @@ static void apply_own_wallet(const GuestPayload *g)
     }
 }
 
+/* A new guest's progression: what Game_NewGame_InitWorldData (+0x88AA0) gives a new game's player.
+ * The save image is zeroed (level 0 = level 1, no XP), then HP, RP and the ATK/DEF/MAT bases (low 24
+ * bits) come from archive 14813 +32/+36/+40/+44/+48. The equip flags (outfit bits) are kept. */
+#define RVA_nsFileArchive_GetData 0x241D70   /* (id) -> resident data or NULL */
+static void new_character_record(void)
+{
+    uint8_t *rec = (uint8_t *)RF4(RVA_g_playerEquipmentBonus);
+    const uint8_t *d = ((const uint8_t *(__fastcall *)(int))RF4(RVA_nsFileArchive_GetData))(14813);
+    uint32_t flags = *(uint32_t *)(rec + 32);
+    memset(rec, 0, 100);
+    *(uint32_t *)(rec + 32) = flags;
+    if (!d) { mp_log("new character: base stats unavailable (archive 14813 not loaded)"); return; }
+    *(int32_t *)(rec + 0) = *(int32_t *)(rec + 4) = *(const int32_t *)(d + 32);
+    *(uint16_t *)(rec + 8) = *(uint16_t *)(rec + 10) = *(const uint16_t *)(d + 36);
+    *(uint32_t *)(rec + 12) = *(const uint32_t *)(d + 40) & 0xFFFFFF;
+    *(uint32_t *)(rec + 16) = *(const uint32_t *)(d + 44) & 0xFFFFFF;
+    *(uint32_t *)(rec + 20) = *(const uint32_t *)(d + 48) & 0xFFFFFF;
+    mp_log("new character: level 1, HP %d, RP %u", *(int32_t *)rec, *(uint16_t *)(rec + 8));
+}
+
 static void apply_self(const GuestPayload *g)
 {
     uint8_t *actor = (uint8_t *)party()[0], *stats, *skills, *inner, *pe = item_page(0), *pb = item_page(1), *pr = item_page(2);
@@ -468,10 +501,19 @@ static void apply_self(const GuestPayload *g)
     } else {
         memset(actor + ACTOR_FOOD_BUFF, 0, 28);
         *(uint32_t *)(actor + ACTOR_FOOD_TIMER) = 0;
-        if (cfg.mode == MODE_GUEST) RF4V(uint32_t, RVA_g_runeMedals) = 0;   /* not a copy of the host's: medals convert to shared gold */
+        if (cfg.mode == MODE_GUEST) {
+            RF4V(uint32_t, RVA_g_runeMedals) = 0;   /* not a copy of the host's: medals convert to shared gold */
+            new_character_record();                  /* level 1 with no skills, not the host's character */
+            if (skills) memset(skills, 0, 320);
+        }
     }
     ((PreTickFn)RF4(RVA_Actor_ReapplyEquipmentAndRecomputeStats))(actor);   /* models, quick-slots, stats */
     if (g && stats) memcpy(stats, g->stats_live, 28);                        /* current HP/RP after the recompute */
+    else if (stats && cfg.mode == MODE_GUEST) {                              /* a new character: full HP/RP */
+        const uint8_t *rec = (const uint8_t *)RF4(RVA_g_playerEquipmentBonus);
+        *(int32_t *)(stats + 0) = *(const int32_t *)rec;
+        *(int32_t *)(stats + 4) = (int32_t)*(const uint16_t *)(rec + 8) << 12;
+    }
     ((PreTickFn)RF4(RVA_Player_PostLoadRefreshEquippedSlots))(actor);       /* HUD icons */
     charmodel_resume();
 }
@@ -498,6 +540,7 @@ static int      s_me;                  /* my peer index: 0 host, 1..3 guest */
 static uint32_t s_exeStamp, s_exeSize;
 static int      s_netUp;
 static int      s_hostLeft;            /* guest: the host left this session */
+static int      s_toTitle;             /* guest: the host left while its world was loaded: go to the title */
 static char     s_joinFailed[96];      /* guest: why joining at startup failed ("" = it did not) */
 static uint8_t  s_myFlags;
 
@@ -1391,6 +1434,9 @@ static void handle_msg(int peer, uint8_t *msg, int len)
                    s_hostState.slot_file, guest_copy_current() ? "current" : "missing or older");
         }
         break;
+    case M_FILEREQ:   /* a guest at boot: is its script file the host's? (scriptsync.c) */
+        if (cfg.mode == MODE_HOST && peer > 0) scriptsync_host_request(peer, msg, len);
+        break;
     case M_SAVESREQ:
         if (cfg.mode == MODE_HOST && peer > 0) {
             int n;
@@ -1421,11 +1467,50 @@ static void handle_msg(int peer, uint8_t *msg, int len)
     }
 }
 
+/* Network events taken out of the queue while the guest waited at boot (scriptsync.c): handled by
+ * the next pump_network, in order, before anything newer. */
+#define DEFER_MAX 256
+static NetEvent s_deferred[DEFER_MAX];
+static int      s_deferredN;
+void mp_defer_event(const NetEvent *ev)
+{
+    if (s_deferredN < DEFER_MAX) s_deferred[s_deferredN++] = *ev;
+    else { net_free(ev->data); mp_log("network: deferred queue full; a message was dropped"); }
+}
+static int next_event(NetEvent *ev)
+{
+    static int at;
+    if (at < s_deferredN) { *ev = s_deferred[at++]; if (at == s_deferredN) at = s_deferredN = 0; return 1; }
+    return net_poll(ev);
+}
+void mp_send(int peer, int reliable, const void *msg, int len) { send_to(peer, reliable, msg, len); }
+int  mp_guest_link_up(void) { return cfg.mode == MODE_GUEST && s_netUp && s_peer[0].connected; }
+int  mp_scripts_line(char *buf, int n) { return cfg.mode == MODE_GUEST && scriptsync_status(buf, n); }
+
+/* Guest: the host left while this PC played its world. The world was the host's (its saves, its
+ * clock), so the guest leaves it too: back to the title as script op 697
+ * (Script_VMOp_BeginReturnToTitleViaAppRelaunch +0x2201A0) does it, without its save. */
+#define RVA_g_appLaunchMode 0xE70484   /* u16: 2 = relaunch into the title */
+static void guest_leave_world_tick(void)
+{
+    uint8_t *mt, *w;
+    if (!s_toTitle) return;
+    if (!s_worldLoaded) { s_toTitle = 0; return; }
+    if (RF4V(uint32_t, RVA_g_globalGameStateFlags) & GSF_FADE) return;   /* a transition runs: next frame */
+    mt = RF4V(uint8_t *, RVA_g_gameMainTask);
+    w = mt ? *(uint8_t **)(mt + TASK_WORK_BUFFER) : NULL;
+    if (!w) return;
+    RF4V(uint16_t, RVA_g_appLaunchMode) = 2;
+    *(uint32_t *)(w + MAINWORK_FLAGS) |= 2;
+    s_toTitle = 0;
+    mp_log("back to the title: the host left");
+}
+
 static void pump_network(void)
 {
     NetEvent ev;
     if (!s_netUp) return;
-    while (net_poll(&ev)) {
+    while (next_event(&ev)) {
         int i = ev.peer;
         if (i < 0 || i >= MAX_PEERS) { net_free(ev.data); continue; }
         if (ev.type == NET_EV_CONNECT && cfg.mode == MODE_HOST) {
@@ -1470,9 +1555,11 @@ static void pump_network(void)
             mp_log("player %d left (reason %d)", i + 1, ev.code);
             if (hud_player_name(i)[0]) hud_toastf("%s left", hud_player_name(i)); else hud_toastf("Player %d left", i + 1);
             hud_player_left(i);
-            if (i == 0 && cfg.mode == MODE_GUEST) { s_guestSynced = 0; s_netUp = 0; s_hostLeft = 1; mp_log("the host left; you continue alone (saves stay on the host)");
+            if (i == 0 && cfg.mode == MODE_GUEST) { s_guestSynced = 0; s_netUp = 0; s_hostLeft = 1;
                 {   int j; for (j = 0; j < MAX_PEERS; j++) hud_player_left(j); }
-                hud_toast("The host left - you continue alone"); }
+                if (s_worldLoaded) { s_toTitle = 1; mp_log("the host left; back to the title (the world was the host's)"); }
+                else mp_log("the host left");
+                hud_toast("The host left the session"); }
         } else if (ev.type == NET_EV_MSG) {
             s_msgReliable = ev.reliable;
             handle_msg(i, ev.data, ev.len);
@@ -1510,6 +1597,7 @@ static void session_frame(void)
     int ready = world_ready();
 
     pump_network();
+    guest_leave_world_tick();
     GUARDED("locks", locks_tick());
     GUARDED("events", events_tick());
     apply_options();
@@ -1803,7 +1891,7 @@ int mp_status_short(char *buf, int n)
     int i, slot = -1, joining = -1, players = 0, ping = 0;
     if (s_joinFailed[0]) { snprintf(buf, n, "Could not join (%s) - playing alone", s_joinFailed); return 1; }
     if (cfg.mode == MODE_GUEST) {
-        if (s_hostLeft) { snprintf(buf, n, "The host left - playing alone"); return 1; }
+        if (s_hostLeft) { snprintf(buf, n, "The host left - disconnected"); return 1; }
         if (!s_netUp) return 0;
         if (s_guestSynced) { snprintf(buf, n, "In %s's world - ping %d ms", host, net_rtt_ms(0)); return 1; }
         if (s_worldLoaded) { snprintf(buf, n, "Joining %s's world ...", host); return 1; }
@@ -2029,6 +2117,11 @@ void mp_init(void)
         mp_log("shipping hooks failed; a guest's PC would add shipping income again");
     world_install();
     if (cfg.mode == MODE_GUEST && !quickjoin_install()) mp_log("quick join unavailable: Story Mode opens its submenu as usual");
+    if (cfg.mode == MODE_GUEST) {   /* the host's rf3.mc, text and em.bin at boot */
+        char gd[MAX_PATH];
+        snprintf(gd, sizeof gd, "%s\\rf4mp\\guest", s_dir);
+        scriptsync_install(gd);
+    }
     overlay_install();
     locks_install();
     events_install();

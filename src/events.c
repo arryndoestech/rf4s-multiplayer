@@ -121,7 +121,7 @@ enum { RQ_IDLE, RQ_WAIT, RQ_DONE };
 
 typedef struct {
     uint32_t id, key;
-    int      policy, hostOnly;
+    int      policy, hostOnly, box;   /* box: a type 3 walk-in box scene */
     int      kind, bank, pc;
     const char *why;
 } EvClass;
@@ -356,11 +356,15 @@ static int classify(const uint8_t *vm, EvClass *c)
     } else if (c->kind == 2) {                          /* map bank */
         if (bank_has(slot, 6, (uint32_t)c->pc, NULL))       { c->key = c->id; c->policy = POL_DEFER;  c->why = "map enter scene"; }
         else if (bank_has(slot, 15, (uint32_t)c->pc, NULL)) { c->key = c->id; c->policy = POL_DEFER;  c->why = "warp arrival scene"; }
-        else if (bank_has(slot, 3, (uint32_t)c->pc, NULL))  { c->key = c->id; c->policy = POL_REFUSE; c->why = "walk-in box scene"; }
-        else if (bank_has(slot, 17, (uint32_t)c->pc, NULL)) { c->key = c->id; c->policy = POL_REFUSE; c->why = "monster defeated scene"; }
-        else if (bank_has(slot, 68, (uint32_t)c->pc, NULL)) { c->key = c->id; c->policy = POL_REFUSE; c->why = "area cleared scene"; }
-        else if (bank_has(slot, 2, (uint32_t)c->pc, &mk) && mk >= 1025) {
-            c->key = c->id; c->policy = POL_REFUSE; c->why = "boss defeat scene";
+        else if (bank_has(slot, 3, (uint32_t)c->pc, NULL))  { c->key = c->id; c->policy = POL_REFUSE; c->why = "walk-in box scene"; c->box = 1; }
+        /* defeat / area-cleared scenes (types 17, 68, 2 with a key >= 1025) run on every PC: they open
+         * this PC's barriers and doors, which a refused copy left closed (a guest's boss room stayed
+         * shut after the kill, 2026-10-20); none of the 155 gives items, their flag writes are
+         * bit-merged */
+        else if (bank_has(slot, 17, (uint32_t)c->pc, NULL) || bank_has(slot, 68, (uint32_t)c->pc, NULL)
+                 || (bank_has(slot, 2, (uint32_t)c->pc, &mk) && mk >= 1025)) {
+            c->why = "defeat / cleared scene";
+            return 0;
         }
     }
     if (c->policy == POL_NONE && (c->kind == 1 || c->kind == 2)) {
@@ -642,7 +646,9 @@ static void skip_begin(uint8_t *vm, const EvClass *c, int state)
 static int boss_intro(uint8_t *vm, const EvClass *c)
 {
     const uint8_t *slot = *(uint8_t *const *)(vm + VM_BANK);
-    return c->policy == POL_DEFER && slot && (scene_flags(slot, c->id, (uint32_t)c->pc) & SC_SPAWN);
+    /* map enter / warp arrival scenes, and walk-in boxes that start a fight (a boss room whose fight
+     * begins at a box: refused, the late player stood frozen until the boss died, 2026-10-20) */
+    return (c->policy == POL_DEFER || c->box) && slot && (scene_flags(slot, c->id, (uint32_t)c->pc) & SC_SPAWN);
 }
 
 /* ------------------------------------------------------------------ the gate */
