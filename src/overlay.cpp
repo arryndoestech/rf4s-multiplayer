@@ -23,6 +23,7 @@
 
 extern "C" {
 #include "options.h"
+#include "emotes.h"
 #include "overlay.h"
 #include "hud.h"
 #include "charmodel.h"
@@ -371,6 +372,15 @@ static void draw_panel(void)
             if (options_is_session(i)) continue;
             v = options_get(i) != 0;
             if (ImGui::Checkbox(options_label(i), &v)) options_set(i, v);
+        }
+        ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem("Emotes")) {
+        int n = emotes_count();
+        ImGui::TextDisabled("Shown over your character; the other players see it. Ctrl+1..9: ! ? heart note sweat anger blush bulb ...");
+        for (i = 0; i < n; i++) {
+            if (i % 5) ImGui::SameLine();
+            if (ImGui::Button(emotes_name(i), ImVec2(ImGui::GetFontSize() * 6, 0))) emotes_play(emotes_icon(i));
         }
         ImGui::EndTabItem();
     }

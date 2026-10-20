@@ -39,6 +39,7 @@
 #include "quickjoin.h"
 #include "joinwin.h"
 #include "scriptsync.h"
+#include "emotes.h"
 #include "grounditems.h"
 int  chests_install(void);   /* chests.c */
 void chests_tick(void);
@@ -1173,6 +1174,16 @@ static void route(int to, const void *msg, int len)
     else send_to(0, 1, msg, len);
 }
 
+/* emotes.c: this player's emote to everyone else (a guest sends it to the host, which relays it) */
+void mp_emote_send(int icon)
+{
+    uint8_t m[3];
+    int i;
+    m[0] = M_EMOTE; m[1] = (uint8_t)s_me; m[2] = (uint8_t)icon;
+    if (cfg.mode == MODE_GUEST) { if (s_guestSynced) send_to(0, 1, m, sizeof m); return; }
+    for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_to(i, 1, m, sizeof m);
+}
+
 /* Names (on change and every 5 s; the host also forwards the other guests' names, so a late joiner
  * learns everyone) and vitals (every 30 frames) for the name tags and the player list. */
 static void hud_frame(void)
@@ -1362,6 +1373,17 @@ static void handle_msg(int peer, uint8_t *msg, int len)
                     if (i != peer && s_peer[i].synced && s_peer[i].room == room) send_to(i, s_msgReliable, msg, len);
             }
             chests_on_message(from, msg, len);
+        }
+        break;
+    case M_EMOTE:
+        if (len >= 3) {
+            int from = cfg.mode == MODE_HOST ? peer : msg[1], i;
+            if (from < 0 || from >= MAX_PEERS || from == s_me) break;
+            if (cfg.mode == MODE_HOST) {
+                msg[1] = (uint8_t)peer;
+                for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 1, msg, len);
+            }
+            emotes_on_message(puppet_slot(from), msg[2]);
         }
         break;
     case M_PLACE:
@@ -1698,6 +1720,7 @@ static void session_frame(void)
     GUARDED("npcs", npcs_tick());
     GUARDED("grounditems", grounditems_tick(0));
     GUARDED("chests", chests_tick());
+    GUARDED("emotes", emotes_tick());
     {   /* maze places (monsters.c) */
         MsgPlace pm;
         int k;
