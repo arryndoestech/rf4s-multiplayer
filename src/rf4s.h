@@ -77,6 +77,22 @@
 #define RVA_Save_SerializePlayerEquipment 0xAE750 /* (actor): stats -> record; called on save AND on actor destroy */
 #define RVA_Actor_ReapplyEquipmentAndRecomputeStats 0x16CF80  /* (actor) */
 
+/* guest menus */
+#define RVA_g_itemDatabase              0xE6EED0  /* -> ItemDatabase: +0x00 equip page, +0x08 bag page, +0x10 rune page */
+#define RVA_Player_OpenMenuByKind       0x16CEB0  /* (actor, kind): 1 quest, 2 action 9, 3 calendar (29), 4 SAVE menu, 5+ bag/camp (30) */
+#define MENU_KIND_BAG                   5          /* the IDB comment says 4; the code maps 4 to Trigger_SaveMenu */
+#define RVA_Trigger_ScriptAction_30     0x89C00
+#define RVA_TransitionSpawnCallSite     0x87B13   /* E8 Task_Spawn(parent, trigger, ...) in the transition's phase C */
+#define RVA_Task_Spawn                  0x1C3660
+#define RVA_MenuReturnCallSite          0x87C5E   /* E8 Game_OnReturnFromCutsceneOrLoad_RelinkAndDispatch */
+#define RVA_Game_OnReturnRelinkAndDispatch 0x881E0
+#define RVA_Player_PostLoadRefreshEquippedSlots 0x16DB40  /* (actor) */
+#define PAD_HELD_LO                     (0xE98D48 - RVA_PadBlock)  /* block offset: held key bits (menus read this) */
+#define PAD_PRESSED_HI                  (0xE98D4C - RVA_PadBlock)  /* block offset: pressed key bits */
+#define BTN_CANCEL                      0x2
+#define BTN_JOURNAL                     0x1000
+#define BTN_BAG                         0x2000
+
 /* camera */
 #define RVA_CameraState                 0xE980C0  /* CameraState_t `state` (368 B) */
 #define CAM_POS                         0x10      /* int32[3] Q12, the drawn centre */
@@ -137,6 +153,7 @@
 typedef void (__fastcall *PreTickFn)(void *actor);
 typedef void (__fastcall *InputTickFn)(void *block);
 typedef void *(__fastcall *CreatePlayerFn)(void *parentTask);
+typedef void (__fastcall *OpenMenuFn)(void *actor, int kind);
 
 extern uint8_t *g_base;
 #define RF4(rva)        ((void *)(g_base + (rva)))

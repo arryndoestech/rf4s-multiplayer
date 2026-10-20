@@ -575,6 +575,7 @@ static uint64_t __fastcall serialize_equipment_hook(void *actor)
 static char s_realStorage[MAX_PATH];     /* <storage base>\Rune Factory 4 Special */
 static char s_effStorage[MAX_PATH];      /* the folder the game really uses (guest: the redirected copy) */
 static float    s_viewOff[2];        /* per-PC render view offset (camera section) */
+static int      s_guestMenu;          /* guest menu: 1 requested, 2 swapped (open) */
 static int      s_curSlotFile = -1;   /* save file number (1..40) of the world being played */
 static GuestPayloadV1 s_pendingGuest; /* loaded from the sidecar, applied when the body spawns */
 static int      s_havePendingGuest;
@@ -706,6 +707,7 @@ static void maybe_spawn_guest(void)
     uint8_t *host, *g;
     int k, free = -1;
 
+    if (s_guestMenu == 2) return;   /* the guest body is in slot 0 while its menu is open */
     if (s_guestBody && p[1] != s_guestBody && p[2] != s_guestBody) s_guestBody = NULL;  /* destroyed */
     if (!s_worldLoaded) { s_arrived = 0; s_wasArriving = 0; return; }
     if (!s_arrived) {
@@ -1432,6 +1434,87 @@ static void __fastcall video_input_hook(void *block)
         RF4V(uint32_t, RVA_VideoSkipEdgeWord) |= 0x200;
 }
 
+/* ------------------------------------------------------------------ guest menus (DESIGN.md section 6) */
+
+/* The bag/camp menu is a scene transition (Trigger_ScriptAction_30): the world pauses (task-pool
+ * priority class < 4 stops ticking) and the menu reads "the player" from g_playerActor[0], the three
+ * page pointers in *g_itemDatabase, and its input from the global held word. When the guest presses
+ * the bag button, the menu is opened for the guest's body; when its transition spawns, slot 0 and the
+ * item pages are swapped to the guest's, and the guest's input drives the global pad block. The swap is
+ * undone after the return fix-up (Game_OnReturnFromCutsceneOrLoad_RelinkAndDispatch), which applies
+ * equipment changes to slot 0 - the guest. All of it runs in the lockstep tick, identically on both PCs. */
+static int  s_guestMenuSlot;      /* party slot the guest body occupied */
+static void *s_hostPages[3];
+static uint32_t s_guestMenuTick;
+
+static void guest_menu_swap(int on)
+{
+    void **p = party(), **inn = (void **)RF4(RVA_g_partyInner), *t;
+    uint8_t *db = RF4V(uint8_t *, RVA_g_itemDatabase);
+    int k = s_guestMenuSlot;
+    t = p[0]; p[0] = p[k]; p[k] = t;
+    t = inn[0]; inn[0] = inn[k]; inn[k] = t;
+    {   /* the global player record follows slot 0: swap it with the guest's (symmetric) */
+        uint8_t tmp[100], *glob = (uint8_t *)RF4(RVA_g_playerEquipmentBonus);
+        memcpy(tmp, glob, 100); memcpy(glob, s_guestRecord, 100); memcpy(s_guestRecord, tmp, 100);
+    }
+    if (db) {
+        if (on) {
+            s_hostPages[0] = *(void **)(db + 0x00); s_hostPages[1] = *(void **)(db + 0x08); s_hostPages[2] = *(void **)(db + 0x10);
+            *(void **)(db + 0x00) = s_pgEquip; *(void **)(db + 0x08) = s_pgBag; *(void **)(db + 0x10) = s_pgRune;
+        } else {
+            *(void **)(db + 0x00) = s_hostPages[0]; *(void **)(db + 0x08) = s_hostPages[1]; *(void **)(db + 0x10) = s_hostPages[2];
+        }
+    }
+}
+
+/* Inside the lockstep tick: the guest pressed the bag button (pressed bit 0x2000 in its pad block). */
+static void maybe_open_guest_menu(const uint8_t *p0, const uint8_t *p1)
+{
+    uint8_t *g = (uint8_t *)s_guestBody, *gi;
+    int k;
+    if (s_guestMenu == 1 && s_tick - s_guestMenuTick > 120) {   /* the transition never came */
+        mp_log("tick %u: guest menu did not open; cancelled", s_tick);
+        s_guestMenu = 0;
+    }
+    if (s_guestMenu || !g || !in_field() || overlay_open()) return;
+    if (!(*(const uint32_t *)(p1 + PAD_PRESSED_HI) & BTN_BAG)) return;
+    if (*(const uint32_t *)(p0 + PAD_PRESSED_HI) & (BTN_BAG | BTN_JOURNAL)) return;   /* host opens one this tick */
+    gi = *(uint8_t **)(g + ACTOR_INNER);
+    if (!gi || (*(uint32_t *)(gi + INNER_ACTION_FLAGS) & 0x40108)) return;
+    for (k = 1; k < 3; k++) if (party()[k] == g) break;
+    if (k == 3) return;
+    s_guestMenuSlot = k;
+    s_guestMenu = 1;
+    s_guestMenuTick = s_tick;
+    mp_log("tick %u: guest opens the bag menu", s_tick);
+    ((OpenMenuFn)RF4(RVA_Player_OpenMenuByKind))(g, MENU_KIND_BAG);
+}
+
+typedef void *(__fastcall *TaskSpawnFn)(void *parent, void *init, uint64_t mode, uint64_t prio);
+static void *__fastcall transition_spawn_hook(void *parent, void *init, uint64_t mode, uint64_t prio)
+{
+    if (s_guestMenu == 1 && init == RF4(RVA_Trigger_ScriptAction_30)) {
+        guest_menu_swap(1);
+        s_guestMenu = 2;
+        mp_log("tick %u: guest menu: slot 0 and item pages now the guest's", s_tick);
+    }
+    return ((TaskSpawnFn)RF4(RVA_Task_Spawn))(parent, init, mode, prio);
+}
+
+typedef uint64_t (__fastcall *VoidRetFn)(void);
+static uint64_t __fastcall menu_return_hook(void)
+{
+    uint64_t r = ((VoidRetFn)RF4(RVA_Game_OnReturnRelinkAndDispatch))();   /* applies equipment to slot 0 = guest */
+    if (s_guestMenu == 2) {
+        guest_menu_swap(0);
+        s_guestMenu = 0;
+        ((PreTickFn)RF4(RVA_Player_PostLoadRefreshEquippedSlots))(party()[0]);   /* host HUD icons + state */
+        mp_log("tick %u: guest menu closed; host restored", s_tick);
+    }
+    return r;
+}
+
 /* ------------------------------------------------------------------ local test mode */
 
 /* mode=local: one game, no network. The guest body is driven by a synthetic pad block: the stick
@@ -1459,6 +1542,22 @@ static void local_guest_input(uint8_t *out)
     }
     *(int16_t *)(out + (0xE98D58 - RVA_PadBlock)) = (int16_t)x;
     *(int16_t *)(out + (0xE98D5A - RVA_PadBlock)) = (int16_t)y;
+    {   /* numpad 0 = bag button; numpad . = cancel (held); RF4MP_LOCAL_MENU_AT_TICK scripts both */
+        uint32_t held = 0, pressed = 0;
+        static int prevKey;
+        int key = key_down(VK_NUMPAD0) != 0;
+        if (key && !prevKey) pressed |= BTN_BAG;
+        prevKey = key;
+        if (key_down(VK_DECIMAL)) held |= BTN_CANCEL;
+        if (getenv("RF4MP_LOCAL_MENU_AT_TICK")) {
+            uint32_t at = (uint32_t)atoi(getenv("RF4MP_LOCAL_MENU_AT_TICK"));
+            if (s_tick == at) pressed |= BTN_BAG;
+            if (s_tick >= at + 400 && s_tick < at + 410) held |= BTN_CANCEL;
+            if (s_tick >= at + 500 && s_tick < at + 510) held |= BTN_CANCEL;
+        }
+        *(uint32_t *)(out + PAD_HELD_LO) = held;
+        *(uint32_t *)(out + PAD_PRESSED_HI) = pressed;
+    }
 }
 
 /* ------------------------------------------------------------------ the tick hook */
@@ -1486,6 +1585,8 @@ static void __fastcall tick_hook(void *block)
     if (cfg.mode == MODE_LOCAL) {   /* one game: the host plays from the keyboard/pad, the guest is synthetic */
         void *before = s_guestBody;
         local_guest_input(s_curP1);
+        maybe_open_guest_menu(pad, s_curP1);
+        if (s_guestMenu == 2) memcpy(pad, s_curP1, PAD_BLOCK_SIZE);   /* the guest drives its menu */
         maybe_spawn_guest();
         if (s_guestBody && s_guestBody != before) s_localSpawnTick = s_tick;
         wrap_guest_pretick();
@@ -1570,6 +1671,8 @@ static void __fastcall tick_hook(void *block)
     memcpy(pad, s_in[0][slot], PAD_BLOCK_SIZE);
     memcpy(s_curP1, s_in[1][slot], PAD_BLOCK_SIZE);
     s_inHave[0][slot] = s_inHave[1][slot] = 0;
+    maybe_open_guest_menu(pad, s_curP1);
+    if (s_guestMenu == 2) memcpy(pad, s_curP1, PAD_BLOCK_SIZE);   /* the guest drives its menu, on both PCs */
 
     maybe_spawn_guest();
     wrap_guest_pretick();
@@ -1582,6 +1685,13 @@ static void __fastcall tick_hook(void *block)
                party()[0], party()[1], party()[2]);
     s_tick++;
 }
+
+/* ------------------------------------------------------------------ shared state for feature files (patch.h) */
+
+int   mp_session_running(void) { return s_state == S_RUNNING; }
+void *mp_guest_body(void)      { return s_guestMenu == 2 ? NULL : s_guestBody; }   /* NULL while the guest owns a menu */
+int   mp_is_host(void)         { return cfg.mode != MODE_GUEST; }
+uint32_t mp_tick(void)         { return s_tick; }
 
 /* ------------------------------------------------------------------ init */
 
@@ -1662,6 +1772,9 @@ void mp_init(void)
         for (i = 0; i < 7; i++) ok += hook_call(serSites[i], RVA_Save_SerializePlayerEquipment, (void *)serialize_equipment_hook);
         if (ok != 11) mp_log("player-record hooks: only %d/11 (the guest may overwrite the host's HP/RP record)", ok);
     }
+    if (!hook_call(RVA_TransitionSpawnCallSite, RVA_Task_Spawn, (void *)transition_spawn_hook)
+        || !hook_call(RVA_MenuReturnCallSite, RVA_Game_OnReturnRelinkAndDispatch, (void *)menu_return_hook))
+        mp_log("guest menu hooks failed; the guest cannot open menus");
     if (!hook_call(RVA_CommitTargetCallSite, RVA_Camera_CommitTargetAndClampToBounds, (void *)commit_target_hook)
         || !hook_call(RVA_BuildViewCallSite, RVA_Camera_BuildViewMatrices, (void *)build_view_hook)
         || !hook_call(RVA_RenderPassCallSite, RVA_RenderPass, (void *)render_pass_hook))
