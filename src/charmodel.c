@@ -20,7 +20,10 @@
  * Clip side (own-rig characters only): see cm_posttick. Every clip of a monster set is
  * set +0 .. +n-1, set = rec +302 + 12584, and the game's ladder is shared with the human one up to
  * index 12 (wait, fidget, walk, run, 4 hurts, 3 knockdowns, getup, lie); index 13 + k = attack k
- * (Actor_BeginAttackOrSkill: ordinal = anim_offset + 14). */
+ * (Actor_BeginAttackOrSkill: ordinal = anim_offset + 14).
+ *
+ * The camp menu's Equipment-tab figure is a separate char-0 actor: dressed at its spawn and, for an own
+ * rig, given the monster's wait clip each frame (see dress_figure / cm_figure_tick). */
 #include <windows.h>
 #include <string.h>
 #include <wchar.h>
@@ -53,6 +56,12 @@
 #define CM_RVA_Actor_ApplyNpcOutfitVariant  0xA49B0   /* (actor, u16 variant) -> 1 applied / 0 refused; entry detoured */
 #define CM_RVA_OutfitAttachSite             0xA4AE8   /* its only call: Resource_AttachToTask(actor, file, 1) */
 #define CM_RVA_Resource_AttachToTask        0x9F100   /* (actor, file index, 1 = skinned model) */
+/* the camp menu's player figure (Equipment tab; DESIGN.md section 9, "Camp menu figure") */
+#define CM_RVA_Player_StartAnimSequence     0x9F680   /* (actor, ordinal): binds +0x222 + ordinal - 1 (char 0: no override) */
+#define CM_RVA_FigureSpawnSite              0x23569   /* rf4CampMenuEquip_Step29_SpawnFigurineAndButton: call [fp](task, 0, 0, 11264, 0) */
+#define CM_RVA_FigureTickSite               0x2268B   /* BagMenu_TickSyncEquipIcons: call [fp](work +0xF8 figure task, &pos) every frame */
+#define CM_RVA_fp_SpawnCharByIdAndVariant   0xE6EC38  /* = Actor_SpawnByCharIdWithVariantAndScale (+0x37350), set by NpcInfoApi_Register */
+#define CM_RVA_fp_PreviewSetPosition        0xE6EC40  /* = Character_TickPose3DPreview_Wrapper (+0x376A0) */
 
 #define CM_ARC_NPC_PARAM    14812   /* rom:/param/rf3NpcParam.bin: record = data + 308*id + 28 */
 #define CM_ARC_NPC_NAMES    16369   /* rom:/textAndData/text/rf3TxtNpc_split2_1 (.jpn id; the game swaps the locale), entry = char id */
@@ -71,6 +80,11 @@ static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; 
     { CM_RVA_Memory_Free,                   12, {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x54,0x24,0x10,0x57,0x48}, "Memory_Free" },
 };
 
+/* the camp menu figure sites: FF 15 rel32 (call through the NpcInfoApi pointers) -> E8 rel32 thunk + 90 */
+static const uint8_t s_figSpawnBytes[6] = { 0xFF,0x15,0xC9,0xB6,0xE4,0x00 };   /* -> +0xE6EC38 */
+static const uint8_t s_figTickBytes[6]  = { 0xFF,0x15,0xAF,0xC5,0xE4,0x00 };   /* -> +0xE6EC40 */
+static const uint8_t s_startAnimHead[12] = { 0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x20,0x48,0x8B };
+
 /* ---------------------------------------------------------------- offsets */
 #define A_TASK          0x000
 #define A_CHAR_ALT      0x00C   /* written by the transform (current appearance char) */
@@ -81,6 +95,8 @@ static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; 
 #define A_ANIM_ID       0x1D0   /* bound clip file index */
 #define A_MODEL_RES     0x1D8   /* attached model file index (Resource_AttachToTask writes it first) */
 #define A_CB_ANIM_END   0x048   /* actor callback Actor_ApplyNpcOutfitVariant calls after the attach */
+#define A_FLAGS         0x010   /* bit 3: the actor takes outfit / model changes (Actor_ApplyNpcOutfitVariant's gate) */
+#define A_SCALE         0x088   /* i32 x, y, z (Q12) */
 #define A_OUTFIT        0x1E8   /* u16 */
 #define A_MODEL_BASE    0x220   /* u16 model_res_id */
 #define A_ANIM_BASE     0x222   /* u16 */
@@ -122,6 +138,8 @@ typedef char  (__fastcall *LoadStrFn)(TextBuffer *out, unsigned int archive, int
 typedef void  (__fastcall *MemFreeFn)(int64_t pool, void *ptr);
 typedef int64_t (__fastcall *OutfitFn)(void *actor, uint32_t variant);
 typedef void  (__fastcall *AttachFn)(void *actor, int index, int mode);
+typedef void  (__fastcall *StartAnimFn)(void *actor, uint32_t ordinal);
+typedef void *(__fastcall *FigSpawnFn)(void *parent, uint32_t chr, uint32_t variant, uint32_t scale, uint8_t team);
 
 /* ---------------------------------------------------------------- the list */
 typedef struct {
@@ -161,6 +179,10 @@ static int  s_leaks;
 static int  s_settled;           /* field up, no fade / arrival (set by charmodel_tick) */
 static uint8_t *s_wrapTask;      /* task whose +0x40 we replaced */
 static struct { uint8_t *task; int had; } s_hide[3];
+/* the camp menu figure (Equipment tab) */
+static int  s_figHooked, s_figOff;
+static uint8_t *s_fig;           /* figure actor dressed by us (compared, never dereferenced) */
+static int  s_figChar;           /* the costume it wears */
 
 /* the monster clip sampled on top of the human one */
 static struct {
@@ -648,6 +670,132 @@ static void install_outfit_hook(void)
     s_outfitHooked = 1;
 }
 
+/* ---------------------------------------------------------------- the camp menu figure */
+
+/* The Equipment tab's 3D figure is its own actor: rf4CampMenuEquip_Step29_SpawnFigurineAndButton spawns it
+ * through Actor_SpawnByCharIdWithVariantAndScale(task, 0, 0, 11264, 0) (Actor_SpawnAtPos char 0 = a
+ * "char_npc" Lest/Frey by the player's control flag, then the player's outfit +488 through
+ * Actor_ApplyNpcOutfitVariant), and plays ordinal 1 on it. Dressed here the way Actor_ApplyNpcOutfitVariant
+ * changes its body: Resource_AttachToTask(figure, file, 1), then its +0x48 callback
+ * (Npc_FinalizeTeleportAndNotify: binds an idle clip, idle state). The figure gets the costume file the
+ * player shows (its variant of the real outfit), the player's scale (the transform's rf3NpcParam +28,
+ * times the menu's 11264), and for the human rig the player's clip set (14497 / 14255 by gender). */
+static void dress_figure(uint8_t *f, uint8_t *a, uint32_t scale)
+{
+    const Entry *e = s_entry;
+    uint16_t file = s_wantRes ? s_wantRes : e->model;
+    ActorFn cb;
+    int k;
+    if (!(AT(uint8_t, f, A_FLAGS) & 8) || !AT(void *, f, A_NODE) || !charmodel_is_model_file(file)) return;
+    if (!scale) scale = 11264;
+    AT(uint16_t, f, A_MODEL_BASE) = e->model;
+    AT(int32_t, f, A_OUTFIT_BASE) = OUTFIT_LOCK;   /* no outfit variant of the Lest/Frey files on top of it */
+    AT(uint16_t, f, A_OUTFIT) = 0;
+    if (e->kind == 1) AT(uint16_t, f, A_ANIM_BASE) = AT(uint16_t, a, A_ANIM_BASE);
+    for (k = 0; k < 3; k++)
+        AT(int32_t, f, A_SCALE + 4 * k) = (int32_t)(((int64_t)AT(int32_t, a, A_SCALE + 4 * k) * scale) >> 12);
+    ((AttachFn)RF4(CM_RVA_Resource_AttachToTask))(f, file, 1);
+    cb = AT(ActorFn, f, A_CB_ANIM_END);
+    if (cb) cb(f);
+    s_fig = f;
+    s_figChar = s_cur;
+    mp_log("charmodel: camp menu figure wears %s (file %u)", e->name, file);
+}
+
+/* call site +0x23569 (was call [Companion_SpawnCharByIdAndVariant_fp]): the game's spawn, then the costume */
+static void *__fastcall cm_figure_spawn(void *parent, uint32_t chr, uint32_t variant, uint32_t scale, uint8_t team)
+{
+    void *t = RF4V(FigSpawnFn, CM_RVA_fp_SpawnCharByIdAndVariant)(parent, chr, variant, scale, team);
+    uint8_t *a = s_ok ? party()[0] : NULL, *f;
+    s_fig = NULL;
+    if (!t || (uint16_t)chr || s_figOff || !s_cur || !s_entry || !a || a != s_actor || s_suspended) return t;
+    f = AT(uint8_t *, t, T_WORK);
+    if (!f) return t;
+    __try {
+        dress_figure(f, a, scale);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        s_figOff = 1;
+        s_fig = NULL;
+        mp_log("charmodel: fault while dressing the camp menu figure; it shows your own character from now on");
+    }
+    return t;
+}
+
+/* Own rig, every frame from BagMenu_TickSyncEquipIcons (before the figure's pose update): the figure keeps
+ * the human clip set, so the game's own binds (ordinal 1 after the spawn, the first tick's idle pick) are
+ * human clips; once one is bound, the monster's wait clip (its set +0, index 0) is bound instead with
+ * Player_StartAnimSequence(figure, 1) over the monster set, looping (the pose update and the idle state only
+ * rebind an ended, non-looping clip). Held items are hidden as on the field player. */
+static void __fastcall cm_figure_tick(void *task)
+{
+    const Entry *e = s_entry;
+    uint8_t *f, *stats, *node;
+    int k;
+    if (!task || !s_fig || s_figOff || !e || e->kind != 2 || s_figChar != s_cur) return;
+    __try {
+        f = AT(uint8_t *, task, T_WORK);
+        if (f != s_fig || !(node = AT(uint8_t *, f, A_NODE)) || !AT(void *, f, A_MODEL)) return;
+        if ((stats = AT(uint8_t *, f, A_STATS)) != NULL)
+            for (k = 0; k < 3; k++) {
+                uint8_t *t = AT(uint8_t *, stats, STATS_EQ_TASK + 8 * k), *w;
+                if (t && (w = AT(uint8_t *, t, T_WORK)) != NULL) AT(uint32_t, w, 32) |= EQW_HIDE;
+            }
+        if (AT(uint32_t, f, A_ANIM_ID) != e->clipBase && AT(uint16_t, f, A_ANIM_BASE)) {
+            uint16_t base = AT(uint16_t, f, A_ANIM_BASE);
+            AT(uint16_t, f, A_ANIM_BASE) = e->clipBase;
+            ((StartAnimFn)RF4(CM_RVA_Player_StartAnimSequence))(f, 1);
+            AT(uint16_t, f, A_ANIM_BASE) = base;   /* +0x1D0 keeps the monster file: the next clear releases it */
+            AT(uint32_t, AT(uint8_t *, f, A_NODE), M_FLAGS) |= 4u;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        s_figOff = 1;
+        mp_log("charmodel: fault in the camp menu figure's clip; it shows your own character from now on");
+    }
+}
+
+/* Both sites are "call [rip+fp]" (6 bytes) -> "call thunk; nop". The spawn thunk jumps to cm_figure_spawn
+ * (an ordinary call: same arguments). The tick thunk keeps rcx, rdx, r8, r9, xmm0..5 and the stack as the
+ * site left them (the pose update reads its angle and height flag from the caller's stack slots and xmm2/3),
+ * calls cm_figure_tick(rcx), then jumps through the game's pointer. */
+static void install_figure_hooks(void)
+{
+    uint8_t *spawnSite = (uint8_t *)RF4(CM_RVA_FigureSpawnSite), *tickSite = (uint8_t *)RF4(CM_RVA_FigureTickSite);
+    uint8_t *ts, *tt, call[6];
+    int n = 0, k;
+    int32_t rel;
+    if (memcmp(spawnSite, s_figSpawnBytes, 6) || memcmp(tickSite, s_figTickBytes, 6)
+        || memcmp(RF4(CM_RVA_Player_StartAnimSequence), s_startAnimHead, sizeof s_startAnimHead)) {
+        mp_log("charmodel: camp menu figure sites have unexpected bytes; the figure shows your own character");
+        return;
+    }
+    ts = exec_alloc(16);
+    tt = exec_alloc(128);
+    if (!ts || !tt) { mp_log("charmodel: no thunk memory; the camp menu figure shows your own character"); return; }
+    ts[0] = 0xFF; ts[1] = 0x25; *(uint32_t *)(ts + 2) = 0; *(uint64_t *)(ts + 6) = (uint64_t)(uintptr_t)cm_figure_spawn;
+    tt[n++] = 0x51; tt[n++] = 0x52; tt[n++] = 0x41; tt[n++] = 0x50; tt[n++] = 0x41; tt[n++] = 0x51;   /* push rcx, rdx, r8, r9 */
+    tt[n++] = 0x48; tt[n++] = 0x81; tt[n++] = 0xEC; *(uint32_t *)(tt + n) = 0x88; n += 4;          /* sub rsp, 88h (16-aligned) */
+    for (k = 0; k < 6; k++) {                                                                        /* movups [rsp+20h+16k], xmmk */
+        tt[n++] = 0x0F; tt[n++] = 0x11; tt[n++] = (uint8_t)(0x44 | (k << 3)); tt[n++] = 0x24; tt[n++] = (uint8_t)(0x20 + 16 * k);
+    }
+    tt[n++] = 0x48; tt[n++] = 0xB8; *(uint64_t *)(tt + n) = (uint64_t)(uintptr_t)cm_figure_tick; n += 8;   /* mov rax, fn */
+    tt[n++] = 0xFF; tt[n++] = 0xD0;                                                                  /* call rax */
+    for (k = 0; k < 6; k++) {                                                                        /* movups xmmk, [rsp+20h+16k] */
+        tt[n++] = 0x0F; tt[n++] = 0x10; tt[n++] = (uint8_t)(0x44 | (k << 3)); tt[n++] = 0x24; tt[n++] = (uint8_t)(0x20 + 16 * k);
+    }
+    tt[n++] = 0x48; tt[n++] = 0x81; tt[n++] = 0xC4; *(uint32_t *)(tt + n) = 0x88; n += 4;          /* add rsp, 88h */
+    tt[n++] = 0x41; tt[n++] = 0x59; tt[n++] = 0x41; tt[n++] = 0x58; tt[n++] = 0x5A; tt[n++] = 0x59;   /* pop r9, r8, rdx, rcx */
+    tt[n++] = 0x48; tt[n++] = 0xB8; *(uint64_t *)(tt + n) = (uint64_t)(uintptr_t)RF4(CM_RVA_fp_PreviewSetPosition); n += 8;
+    tt[n++] = 0xFF; tt[n++] = 0x20;                                                                  /* jmp [rax] */
+    FlushInstructionCache(GetCurrentProcess(), ts, 16);
+    FlushInstructionCache(GetCurrentProcess(), tt, 128);
+    call[0] = 0xE8; call[5] = 0x90;
+    rel = (int32_t)(tt - (tickSite + 5)); memcpy(call + 1, &rel, 4);
+    if (!patch_bytes(CM_RVA_FigureTickSite, s_figTickBytes, call, 6, "camp menu figure tick (costume clip)")) return;
+    rel = (int32_t)(ts - (spawnSite + 5)); memcpy(call + 1, &rel, 4);
+    if (!patch_bytes(CM_RVA_FigureSpawnSite, s_figSpawnBytes, call, 6, "camp menu figure spawn (costume)")) return;
+    s_figHooked = 1;
+}
+
 static void apply(uint8_t *a, const Entry *e)
 {
     uint16_t of = AT(uint16_t, a, A_OUTFIT);
@@ -712,6 +860,7 @@ void charmodel_install(void)
     }
     s_ok = 1;
     if (!s_outfitHooked) install_outfit_hook();
+    if (!s_figHooked) install_figure_hooks();
     s_want = options_model();
     if (GetEnvironmentVariableA("RF4MP_TEST_MODEL", buf, sizeof buf)) { s_want = atoi(buf); s_test = 1; }
     mp_log("charmodel: installed, chosen char %ld%s", (long)s_want, s_test ? " (RF4MP_TEST_MODEL)" : "");
