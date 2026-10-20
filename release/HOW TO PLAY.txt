@@ -50,6 +50,19 @@ GUEST (joining a friend)
    host's PC whenever the host saves.
 
 
+HOST AND GUEST ON THE SAME PC
+-----------------------------
+Two copies of the game can run on one PC (e.g. to test, or for two people
+taking turns at one PC). The rf4mp.ini settings stay as they are; the two
+.bat files override them:
+1. Double-click "Start host.bat" and load your save in that window.
+2. When the host is in its world, double-click "Start guest (same PC).bat".
+3. In the second window press STORY MODE: it joins the first window's world.
+Only the window in front receives the keyboard; click a window to control it.
+The guest plays on a copy of the host's saves, so your own saves are only ever
+written by the host window.
+
+
 IN GAME
 -------
 F9          options panel: shared gold / materials / shipping bin, friendly fire,
