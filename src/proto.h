@@ -17,6 +17,7 @@ enum { M_SAVES = 1, M_PLAYER, M_LOADED, M_DELTA, M_FULL, M_PAYLOAD, M_TEXT, M_OP
 #define PF_IN_WORLD 0x01   /* arrived in the field of a loaded world */
 #define PF_IN_BED   0x02   /* waiting in bed for the night (sleep.c) */
 #define PF_NIGHT    0x04   /* the night is being processed */
+#define PF_BED_GO   0x08   /* host: everyone is in bed, the beds start now (before the host's own fade) */
 #define MAX_PEERS   4      /* peer 0 = host, 1..3 = guests */
 
 #pragma pack(push, 1)

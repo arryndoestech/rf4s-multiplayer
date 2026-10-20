@@ -82,6 +82,7 @@ static uint64_t __fastcall bed_op_hook(void *ctx, void *vm)
             return 1;
         }
         s_waiting = 0;   /* everyone is in bed: the normal sleep runs; mp keeps "in bed" set through the night */
+        mp_bed_go();     /* host: release the guests' beds now, together with this one */
         mp_log("frame %u: everyone is in bed", mp_tick());
     }
     return ((OpFn)RF4(RVA_Bed_TickSleepSequence))(ctx, vm);

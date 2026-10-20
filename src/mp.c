@@ -1572,11 +1572,19 @@ int mp_all_in_bed(void)
 {
     int i;
     if (!(s_myFlags & PF_IN_BED)) return 0;
-    if (cfg.mode == MODE_GUEST) return s_guestSynced && (s_peer[0].flags & PF_NIGHT);
+    if (cfg.mode == MODE_GUEST) return s_guestSynced && (s_peer[0].flags & (PF_BED_GO | PF_NIGHT));   /* the host's go, or its night */
     if (!options_get(OPT_SLEEP_TOGETHER)) return 1;
     for (i = 1; i < MAX_PEERS; i++)
         if (s_peer[i].synced && !(s_peer[i].flags & (PF_IN_BED | PF_NIGHT))) return 0;
     return 1;
+}
+
+/* sleep.c, host: every player is in bed and the host's bed lets go now. The go goes out in the
+ * player state at once, so the guests' beds start together with the host's, not after its fade. */
+void mp_bed_go(void)
+{
+    if (cfg.mode == MODE_GUEST || !mp_others_present()) return;
+    s_myFlags |= PF_BED_GO;
 }
 
 int mp_others_present(void)
@@ -1665,7 +1673,7 @@ static void host_morning(void)
     s_morningPending = 0;
     s_night++;
     s_inNight = 0;
-    s_myFlags &= (uint8_t)~(PF_IN_BED | PF_NIGHT);
+    s_myFlags &= (uint8_t)~(PF_IN_BED | PF_NIGHT | PF_BED_GO);
     ss_rebaseline();   /* the new morning is the baseline; each guest gets it in full */
     for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_full(i);
     mp_log("night %u: the morning was sent to everyone%s", s_night, ready ? "" : " (some guests did not sleep in time)");
