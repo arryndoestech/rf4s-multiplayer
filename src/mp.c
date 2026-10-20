@@ -400,6 +400,7 @@ typedef struct {
     int16_t  slotFile;      /* the slot the peer has loaded (-1: at the title) */
     int      synced;        /* host: the peer plays the host's world and has its full snapshot */
     uint8_t  flags;
+    uint16_t room;          /* the room its player is in (PuppetState.map) */
     DWORD    lastState;
 } Peer;
 
@@ -567,6 +568,10 @@ static int guest_join(const char *folder)
     for (;;) {
         if (net_poll(&ev)) {
             int saves = ev.type == NET_EV_MSG && ev.len > 0 && ev.data[0] == M_SAVES;
+            if (ev.type == NET_EV_MSG && ev.len >= (int)sizeof(MsgOptions) && ev.data[0] == M_OPTIONS) {
+                options_apply_session_bits(((MsgOptions *)ev.data)->bits);   /* sent ahead of the saves */
+                mp_log("host options received (%08X)", ((MsgOptions *)ev.data)->bits);
+            }
             int ok = saves && unpack_saves(folder, ev.data, ev.len);
             net_free(ev.data);
             if (saves) return ok;
@@ -887,6 +892,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             int from = cfg.mode == MODE_HOST ? peer : m->from, i;
             if (from < 0 || from >= MAX_PEERS || from == s_me) break;
             s_peer[from].flags = m->flags;
+            s_peer[from].room = m->st.map;
             s_peer[from].lastState = GetTickCount();
             if (cfg.mode == MODE_HOST) {   /* relay to the other guests */
                 m->from = (uint8_t)peer;
@@ -1205,6 +1211,31 @@ int      mp_session_running(void) { return mp_others_present(); }
 int      mp_is_host(void)         { return cfg.mode != MODE_GUEST; }
 uint32_t mp_tick(void)            { return s_tick; }
 
+/* Shared monsters: per map, the lowest player index on that map simulates them (the host when it
+ * is there). Another player counts as on my map when its state is fresh, it is in the field and its
+ * room is mine. */
+static int peer_on_my_map(int i)
+{
+    if (i == s_me || i < 0 || i >= MAX_PEERS || !s_peer[i].lastState) return 0;
+    if (GetTickCount() - s_peer[i].lastState > 2000 || !(s_peer[i].flags & PF_IN_WORLD)) return 0;
+    if (cfg.mode == MODE_HOST ? !s_peer[i].synced : !s_guestSynced) return 0;
+    return s_peer[i].room == RF4V(uint16_t, RVA_g_currentRoomId);
+}
+
+int mp_map_authority(void)
+{
+    int i;
+    for (i = 0; i < s_me; i++) if (peer_on_my_map(i)) return 0;
+    return 1;
+}
+
+int mp_players_on_my_map(void)
+{
+    int i, n = 0;
+    for (i = 0; i < MAX_PEERS; i++) n += peer_on_my_map(i);
+    return n;
+}
+
 /* overlay.cpp: hooks an RF4S.exe import, and reads the session for its panel */
 void *mp_hook_import(const char *dll, const char *func, void *dest) { return hook_import(dll, func, dest); }
 
@@ -1293,6 +1324,7 @@ static void __fastcall tick_hook(void *block)
         net_shutdown();
         s_netUp = 0;
         puppet_world_unloading();
+        locks_reset();
         memset(s_peer, 0, sizeof s_peer);
         s_guestSynced = 0;
         set_title("Rune Factory 4 Special");

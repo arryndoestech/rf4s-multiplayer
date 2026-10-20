@@ -104,7 +104,7 @@ static const ss_region_t g_state_regions[] = {
     /* ---- farm fields (9 fields incl. dungeon fields) ---- */
     /* g_currentMapTiles (+0xE95D50) = the "ffarm" task work (FarmFieldTask_Spawn +0x184356, spawned
      * once per world by Game_BootMainWorld). +72: 9 pointers to 76 tiles x 64 B; the saved part
-     * of a tile is qword +0 and dword +8 (file +0x1AEA4). +144: 9 pointers to 18 soil records x
+     * of a tile is qword +0 and dword +8 (file +0x18EA4). +144: 9 pointers to 18 soil records x
      * 16 B (file +0x1AEB4). +216: pointer to 8 x 128 B dynamic tile objects (file +0x1B8D4). */
     SSR_PTR2("crop_tiles",    0xE95D50, 72,  9, 8, 0, 12,   76, 64, SS_HOST_WINS, 0, SSF_CUSTOM),
     SSR_PTR2("soil_records",  0xE95D50, 144, 9, 8, 0, 288,  1,  0,  SS_HOST_WINS, 0, 0),
