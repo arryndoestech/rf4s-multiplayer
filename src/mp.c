@@ -8,7 +8,7 @@
  *   - the guest's own character (record, skills, items) is uploaded to the host, which keeps it in the
  *     per-slot sidecar rf4_sNN_mp.sav (sidecar.c) when it saves.
  * The guest's storage is redirected to a copy of the host's save folder, received when it joins.
- * See DESIGN.md section 2. Every RF4S.exe address lives in rf4s.h and is documented in DESIGN.md §10. */
+ * See DESIGN.md section 2. Every RF4S.exe address lives in rf4s.h and is documented in DESIGN.md section 15. */
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>

@@ -1,4 +1,4 @@
-/* world.c - live refresh of the shared world (docs_world.md).
+/* world.c - live refresh of the shared world (DESIGN.md section 5).
  *
  * The state sync writes received bytes straight into memory. world.c makes the game's live objects
  * on the current map follow those bytes (crop and debris sprites, map objects, placed furniture,

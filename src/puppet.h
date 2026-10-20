@@ -1,7 +1,7 @@
 /* puppet.c: the other players' bodies on this PC.
  * A puppet is a player actor (Player_CreatePlayerActorTask) that is NOT in g_playerActor[], has
  * its task hooks replaced (no input, no physics, no hit volumes, no triggers) and is driven only
- * by received PuppetState. See docs_puppet.md. */
+ * by received PuppetState. See DESIGN.md section 7. */
 #pragma once
 #include <stdint.h>
 

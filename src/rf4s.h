@@ -1,6 +1,6 @@
 /* RF4S.exe addresses used by the multiplayer mod.
  * Every value is an RVA from the RF4S.exe image base (read from the IDB).
- * DESIGN.md section 8 documents each structure and the offsets used. */
+ * DESIGN.md section 15 documents each structure and the offsets used. */
 #pragma once
 #include <stdint.h>
 

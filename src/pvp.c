@@ -1,4 +1,4 @@
-/* pvp.c: optional friendly fire (PvP) between players. See pvp.h and docs_pvp.md.
+/* pvp.c: optional friendly fire (PvP) between players. See pvp.h and DESIGN.md section 8.
  *
  * Hit system recap (HitTask_Tick +0x243260): every frame, actors register hit volumes (448-byte
  * records: actor +0xE8 body, +0xF0 AttackInfo, +0xF8) with HitTask_RegisterChildTaskInChannels

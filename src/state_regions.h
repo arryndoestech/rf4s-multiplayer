@@ -3,7 +3,7 @@
  * source listed here, rf3BackupLoadDataApply (+0x7F770), Save_DeserializeInventory (+0x7F1E0)
  * and MonsterFarm_RestoreFromSaveData (+0x1E2F10) write them back, and
  * rf3BackupContinueJustInit (+0x81010) restores the "persisted in place" save-buffer fields.
- * The full catalogue (shared, per-player, ephemeral, with evidence) is docs_state_catalogue.md.
+ * The full catalogue (shared, per-player, ephemeral, with evidence) is DESIGN.md section 5.
  *
  * All addresses are RVAs from the RF4S.exe image base. "file +0xNNNN" is the offset of the
  * matching field in rf4_sNN.sav (the live save buffer g_slotSave_checksum +0xE728F8 = file +0).

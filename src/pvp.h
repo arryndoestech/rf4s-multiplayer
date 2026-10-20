@@ -1,4 +1,4 @@
-/* pvp.c: optional friendly fire between players (host toggle, default off). See docs_pvp.md.
+/* pvp.c: optional friendly fire between players (host toggle, default off). See DESIGN.md section 8.
  *
  * Attacker PC: the puppet's own body volume is registered in hit channel 7 (unused by the game),
  * and only the LOCAL player's attack volume (and the spells it casts, which copy its masks) test

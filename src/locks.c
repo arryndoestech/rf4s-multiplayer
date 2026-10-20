@@ -1,4 +1,4 @@
-/* Per-container locks against item duplication (docs_locks.md).
+/* Per-container locks against item duplication (DESIGN.md section 9).
  *
  * Every hook here runs on the game thread. RVAs were read from the RF4S.exe IDB (2026-10-20);
  * every site is byte-checked before it is written (hook_call / patch_bytes refuse otherwise). */

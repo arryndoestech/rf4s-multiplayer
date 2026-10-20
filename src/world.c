@@ -1,4 +1,4 @@
-/* world.c - live refresh of the shared world. docs_world.md has the evidence for every address.
+/* world.c - live refresh of the shared world. DESIGN.md section 5 has the details, section 15 every address.
  *
  * 1. Map objects. The region engine writes received bytes into memory; the game's live objects on
  *    the current map are built from those bytes only when the map loads. world_write_hook notes

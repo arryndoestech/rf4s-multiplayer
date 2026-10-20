@@ -1,4 +1,4 @@
-/* Game-independent UDP transport for the multiplayer mod (DESIGN.md section 2, "Pieces").
+/* Game-independent UDP transport for the multiplayer mod (DESIGN.md section 4).
  *
  * One UDP socket per context, owned by a background thread that receives, acks, resends, pings and
  * times peers out, so a frozen game thread (window drag, loading) never drops the link. The game

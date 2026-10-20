@@ -10,7 +10,7 @@
  *     only (no physics integration, no hazards, no HitTask registration = no push, no damage);
  *     destroy = a wrapper that keeps g_playerActor[], g_playerEquipmentBonus and the HUD intact;
  *   - its position, facing, model and animation are written from received PuppetState.
- * No exe code is patched. See docs_puppet.md for the evidence behind every RVA and offset. */
+ * No exe code is patched. See DESIGN.md section 7 (and section 15 for every RVA). */
 #include <windows.h>
 #include <string.h>
 #include <math.h>
@@ -38,7 +38,7 @@
 #define PUP_RVA_nsFileArchive_Load                0x241A50  /* (file index, flags 0x40, -, -) -> data, refcounted */
 #define PUP_RVA_nsFileArchive_Release             0x241B80  /* (file index, 0) */
 #define PUP_RVA_Resource_AttachToTask             0x9F100   /* (actor, file index, 1 = skinned model) */
-/* held models and the carried item (docs_puppet.md section 11) */
+/* held models and the carried item (DESIGN.md section 7) */
 #define PUP_RVA_Actor_EquipStartingItemByNpcParam 0xD4630   /* (actor, item id, 0.0f, slot or NULL, 0.0f) -> equip task; the visual half of Player_OnEquipChanged */
 #define PUP_RVA_Item_SpawnVisualTask              0xE9A20   /* (parent task, 28-byte item record) -> "item" task (icon sprite actor) */
 #define PUP_RVA_CarriedItem_TickSpriteFollowCarrier 0xEC520 /* node +136 callback of a carried item (stored, not called) */

@@ -1,4 +1,4 @@
-/* locks.c: one player per shared container at a time (see docs_locks.md).
+/* locks.c: one player per shared container at a time (see DESIGN.md section 9).
  *
  * Containers are the shared item pages under *g_itemDatabase (+0xE6EED0), named by page index:
  * 3 fridge, 4 storage chest, 5 bookshelf, 6 weapon rack, 7 wardrobe, 8 tool box, 9 shipping bin,

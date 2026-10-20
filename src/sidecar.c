@@ -1,5 +1,5 @@
 /* Per-slot sidecar file rf4_sNN_mp.sav: the guests' own state, next to the host's slot save.
- * See DESIGN.md section 6 (guest persistence). Container only; the payload layout is guest.c's.
+ * See DESIGN.md section 6. Container only; the payload layout is guest.c's.
  *
  *   +0  "RF4G"  u16 version  u16 record count
  *   +8  u32 CRC-32 of every byte after this field
