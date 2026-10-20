@@ -305,13 +305,18 @@ static void track_arrival(void)
 
 /* ------------------------------------------------------------------ the player's own character */
 
-/* Payload v3 (3,328 B), per player, kept in the sidecar: live stats (stats+0..+27), the 100-byte
+/* Payload v4 (3,340 B), per player, kept in the sidecar: live stats (stats+0..+27), the 100-byte
  * progression record (stats+416..+515: base stats, level u16 at +440, xp u32 at +444), the 40 skills
- * {u32 level, u32 xp} behind actor+0x138, the held item (actor+496, 28 B), outfit (actor+488), gender
- * (actor+568 bit 0x8000000), watering-can charges (ActorInner+1855), and the item records of the
- * equipment (11), bag (60) and rune (30) pages of *g_itemDatabase. */
-#define GUEST_PAYLOAD_VERSION 3
-#define PAYLOAD_V2_BYTES 3312       /* version 2 = version 3 without the wallet */
+ * {u32 level, u32 xp} behind actor+0x138, the active food buff (actor+496, 28 B, and its timer
+ * actor+528), outfit (actor+488), gender (actor+568 bit 0x8000000), watering-can charges
+ * (ActorInner+1855), the item records of the equipment (11), bag (60) and rune (30) pages of
+ * *g_itemDatabase, the wallet (used when gold/materials are not shared) and the Rune Medals.
+ * The item in hand is equipment slot 0 (Player_TickConsumeHeldItemAndApplyEffect reads it there).
+ * v2 (3,312 B) = v3 without the wallet; v3 (3,328 B) = v4 without the timer and medals. In v2/v3 the
+ * 28 bytes at +452 were called "held item"; they are the food buff, restored only with its timer. */
+#define GUEST_PAYLOAD_VERSION 4
+#define PAYLOAD_V2_BYTES 3312
+#define PAYLOAD_V3_BYTES 3328
 #define ITEM_REC   28                  /* the 28-byte item record at the start of every 48-byte slot */
 #define SLOT_SIZE  48
 #define PAGE_HDR   24
@@ -324,7 +329,7 @@ typedef struct {
     uint8_t  stats_live[28];
     uint8_t  record[100];
     uint8_t  skills[320];
-    uint8_t  held[28];
+    uint8_t  food_buff[28];                  /* actor +496 */
     uint16_t outfit;
     uint8_t  is_frey;
     uint8_t  watering_can;
@@ -332,7 +337,11 @@ typedef struct {
     uint8_t  bag[BAG_SLOTS][ITEM_REC];
     uint8_t  rune[RUNE_SLOTS][ITEM_REC];
     uint32_t wallet[4];                      /* v3: gold, lumber, stone, compost (used when not shared) */
+    uint32_t food_timer;                     /* v4: actor +528 */
+    uint32_t rune_medals;                    /* v4: rf4_sys.sav +0x2C, this player's own */
+    uint32_t reserved;                       /* v4: 0 */
 } GuestPayload;
+typedef char guest_payload_size_check[(sizeof(GuestPayload) == 3340) ? 1 : -1];
 #pragma pack(pop)
 
 static uint8_t *item_page(int which)   /* 0 equip, 1 bag, 2 rune */
@@ -352,7 +361,9 @@ static int capture_self(GuestPayload *g)
     g->version = GUEST_PAYLOAD_VERSION;
     if (stats) { memcpy(g->stats_live, stats, 28); memcpy(g->record, stats + STATS_RECORD, 100); }
     if (skills) memcpy(g->skills, skills, 320);
-    memcpy(g->held, actor + ACTOR_HELD_ITEM, 28);
+    memcpy(g->food_buff, actor + ACTOR_FOOD_BUFF, 28);
+    g->food_timer = *(uint32_t *)(actor + ACTOR_FOOD_TIMER);
+    g->rune_medals = RF4V(uint32_t, RVA_g_runeMedals);
     g->outfit = (uint16_t)charmodel_real_outfit(*(uint16_t *)(actor + ACTOR_OUTFIT));
     g->is_frey = (*(uint32_t *)(actor + ACTOR_CONTROL_FLAGS) & 0x8000000) == 0;
     if (inner) g->watering_can = inner[INNER_WATERING_CAN];
@@ -399,7 +410,17 @@ static void apply_self(const GuestPayload *g)
         /* Equipment_ApplyBonuses copies the global record into stats+416 during the recompute */
         memcpy(RF4(RVA_g_playerEquipmentBonus), g->record, 100);
         if (skills) memcpy(skills, g->skills, 320);
-        memcpy(actor + ACTOR_HELD_ITEM, g->held, 28);
+        if (g->version >= 4) {   /* the buff and its timer; Actor_ReapplyEquipmentAndRecomputeStats below adds it */
+            memcpy(actor + ACTOR_FOOD_BUFF, g->food_buff, 28);
+            *(uint32_t *)(actor + ACTOR_FOOD_TIMER) = g->food_timer;
+        } else {                 /* v2/v3 kept the buff without its timer: a zero timer never expires it */
+            memset(actor + ACTOR_FOOD_BUFF, 0, 28);
+            *(uint32_t *)(actor + ACTOR_FOOD_TIMER) = 0;
+        }
+        /* Rune Medals are each player's own (passive income of their own clock); on a guest the
+         * sys buffer is the host's replica, so its count is the host's until replaced here */
+        if (cfg.mode == MODE_GUEST)
+            RF4V(uint32_t, RVA_g_runeMedals) = g->version >= 4 ? (g->rune_medals > 20000 ? 20000 : g->rune_medals) : 0;
         *(uint16_t *)(actor + ACTOR_OUTFIT) = g->outfit;
         if (inner) inner[INNER_WATERING_CAN] = g->watering_can;
         if (g->version >= 3) apply_own_wallet(g);
@@ -417,7 +438,9 @@ static void apply_self(const GuestPayload *g)
             }
         }
     } else {
-        memset(actor + ACTOR_HELD_ITEM, 0, 28);
+        memset(actor + ACTOR_FOOD_BUFF, 0, 28);
+        *(uint32_t *)(actor + ACTOR_FOOD_TIMER) = 0;
+        if (cfg.mode == MODE_GUEST) RF4V(uint32_t, RVA_g_runeMedals) = 0;   /* not a copy of the host's: medals convert to shared gold */
     }
     ((PreTickFn)RF4(RVA_Actor_ReapplyEquipmentAndRecomputeStats))(actor);   /* models, quick-slots, stats */
     if (g && stats) memcpy(stats, g->stats_live, 28);                        /* current HP/RP after the recompute */
@@ -696,7 +719,8 @@ static void note_loaded_region(unsigned region)
     sidecar_path(path, sizeof path, n);
     memset(&s_filePayload, 0, sizeof s_filePayload);
     if (sidecar_load(path, cfg.guest_id, (uint8_t *)&s_filePayload, sizeof s_filePayload, &len)
-        && ((len == sizeof s_filePayload && s_filePayload.version == 3) || (len == PAYLOAD_V2_BYTES && s_filePayload.version == 2))) {
+        && ((len == sizeof s_filePayload && s_filePayload.version == 4) || (len == PAYLOAD_V3_BYTES && s_filePayload.version == 3)
+            || (len == PAYLOAD_V2_BYTES && s_filePayload.version == 2))) {
         s_haveFilePayload = 1;
         mp_log("slot file %d: your character was found in the sidecar (level %u)", n,
                (unsigned)*(uint16_t *)(s_filePayload.record + (STATS_LEVEL - STATS_RECORD)) + 1);
@@ -729,25 +753,64 @@ static void upload_self(int force)
     send_to(0, 1, &m, sizeof m);
 }
 
+static int s_guestSynced;              /* (defined below with the shared world) */
+
+/* A guest whose save folder is the redirected copy of the host's: nothing it writes there survives
+ * the next join, so its save menu writes nothing at all. */
+static int guest_plays_host_world(void)
+{
+    return cfg.mode == MODE_GUEST && s_effStorage[0] && strcmp(s_effStorage, s_realStorage) != 0;
+}
+
+/* Guest: the save menu's data save. The character goes to the host (which keeps it in the slot's
+ * sidecar at its next save), the host is told, and the player gets a toast. */
+static void guest_menu_saved(void)
+{
+    if (s_netUp && s_peer[0].connected && s_guestSynced && s_selfApplied) {
+        uint8_t t = M_SAVED;
+        upload_self(1);
+        send_to(0, 1, &t, 1);
+        hud_toast("Your character was sent to the host: it is saved with the host's next save");
+        mp_log("save menu: nothing written here; your character was sent to the host");
+    } else {
+        hud_toast("Not saved: this is the host's world and the host is not connected");
+        mp_log("save menu: nothing written (the host's world, no host to send your character to)");
+    }
+}
+
 /* rf3BackupSaveInit(task, region): the save menu writing slot region-21.
  * Host: write every guest's latest character into that slot's sidecar.
- * Guest: its world is the host's; the save only refreshes the host's copy of its character. */
+ * Guest in the host's world: no save task at all (see sys_save_hook). */
 typedef void (__fastcall *SaveInitFn)(void *task, uint64_t region);
 static void __fastcall save_init_hook(void *task, uint64_t region)
 {
     char path[MAX_PATH];
     int n = file_no_for_region((unsigned)(uint16_t)region), i;
+    if (guest_plays_host_world()) { if (n >= 0) guest_menu_saved(); return; }
     charmodel_presave();
     ((SaveInitFn)RF4(RVA_rf3BackupSaveInit))(task, region);
     charmodel_postsave();
     if (n < 0) return;
-    if (cfg.mode == MODE_GUEST) { upload_self(1); mp_log("saved: your character was sent to the host (the host's save keeps it)"); return; }
+    if (cfg.mode == MODE_GUEST) return;   /* a guest that never joined: its own save, no sidecar */
     s_curSlotFile = n;
     sidecar_path(path, sizeof path, n);
     for (i = 0; i < 8; i++)
         if (s_known[i].have)
             mp_log("saving guest %016llX into slot file %d: %s", (unsigned long long)s_known[i].id, n,
                    sidecar_store(path, s_known[i].id, (const uint8_t *)&s_known[i].p, sizeof s_known[i].p) ? "ok" : "FAILED");
+}
+
+/* The other half of a menu save: rf3BackupSaveInit(task, slot+1) at +0x1580EA runs Save_UserSlot_Init
+ * (the slot's row, occupancy bit and current-slot word in the system buffer) and writes rf4_sys.sav.
+ * A guest in the host's world skips it too. With no task spawned, g_saveTaskHandle stays NULL, so
+ * SaveLoadMenu_TickAwaitSaveComplete goes on at once to its "saved" text. The globals the task would
+ * touch end as after a real save: the busy bit (+0xE15990 bit 4, set by the caller) is restored by
+ * SaveTask_OnDestroy from the task's copy, i.e. left as it was, and SaveTask_TickOpenAndStartWrite /
+ * rf3BackupSaveMainWait save and restore g_saveSlotKind/Index around the write. */
+static void __fastcall sys_save_hook(void *task, uint64_t region)
+{
+    if (guest_plays_host_world()) { mp_log("save menu: rf4_sys.sav not written (the host's world)"); return; }
+    ((SaveInitFn)RF4(RVA_rf3BackupSaveInit))(task, region);
 }
 
 /* ------------------------------------------------------------------ shared world */
@@ -1119,6 +1182,14 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             mp_log("host options received (%08X)", ((MsgOptions *)msg)->bits);
         }
         break;
+    case M_SAVED:
+        if (cfg.mode == MODE_HOST && peer > 0) {
+            const char *nm = hud_player_name(peer);
+            mp_log("player %d used its save menu; its character is written at the host's next save", peer + 1);
+            if (nm[0]) hud_toastf("%s saved - save the game to keep their progress", nm);
+            else hud_toastf("Player %d saved - save the game to keep their progress", peer + 1);
+        }
+        break;
     case M_TEXT:
         mp_log("host: %.*s", len - 1, (const char *)msg + 1);
         if (cfg.mode == MODE_GUEST) s_guestSynced = 0;
@@ -1170,6 +1241,27 @@ static void pump_network(void)
         }
         net_free(ev.data);
     }
+}
+
+/* Every minute while others share the world: the runs each region sent and applied, and the host's
+ * conflicts (DESIGN.md section 5, "Known conflict risks": a region in every line is churn). */
+static void log_region_traffic(void)
+{
+    static uint32_t lastOut[128], lastIn[128], lastConf[128];
+    char line[600];
+    int i, n = ss_region_count(), pos = 0;
+    if (n > 128) n = 128;
+    line[0] = 0;
+    for (i = 0; i < n; i++) {
+        uint32_t o, in, c;
+        ss_region_traffic(i, &o, &in, &c);
+        if ((o != lastOut[i] || in != lastIn[i] || c != lastConf[i]) && pos < (int)sizeof line - 80)
+            pos += snprintf(line + pos, sizeof line - pos, " %s %u/%u", ss_region_name(i), o - lastOut[i], in - lastIn[i]);
+        if (c != lastConf[i] && pos < (int)sizeof line - 24)
+            pos += snprintf(line + pos, sizeof line - pos, " (%u conflicts)", c - lastConf[i]);
+        lastOut[i] = o; lastIn[i] = in; lastConf[i] = c;
+    }
+    if (pos) mp_log("world traffic, last minute (runs out/in):%s", line);
 }
 
 /* Called every frame from the tick hook, before the game's tick. */
@@ -1265,6 +1357,7 @@ static void session_frame(void)
         }
     }
     if (ready && s_tick % 600 == 0) upload_self(0);
+    if (ready && synced && s_tick % 3600 == 1800) log_region_traffic();
 }
 
 /* ------------------------------------------------------------------ nights (sleep.c) */
@@ -1626,6 +1719,8 @@ void mp_init(void)
         || !hook_call(RVA_ContinueJustInitCallSite, RVA_rf3BackupContinueJustInit, (void *)continue_just_init_hook)
         || !hook_call(RVA_SaveInitCallSite, RVA_rf3BackupSaveInit, (void *)save_init_hook))
         mp_log("sidecar hooks failed; guest progress will not be saved");
+    if (!hook_call(RVA_SaveSysCallSite, RVA_rf3BackupSaveInit, (void *)sys_save_hook))
+        mp_log("system-save hook failed; a guest's save menu would write the replica's rf4_sys.sav");
     if (!hook_call(RVA_ShipSite_HourTick, RVA_ShippingBin_ProcessOvernight, (void *)shipping_hook)
         || !hook_call(RVA_ShipSite_Sleep, RVA_ShippingBin_ProcessOvernight, (void *)shipping_hook))
         mp_log("shipping hooks failed; a guest's PC would add shipping income again");

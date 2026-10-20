@@ -46,6 +46,9 @@
 #define RVA_rf3BackupContinueJustInit   0x81010
 #define RVA_SaveInitCallSite            0x157A70  /* E8 rf3BackupSaveInit(task, region 21..40) - slot save, main thread */
 #define RVA_rf3BackupSaveInit           0x80630
+#define RVA_SaveSysCallSite             0x1580EA  /* E8 rf3BackupSaveInit(task, slot+1): the rf4_sys.sav half of a menu save (SaveLoadMenu_DispatchAction) */
+#define RVA_g_saveTaskHandle            0xE70478  /* Task_t*: the running save task (NULL = none); the save menu waits on it */
+#define RVA_g_runeMedals                0xE704CC  /* u32 Rune Medals (rf4_sys.sav +0x2C), capped at 20000 by RuneMedal_PassiveTick */
 
 #define RVA_Player_SetCharacterVariantLestOrFrey 0x166060  /* (actor, int16 lest, char skip_rebuild) */
 
@@ -78,7 +81,10 @@
 #define ACTOR_STATS         0x130
 #define ACTOR_SKILLS        0x138   /* -> 40 x {u32 level, u32 xp} (400 B allocated) */
 #define ACTOR_OUTFIT        488     /* u16 outfit variant */
-#define ACTOR_HELD_ITEM     496     /* Save_Item_t held in hand, 28 B */
+#define ACTOR_FOOD_BUFF     496     /* Save_Item_t of the food whose buff is active, 28 B (Item_UseOnActor +0xB4150 copies
+                                       the eaten item's record here; Actor_RecomputeStats adds its stats) */
+#define ACTOR_FOOD_TIMER    528     /* u32 buff time left (days * 0x2A30); Actor_PreTickFrameCleanupAndDecay counts it
+                                       down while the clock runs and clears +496's item id at 0 */
 #define ACTOR_CONTROL_FLAGS 568     /* bit 0x8000000 = Lest (clear = Frey) */
 #define STATS_RECORD        416     /* 100-byte progression record (EquipmentBonusRecord_t) */
 #define STATS_LEVEL         440     /* u16 level (record +24) */

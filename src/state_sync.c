@@ -16,6 +16,7 @@ typedef struct {
     int disabled;          /* not synced right now (ss_set_region_enabled) */
     uint8_t *snap[SS_MAX_PEERS];
     uint32_t stamp;
+    uint32_t t_out, t_in, t_conf;   /* traffic: runs sent, runs applied, host conflicts */
 } ss_rstate;
 
 struct ss_ctx {
@@ -80,6 +81,16 @@ static int get_varint(const uint8_t *in, int len, int pos, uint32_t *v)
     return pos;
 }
 
+/* This PC's own bits of logical byte k (never sent, never overwritten); 0 = none. */
+static uint8_t ign_bits(const ss_region_t *r, uint32_t k)
+{
+    if (!r->ign_period) return 0;
+    if (r->ign_pat) return r->ign_pat[k % r->ign_period];
+    return (k % r->ign_period == r->ign_off) ? r->ign_mask : 0;
+}
+
+static int has_ign(const ss_region_t *r) { return r->ign_period && (r->ign_pat || r->ign_mask); }
+
 static uint8_t *block_ptr(const ss_ctx *c, const ss_region_t *r, uint32_t b)
 {
     uint8_t *p = c->img + r->base_rva;
@@ -106,10 +117,9 @@ static void gather(ss_ctx *c, int i)
             else
                 for (e = 0; e < r->count; e++)
                     memcpy(dst + (size_t)e * r->size, bp + r->offset + (size_t)e * r->stride, r->size);
-            if (r->ign_mask && r->ign_period) {   /* local-only bits read as 0: never a change */
+            if (has_ign(r)) {   /* local-only bits read as 0: never a change */
                 uint32_t k, base = b * s->block_bytes;
-                for (k = r->ign_off; k < s->block_bytes; k += r->ign_period)
-                    if ((base + k) % r->ign_period == r->ign_off) dst[k] &= (uint8_t)~r->ign_mask;
+                for (k = 0; k < s->block_bytes; k++) dst[k] &= (uint8_t)~ign_bits(r, base + k);
             }
         }
         if ((uintptr_t)bp != s->lastptr[b]) {
@@ -140,13 +150,11 @@ static void put_live(ss_ctx *c, int i, uint32_t off, uint32_t len)
             uint8_t *bp = block_ptr(c, r, b);
             if (bp) {
                 uint8_t *dst = bp + r->offset + (size_t)e * r->stride + eo;
-                if (r->ign_mask && r->ign_period) {   /* keep this PC's own bits */
+                if (has_ign(r)) {   /* keep this PC's own bits */
                     uint32_t k;
                     for (k = 0; k < n; k++) {
-                        uint8_t v = s->live[off + k];
-                        if ((off + k) % r->ign_period == r->ign_off)
-                            v = (uint8_t)((v & ~r->ign_mask) | (dst[k] & r->ign_mask));
-                        dst[k] = v;
+                        uint8_t m = ign_bits(r, off + k);
+                        dst[k] = (uint8_t)((s->live[off + k] & ~m) | (dst[k] & m));
                     }
                 } else if (!((r->flags & SSF_CUSTOM) && c->write &&
                       c->write(c->write_ctx, i, off, dst, s->live + off, n)))
@@ -196,6 +204,7 @@ ss_ctx *ssx_create(int is_host, uint8_t *image_base, const ss_region_t *table, i
             return NULL;
         if (r->rule == SS_MAX_LEX && r->size % 4) return NULL;
         if (r->rule > SS_MAX_LEX) return NULL;
+        if (r->ign_pat && !r->ign_period) return NULL;
     }
     c = (ss_ctx *)calloc(1, sizeof *c);
     if (!c) return NULL;
@@ -372,6 +381,7 @@ static int emit_delta(ss_ctx *c, int i, int p, uint8_t *out, int cap, int pos)
         pos += pl;
         memcpy(snap + start, s->live + start, len);
         c->st.runs_out++;
+        s->t_out++;
         off = end;
     }
     return pos;
@@ -505,6 +515,7 @@ static void apply_run(ss_ctx *c, int peer, int i, uint32_t off, uint32_t n,
     int w = (int)u;
     if (s->stamp != c->stamp) gather(c, i);
     c->st.runs_in++;
+    s->t_in++;
 #define TOUCH(a, b) do { if ((a) < lo) lo = (a); if ((b) > hi) hi = (b); } while (0)
     if (full) {
         /* guest: absolute values */
@@ -536,7 +547,7 @@ static void apply_run(ss_ctx *c, int peer, int i, uint32_t off, uint32_t n,
             acc = m[k];
             if (host) {
                 uint8_t seen = (uint8_t)(live[a] ^ snap[a]);  /* bits this guest has not seen */
-                if (acc & seen) c->st.conflicts++;
+                if (acc & seen) { c->st.conflicts++; s->t_conf++; }
                 acc &= (uint8_t)~seen;
                 if (!crossing) snap[a] = (uint8_t)((snap[a] & ~m[k]) | (v[k] & m[k]));
             } else {
@@ -564,6 +575,7 @@ static void apply_run(ss_ctx *c, int peer, int i, uint32_t off, uint32_t n,
                     if (live[a] != pl[k]) { live[a] = pl[k]; TOUCH(a, a + 1); }
                 } else if (pl[k] != snap[a]) {
                     c->st.conflicts++;
+                    s->t_conf++;
                 }
                 if (!crossing) snap[a] = pl[k];
             } else {
@@ -651,6 +663,19 @@ int ssx_region_index(ss_ctx *c, const char *name)
     return -1;
 }
 
+void ssx_region_traffic(ss_ctx *c, int region, uint32_t *runs_out, uint32_t *runs_in, uint32_t *conflicts)
+{
+    const ss_rstate *s = (c && region >= 0 && region < c->n) ? &c->rs[region] : NULL;
+    if (runs_out) *runs_out = s ? s->t_out : 0;
+    if (runs_in) *runs_in = s ? s->t_in : 0;
+    if (conflicts) *conflicts = s ? s->t_conf : 0;
+}
+
+const char *ssx_region_name(ss_ctx *c, int region)
+{
+    return (c && region >= 0 && region < c->n) ? c->tab[region].name : "";
+}
+
 /* ------------------------------------------------------------------ global API */
 
 static ss_ctx *g_ss;
@@ -700,3 +725,9 @@ void ss_rebaseline(void) { if (g_ss) ssx_rebaseline(g_ss); }
 const ss_stats *ss_get_stats(void) { return g_ss ? &g_ss->st : NULL; }
 void ss_set_region_enabled(int region, int on) { if (g_ss) ssx_set_region_enabled(g_ss, region, on); }
 int  ss_region_index(const char *name) { return ssx_region_index(g_ss, name); }
+int  ss_region_count(void) { return g_ss ? g_ss->n : 0; }
+const char *ss_region_name(int region) { return ssx_region_name(g_ss, region); }
+void ss_region_traffic(int region, uint32_t *runs_out, uint32_t *runs_in, uint32_t *conflicts)
+{
+    ssx_region_traffic(g_ss, region, runs_out, runs_in, conflicts);
+}

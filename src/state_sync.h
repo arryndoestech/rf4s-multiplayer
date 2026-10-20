@@ -73,10 +73,12 @@ typedef struct ss_region {
     uint32_t count;
     uint32_t stride;
     /* optional: bits that are this PC's own (never sent, never overwritten): in every logical byte k
-     * with k % ign_period == ign_off, the bits in ign_mask (ign_mask 0 = none) */
+     * with k % ign_period == ign_off, the bits in ign_mask (ign_mask 0 = none). With ign_pat set,
+     * ign_off/ign_mask are not used: byte k's own bits are ign_pat[k % ign_period] (ign_period bytes). */
     uint16_t ign_period;
     uint16_t ign_off;
     uint8_t  ign_mask;
+    const uint8_t *ign_pat;
 } ss_region_t;
 
 typedef int (*ss_ready_fn)(void *ctx);  /* 1 = world loaded, region memory may be read */
@@ -115,6 +117,9 @@ int  ssx_region_count(ss_ctx *c);
 uint32_t ssx_region_bytes(ss_ctx *c, int region);  /* logical size */
 void ssx_set_region_enabled(ss_ctx *c, int region, int on);
 int  ssx_region_index(ss_ctx *c, const char *name);  /* -1 if unknown */
+/* per-region traffic since creation: runs sent, runs applied, host conflicts (bytes/bits rejected) */
+void ssx_region_traffic(ss_ctx *c, int region, uint32_t *runs_out, uint32_t *runs_in, uint32_t *conflicts);
+const char *ssx_region_name(ss_ctx *c, int region);
 
 /* ---- global API (one engine per process) ---- */
 /* table NULL = the built-in g_state_regions catalogue */
@@ -150,3 +155,6 @@ const ss_stats *ss_get_stats(void);
 /* runtime options: stop / resume syncing a region (the host then sends a full snapshot) */
 void ss_set_region_enabled(int region, int on);
 int  ss_region_index(const char *name);
+int  ss_region_count(void);
+const char *ss_region_name(int region);
+void ss_region_traffic(int region, uint32_t *runs_out, uint32_t *runs_in, uint32_t *conflicts);

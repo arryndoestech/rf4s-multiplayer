@@ -27,6 +27,7 @@
  *                              (fallback: the last free tile, logged); then asks for a refill
  *       comp R C               stream a companion: char C (a monster) that is barn record R, standing 96
  *                              units left of the host (M_COMPANIONS every 66 ms); "comp off" stops
+ *       saved                  send M_SAVED (as a guest's save menu does): the host shows a toast
  *       quit
  *     Tile edits go out as a crop_tiles delta (docs/35 section 7 has the 12-byte layout). */
 #define WIN32_LEAN_AND_MEAN
@@ -135,6 +136,7 @@ static int run_command(char *line, int *bed, int wallet, uint8_t *image)
     if (sscanf(line, "%15s", cmd) != 1) return 1;
     if (!strcmp(cmd, "quit")) return 0;
     if (!strcmp(cmd, "bed") && sscanf(line, "%*s %d", &a) == 1) { *bed = a != 0; logf_("bed %d", *bed); }
+    else if (!strcmp(cmd, "saved")) { uint8_t t = M_SAVED; net_send(0, 1, &t, 1); logf_("M_SAVED sent"); }
     else if (!strcmp(cmd, "gold") && sscanf(line, "%*s %d", &a) == 1 && wallet >= 0) {
         *(uint32_t *)(image + g_state_regions[wallet].base_rva) += (uint32_t)a;
         send_delta("gold");

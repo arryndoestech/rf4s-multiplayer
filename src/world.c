@@ -28,7 +28,7 @@
  * 3. Day change. On a guest in a session the world part of a day change does not run on its own:
  *    the three Day_OnAdvance call sites run only the per-player part (Sleep_RestPlayerAndVillagers)
  *    and the guest's NPC schedules are refreshed once the host's snapshot arrives; the calendar's
- *    callback dispatch skips crop growth, the farm-monster day and the hourly farm debris roll. On
+ *    callback dispatch skips crop growth and the hourly farm debris roll. On
  *    the host, a day change during play (not in a bed) calls mp_host_day_advanced().
  * 4. Town events. Request word bit 0x4 ("a town event was started") must equal REG_SUBEV_NOW != 0;
  *    the host repairs a disagreement that persists for 3 s while no scene runs. */
@@ -90,6 +90,8 @@
 #define RVA_WeatherSite_TimeAndWind    0x19D9C5   /* E8 in Weather_TimeAndWindTick */
 #define RVA_WeatherSite_TaskTick       0x19E015   /* E8 in WeatherTask_Tick */
 
+#define RVA_Actor_RecomputeStats       0xB0180    /* (actor): derived stats from template + record + equipment; keeps HP/RP */
+#define MAINWORK_CHILD_BUSY 16    /* g_gameMainTask work +16: a transition's scene child is running */
 #define GF_REG_SUBEV_NOW   162
 #define GSF_NO_PLAYER      0x401000u
 
@@ -171,11 +173,27 @@ static int guest_in_session(void) { return !mp_is_host() && mp_session_running()
 
 static uint8_t *map_tiles(void) { return RF4V(uint8_t *, RVA_g_currentMapTiles); }
 
+/* The map is in place: no fade-out (GSF_FADE, set by MapTransition_TickFadeOutWait_StopAudioAndAdvance
+ * +0x879E0), no arrival (GSF_ARRIVING), and no transition child pending. Between
+ * MapTransition_TickFadeOutWait2_SpawnChildAndFadeIn (+0x87AA0: clears GSF_FADE, sets main-task
+ * work +16 = 1 and spawns the next scene) and MapTransition_TickChildWait_RecreateFadeAndContinue
+ * (+0x87B60: waits for work +16 == 0, then sets GSF_FADE again) neither flag is up while the next
+ * map or screen loads, so work +16 closes that gap. Fail-open if it ever stays up in the field. */
 static int map_settled(void)
 {
+    static uint32_t busySince;
+    static int busyLogged;
     uint32_t gsf = RF4V(uint32_t, RVA_g_globalGameStateFlags);
-    return RF4V(void *, RVA_g_gameMainTask) && RF4V(void *, RVA_g_currentMapTask) && map_tiles()
-        && !(gsf & (GSF_ARRIVING | GSF_FADE));
+    uint8_t *mt = RF4V(uint8_t *, RVA_g_gameMainTask), *w;
+    if (!mt || !RF4V(void *, RVA_g_currentMapTask) || !map_tiles() || (gsf & (GSF_ARRIVING | GSF_FADE))) return 0;
+    if ((w = *(uint8_t **)(mt + TASK_WORK_BUFFER)) != NULL && w[MAINWORK_CHILD_BUSY]) {
+        if (!busySince) busySince = mp_tick() | 1;
+        if (mp_tick() - busySince < 1800) return 0;
+        if (!busyLogged) { busyLogged = 1; mp_log("world: main-task transition byte stayed set for 30 s in the field; ignoring it"); }
+        return 1;
+    }
+    busySince = 0;
+    return 1;
 }
 
 /* The room the game files objects under right now (TileObject_AddToActiveTableAtTile's rule). */
@@ -723,18 +741,32 @@ static void tick_furniture(void)
 
 /* ------------------------------------------------------------------ 2. loaded villagers / monsters */
 
-/* Equipment_ApplyBonuses (+0xAE150) without the equipment pass: the record into stats+416, and
- * the three live values Save_SerializePlayerEquipment takes back from stats+0/+4 (HP, RP) plus
- * the HP cap that ApplyBonuses copies plainly. Derived stats are left as they are until the actor
- * respawns. */
+/* The record into stats+416 and the two live values Save_SerializePlayerEquipment takes back from
+ * stats+0/+4 (HP, RP Q12). Then Actor_RecomputeStats (+0xB0180) rebuilds every derived stat the way
+ * the game does after a level-up or a food buff: Actor_LoadBaseStatsFromTemplate copies the record's
+ * base HP/RP/ATK.. (stats+420.. -> stats+8..), adds the tamed-monster bonuses (farm slot +486) and
+ * the NPC equipment, and restores HP/RP unchanged; so HP and RP are clamped to the new maxima here.
+ * Without it the HP cap stayed at record+4 (no barn-level bonus) until the actor respawned. */
+static int s_recomputeOk = -1;
 static void push_record(uint8_t *actor, const uint8_t *rec)
 {
     uint8_t *st = *(uint8_t **)(actor + ACTOR_STATS);
+    int32_t hp, rp, hpMax, rpMax;
     if (!st) return;
     memcpy(st + STATS_RECORD, rec, REC_BYTES);
     *(uint32_t *)(st + 0) = *(const uint32_t *)(rec + 0);
     *(uint32_t *)(st + 8) = *(const uint32_t *)(rec + 4);
     *(uint32_t *)(st + 4) = (uint32_t)*(const uint16_t *)(rec + 8) << 12;
+    if (s_recomputeOk < 0) {
+        static const uint8_t head[] = { 0x48, 0x8B, 0xC4, 0x53, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xEC };
+        s_recomputeOk = !memcmp(RF4(RVA_Actor_RecomputeStats), head, sizeof head);
+        if (!s_recomputeOk) mp_log("world: Actor_RecomputeStats has unexpected bytes; record pushes keep stale derived stats");
+    }
+    if (s_recomputeOk) ((ActorFn)RF4(RVA_Actor_RecomputeStats))(actor);
+    hp = *(int32_t *)(st + 0); rp = *(int32_t *)(st + 4);
+    hpMax = *(int32_t *)(st + 8); rpMax = *(int32_t *)(st + 12);
+    if (hpMax > 0 && hp > hpMax) *(int32_t *)(st + 0) = hpMax;
+    if (rpMax > 0 && rp > (rpMax << 12)) *(int32_t *)(st + 4) = rpMax << 12;
 }
 
 static int writes_back(uint8_t *actor)
@@ -818,11 +850,16 @@ static void __fastcall day_hook_sleep(uint64_t a, uint64_t b, uint64_t c, uint64
     ((Fn4)RF4(RVA_Day_OnAdvance))(a, b, c, d);
 }
 
-/* Calendar_FastForwardForSleep's two callback loops (6:00 and hourly) go through here. */
+/* Calendar_FastForwardForSleep's two callback loops (6:00 and hourly) go through here.
+ * Calendar_OnDayBoundary_RefreshMonsterFarm (6:00, ctx = the 27-entry farm-work roster) is NOT
+ * skipped on a guest: it runs each roster entry's FarmMonster_TickFarmWorkStateMachine from its
+ * time (entry +56) to the end of the day and then sets +56 = 0. Skipping it left +56 at the end of
+ * the previous day, so the guest's barn monsters stood still the whole next day. Everything it
+ * writes on a guest is local: the monster_table bytes it touches are per-PC (k_monsterTableOwn) and
+ * the one tool-hit call returns 0 (monster_toolhit_hook). */
 static void __fastcall cal_dispatch(void *ctx, void *fn)
 {
     if (guest_in_session() && (fn == RF4(RVA_Crop_AdvanceAllTilesForSleep)
-                               || fn == RF4(RVA_Calendar_DayRefreshMonsterFarm)
                                || fn == RF4(RVA_Map_RollAndRespawnDaily))) {
         static void *lastFn;
         static uint32_t lastAt;

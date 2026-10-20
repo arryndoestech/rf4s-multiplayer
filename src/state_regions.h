@@ -41,6 +41,38 @@
 #define SSR_VILLAGER(nm, off, sz, rule) \
     SSR_PTR2(nm, 0xE9C490, 8, 23, 8, off, sz, 1, 0, rule, 0, 0)
 
+/* monster_table: the bytes of each 36-byte record that are this PC's own (DESIGN.md section 5,
+ * "Per-PC bits"). Written on every PC by its own barn roster and barn actors, never by a player:
+ *   +22..+23 current location code (FarmMonster_AdvanceLocationCodeWaypoint via
+ *            FarmMonster_WalkBarnWaypointsTowardField +0x17FB50)
+ *   +26..+29 x / y (MonsterFarm_TickMonsterSlot +0x1E4A10 copies the barn actor's position)
+ *   +32 0x70 farm-work state, 0x10 phase marker (FarmMonster_TickFarmWorkStateMachine +0x17F8F0)
+ *   +32 0x80 an actor of it exists here (FarmMonsterMng_Tick +0x1E4540 / TickMonsterSlot)
+ *   +34 0x01 (= flags 0x10000) "out working today" (the same state machine)
+ * The rest (+0 name, +20 species, +21 home room, +24 affinity, flags 0x100 party, 0x200/0x400
+ * work orders, 0x800 companion request, 0x1000 used, 0x20000 seeded, 0x40000 plant) stays shared. */
+static const uint8_t k_monsterTableOwn[36] = {
+    [22] = 0xFF, [23] = 0xFF, [26] = 0xFF, [27] = 0xFF, [28] = 0xFF, [29] = 0xFF,
+    [32] = 0xF0, [34] = 0x01,
+};
+/* rf4_sys.sav fields live at +0xE704A0 (the system save buffer; Save_UserSlot_Init writes the whole
+ * buffer to rf4_sys.sav at every slot save). Region sys_flags = sys +0x10..+0x23:
+ *   +0x10 g_saveConfigFlags: shared bits 0..5 (game cleared - gates Extra Orders, married once,
+ *         marriage kind, script bits 4/5) and 9 (all spouses unlocked); per-PC bit 6 (save bank
+ *         select), bit 10 (voice language) and the unused bits
+ *   +0x14/+0x16 current slot per bank: per PC (this PC's save menu)
+ *   +0x18 script system flags 0..26: per PC (no writer in the exe)
+ *   +0x1C spouse-cleared bits (Script_VMOp_MarkSpouseCleared): shared
+ *   +0x20 NPC presence bits (ScriptVMOp275): shared
+ * The host's next slot save writes them into its rf4_sys.sav. */
+static const uint8_t k_sysFlagsOwn[20] = {
+    0xC0, 0xFD, 0xFF, 0xFF,   /* config flags: bits 0..5 and 9 shared */
+    0xFF, 0xFF, 0xFF, 0xFF,   /* current slot words */
+    0xFF, 0xFF, 0xFF, 0xFF,   /* script flags 0..26 */
+    0, 0, 0, 0,               /* spouse cleared */
+    0, 0, 0, 0,               /* NPC presence */
+};
+
 static const ss_region_t g_state_regions[] = {
     /* ---- story / event / game flags ---- */
     /* GameFlags: g_gameFlagsBuffer -> {u32 0x1000, u32 0xA00, ptr bits = block+16} + 832 B of
@@ -121,7 +153,7 @@ static const ss_region_t g_state_regions[] = {
      * runtime state, +64 the actor pointer. */
     SSR_VILLAGER("npc_6",          6,   2, SS_HOST_WINS),
     SSR_VILLAGER("npc_friendship", 12,  8, SS_HOST_WINS),  /* +12 u32 friendship pts, +16 line cursor, +17, +18 */
-    SSR_VILLAGER("npc_26",         26,  2, SS_HOST_WINS),
+    SSR_VILLAGER("npc_26",         26,  1, SS_HOST_WINS),  /* the serializer saves byte +26 only; +27 is runtime */
     SSR_VILLAGER("npc_daily",      52,  4, SS_BITS),       /* talked/gift-today/dating/date-state bits */
     SSR_VILLAGER("npc_56",         56,  3, SS_HOST_WINS),
     SSR_VILLAGER("npc_outings",    214, 1, SS_HOST_WINS),  /* companion-out counter */
@@ -172,9 +204,8 @@ static const ss_region_t g_state_regions[] = {
 
     /* ---- barn / monsters ---- */
     /* g_MonsterFarmTable 200 x 36 B (+0xE98FB0, file +0x1BDB0) */
-    /* +32 bit 0x80 of each 36-byte record = "an actor of it exists on THIS PC" (set by FarmMonsterMng_Tick
-     * +0x1E4540, cleared by MonsterFarm_TickMonsterSlot +0x1E4A10 and at load): per PC, never synced */
-    { "monster_table", 0xE98FB0, 0, SS_HOST_WINS, 0, 0, 0, 1, 0, 0, 7200, 1, 0, 36, 32, 0x80 },
+    /* this PC's own bytes of each record (location, position, work state, "actor here"): k_monsterTableOwn */
+    { "monster_table", 0xE98FB0, 0, SS_HOST_WINS, 0, 0, 0, 1, 0, 0, 7200, 1, 0, 36, 0, 0, k_monsterTableOwn },
     /* barn monster equipment-bonus records 200 x 100 B (in place, file +0xB44) */
     SSR_DIRECT("monster_bonus", 0xE7343C, 20000, SS_HOST_WINS, 0, SSF_CUSTOM),
     /* g_farmMonsterMng (+0xE9ABE0, GameSystems_Init) +0..+249 barn names, +250 active count */
@@ -199,6 +230,9 @@ static const ss_region_t g_state_regions[] = {
     SSR_DIRECT("fish_smallest", 0xE942F4, 72, SS_HOST_WINS, 0, 0),
     /* minimap reveal bitfield 1440 B (+0xE956B0, file +0x18904; Minimap_BuildForMap) */
     SSR_DIRECT("minimap_revealed", 0xE956B0, 1440, SS_BITS, 0, 0),
+
+    /* ---- rf4_sys.sav (system file, k_sysFlagsOwn above) ---- */
+    { "sys_flags", 0xE704B0, 0, SS_BITS, 0, 0, 0, 1, 0, 0, 20, 1, 0, 20, 0, 0, k_sysFlagsOwn },
 };
 
 #define STATE_REGION_COUNT ((int)(sizeof g_state_regions / sizeof g_state_regions[0]))
