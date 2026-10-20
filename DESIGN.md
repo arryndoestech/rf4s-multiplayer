@@ -207,6 +207,27 @@ monster targeting, party loops and the camera scan exactly those. 3 players (hos
 companion) fits as is. 4–8 would need bodies outside the party array and patches to targeting, hit
 detection and transitions.
 
+## 9b. Future: dedicated server (after everything runs)
+
+Goal: a CLI server on a VPS, running 24/7, with time stopped while nobody is connected.
+
+- **Headless host.** The server is still RF4S.exe plus the mod, in `mode=server` with no local player
+  and drawing skipped. Rendering never touches the simulation (the RNG fence never triggered). The game
+  probably still needs a GL context for asset loading: native on a Windows VPS, or Wine plus a virtual
+  display and software GL on Linux. It needs a legitimately owned copy, and the game starts through the
+  Steam API, so Steam runs logged in there (no bypass).
+- **Late join.** A replica can only start from boot, so a join triggers a reload cycle: the server
+  saves (slot, sys file, sidecar), restarts its game, and everyone boots together from that save. That
+  costs 30-60 s for everyone per join. The alternatives are a complete reset of title-screen leftover
+  state, or full state snapshots.
+- **Slot 0.** The world owner (when connected) drives the protagonist; everyone else gets guest bodies.
+- **Idle.** With no players connected the server doesn't tick, so the world is frozen.
+- **N players.** The server relays all inputs (star). The 3 party slots cap it at 3 players unless
+  bodies outside the party array are done (section 9). Sidecar records are keyed by guest ID, so any
+  number of players can persist in one world.
+- **Keep the door open now:** keep the protocol host-relayed, keep "hosting machine" separate from
+  "slot-0 player", and keep guest identity = guest ID.
+
 ## 10. Structures touched (RF4S.exe+RVA base pointers)
 
 All values were read from the IDB. Offsets are in bytes from the structure start.
