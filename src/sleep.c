@@ -6,7 +6,8 @@
  * running and is called again next frame. A cinematic sleep (argument != 0) that has not started yet
  * (scene ctx byte 161 == 0) waits here, inside the bed scene, until every other player is in bed too:
  * this PC reports "in bed" in its player state (mp.c) and asks mp_all_in_bed() each frame. Cancel
- * (after letting go of it once) leaves the bed without sleeping; in bank 152 the next statement is RET.
+ * (after letting go of it once) leaves the bed without sleeping and ends the bed scene (as "Stay up.").
+ * Otherwise bank 1120 would run on into its morning greeting with no night.
  * Story sleeps (argument 0) are never held.
  *
  * The overnight work is Player_SleepInBed (+0x1EF6E0), called from Bed_TickSleepSequence at two sites.
@@ -26,6 +27,7 @@
 #define RVA_Bed_TickSleepSequence 0x205CC0   /* op 204 SleepInBed handler (scene_ctx, vm) */
 #define RVA_ActionTable_Op204     0x4DBDF0   /* &g_sceneActionHandlerTable[204] (table +0x4DB790) */
 #define SCENE_STATE_BYTE          161        /* Bed_TickSleepSequence state (0 = not started) */
+#define VM_REPLAY                 0x88       /* ScriptVMContext_t replay_cached: the next step runs END */
 
 typedef uint64_t (__fastcall *OpFn)(void *ctx, void *vm);
 typedef uint64_t (__fastcall *SleepFn)(uint64_t a, uint64_t b, uint64_t c, uint64_t d);
@@ -69,7 +71,14 @@ static uint64_t __fastcall bed_op_hook(void *ctx, void *vm)
         }
         if (!mp_all_in_bed()) {
             if (!cancel) s_armed = 1;
-            else if (s_armed) { stop_waiting("cancel"); return 0; }
+            else if (s_armed) {
+                /* End the scene like "Stay up." (a RET): returning 0 alone runs the next statement,
+                 * and in bank 1120 that is the morning greeting after SleepInBed(1) (L91), with no
+                 * night. replay_cached (vm +0x88) makes the next Script_VMStep run END. */
+                ((uint8_t *)vm)[VM_REPLAY] = 1;
+                stop_waiting("cancel");
+                return 0;
+            }
             return 1;
         }
         s_waiting = 0;   /* everyone is in bed: the normal sleep runs; mp keeps "in bed" set through the night */
