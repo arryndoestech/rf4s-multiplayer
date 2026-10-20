@@ -10,7 +10,12 @@ Nothing in your game is replaced. The mod is two files you add next to the game:
 Starting RF4S.exe (or the game from Steam) is still the normal, unmodded game.
 Steam must be running when you start rf4mp.exe.
 
-Both players must use files from the SAME zip. Different builds refuse to connect.
+Both players must use files from the SAME zip. Otherwise the guest gets the
+message "different mod version" and plays alone; the build is shown in the F9
+panel ("build abc1234") so you can compare.
+To try anyway with different builds, start rf4mp.exe with --ignore-version
+(or put ignore_version=1 in rf4mp.ini). One player doing so is enough; the game
+then warns "Different mod versions ... expect problems".
 
 
 INSTALL (both players)

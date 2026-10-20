@@ -3,8 +3,9 @@
  *
  *   bot_host.exe <RF4S.exe path> <save folder> [slot file] [port] [seconds]
  *
- * It accepts the guest with RF4S.exe's identity, then sends what a real host sends on connect:
- * M_OPTIONS (BOT_OPTIONS hex, default 0x20D = gold, materials, sleep together, compost), M_SAVES (the
+ * It accepts the guest with RF4S.exe's identity and the mod build of build\rf4mpdriver.dll (the
+ * version check of a real host; RF4MP_IGNORE_VERSION=1 lets a different build through), then sends
+ * what a real host sends on connect: M_OPTIONS (BOT_OPTIONS hex, default 0x20D = gold, materials, sleep together, compost), M_SAVES (the
  * save folder packed, e.g. rf4mp\test_host\Rune Factory 4 Special) and M_HOSTSTATE {in the world,
  * slot file (default 3), that file's stamp}. It answers M_SAVESREQ with the folder and the state again,
  * logs M_LOADED (the slot the guest loaded) and the guest's player flags, and never sends a snapshot
@@ -24,6 +25,7 @@
 #include "net.h"
 #include "proto.h"
 #include "savepack.h"
+#include "version.h"
 
 static uint32_t s_stamp, s_size;
 static char     s_folder[MAX_PATH];
@@ -54,15 +56,29 @@ static int exe_identity(const char *path, uint32_t *stamp, uint32_t *size)
     return 1;
 }
 
+static void bot_version_init(void)   /* the identity of build\rf4mpdriver.dll (the last build.bat run) */
+{
+    wchar_t dll[MAX_PATH], *slash;
+    GetModuleFileNameW(NULL, dll, MAX_PATH - 20);
+    dll[MAX_PATH - 21] = 0;
+    if ((slash = wcsrchr(dll, L'\\'))) slash[1] = 0;
+    wcscat(dll, L"rf4mpdriver.dll");
+    version_init(NULL, dll);   /* the id comes from build\buildid.h; the DLL is hashed only without git */
+}
+
 static int accept_guest(int peer, const void *blob, int len, void *reply, int *replyLen)
 {
     const JoinBlob *b = (const JoinBlob *)blob;
     JoinReply *r = (JoinReply *)reply;
+    int mm;
     memset(r, 0, sizeof *r);
     r->proto = PROTO;
     *replyLen = sizeof *r;
     if (len < (int)sizeof *b || b->proto != PROTO) { strcpy(r->why, "different mod version"); return 0; }
     if (b->exeStamp != s_stamp || b->exeSize != s_size) { strcpy(r->why, "different game version"); return 0; }
+    r->build = version_id(); memcpy(r->label, version_label(), sizeof r->label);
+    if (!version_check(b->build, b->label, b->flags & JF_IGNORE_VERSION, r->why, sizeof r->why, &mm)) { logf_("refused: %s", r->why); return 0; }
+    if (mm) logf_("guest %.24s: a different mod build, let through by an override", b->name);
     r->accepted = 1;
     r->you = (uint8_t)peer;
     return 1;
@@ -164,6 +180,8 @@ int main(int argc, char **argv)
     secs = argc > 5 ? atoi(argv[5]) : 300;
     DeleteFileA(cmdPath);
     net_init(logf_);
+    bot_version_init();
+    logf_("mod build %s (id %016llX, %s)", version_label(), (unsigned long long)version_id(), version_source());
     if (!net_host((uint16_t)port, accept_guest)) { logf_("cannot open UDP %d", port); return 1; }
     logf_("bot host on UDP %d: folder %s, slot file %d", port, s_folder, s_slot);
     start = GetTickCount();

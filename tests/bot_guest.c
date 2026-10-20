@@ -3,8 +3,10 @@
  *
  *   bot_guest.exe <RF4S.exe path> <slot file> [host] [port] [seconds]
  *
- * It joins with RF4S.exe's identity, receives the save folder, reports the slot as loaded, applies the
- * host's full snapshot to a fake memory image, and then:
+ * It joins with RF4S.exe's identity and the mod build of build\rf4mpdriver.dll (build\buildid.h;
+ * BOT_BUILD=<hex id> joins as a different build, RF4MP_IGNORE_VERSION=1 sets the override flag),
+ * receives the save folder, reports the slot as loaded, applies the host's full snapshot to a fake
+ * memory image, and then:
  *   - echoes the host's player state back as its own, 48 units to the left (the host sees a puppet);
  *   - after 15 s adds 500 G through a wallet delta (the host's gold must rise by 500);
  *   - after BOT_BED_AT seconds (default 25, 0 = never) reports "in bed" (a host that is waiting in
@@ -38,6 +40,7 @@
 #include <string.h>
 #include "net.h"
 #include "state_sync.h"
+#include "version.h"
 #include "state_regions.h"
 #include "proto.h"
 #include "world.h"
@@ -255,6 +258,16 @@ static void describe_delta(const uint8_t *m, int len)
     logf_("delta %d B:%s", len, line);
 }
 
+static void bot_version_init(void)   /* the identity of build\rf4mpdriver.dll (the last build.bat run) */
+{
+    wchar_t dll[MAX_PATH], *slash;
+    GetModuleFileNameW(NULL, dll, MAX_PATH - 20);
+    dll[MAX_PATH - 21] = 0;
+    if ((slash = wcsrchr(dll, L'\\'))) slash[1] = 0;
+    wcscat(dll, L"rf4mpdriver.dll");
+    version_init(NULL, dll);   /* the id comes from build\buildid.h; the DLL is hashed only without git */
+}
+
 int main(int argc, char **argv)
 {
     JoinBlob b;
@@ -270,7 +283,13 @@ int main(int argc, char **argv)
     host = argc > 3 ? argv[3] : "127.0.0.1";
     port = argc > 4 ? atoi(argv[4]) : 47774;
     secs = argc > 5 ? atoi(argv[5]) : 60;
+    memset(&b, 0, sizeof b);
     b.proto = PROTO; b.guestId = 0xB07B07B07ull;
+    bot_version_init();
+    b.build = getenv("BOT_BUILD") ? _strtoui64(getenv("BOT_BUILD"), NULL, 16) : version_id();
+    memcpy(b.label, version_label(), sizeof b.label);
+    b.flags = version_ignore() ? JF_IGNORE_VERSION : 0;
+    strcpy(b.name, "bot");
     if (!exe_identity(argv[1], &b.exeStamp, &b.exeSize)) { printf("cannot read %s\n", argv[1]); return 2; }
     bedAt = getenv("BOT_BED_AT") ? atoi(getenv("BOT_BED_AT")) : 25;
     image = (uint8_t *)VirtualAlloc(NULL, IMAGE_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -288,7 +307,7 @@ int main(int argc, char **argv)
     i = net_connect(host, (uint16_t)port, &b, sizeof b, 20000, &r, &rl);
     if (i != NET_OK || !r.accepted) { logf_("join failed (%d): %.64s", i, r.why); return 1; }
     me = r.you;
-    logf_("joined as player %d", me + 1);
+    logf_("joined as player %d (host build %.16s, id %016llX; mine %016llX)", me + 1, r.label, (unsigned long long)r.build, (unsigned long long)b.build);
     ml.type = M_LOADED; ml.slotFile = (int16_t)slot;
     start = GetTickCount();
     for (;;) {

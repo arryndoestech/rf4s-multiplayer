@@ -2,7 +2,7 @@
 
 > **Purpose.** Architecture, session flow, protocol, the shared-world catalogue, the per-feature designs (puppets, companions, character models, shared monsters, friendly fire, container locks, story events, options and HUD), and the record of every RF4S.exe structure, function and patch site the mod touches (§20).
 > **Verified** Every RVA was read from the RF4S.exe IDB (read-only); every patched site's bytes and every called function's first bytes are checked at runtime before the mod uses them. Protocol and session details were read from the code (`src/`, `tests/`) on 2026-10-20.
-> **Status.** 2026-10-20: state-sync build on branch `state-sync`, `PROTO` 16. Quick join (§3) verified in game with the game as the guest against `tests/bot_host.exe`. Verified in game: `mode=local` (puppet, friendly fire, shared monsters with the echo, companion copies, character models), host + headless bot guest (join, snapshots, deltas, puppets, options, nights, locks, crop refresh, allocation, barn suspension), the ImGui panel (two QA passes, §17). Not yet run: two real games on two PCs (§18).
+> **Status.** 2026-10-20: state-sync build on branch `state-sync`, `PROTO` 18. Quick join (§3) verified in game with the game as the guest against `tests/bot_host.exe`. Verified in game: `mode=local` (puppet, friendly fire, shared monsters with the echo, companion copies, character models), host + headless bot guest (join, snapshots, deltas, puppets, options, nights, locks, crop refresh, allocation, barn suspension), the ImGui panel (two QA passes, §17). Not yet run: two real games on two PCs (§18).
 
 All addresses are `RF4S.exe+RVA`. "file +0xNNNN" is a field's offset in `rf4_sNN.sav`; the live save buffer `g_slotSave_checksum` (+0xE728F8) is file +0.
 
@@ -12,7 +12,7 @@ Up to 4 players (the host and 3 guests) on separate PCs share one world over the
 
 ### Loading (`launcher.c`, `proxy.c`)
 
-`rf4mp.exe` starts RF4S.exe suspended, reads the image base from the PEB (+0x10), finds the import descriptor named `emotedriver.dll` and overwrites that name with `rf4mpdriver.dll` (same length) in the new process only (`VirtualProtectEx` on the string, `WriteProcessMemory`), then resumes it. The loader maps `rf4mpdriver.dll`, whose 19 exports forward to the game's own `emotedriver.dll`; its `DllMain` runs `mp_init` before any game code, as the earlier in-place proxy did. No game file is replaced: RF4S.exe started directly is the unmodded game. `--game <folder>` points the launcher at another folder; other arguments go to RF4S.exe. `install.py` copies the two files and undoes the earlier in-place install (`emotedriver_orig.dll` renamed back).
+`rf4mp.exe` starts RF4S.exe suspended, reads the image base from the PEB (+0x10), finds the import descriptor named `emotedriver.dll` and overwrites that name with `rf4mpdriver.dll` (same length) in the new process only (`VirtualProtectEx` on the string, `WriteProcessMemory`), then resumes it. The loader maps `rf4mpdriver.dll`, whose 19 exports forward to the game's own `emotedriver.dll`; its `DllMain` runs `mp_init` before any game code, as the earlier in-place proxy did. No game file is replaced: RF4S.exe started directly is the unmodded game. `--game <folder>` points the launcher at another folder; `--ignore-version` sets `RF4MP_IGNORE_VERSION=1` for the game (§3 Version check) and is not passed on; other arguments go to RF4S.exe. `install.py` copies the two files and undoes the earlier in-place install (`emotedriver_orig.dll` renamed back).
 
 ## 2. Architecture
 
@@ -66,14 +66,24 @@ Up to 4 players (the host and 3 guests) on separate PCs share one world over the
 
 ## 3. Session flow
 
-**Config.** `rf4mp.ini` next to RF4S.exe, section `[mp]`: `mode` (`off` / `host` / `guest` / `local`), `host`, `port` (default 47774), `upnp` (host, default 1), `storage` (optional base folder instead of `%APPDATA%`, for test copies), `sync_every` (frames between delta messages, default 6), `guest_id` (generated once, 64-bit hex), `name` (§15), `model` (§9), and the HUD keys (§15). `RF4MP_<KEY>` environment variables override the ini. `[options]` holds the options (§14), `[fixes]` the fixes (§16). Logs: `rf4mp_host.log` / `rf4mp_guest.log` / `rf4mp_local.log` / `rf4mp_solo.log`.
+**Config.** `rf4mp.ini` next to RF4S.exe, section `[mp]`: `mode` (`off` / `host` / `guest` / `local`), `host`, `port` (default 47774), `upnp` (host, default 1), `storage` (optional base folder instead of `%APPDATA%`, for test copies), `sync_every` (frames between delta messages, default 6), `guest_id` (generated once, 64-bit hex), `name` (§15), `model` (§9), `ignore_version` (§3 Version check), and the HUD keys (§15). `RF4MP_<KEY>` environment variables override the ini. `[options]` holds the options (§14), `[fixes]` the fixes (§16). Logs: `rf4mp_host.log` / `rf4mp_guest.log` / `rf4mp_local.log` / `rf4mp_solo.log`.
 
 ### Join
 
-1. **Host.** At its first frame it opens UDP `port` (`net_host`), starts the port forwarding (`upnp_start`), and accepts guests at any time. `accept_guest` refuses a different `PROTO`, a different exe (PE `TimeDateStamp` and `SizeOfImage`), or a full session.
+1. **Host.** At its first frame it opens UDP `port` (`net_host`), starts the port forwarding (`upnp_start`), and accepts guests at any time. `accept_guest` refuses a different `PROTO`, a different exe (PE `TimeDateStamp` and `SizeOfImage`), a different mod build (Version check, below), or a full session.
 2. **Guest.** The `SHELL32!SHGetFolderPathA` import is hooked. On the first `CSIDL_APPDATA` query (inside `MageEngine_GetStoragePath`) the guest connects (120 s timeout), applies the `M_OPTIONS` that arrives ahead of the saves, receives `M_SAVES` (every `rf4_*.sav` of the host, sidecars included; 5 min timeout), deletes the old `rf4_*.sav` in `<game>\rf4mp\guest\Rune Factory 4 Special\`, writes the host's files there (each with the host's last-write time, so its stamp matches the host's file), copies its own `Settings.plist` in, and returns `<game>\rf4mp\guest`. The game appends the product name, so the guest lists and loads exactly the host's files; its own saves are never touched. If joining fails, the guest plays solo with its own saves.
 3. **Host on connect:** `ss_peer_join`, the toast "Player N joined", then `M_OPTIONS`, then `M_SAVES`, then `M_HOSTSTATE`.
 4. The guest presses Story Mode on its title: with the host in its world this loads the host's slot at once (Quick join, below). Otherwise the Story submenu opens and the guest picks the host's slot as in solo play.
+
+### Version check (`version.c`, `build.bat`, `tools/make_release.py`)
+
+Only identical mod builds connect. **Build id:** `build.bat` writes `build\buildid.h` (`MP_BUILD_ID`, `MP_BUILD_COMMIT`, `MP_BUILD_DIRTY`): the id is the first 16 hex digits of the git tree of HEAD with the working copy's `src\` and `build.bat` laid over it (`git read-tree HEAD` + `git add -A -- src build.bat` + `git write-tree` on a temporary index, so new untracked sources count). The same sources give the same id on every build and PC, so a rebuild of a commit connects to the release zip built from it. Label for people: the short commit, plus `+changes` when the tree differs from HEAD's. Without git the id is 0 at build time and the mod hashes its own DLL file at run time (64-bit FNV-1a; label `nogit-<8 hex>`), which the first log line says. The builds use `/Brepro` (the same sources and compiler give byte-identical files).
+
+**Check.** The guest sends its id, label, name and `JF_IGNORE_VERSION` in `JoinBlob`; the host's `accept_guest` (after `PROTO` and the exe, which are always enforced) compares the ids. A mismatch is refused with `why` = `different mod version: host <h>, you <g>` (short labels: the commit, or `commit+<4 hex of the id>` with changes, so two dirty builds of one commit differ), the host logs it and toasts "<name> could not join: different mod version" (once per guest per 10 s; the guest resends its CONNECT), and the guest logs it and shows a message box (it is still before the game window, inside `SHGetFolderPathA`), then plays solo with its own saves. Every reply carries the host's id and label.
+
+**Override.** `ignore_version=1` in `[mp]`, `RF4MP_IGNORE_VERSION=1`, or `rf4mp.exe --ignore-version` (sets the variable). Either side's override is enough: the host lets a mismatch through when it has the override or the guest's `JoinBlob` has `JF_IGNORE_VERSION`. Both sides then log and toast "Different mod versions (host X, you Y): playing anyway, expect problems" (the host names the guest instead of "you").
+
+**Shown:** the first log line (`rf4mp build <label> (id <16 hex>, git sources | DLL file hash)`) and the F9 panel's status line ("... - build <label>"). **Releases:** `python tools/make_release.py` builds once, zips that exact `build\rf4mp.exe` + `build\rf4mpdriver.dll` + `release\*` into `..\releases\rf4mp-<date>-<commit>[-changes]-<8 hex id>.zip`, copies the zip to Documents (older `rf4mp-*.zip` there are removed) and installs the same two files into the game folder with `install.py` unless RF4S.exe is running. The bots (`tests/`) compile `version.c` with `build\buildid.h`, so they carry the id of the last `build.bat`; `BOT_BUILD=<hex>` makes `bot_guest` join as another build.
 
 ### Quick join (`quickjoin.c`, `savepack.c`)
 
@@ -171,14 +181,14 @@ Datagram (little-endian, at most 1,200 bytes):
 
 Reliable channel: one fragment sequence per direction and peer, a window of 512 fragments (~600 KB), selective acks, resend after the RTO (RFC 6298 estimate, 300 ms initial, 40 ms..3 s, per-packet backoff) or once three later fragments are acked, AIMD congestion window (initial 32, minimum 16, slow start, halved once per RTT on loss). Reliable messages up to 64 MB, delivered once and in order. A peer silent for 30 s is dropped. Internet play needs the host's UDP port reachable (see Port forwarding); relay or hole punching is future work.
 
-### Session messages (`PROTO` 16)
+### Session messages (`PROTO` 18)
 
 The first byte of every message is its type. All little-endian, packed. Types 1..15, 23, 25 and 26 are in `proto.h`, 16..19 in `locks.h`, 20..22 in `events.h`, 24 in `world.h`, 27 in `grounditems.h`. On the host, `from` is replaced by the actual sender before a relay; a relay goes to the synced guests other than the sender.
 
 | Message | Direction | Channel | Body after the type byte |
 |---|---|---|---|
-| `JoinBlob` (CONNECT blob) | g→h | — | u32 proto, u32 exe_stamp, u32 exe_size, u64 guest_id |
-| `JoinReply` (ACCEPT/REJECT blob) | h→g | — | u32 proto, u8 accepted, u8 you (peer id), char why[64] |
+| `JoinBlob` (CONNECT blob, 69 bytes) | g→h | — | u32 proto, u32 exe_stamp, u32 exe_size, u64 guest_id, u64 build (§3 Version check), u8 flags (0x01 `JF_IGNORE_VERSION`), char label[16], char name[24] (UTF-8) |
+| `JoinReply` (ACCEPT/REJECT blob, 94 bytes) | h→g | — | u32 proto, u8 accepted, u8 you (peer id), char why[64], u64 build (the host's), char label[16] |
 | `M_SAVES` 1 | h→g | rel | u32 count, count × {char name[48], u32 size, u64 last-write FILETIME}, then the files' data (≤ 16 MB; `savepack.c`); on connect and on `M_SAVESREQ` |
 | `M_PLAYER` 2 | both (host relays) | unrel | u8 from, u8 flags (`PF_IN_WORLD` 1, `PF_IN_BED` 2, `PF_NIGHT` 4), i16 slot_file, `PuppetState` (64 B v4, §7) |
 | `M_LOADED` 3 | g→h | rel | i16 slot_file (−1 = title); also "send me a full snapshot" |

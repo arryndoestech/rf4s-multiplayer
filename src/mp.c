@@ -38,6 +38,7 @@
 #include "savepack.h"
 #include "quickjoin.h"
 #include "grounditems.h"
+#include "version.h"
 
 uint8_t *g_base;
 
@@ -538,11 +539,20 @@ static int accept_guest(int peer, const void *blob, int len, void *reply, int *r
 {
     const JoinBlob *b = (const JoinBlob *)blob;
     JoinReply *r = (JoinReply *)reply;
+    int mm;
     memset(r, 0, sizeof *r);
     r->proto = PROTO;
     *replyLen = sizeof *r;
     if (len < (int)sizeof *b || b->proto != PROTO) { strcpy(r->why, "different mod version"); return 0; }
     if (b->exeStamp != s_exeStamp || b->exeSize != s_exeSize) { strcpy(r->why, "different game version"); return 0; }
+    r->build = version_id(); memcpy(r->label, version_label(), sizeof r->label);
+    if (!version_check(b->build, b->label, b->flags & JF_IGNORE_VERSION, r->why, sizeof r->why, &mm)) {
+        if (version_first_refusal(b->guestId)) {   /* once, though the guest resends its CONNECT */
+            mp_log("refused %.24s (id %016llX): %s", b->name, (unsigned long long)b->guestId, r->why);
+            hud_toastf("%.24s could not join: different mod version", b->name[0] ? b->name : "A player");
+        }
+        return 0;
+    }
     if (peer <= 0 || peer >= MAX_PEERS) { strcpy(r->why, "the session is full"); return 0; }
     r->accepted = 1;
     r->you = (uint8_t)peer;
@@ -557,7 +567,11 @@ static int guest_join(const char *folder)
     NetEvent ev;
     int rl = sizeof r, res;
     DWORD start = GetTickCount();
+    memset(&b, 0, sizeof b);
     b.proto = PROTO; b.exeStamp = s_exeStamp; b.exeSize = s_exeSize; b.guestId = cfg.guest_id;
+    b.build = version_id(); memcpy(b.label, version_label(), sizeof b.label);
+    b.flags = version_ignore() ? JF_IGNORE_VERSION : 0;
+    snprintf(b.name, sizeof b.name, "%s", hud_local_name());
     memset(&r, 0, sizeof r);
     mp_log("guest: connecting to %s:%d", cfg.host, cfg.port);
     res = net_connect(cfg.host, (uint16_t)cfg.port, &b, sizeof b, 120000, &r, &rl);
@@ -565,7 +579,14 @@ static int guest_join(const char *folder)
         r.why[63] = 0;
         mp_log(res == NET_REJECTED ? "the host refused: %s" : res == NET_FULL ? "the session is full%s"
                : "could not reach the host%s", res == NET_REJECTED ? r.why : "");
+        if (res == NET_REJECTED && !strncmp(r.why, "different", 9)) version_show_refusal(r.why);
         return 0;
+    }
+    if (r.build != version_id()) {
+        char w[160];
+        version_warning(w, sizeof w, r.build, r.label, "you", version_id(), version_label());
+        mp_log("%s", w);
+        hud_toast(w);
     }
     s_me = r.you;
     s_peer[0].connected = 1;
@@ -1402,6 +1423,14 @@ static void pump_network(void)
             mp_log("player %d joined (id %016llX)", i + 1, (unsigned long long)s_peer[i].guestId);
             hud_toastf("Player %d joined", i + 1);
             {
+            if (ev.len >= (int)sizeof(JoinBlob) && ((JoinBlob *)ev.data)->build != version_id()) {   /* let through by an override */
+                const JoinBlob *jb = (const JoinBlob *)ev.data;
+                char w[160], who[32];
+                snprintf(who, sizeof who, "%.24s", jb->name[0] ? jb->name : "the guest");
+                version_warning(w, sizeof w, version_id(), version_label(), who, jb->build, jb->label);
+                mp_log("player %d: %s", i + 1, w);
+                hud_toast(w);
+            }
                 MsgOptions mo;
                 mo.type = M_OPTIONS; mo.bits = options_session_bits();
                 send_to(i, 1, &mo, sizeof mo);
@@ -1744,9 +1773,9 @@ int mp_status(char *buf, int n)
 {
     const char *m = cfg.mode == MODE_HOST ? "Hosting" : cfg.mode == MODE_GUEST ? "Guest" : "Local test";
     if (cfg.mode == MODE_GUEST)
-        snprintf(buf, n, "%s - player %d, %s", m, s_me + 1, !s_netUp ? "not connected" : s_guestSynced ? "in the host's world" : "connected, not in the world yet");
+        snprintf(buf, n, "%s - player %d, %s - build %s", m, s_me + 1, !s_netUp ? "not connected" : s_guestSynced ? "in the host's world" : "connected, not in the world yet", version_label());
     else
-        snprintf(buf, n, "%s on UDP %d - %s", m, cfg.port, mp_others_present() ? "players in the world" : "nobody else in the world yet");
+        snprintf(buf, n, "%s on UDP %d - %s - build %s", m, cfg.port, mp_others_present() ? "players in the world" : "nobody else in the world yet", version_label());
     return cfg.mode == MODE_GUEST;
 }
 
@@ -1899,6 +1928,9 @@ void mp_init(void)
         s_log = fopen(path, "w");
         snprintf(path, sizeof path, "%s\\rf4mp.ini", s_dir);
         fixes_apply(path);
+        version_init(path, NULL);
+        mp_log("rf4mp build %s (id %016llX, %s)%s", version_label(), (unsigned long long)version_id(), version_source(),
+               version_ignore() ? "; ignore_version on: a different mod build may join" : "");
         options_load(path, cfg.mode == MODE_GUEST);
         hud_init(path, cfg.mode == MODE_GUEST);
         if (cfg.mode == MODE_GUEST) hud_apply_local_name(hud_local_name());

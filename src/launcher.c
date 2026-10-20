@@ -5,8 +5,9 @@
  * memory only, and resumes it. The loader then maps rf4mpdriver.dll (the mod, proxy.c), which forwards
  * every export to the untouched emotedriver.dll. Starting RF4S.exe directly gives the plain game.
  *
- *   rf4mp.exe [--game <folder>] [arguments for RF4S.exe]
- * Without --game, RF4S.exe is looked for next to rf4mp.exe. */
+ *   rf4mp.exe [--game <folder>] [--ignore-version] [arguments for RF4S.exe]
+ * Without --game, RF4S.exe is looked for next to rf4mp.exe. --ignore-version sets RF4MP_IGNORE_VERSION=1
+ * for the game (join even with a different mod build, version.c); RF4S.exe does not get the flag. */
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
@@ -79,16 +80,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
 
     GetModuleFileNameW(NULL, dir, MAX_PATH);
     if ((slash = wcsrchr(dir, L'\\'))) *slash = 0;
-    while (*rest == L' ') rest++;
-    if (!wcsncmp(rest, L"--game ", 7)) {   /* --game <folder> or --game "<folder with spaces>" */
-        wchar_t *s = rest + 7, *e;
-        while (*s == L' ') s++;
-        if (*s == L'"') { s++; e = wcschr(s, L'"'); } else e = wcschr(s, L' ');
-        if (!e) e = s + wcslen(s);
-        _snwprintf(dir, MAX_PATH - 1, L"%.*s", (int)(e - s), s);
-        dir[MAX_PATH - 1] = 0;
-        rest = *e == L'"' ? e + 1 : e;
+    for (;;) {   /* launcher options, in any order, ahead of the game's own arguments */
         while (*rest == L' ') rest++;
+        if (!wcsncmp(rest, L"--ignore-version", 16) && (rest[16] == 0 || rest[16] == L' ')) {
+            SetEnvironmentVariableW(L"RF4MP_IGNORE_VERSION", L"1");   /* inherited by RF4S.exe (the mod reads it) */
+            rest += 16;
+        } else if (!wcsncmp(rest, L"--game ", 7)) {   /* --game <folder> or --game "<folder with spaces>" */
+            wchar_t *s = rest + 7, *e;
+            while (*s == L' ') s++;
+            if (*s == L'"') { s++; e = wcschr(s, L'"'); } else e = wcschr(s, L' ');
+            if (!e) e = s + wcslen(s);
+            _snwprintf(dir, MAX_PATH - 1, L"%.*s", (int)(e - s), s);
+            dir[MAX_PATH - 1] = 0;
+            rest = *e == L'"' ? e + 1 : e;
+        } else break;
     }
     _snwprintf(exe, MAX_PATH - 1, L"%s\\RF4S.exe", dir);
     _snwprintf(dll, MAX_PATH - 1, L"%s\\rf4mpdriver.dll", dir);
