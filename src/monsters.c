@@ -3514,6 +3514,9 @@ int monsters_boss_fight_state(void)
     int i, p;
     if (!s_ok || !s_okBoss || !mp_world_ready() || s_echo) return 0;
     if (s_role == ROLE_AUTH) return 0;                       /* this PC runs the place: it is the first */
+    /* just entered, the role is not decided yet (about 20 frames): a boss intro that ran now ran in
+     * full and then waited on a boss that became a mirror (the late player stood frozen, 2026-10-20) */
+    if (s_role == ROLE_OFF && mp_others_present()) return -1;
     for (i = 0; i < MAX_MIR; i++)
         if (s_mir[i].actor && s_mir[i].boss && !s_mir[i].released && !s_mir[i].parked) return 1;
     for (i = 0; i < MON_IDS - MON_BOSS_ID0; i++) if (s_bossPend[i].have) return 1;
