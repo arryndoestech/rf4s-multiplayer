@@ -438,6 +438,7 @@ typedef struct {
     int      synced;        /* host: the peer plays the host's world and has its full snapshot */
     uint8_t  flags;
     uint16_t room;          /* the room its player is in (PuppetState.map) */
+    uint32_t place;         /* maze floors: monsters_place_key() of its cell (0 elsewhere) */
     DWORD    lastState;
 } Peer;
 
@@ -985,6 +986,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
         if (cfg.mode == MODE_HOST && len >= (int)sizeof(MsgLoaded)) {
             s_peer[peer].slotFile = ((MsgLoaded *)msg)->slotFile;
             s_peer[peer].synced = 0;
+            s_peer[peer].place = 0;
             locks_player_left(peer); events_player_left(peer);
             world_player_left(peer); companions_return_monsters(puppet_slot(peer));
             ss_peer_leave(peer - 1);
@@ -1058,6 +1060,19 @@ static void handle_msg(int peer, uint8_t *msg, int len)
                     if (i != peer && s_peer[i].synced && s_peer[i].room == room) send_to(i, msg[1] != MK_STATES && msg[1] != MK_PRESENCE && msg[1] != MK_GATES, msg, len);
             }
             monsters_on_message(from, msg, len);
+        }
+        break;
+    case M_PLACE:
+        if (len >= (int)sizeof(MsgPlace)) {
+            MsgPlace *m = (MsgPlace *)msg;
+            int from = cfg.mode == MODE_HOST ? peer : m->from, i;
+            if (from < 0 || from >= MAX_PEERS || from == s_me) break;
+            s_peer[from].place = m->place;
+            if (cfg.mode == MODE_HOST) {
+                m->from = (uint8_t)peer;
+                for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 1, m, len);
+            }
+            monsters_on_place(from, msg, len);
         }
         break;
     case M_COMPANIONS:
@@ -1213,6 +1228,15 @@ static void session_frame(void)
     GUARDED("companions", companions_tick());
     GUARDED("pvp", pvp_frame());
     GUARDED("monsters", monsters_tick());
+    {   /* maze places (monsters.c) */
+        MsgPlace pm;
+        int k;
+        for (k = 0; k < 4 && monsters_place_poll(&pm); k++) {
+            pm.type = M_PLACE; pm.from = (uint8_t)s_me;
+            if (cfg.mode == MODE_HOST) { for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_to(i, 1, &pm, sizeof pm); }
+            else send_to(0, 1, &pm, sizeof pm);
+        }
+    }
     GUARDED("hud", hud_frame());
 
     /* shared world deltas */
@@ -1368,7 +1392,7 @@ static int peer_on_my_map(int i)
     if (i == s_me || i < 0 || i >= MAX_PEERS || !s_peer[i].lastState) return 0;
     if (GetTickCount() - s_peer[i].lastState > 2000 || !(s_peer[i].flags & PF_IN_WORLD)) return 0;
     if (cfg.mode == MODE_HOST ? !s_peer[i].synced : !s_guestSynced) return 0;
-    return s_peer[i].room == RF4V(uint16_t, RVA_g_currentRoomId);
+    return s_peer[i].room == RF4V(uint16_t, RVA_g_currentRoomId) && s_peer[i].place == monsters_place_key();
 }
 
 int mp_map_authority(void)

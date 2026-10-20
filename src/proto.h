@@ -6,8 +6,8 @@
 #include "monsters.h"
 #include "companions.h"
 
-#define PROTO 10
-enum { M_SAVES = 1, M_PLAYER, M_LOADED, M_DELTA, M_FULL, M_PAYLOAD, M_TEXT, M_OPTIONS, M_PVP_HIT, M_PVP_RESULT, M_NAME, M_VITALS, M_MONSTER, M_COMPANIONS };
+#define PROTO 11
+enum { M_SAVES = 1, M_PLAYER, M_LOADED, M_DELTA, M_FULL, M_PAYLOAD, M_TEXT, M_OPTIONS, M_PVP_HIT, M_PVP_RESULT, M_NAME, M_VITALS, M_MONSTER, M_COMPANIONS, M_PLACE };
 #define PF_IN_WORLD 0x01   /* arrived in the field of a loaded world */
 #define PF_IN_BED   0x02   /* waiting in bed for the night (sleep.c) */
 #define PF_NIGHT    0x04   /* the night is being processed */

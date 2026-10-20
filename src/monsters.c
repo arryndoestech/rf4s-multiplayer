@@ -87,6 +87,19 @@ extern void pvp_set_monster_hit_cb(MonPairCb cb);
 #define MON_RVA_TameSite_Throw                    0xA43DB   /* E8 -> Roll in Combat_IsImmuneToHit (thrown food) */
 #define MON_RVA_PetSite                           0x174EBD  /* E8 -> HandlePet in Player_TickBrushOrShearPet */
 #define MON_RVA_Actor_PostTickEnvironmental       0xA0530   /* Actor_AllocTask's default task +0x40 */
+/* v3: maze floors */
+#define MON_RVA_g_currentBossState        0xE95CF0  /* -> "dung" task work (208 B), NULL outside the maze */
+#define MON_RVA_g_dungeonMode             0xE95CF8  /* u16 g_currentBossState_modeFlag (Dungeon_BeginArea) */
+#define MON_RVA_g_mmixRandomState         0xE980A8  /* u64 gameplay LCG */
+#define MON_RVA_g_calendarDailyRandomSeed 0xE94F98  /* u32, host-only synced region "daily_seed" */
+#define MON_RVA_g_eventActorMng           0xE98E08  /* -> mng: +32 + 40*i actor*, +1280 u32 count */
+#define MON_RVA_Dungeon_GenerateLayout            0x17B750  /* (dung work) -> u16; LCG at work +144 */
+#define MON_RVA_GenSite_Init                      0x17B4A5  /* E8 in Dungeon_SpawnTaskAndInitForArea (first floor) */
+#define MON_RVA_GenSite_NextFloor                 0x1409D0  /* E8 in Scene_FinalizeMajorTransition (victory portal) */
+#define MON_RVA_Dungeon_BeginArea                 0x17AED0  /* (area) -> 442; test warp only */
+#define MON_RVA_Actor_BeginHoleFallWarp           0xAAB40   /* (player, room, x, y, facing); test warp only */
+/* v3: bosses */
+#define MON_RVA_Boss_BeginDefeatSequence          0xA8020   /* (actor): defeat anim, BGM stop, explosion tick -> cleanup */
 
 static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sig[] = {
     { MON_RVA_Encounter_TickMonsterSpawnSlots,  {0x40,0x56,0x41,0x56,0x48,0x83,0xEC,0x68,0x33,0xF6}, "Encounter_TickMonsterSpawnSlots" },
@@ -129,6 +142,15 @@ static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigTame
     { MON_RVA_MonsterTame_Stash,                {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10}, "MonsterTame_StashRollResultAndBeginReaction" },
     { MON_RVA_MonsterFarm_HandlePet,            {0x48,0x89,0x5C,0x24,0x18,0x57,0x48,0x83,0xEC,0x20}, "MonsterFarm_HandlePetInteractionAndRollStatBump" },
 };
+/* v3: a mismatch disables maze sharing (s_okMaze) / boss sharing (s_okBoss) / the test warp */
+static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigMaze =
+    { MON_RVA_Dungeon_GenerateLayout,           {0x4C,0x8B,0xDC,0x53,0x41,0x54,0x48,0x81,0xEC,0x88}, "Dungeon_GenerateLayoutAndSelectBoss" };
+static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigBoss =
+    { MON_RVA_Boss_BeginDefeatSequence,         {0x40,0x53,0x56,0x57,0x48,0x83,0xEC,0x20,0x48,0x8B}, "Boss_BeginDefeatSequence" };
+static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigWarp[] = {
+    { MON_RVA_Dungeon_BeginArea,                {0x66,0x89,0x0D,0x21,0xAE,0xD1,0x00,0x33,0xC9,0x38}, "Dungeon_BeginArea" },
+    { MON_RVA_Actor_BeginHoleFallWarp,          {0x40,0x53,0x48,0x83,0xEC,0x20,0xF6,0x41,0x10,0x01}, "Actor_BeginHoleFallWarp" },
+};
 
 /* ---------------------------------------------------------------- struct offsets */
 /* gate_mng work */
@@ -137,6 +159,8 @@ static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigTame
 #define GM_CURSOR       0x60      /* u8 */
 #define GM_COUNT        0x61      /* u8 */
 #define GM_SELECTOR     0x62      /* u16 */
+#define GM_DELAY        0x64      /* u32 countdown: while non-zero the tick calls ProcDungeon_SpawnRoomContentsByCellType
+                                     (maze spawn), and MonsterGate_TickSpawnUntilClearedThenSetFlag keeps doors shut */
 #define GM_TASK         0x68      /* Task_t* */
 /* gate behaviour work */
 #define GW_ACTOR        0x00      /* the gate actor */
@@ -242,6 +266,20 @@ static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigTame
 #define M_TIME         392
 #define M_FLAG_LOOP    0x4
 
+/* "dung" task work (g_currentBossState, 208 B; Dungeon_SpawnTaskAndInitForArea +0x17B070) */
+#define DW_GRID        0          /* 14 x 10 cells, u8: low nibble type, high nibble door bits 0x10 up 0x20 down 0x40 left 0x80 right */
+#define DW_GRID_BYTES  140
+#define DW_LCG         144        /* u64 layout LCG (Dungeon_GenerateLayoutAndSelectBoss) */
+#define DW_SEED        152        /* u64 the run's seed (written once at init, never by the generator) */
+#define DW_ROOMS       160        /* u32 room count, Q12 */
+#define DW_GROW        164        /* u32: lo16 growth, hi16 floors left */
+#define DW_FLOOR       168        /* u16 floor index */
+#define DW_NEXT        170        /* u16 set by the victory portal: the next arrival generates a new floor */
+#define DW_CELL_X      172        /* u16 current cell column */
+#define DW_CELL_Y      174        /* u16 current cell row */
+#define DW_LEVEL       176        /* u32: lo16 base level, hi16 final boss */
+#define CELL_DONE(t)   ((t) == 1 || (t) == 4)   /* Dungeon_MarkCurrentCellPopulated results */
+
 #define CH_MONSTER_BODY 0x04      /* ch2: monster bodies (player/companion weapons test it) */
 #define CH_PLAYER_BODY  0x01      /* ch0: player bodies (monster weapons test it) */
 #define GSF_FADE_      0x8000000u
@@ -275,6 +313,9 @@ typedef uint8_t*(__fastcall *GateSpawnFn)(void *tpl, void *archive);
 typedef int16_t (__fastcall *RollFn)(void *mon, void *item);
 typedef char    (__fastcall *StashFn)(void *mon, uint16_t roll);
 typedef char    (__fastcall *PetFn)(void *actor);
+typedef uint16_t(__fastcall *GenFn)(uint8_t *dw);
+typedef int64_t (__fastcall *BeginAreaFn)(int16_t area);
+typedef void    (__fastcall *HoleWarpFn)(void *actor, int16_t room, int16_t x, int16_t y, uint16_t facing);
 
 /* ---------------------------------------------------------------- tuning */
 #define SEND_EVERY     2          /* authority ticks between state messages (30 Hz) */
@@ -310,7 +351,9 @@ typedef struct {
     uint8_t  forcedNear;       /* we set control 0x40 (exempt from the camera-range freeze) */
     uint8_t  hadNearBit;       /* control 0x40 was already set by the game */
     uint8_t  killer;           /* player index of the last attacker, MON_NOBODY */
-    int8_t   slot;             /* game slot: 0..9 kill list, 10/11 gate slot 0/1 */
+    int8_t   slot;             /* game slot: 0..9 kill list, 10/11 gate slot 0/1, -1 boss (no slot) */
+    uint8_t  boss;             /* v3: id 12..15, lifetime from the destroy wrapper (boss_destroy) */
+    uint8_t  gone;             /* v3, boss: its destroy ran (never dereference it again) */
     uint16_t chr;
     uint32_t spawnTick;
     int32_t  hp, x, y;         /* cached each tick (used after the actor is gone) */
@@ -329,6 +372,8 @@ typedef struct {
     uint8_t   had40;           /* control 0x40 before we set it */
     uint8_t   bodyCh, bodyMask;/* body volume channel / test mask before we rewrote them */
     uint8_t   gateOf;          /* demoted monster: 1/2 = member of gate id 10/11 (streamed ones: MonState.gate) */
+    uint8_t   boss;            /* v3: a boss mirror (id 12..15) */
+    uint8_t   bound;           /* v3: this PC's own (event) boss demoted in place: removal makes it real again */
     int       killSlot;
     uint16_t  chr;
     uint32_t  epoch;
@@ -348,8 +393,8 @@ typedef struct {
 
 typedef struct { MonHit h; int from; uint32_t t; } InHit;
 typedef struct { MonTame m; int from; uint32_t t; } InTame;
-typedef struct { int len; uint8_t b[8 + sizeof(MonHit)]; int reliable; } OutMsg;
-typedef struct { uint32_t rx; uint16_t room; uint8_t flags, stream; } Peer;
+typedef struct { int len; uint8_t b[sizeof(MonMsgHdr) + sizeof(MonHit)]; int reliable; } OutMsg;
+typedef struct { uint32_t rx; uint16_t room; uint8_t flags, stream; uint32_t place; uint8_t cell; } Peer;
 typedef struct { int valid; uint32_t epoch; MonGate g; } GateRec;
 
 static int       s_ok, s_okAdopt, s_okPush, s_okTame;
@@ -401,6 +446,29 @@ static uint8_t  *s_hurtOf[PUPPET_MAX_PEERS + 1];   /* puppet the volume was buil
 static __declspec(align(16)) uint8_t s_atk[VOL_BYTES];
 static __declspec(align(16)) uint8_t s_acc[272];
 static uint32_t  s_serial = 0x4D4F4E00;
+
+/* v3: places and the maze */
+static int       s_okMaze, s_okBoss, s_okWarp;
+static uint32_t  s_place;             /* place key of s_room */
+static int       s_mazeHold;          /* maze: keep gate_mng +100 up (doors shut, no early "room clear") */
+static int       s_placeStream;       /* a state message for this place arrived since the place began */
+typedef struct { MonMazeRun r; uint8_t sendPending; } RunEnt;
+#define RUNS     8
+static RunEnt    s_runs[RUNS];
+static uint32_t  s_placeSentAt, s_placeSent = 0xFFFFFFFFu;
+static uint16_t  s_placeSentRoom;
+static uint8_t   s_cellSent;          /* cell byte (0x80 | type) in the last MsgPlace */
+static int       s_runCursor;
+static uint32_t  s_genCount;          /* floors generated through our wrapper (log) */
+/* v3: bosses */
+typedef struct { uint8_t *actor; DestroyFn orig; } BossWrap;
+#define BOSS_WRAPS 8
+static BossWrap  s_bwrap[BOSS_WRAPS];  /* authority bosses' destroy wrappers; kept until the destroy runs */
+typedef struct { int have; uint32_t epoch, stamp, since; MonState s; } BossPend;
+#define BOSS_BIND_WAIT 120     /* ticks a streamed boss waits for this PC's own event boss before a plain mirror is shown */
+static BossPend  s_bossPend[MON_IDS - MON_BOSS_ID0];   /* mirror: streamed bosses with no local actor yet */
+static uint16_t  s_bossKilled[8]; static int s_bossKilledN;   /* mirror: chars the authority killed on this place */
+static uint8_t  *s_bossDefeated[8]; static int s_bossDefeatedN; /* local bosses we already sent into their defeat */
 
 /* ---------------------------------------------------------------- small helpers */
 /* g_playerActor is an inline Actor_t*[3] at +0xE15078 (not a pointer to an array) */
@@ -472,6 +540,43 @@ static int me_player(void)               { return s_echo ? 0 : mp_player_index()
 static int slot_of_player(int p)         { int me = me_player(); return (p == 0 && me != 0) ? me : p; }
 static int player_of_slot(int s)         { int me = me_player(); return (me != 0 && s == me) ? 0 : s; }
 
+/* ---------------------------------------------------------------- places (v3) */
+static uint8_t *dung(void)        { return RF4V(uint8_t *, MON_RVA_g_currentBossState); }
+static uint16_t dung_mode(void)   { return RF4V(uint16_t, MON_RVA_g_dungeonMode); }
+static uint32_t fnv32(uint32_t h, uint32_t v)
+{
+    int i;
+    for (i = 0; i < 4; i++) { h ^= (v >> (8 * i)) & 0xFF; h *= 16777619u; }
+    return h;
+}
+/* the grid byte of the current maze cell (NULL outside the maze) */
+static uint8_t *cur_cell(void)
+{
+    uint8_t *dw = dung();
+    uint32_t c;
+    if (!dw || !maze_room(room_id())) return NULL;
+    c = AT(uint16_t, dw, DW_CELL_X) + 14u * AT(uint16_t, dw, DW_CELL_Y);
+    return (AT(uint16_t, dw, DW_CELL_X) < 14 && c < DW_GRID_BYTES) ? dw + DW_GRID + c : NULL;
+}
+/* the place key: 0 outside the maze; maze: hash(run seed, area, floor, door layout) << 8 | cell.
+ * The door bits (high nibbles) are only written by the generator, so the key is stable while the
+ * cells' types change as they are populated. Unknown layout: a key no other PC can have. */
+static uint32_t place_now(void)
+{
+    uint8_t *dw = dung(), *cell;
+    uint32_t h = 2166136261u, key;
+    int i;
+    if (!maze_room(room_id())) return 0;
+    if (!dw || !s_okMaze || !(cell = cur_cell())) return 0xFFFFFF00u | (uint8_t)me_player();
+    h = fnv32(h, (uint32_t)AT(uint64_t, dw, DW_SEED));
+    h = fnv32(h, dung_mode());
+    h = fnv32(h, AT(uint16_t, dw, DW_FLOOR));
+    for (i = 0; i < DW_GRID_BYTES; i += 4) h = fnv32(h, AT(uint32_t, dw, DW_GRID + i) & 0xF0F0F0F0u);
+    key = (h & 0xFFFFFF00u) | (uint32_t)(cell - dw);
+    if ((key >> 8) == 0 || (key >> 8) == 0xFFFFFFu) key ^= 0x5A5A5A00u;
+    return key;
+}
+
 /* ---------------------------------------------------------------- messages */
 
 static void out_push(const void *msg, int len, int reliable)
@@ -486,7 +591,7 @@ static void out_push(const void *msg, int len, int reliable)
     s_outN++;
 }
 
-static void fill_hdr_room(MonMsgHdr *h, uint8_t kind, int to, int from, uint16_t room)
+static void fill_hdr_room(MonMsgHdr *h, uint8_t kind, int to, int from, uint16_t room, uint32_t place)
 {
     h->type = s_msgType;
     h->kind = kind;
@@ -495,8 +600,9 @@ static void fill_hdr_room(MonMsgHdr *h, uint8_t kind, int to, int from, uint16_t
     h->room = room;
     h->count = 0;
     h->version = MON_VER;
+    h->place = place;
 }
-static void fill_hdr(MonMsgHdr *h, uint8_t kind, int to, int from) { fill_hdr_room(h, kind, to, from, room_id()); }
+static void fill_hdr(MonMsgHdr *h, uint8_t kind, int to, int from) { fill_hdr_room(h, kind, to, from, room_id(), place_now()); }
 
 static void handle(int from_player, const uint8_t *msg, int len, int echoSide);
 
@@ -655,10 +761,92 @@ static int trk_any_of(const uint8_t *a)
 /* a free id for an actor in game slot s: the slot's own id if free, else any free id of its range */
 static int trk_alloc(int s)
 {
-    int lo = s < 10 ? 0 : MON_GATE_ID0, hi = s < 10 ? 10 : MON_IDS, i;
-    if (s >= 0 && s < MON_IDS && !s_trk[s].actor) return s;
+    int lo = s < 10 ? 0 : MON_GATE_ID0, hi = s < 10 ? 10 : MON_BOSS_ID0, i;
+    if (s >= 0 && s < MON_BOSS_ID0 && !s_trk[s].actor) return s;
     for (i = lo; i < hi; i++) if (!s_trk[i].actor) return i;
     return -1;
+}
+static int is_gate_id(int id) { return id >= MON_GATE_ID0 && id < MON_BOSS_ID0; }
+static int is_boss_id(int id) { return id >= MON_BOSS_ID0 && id < MON_IDS; }
+
+/* ---------------------------------------------------------------- bosses (v3) */
+
+static Mir *mir_by_actor(const uint8_t *a);
+static int boss_char(uint32_t c) { return c >= 200 && c <= 253; }
+
+/* a live boss actor of this PC (not one of our mirrors): char 200..253 with the boss-class flag 0x800
+ * (Actor_SpawnByCharId sets it for exactly these chars) */
+static int boss_candidate(uint8_t *a)
+{
+    uint32_t f;
+    if (!a || !AT(void *, a, A_TASK) || !AT(void *, a, A_STATS)) return 0;
+    f = AT(uint32_t, a, A_FLAGS);
+    if (!(f & 0x800) || (f & (0x200 | 1)) || !boss_char(AT(uint32_t, a, A_CHAR))) return 0;
+    return !mir_by_actor(a) && !actor_gone(a);
+}
+/* this PC's bosses: kill list (maze bosses, ProcDungeon slot 0/1) and the event actor list (event
+ * bosses; Boss_BeginDefeatSequence reads the same list: mng +32 + 40*i, count u32 at +1280) */
+static int boss_scan(uint8_t **out, int max)
+{
+    uint8_t *gm = gate_mng(), *mng = RF4V(uint8_t *, MON_RVA_g_eventActorMng);
+    int n = 0, i, j;
+    uint32_t cnt;
+    for (i = 0; gm && i < 10 && n < max; i++) {
+        uint8_t *a = AT(uint8_t *, gm, GM_KILL + 8 * i);
+        if (boss_candidate(a)) out[n++] = a;
+    }
+    cnt = mng ? AT(uint32_t, mng, 1280) : 0;
+    if (cnt > 31) cnt = 31;
+    for (i = 0; i < (int)cnt && n < max; i++) {
+        uint8_t *a = AT(uint8_t *, mng, 32 + 40 * i);
+        int dup = 0;
+        for (j = 0; j < n; j++) dup |= out[j] == a;
+        if (!dup && boss_candidate(a)) out[n++] = a;
+    }
+    return n;
+}
+
+/* the authority's bosses are in no game slot, so their lifetime comes from a destroy wrapper */
+static void __fastcall boss_destroy(void *actor, void *arg)
+{
+    DestroyFn orig = (DestroyFn)RF4(MON_RVA_Actor_DestroyAndFreeResources);
+    int i;
+    for (i = 0; i < BOSS_WRAPS; i++)
+        if (s_bwrap[i].actor == actor) { if (s_bwrap[i].orig) orig = s_bwrap[i].orig; s_bwrap[i].actor = NULL; break; }
+    for (i = MON_BOSS_ID0; i < MON_IDS; i++) if (s_trk[i].actor == actor) s_trk[i].gone = 1;
+    orig(actor, arg);
+}
+static int boss_wrap(uint8_t *a)
+{
+    uint8_t *task = AT(uint8_t *, a, A_TASK);
+    int i;
+    if (!task) return 0;
+    if (AT(void *, task, T_DESTROY) == (void *)boss_destroy) return 1;
+    for (i = 0; i < BOSS_WRAPS; i++) if (s_bwrap[i].actor == a) s_bwrap[i].actor = NULL;   /* stale (address reused) */
+    for (i = 0; i < BOSS_WRAPS; i++) if (!s_bwrap[i].actor) break;
+    if (i == BOSS_WRAPS) return 0;
+    s_bwrap[i].actor = a;
+    s_bwrap[i].orig = AT(DestroyFn, task, T_DESTROY);
+    AT(void *, task, T_DESTROY) = (void *)boss_destroy;
+    return 1;
+}
+/* the actor is alive and stays this PC's: put its own destroy back */
+static void boss_unwrap(uint8_t *a)
+{
+    uint8_t *task = AT(uint8_t *, a, A_TASK);
+    int i;
+    for (i = 0; i < BOSS_WRAPS; i++) {
+        if (s_bwrap[i].actor != a) continue;
+        if (task && AT(void *, task, T_DESTROY) == (void *)boss_destroy)
+            AT(void *, task, T_DESTROY) = s_bwrap[i].orig ? (void *)s_bwrap[i].orig : RF4(MON_RVA_Actor_DestroyAndFreeResources);
+        s_bwrap[i].actor = NULL;
+    }
+}
+static int boss_tracked_any(void)
+{
+    int i;
+    for (i = MON_BOSS_ID0; i < MON_IDS; i++) if (s_trk[i].actor && !s_trk[i].gone && !s_trk[i].killSent) return 1;
+    return 0;
 }
 
 static int gate_member(uint8_t *gm, const uint8_t *a)
@@ -714,21 +902,32 @@ static void trk_begin(int id, uint8_t *a, int s, uint8_t gen)
     t->hp = hp_of(a);
     t->x = AT(int32_t, a, A_X);
     t->y = AT(int32_t, a, A_Y);
+    if (is_boss_id(id)) {
+        t->boss = 1;
+        t->slot = -1;
+        if (!boss_wrap(a)) { t->gone = 1; t->killSent = 1; mp_log("monsters: boss char %u not tracked (no wrapper slot)", t->chr); }
+    }
 }
-
-static Mir *mir_by_actor(const uint8_t *a);
 
 /* this tick's view of one tracked id */
 static void trk_tick(int id)
 {
     Trk *t = &s_trk[id];
     if (!t->actor || t->killSent) return;
-    if (actor_gone(t->actor)) {                         /* defeat cleanup ran (or the game removed it) */
+    if (t->gone || actor_gone(t->actor)) {              /* defeat cleanup ran (or the game removed it) */
         send_event(id, t, t->hp <= 0 ? ME_KILL : ME_DESPAWN);
         t->killSent = 1;
         return;
     }
     t->hp = hp_of(t->actor);
+    if (t->boss && t->hp <= 0) {
+        /* a boss's defeat sequence (explosion, event) runs for seconds: every PC starts its own now */
+        int k = killer_of(t->actor);
+        if (k != MON_NOBODY) t->killer = (uint8_t)k;
+        send_event(id, t, ME_KILL);
+        t->killSent = 1;
+        return;
+    }
     t->x = AT(int32_t, t->actor, A_X);
     t->y = AT(int32_t, t->actor, A_Y);
     {
@@ -745,30 +944,55 @@ static void trk_tick(int id)
     }
 }
 
+/* kill-list monsters that no gate spawned are shared too on a maze floor (ProcDungeon's waves and
+ * mimics) and while a boss is shared (its effect summons, Monster_SpawnLeveledAndTrackInKillList) */
+static int share_all_kill_list(void)
+{
+    return maze_room(room_id()) || (s_okBoss && boss_tracked_any());
+}
+
 static void trk_update(void)
 {
-    uint8_t *gm = gate_mng();
-    int i, s;
+    uint8_t *gm = gate_mng(), *bosses[8];
+    int i, s, n, all;
     if (!gm) return;
-    /* an actor that left its slot was reaped */
-    for (i = 0; i < MON_IDS; i++)
+    /* an actor that left its slot was reaped (bosses: no slot, the destroy wrapper says) */
+    for (i = 0; i < MON_BOSS_ID0; i++)
         if (s_trk[i].actor && slot_actor(gm, s_trk[i].slot) != s_trk[i].actor) trk_drop(i, 1);
-    /* new actors: gates, and kill-list monsters that a live gate spawned */
+    for (i = MON_BOSS_ID0; i < MON_IDS; i++)
+        if (s_trk[i].actor && s_trk[i].gone && s_trk[i].killSent) { s_trk[i].actor = NULL; s_trk[i].killSent = 0; }
+    /* bosses first (they decide whether every kill-list monster is shared) */
+    if (s_okBoss) {
+        n = boss_scan(bosses, 8);
+        for (i = 0; i < n; i++) {
+            int id;
+            if (trk_any_of(bosses[i]) >= 0 || hp_of(bosses[i]) <= 0) continue;
+            for (id = MON_BOSS_ID0; id < MON_IDS && s_trk[id].actor; id++) {}
+            if (id == MON_IDS) break;
+            trk_begin(id, bosses[i], -1, 0);
+            if (!s_trk[id].gone) mp_log("monsters: boss char %u tracked as id %d", s_trk[id].chr, id);
+        }
+    }
+    /* new actors: gates, and kill-list monsters that a live gate spawned (all of them, see above) */
+    all = share_all_kill_list();
     for (s = 0; s < 12; s++) {
         uint8_t *a = slot_actor(gm, s);
         int id;
         if (!a || trk_any_of(a) >= 0 || mir_by_actor(a)) continue;
-        if (actor_gone(a) || !share_filter(a) || (s < 10 && !gate_member(gm, a))) continue;
+        if (actor_gone(a) || !share_filter(a) || (s < 10 && !all && !gate_member(gm, a))) continue;
         if ((id = trk_alloc(s)) >= 0) trk_begin(id, a, s, 0);
     }
     for (i = 0; i < MON_IDS; i++) trk_tick(i);
 }
 
-/* is the tracked actor of id still in its game slot (then the game keeps it allocated) */
+/* is the tracked actor of id provably alive: still in its game slot (then the game keeps it
+ * allocated), or a boss whose destroy has not run */
 static int trk_in_slot(int id)
 {
     const Trk *t = &s_trk[id];
-    return t->actor && room_id() == s_room && slot_actor(gate_mng(), t->slot) == t->actor;
+    if (!t->actor || room_id() != s_room) return 0;
+    if (t->boss) return !t->gone;
+    return slot_actor(gate_mng(), t->slot) == t->actor;
 }
 
 /* forget every tracked actor. Actors are only touched when they are provably still alive (still in
@@ -778,12 +1002,14 @@ static void trk_clear_all(int killActors)
     int i;
     for (i = 0; i < MON_IDS; i++) {
         Trk *t = &s_trk[i];
-        if (t->actor && !t->killSent && trk_in_slot(i)) {
-            if (t->forcedNear && !t->hadNearBit) AT(uint32_t, t->actor, A_CONTROL) &= ~0x40u;
-            if (killActors && !actor_gone(t->actor)) ((ActorFn)RF4(MON_RVA_Task_MarkForDestruction))(t->actor);
+        if (t->actor && trk_in_slot(i)) {
+            if (!t->killSent && t->forcedNear && !t->hadNearBit) AT(uint32_t, t->actor, A_CONTROL) &= ~0x40u;
+            if (!t->killSent && killActors && !actor_gone(t->actor)) ((ActorFn)RF4(MON_RVA_Task_MarkForDestruction))(t->actor);
+            else if (t->boss) boss_unwrap(t->actor);     /* stays this PC's: its own destroy back */
         }
         t->actor = NULL;
         t->killSent = 0;
+        t->gone = 0;
     }
 }
 
@@ -796,7 +1022,7 @@ static void trk_near_puppets(void)
     for (i = 0; i < MON_IDS; i++) {
         Trk *t = &s_trk[i];
         int isNear = 0;
-        if (!t->actor || t->killSent) continue;
+        if (!t->actor || t->killSent || t->gone) continue;
         for (k = 1; k <= PUPPET_MAX_PEERS && !isNear; k++) {
             int32_t dx, dy;
             if (!s_pup[k]) continue;
@@ -849,7 +1075,7 @@ static void capture_and_send(int reliable)
         uint8_t *a = t->actor, *stats, *node, *model;
         MonState *o;
         int32_t sc;
-        if (!a || t->killSent) continue;
+        if (!a || t->killSent || t->gone) continue;
         stats = AT(uint8_t *, a, A_STATS);
         node = AT(uint8_t *, a, A_NODE);
         model = AT(uint8_t *, a, A_MODEL);
@@ -859,7 +1085,8 @@ static void capture_and_send(int reliable)
         o->gen = t->gen;
         o->char_id = t->chr;
         o->level = stats ? AT(uint16_t, stats, S_LEVEL) : 1;
-        if (i >= MON_GATE_ID0) o->flags |= MSF_GATE;
+        if (is_boss_id(i)) o->flags |= MSF_BOSS;
+        else if (i >= MON_GATE_ID0) o->flags |= MSF_GATE;
         else if (gm) { int g = gate_id_of_member(gm, a); o->gate = (uint8_t)(g >= 0 ? g - MON_GATE_ID0 + 1 : 0); }
         if (node && (AT(uint32_t, node, N_FLAGS) & 1)) o->flags |= MSF_HIDDEN;
         if (stats && AT(int32_t, stats, S_HP) <= 0) o->flags |= MSF_DYING;
@@ -901,7 +1128,7 @@ static void capture_gates(int reliable)
     if (!gm) return;
     fill_hdr(h, MK_GATES, MON_NOBODY, me_player());
     *(uint32_t *)(buf + sizeof(MonMsgHdr)) = s_epoch;
-    for (i = MON_GATE_ID0; i < MON_IDS; i++) {
+    for (i = MON_GATE_ID0; i < MON_BOSS_ID0; i++) {
         Trk *t = &s_trk[i];
         uint8_t *w, *a = t->actor, *st, *node;
         MonGate *o;
@@ -932,14 +1159,16 @@ static void capture_gates(int reliable)
     send_msg(buf, (int)(sizeof(MonMsgHdr) + 4 + n * sizeof(MonGate)), reliable, 0);
 }
 
-static void send_presence_room(uint16_t room, uint8_t flags)
+static void send_presence_room(uint16_t room, uint32_t place, uint8_t flags)
 {
     uint8_t buf[sizeof(MonMsgHdr) + sizeof(MonPresence)];
     MonPresence *p = (MonPresence *)(buf + sizeof(MonMsgHdr));
+    uint8_t *cell = (room == room_id() && place == place_now()) ? cur_cell() : NULL;
     if (s_echo) return;
-    fill_hdr_room((MonMsgHdr *)buf, MK_PRESENCE, MON_NOBODY, me_player(), room);
+    fill_hdr_room((MonMsgHdr *)buf, MK_PRESENCE, MON_NOBODY, me_player(), room, place);
     memset(p, 0, sizeof *p);
     p->flags = flags;
+    if (cell) p->cell = (uint8_t)(0x80 | (*cell & 0xF));
     p->stream = (uint8_t)(s_role == ROLE_AUTH ? me_player() : s_role == ROLE_MIRROR && s_streamFrom >= 0 ? s_streamFrom : 0xFF);
     mp_monster_send(0, buf, sizeof buf);
 }
@@ -974,7 +1203,7 @@ static void puppets_update(void)
         uint8_t *now = (uint8_t *)puppet_actor(i), *old = s_pup[i];
         if (old && old != now) {
             for (k = 0; k < MON_IDS; k++)
-                if (s_trk[k].actor && !s_trk[k].killSent) scrub_actor(s_trk[k].actor, old);
+                if (s_trk[k].actor && !s_trk[k].killSent && !s_trk[k].gone) scrub_actor(s_trk[k].actor, old);
             for (k = 0; k < MAX_MIR; k++)
                 if (s_mir[k].actor && !s_mir[k].released && !actor_gone(s_mir[k].actor)) scrub_actor(s_mir[k].actor, old);
             s_hurtOf[i] = NULL;
@@ -1097,7 +1326,7 @@ static int apply_player_hit(const InHit *e)
     uint8_t snapA[ACTOR_BYTES], snapS[STATS_BYTES];
     int32_t hp0, hp1, dx, dy;
     int64_t rc;
-    if (!t || !t->actor || t->killSent || t->gen != h->gen || h->version != MON_VER || s_role != ROLE_AUTH) {
+    if (!t || !t->actor || t->killSent || t->gone || t->gen != h->gen || h->version != MON_VER || s_role != ROLE_AUTH) {
         send_result(e->from, h, MRF_DROPPED, 0, 0);
         return 1;
     }
@@ -1253,9 +1482,18 @@ static void install_hooks(Mir *m)
 }
 
 /* removed without a death (DESPAWN, other stream, role change): the game's destroy, no fx, no rewards */
+static void promote_restore(Mir *m, uint8_t *leader);
 static void mir_remove(Mir *m, const char *why)
 {
     if (!m->actor || m->released) return;
+    if (m->bound && !actor_gone(m->actor)) {
+        /* this PC's own event boss: it becomes real again (its event still waits for it) */
+        int id = m->id;
+        promote_restore(m, m->actor);
+        memset(m, 0, sizeof *m);
+        mp_log("monsters: own boss of id %d is real again (%s)", id, why);
+        return;
+    }
     m->released = 1;
     if (!actor_gone(m->actor)) ((ActorFn)RF4(MON_RVA_Task_MarkForDestruction))(m->actor);
     mp_log("monsters: mirror id %d removed (%s)", m->id, why);
@@ -1270,11 +1508,46 @@ static void mir_remove_all(const char *why)
 
 /* KILL: the game's own defeat cleanup (XP to the party, drop roll, PP, death fx, destroy), or, when
  * this PC gets no loot (killer-only rule), only the death sound + fx + destroy */
+/* a boss's KILL: the game's own boss defeat on this PC's actor (Actor_OnHitDispatchKnockbackOrDefeat's
+ * HP <= 0 path): defeat anim, BGM stop, Monster_TickBossDefeatExplosionSequence -> Actor_OnDefeatedCleanup
+ * (XP, drops, boss flags) or, with actor flag 0x10000, this PC's own defeat event. The mirror entry
+ * (and mir_destroy) stays until the destroy; the AI script task stays parked. */
+static void boss_defeat(uint8_t *a, int reward)
+{
+    uint8_t *st = AT(uint8_t *, a, A_STATS);
+    int i;
+    for (i = 0; i < s_bossDefeatedN; i++) if (s_bossDefeated[i] == a) return;
+    if (s_bossDefeatedN < 8) s_bossDefeated[s_bossDefeatedN++] = a;
+    if (!st || actor_gone(a)) return;
+    AT(int32_t, st, S_HP) = 0;
+    if (!reward && !(AT(uint32_t, a, A_FLAGS) & 0x10000)) { AT(uint32_t, st, S_KILL_XP) = 0; memset(st + S_DROP_ID, 0, 16); }
+    memcpy(a + A_PREV, a + A_X, 8);
+    memset(a + A_VEL, 0, 12);
+    AT(int32_t, a, A_Z) = 0;              /* as the dispatcher clears +80 with +112/+120 */
+    ((ActorFn)RF4(MON_RVA_Boss_BeginDefeatSequence))(a);
+}
+static void mir_kill_boss(Mir *m, int killer)
+{
+    uint8_t *a = m->actor, *task = AT(uint8_t *, a, A_TASK), *v = AT(uint8_t *, a, A_BODY_VOL);
+    int reward = !s_killerOnly || killer == me_player();
+    m->released = 1;
+    if (!task || actor_gone(a)) return;
+    /* its own post-tick (render, physics) and anim-end callback back; destroy stays wrapped */
+    AT(void *, task, T_POST_TICK) = m->origPost ? m->origPost : RF4(MON_RVA_Actor_PostTickEnvironmental);
+    AT(void *, a, A_CB_ANIM_END) = RF4(MON_RVA_Npc_FinalizeTeleportAndNotify);
+    if (v && m->origSaved) { AT(uint8_t, v, HV_CHANNEL) = m->bodyCh; AT(uint8_t, v, HV_TESTMASK) = m->bodyMask; AT(void *, v, HV_CB_ATTACKER) = m->bodyCb; }
+    if (!m->had40) AT(uint32_t, a, A_CONTROL) &= ~0x40u;
+    boss_defeat(a, reward);
+    mp_log("monsters: boss mirror id %d (char %u%s) defeated by player %d: this PC's defeat sequence runs", m->id, m->chr,
+           m->bound ? ", own event boss" : "", killer == MON_NOBODY ? -1 : killer);
+}
+
 static void mir_kill(Mir *m, int killer)
 {
     uint8_t *a = m->actor, *stats = AT(uint8_t *, a, A_STATS);
     int reward = !s_killerOnly || killer == me_player();
     if (m->released) return;
+    if (m->boss && s_okBoss) { mir_kill_boss(m, killer); return; }
     m->released = 1;
     if (!stats || actor_gone(a)) return;
     AT(int32_t, stats, S_HP) = 0;
@@ -1342,10 +1615,43 @@ static Mir *mir_spawn(const MonState *s, int32_t dx, uint32_t epoch)
     AT(int32_t, a, A_Z) = s->z;
     AT(uint16_t, a, A_FACING) = s->facing;
     /* never in echo mode (the real monsters there count against the same 10-slot cap) */
-    if (!s_echo && s->id < 10) mir_enter_kill_list(m, s->id);
+    m->boss = (uint8_t)is_boss_id(s->id);
+    /* bosses too: the maze's victory portal and door barriers wait for the kill list to empty */
+    if (!s_echo && (s->id < 10 || m->boss)) mir_enter_kill_list(m, s->id < 10 ? s->id : -1);
     if (s->flags & MSF_FRESH) ((ActorFn)RF4(MON_RVA_Monster_PlaySpawnEntryFxAndSfx))(a);
     mp_log("monsters: mirror id %d gen %u spawned (char %u, level %u%s)", s->id, s->gen, s->char_id, s->level,
            m->inKill ? ", in kill list" : "");
+    return m;
+}
+
+/* mirror PC: this PC's own boss of the streamed char becomes the mirror, in place (its event keeps
+ * waiting for this actor; its BGM and HP bar stay). Its AI script task is parked. */
+static Mir *boss_bind(const MonState *s, uint32_t epoch)
+{
+    uint8_t *cand[8], *a = NULL, *task, *ctx;
+    Mir *m;
+    int n = s_echo ? 0 : boss_scan(cand, 8), i;   /* echo: the only own boss is the real, streamed one */
+    for (i = 0; i < n && !a; i++)
+        if (AT(uint32_t, cand[i], A_CHAR) == s->char_id && hp_of(cand[i]) > 0 && trk_any_of(cand[i]) < 0) a = cand[i];
+    if (!a || !(m = mir_free())) return NULL;
+    task = AT(uint8_t *, a, A_TASK);
+    memset(m, 0, sizeof *m);
+    m->actor = a;
+    m->id = s->id;
+    m->gen = s->gen;
+    m->chr = s->char_id;
+    m->epoch = epoch;
+    m->born = s_tick;
+    m->boss = 1;
+    m->bound = 1;
+    boss_unwrap(a);                              /* (only if this PC tracked it as an authority before) */
+    mir_save_orig(m);
+    ctx = AT(uint8_t *, a, A_AI_CTX);
+    m->scriptTask = ctx ? child_task(task, NULL, ctx) : NULL;
+    if (m->scriptTask) AT(void *, m->scriptTask, T_TICK) = (void *)mir_noop;
+    install_hooks(m);
+    memset(a + A_VEL, 0, 20);
+    mp_log("monsters: own boss char %u bound to the authority's boss id %d (demoted in place)", s->char_id, s->id);
     return m;
 }
 
@@ -1361,7 +1667,7 @@ static void on_states(int from, const uint8_t *msg, int len)
     if (len < (int)sizeof(MonMsgHdr) + 8) return;
     n = h->count;
     if (len < (int)(sizeof(MonMsgHdr) + 8 + n * sizeof(MonState))) return;
-    if (!field_ok() || h->room != room_id()) return;
+    if (!field_ok() || h->room != room_id() || h->place != place_now()) return;
     stamp = *(const uint32_t *)(msg + sizeof(MonMsgHdr));
     epoch = *(const uint32_t *)(msg + sizeof(MonMsgHdr) + 4);
     if (!s_echo) {
@@ -1387,6 +1693,7 @@ static void on_states(int from, const uint8_t *msg, int len)
             }
         }
     }
+    s_placeStream = 1;
     if (epoch != s_mirEpoch) { s_mirEpoch = epoch; memset(s_deadGen, 0, sizeof s_deadGen); }
     if ((int32_t)(stamp - s_newest) < -600) { s_newest = stamp; s_playValid = 0; }   /* authority restarted */
     if ((int32_t)(stamp - s_newest) > 0) s_newest = stamp;
@@ -1400,6 +1707,20 @@ static void on_states(int from, const uint8_t *msg, int len)
         if (s_deadGen[s->id].valid && s_deadGen[s->id].gen == s->gen) continue;
         m = mir_live(s->id);
         if (m && (m->gen != s->gen || m->epoch != epoch)) { mir_remove(m, "new generation"); m = NULL; }
+        if (!m && is_boss_id(s->id)) {
+            /* a boss: bind it to this PC's own boss of that char (event bosses), or, in the maze and in
+             * echo mode, spawn a mirror; until then remember the newest state */
+            BossPend *bp = &s_bossPend[s->id - MON_BOSS_ID0];
+            if (!s_okBoss || (s->flags & MSF_DYING)) { bp->have = 0; continue; }
+            if (!(m = boss_bind(s, epoch))) {
+                if (!(maze_room(room_id()) || s_echo) || !(m = mir_spawn(s, dx, epoch))) {
+                    if (!bp->have) bp->since = s_tick;
+                    bp->have = 1; bp->epoch = epoch; bp->stamp = stamp; bp->s = *s;
+                    continue;
+                }
+            }
+            bp->have = 0;
+        }
         if (!m) {
             if (s->flags & MSF_DYING) continue;
             if (!(m = mir_spawn(s, dx, epoch))) continue;
@@ -1423,7 +1744,7 @@ static void on_gates(const uint8_t *msg, int len)
     epoch = *(const uint32_t *)(msg + sizeof(MonMsgHdr));
     for (i = 0; i < 2; i++) if (s_gateRec[i].valid && s_gateRec[i].epoch != epoch) s_gateRec[i].valid = 0;
     for (i = 0; i < h->count; i++) {
-        if (g[i].id < MON_GATE_ID0 || g[i].id >= MON_IDS) continue;
+        if (!is_gate_id(g[i].id)) continue;
         s_gateRec[g[i].id - MON_GATE_ID0].valid = 1;
         s_gateRec[g[i].id - MON_GATE_ID0].epoch = epoch;
         s_gateRec[g[i].id - MON_GATE_ID0].g = g[i];
@@ -1437,7 +1758,12 @@ static void on_event(const uint8_t *msg, int len)
     if (len < (int)(sizeof(MonMsgHdr) + sizeof(MonEvent)) || e->id >= MON_IDS) return;
     s_deadGen[e->id].gen = e->gen;
     s_deadGen[e->id].valid = 1;
-    if (e->id >= MON_GATE_ID0) s_gateRec[e->id - MON_GATE_ID0].valid = 0;
+    if (is_gate_id(e->id)) s_gateRec[e->id - MON_GATE_ID0].valid = 0;
+    if (is_boss_id(e->id)) {
+        s_bossPend[e->id - MON_BOSS_ID0].have = 0;
+        /* a boss of this char that this PC's event spawns later (or spawned unbound) dies at once */
+        if (e->kind == ME_KILL && s_bossKilledN < 8) s_bossKilled[s_bossKilledN++] = e->char_id;
+    }
     m = mir_live(e->id);
     if (!m || m->gen != e->gen) return;
     if (e->kind == ME_KILL) mir_kill(m, e->killer);
@@ -1629,6 +1955,71 @@ static void mir_apply(Mir *m, double play)
     AT(float, model, M_TIME) = animTime - rate;
 }
 
+/* mirror PC, bosses (v3): bind streamed bosses to own bosses that spawned late, defeat own bosses
+ * whose char the authority already killed here, and remove this PC's own kill-list monsters while a
+ * boss is mirrored (its summons and the event's adds exist on the authority and are streamed) */
+static void boss_mirror_tick(void)
+{
+    uint8_t *cand[8], *gm = gate_mng();
+    int i, j, n, fight = 0;
+    for (i = 0; i < MON_IDS - MON_BOSS_ID0; i++) {
+        BossPend *bp = &s_bossPend[i];
+        Mir *m;
+        RingEnt *r;
+        if (!bp->have || bp->epoch != s_mirEpoch || (int32_t)(s_newest - bp->stamp) > MIRROR_STALE) { bp->have = 0; continue; }
+        if (mir_live(bp->s.id)) { bp->have = 0; continue; }
+        if (!(m = boss_bind(&bp->s, bp->epoch))) {
+            /* this PC's event did not spawn it (refused while another player's event runs, other story
+             * state): show a plain mirror, rebound below if the own boss appears later */
+            if (s_tick - bp->since < BOSS_BIND_WAIT || !(m = mir_spawn(&bp->s, 0, bp->epoch))) continue;
+            mp_log("monsters: no own boss of char %u: showing a mirror of the authority's", bp->s.char_id);
+        }
+        r = &m->ring[m->ringPos++ % RING];
+        r->stamp = bp->stamp;
+        r->have = 1;
+        r->s = bp->s;
+        m->lastStamp = bp->stamp;
+        bp->have = 0;
+    }
+    n = boss_scan(cand, 8);
+    /* an own boss appeared after a plain mirror was shown: it takes the mirror's place */
+    for (i = 0; i < MAX_MIR && !maze_room(room_id()); i++) {
+        Mir *m = &s_mir[i];
+        const MonState *ns;
+        uint32_t ep;
+        if (!m->actor || !m->boss || m->bound || m->released || m->parked || !(ns = mir_newest(m))) continue;
+        for (j = 0; j < n; j++) if (AT(uint32_t, cand[j], A_CHAR) == m->chr && hp_of(cand[j]) > 0) break;
+        if (j == n) continue;
+        {
+            MonState st = *ns;
+            Mir *b;
+            ep = m->epoch;
+            mir_remove(m, "own boss appeared");
+            if ((b = boss_bind(&st, ep)) != NULL) {
+                RingEnt *r = &b->ring[b->ringPos++ % RING];
+                r->stamp = s_newest; r->have = 1; r->s = st; b->lastStamp = s_newest;
+            }
+        }
+    }
+    n = boss_scan(cand, 8);                      /* (bound ones are mirrors now, not candidates) */
+    for (i = 0; i < n; i++)
+        for (j = 0; j < s_bossKilledN; j++)
+            if (AT(uint32_t, cand[i], A_CHAR) == s_bossKilled[j] && hp_of(cand[i]) > 0) {
+                mp_log("monsters: own boss char %u: the authority already defeated it here; defeat sequence", s_bossKilled[j]);
+                boss_defeat(cand[i], !s_killerOnly);
+                break;
+            }
+    for (i = 0; i < MAX_MIR; i++) fight |= s_mir[i].actor && s_mir[i].boss && !s_mir[i].released;
+    if (!fight || s_echo || !gm) return;
+    for (i = 0; i < 10; i++) {
+        uint8_t *a = AT(uint8_t *, gm, GM_KILL + 8 * i);
+        if (a && !mir_by_actor(a) && share_filter(a) && !actor_gone(a)) {
+            mp_log("monsters: own kill-list monster char %u removed (the authority's boss fight is mirrored)", AT(uint32_t, a, A_CHAR));
+            ((ActorFn)RF4(MON_RVA_Task_MarkForDestruction))(a);
+        }
+    }
+}
+
 static void mirrors_tick(void)
 {
     double target;
@@ -1644,6 +2035,7 @@ static void mirrors_tick(void)
         else s_play += err * 0.05;
         if (s_play > (double)s_newest) s_play = (double)s_newest;
     }
+    if (s_okBoss && s_role == ROLE_MIRROR) boss_mirror_tick();
     for (i = 0; i < MAX_MIR; i++) {
         Mir *m = &s_mir[i];
         if (!m->actor || m->released) continue;
@@ -1685,13 +2077,15 @@ static void promote_restore(Mir *m, uint8_t *leader)
             AT(void *, m->scriptTask, T_TICK) = RF4(MON_RVA_MonsterScript_RunnerTick);
             ((CtxFn)RF4(MON_RVA_MonsterScript_ResetContextState))(ctx);
             AT(uint8_t *, ctx, CTX_TARGET) = NULL;
-            AT(uint8_t *, ctx, CTX_LEADER) = leader;
-            AT(uint32_t, ctx, CTX_FLAGS) |= CTXF_WILD;
+            if (!m->boss) {                     /* a boss keeps its own script's leader and mode */
+                AT(uint8_t *, ctx, CTX_LEADER) = leader;
+                AT(uint32_t, ctx, CTX_FLAGS) |= CTXF_WILD;
+            }
         } else if (stats && AT(int32_t, stats, S_AI_SCRIPT) != -1) {
             void *args[4];
             args[0] = task;
             args[1] = a;
-            args[2] = leader;
+            args[2] = m->boss ? NULL : leader;  /* a boss: as ProcDungeon's spawn descriptor (no leader) */
             args[3] = (void *)(uintptr_t)1;     /* mode 1 = wild (ctx +0x28 bit 3) */
             ((ScriptSpawnFn)RF4(MON_RVA_MonsterScript_SpawnTask))(args);
         }
@@ -1722,7 +2116,14 @@ static uint8_t *gate_create(const MonGate *g, int slot, int32_t dx)
     uint16_t sel = s_stashSel ? s_stashSel : room_id();
     uint32_t npat, off, nent;
     uint16_t kind;
-    int arcId = gen_archive_id(sel);
+    int arcId;
+    if (maze_room(room_id())) {
+        /* a maze gate (cell type 9) comes from whatever Gen archive gate_mng +112 last held: no record
+         * to rebuild it from. Its monsters are adopted without it. */
+        mp_log("monsters: gate id %u on a maze floor is not rebuilt", g->id);
+        return NULL;
+    }
+    arcId = gen_archive_id(sel);
     if (!gm || !arcId || AT(uint8_t *, gm, GM_GATE0 + 8 * slot)) return NULL;
     arc = (uint8_t *)((LoadFn)RF4(MON_RVA_nsFileArchive_Load))(arcId, 2, sel, arcId);
     if (!arc) return NULL;
@@ -1816,7 +2217,31 @@ static void adopt_all(uint32_t epoch, int spawned, int parkedOnly)
             nGate++;
         }
     }
-    /* 2. monsters, in place */
+    /* 2. bosses, in place (own event bosses and spawned mirrors alike) */
+    for (i = 0; i < MAX_MIR; i++) {
+        Mir *m = &s_mir[i];
+        const MonState *s;
+        uint8_t *a = m->actor, gen;
+        int id;
+        if (!a || m->released || !is_boss_id(m->id)) continue;
+        if (parkedOnly ? !m->parked : (m->parked || m->epoch != epoch)) continue;
+        if (actor_gone(a)) { m->released = 1; continue; }
+        s = mir_newest(m);
+        if (s && (s->flags & MSF_DYING)) {
+            send_event_raw(m->id, m->gen, m->chr, MON_NOBODY, AT(int32_t, a, A_X), AT(int32_t, a, A_Y), ME_KILL);
+            mir_kill(m, MON_NOBODY);
+            continue;
+        }
+        id = m->id;
+        gen = m->gen;
+        if (s_trk[id].actor) { mir_remove(m, "boss id taken"); continue; }
+        promote_restore(m, a);
+        memset(m, 0, sizeof *m);
+        trk_begin(id, a, -1, gen);
+        s_trk[id].spawnTick = s_tick - 60;
+        nMon++;
+    }
+    /* 3. monsters, in place */
     for (i = 0; i < MAX_MIR; i++) {
         Mir *m = &s_mir[i];
         const MonState *s;
@@ -1871,8 +2296,10 @@ static void demote_all(int parked)
         uint8_t *a = t->actor, *task;
         Mir *m;
         if (!a || t->killSent || !trk_in_slot(i) || actor_gone(a) || !(m = mir_free())) {
-            if (a && !t->killSent && trk_in_slot(i) && !actor_gone(a)) ((ActorFn)RF4(MON_RVA_Task_MarkForDestruction))(a);
-            t->actor = NULL; t->killSent = 0;
+            /* a boss is never destroyed here (its event waits for it): it stays real and untracked */
+            if (a && trk_in_slot(i) && t->boss) boss_unwrap(a);
+            else if (a && !t->killSent && trk_in_slot(i) && !actor_gone(a)) ((ActorFn)RF4(MON_RVA_Task_MarkForDestruction))(a);
+            t->actor = NULL; t->killSent = 0; t->gone = 0;
             continue;
         }
         task = AT(uint8_t *, a, A_TASK);
@@ -1884,14 +2311,15 @@ static void demote_all(int parked)
         m->epoch = s_epoch;
         m->parked = (uint8_t)parked;
         m->born = s_tick;
+        if (t->boss) { boss_unwrap(a); m->boss = 1; m->bound = 1; }   /* this PC's own boss */
         mir_save_orig(m);
         if (t->forcedNear) m->had40 = t->hadNearBit;
-        if (i >= MON_GATE_ID0) {                  /* the gate keeps its slot; its wave logic stops */
+        if (is_gate_id(i)) {                      /* the gate keeps its slot; its wave logic stops */
             m->behTask = child_task(task, RF4(MON_RVA_Companion_TickAI), NULL);
             if (m->behTask) AT(void *, m->behTask, T_TICK) = (void *)mir_noop;
         } else {
             uint8_t *ctx = AT(uint8_t *, a, A_AI_CTX);
-            m->inKill = gm && t->slot < 10 && AT(uint8_t *, gm, GM_KILL + 8 * t->slot) == a;
+            m->inKill = gm && t->slot >= 0 && t->slot < 10 && AT(uint8_t *, gm, GM_KILL + 8 * t->slot) == a;
             m->killSlot = t->slot;
             m->scriptTask = ctx ? child_task(task, NULL, ctx) : NULL;
             {   int gid = gm ? gate_id_of_member(gm, a) : -1;   /* gates (ids 10/11) are demoted after the monsters */
@@ -2071,10 +2499,15 @@ static void run_tames(void)
  * spawned here. The reaping in the original keeps running for the kill list. */
 static void __fastcall gate_tick(uint8_t *work)
 {
-    if (s_ok && work && !maze_room(room_id()) && !(s_role == ROLE_AUTH && s_settle >= SETTLE_TICKS)) {
+    int maze = maze_room(room_id());
+    if (s_ok && work && (!maze || s_okMaze) && !(s_role == ROLE_AUTH && s_settle >= SETTLE_TICKS)) {
         uint16_t sel = AT(uint16_t, work, GM_SELECTOR);
         if (sel) { s_stashSel = sel; AT(uint16_t, work, GM_SELECTOR) = 0; }
     }
+    /* maze: while the cell's contents are withheld (or the authority's stream has not arrived), the
+     * countdown stays up: with the selector 0 ProcDungeon_SpawnRoomContentsByCellType does nothing,
+     * and MonsterGate_TickSpawnUntilClearedThenSetFlag does not see an empty room and open the doors */
+    if (s_ok && work && maze && s_okMaze && s_mazeHold && AT(uint32_t, work, GM_DELAY) < 2) AT(uint32_t, work, GM_DELAY) = 2;
     ((GateTickFn)RF4(MON_RVA_Encounter_TickMonsterSpawnSlots))(work);
 }
 
@@ -2095,6 +2528,8 @@ static void rearm_spawner(void)
     if (!AT(void *, gm, GM_GATE0) && !AT(void *, gm, GM_GATE0 + 8)) AT(uint8_t, gm, GM_CURSOR) = 0;
     if (AT(uint8_t, gm, GM_CURSOR) < 2) {
         AT(uint16_t, gm, GM_SELECTOR) = s_stashSel;
+        /* maze: the cell's contents spawn from the countdown branch (counter 2 -> 1 on the next tick) */
+        if (maze_room(s_stashSel) && AT(uint32_t, gm, GM_DELAY) < 2) AT(uint32_t, gm, GM_DELAY) = 2;
         mp_log("monsters: spawn request %u released (this PC simulates room %u)", s_stashSel, room_id());
     }
     s_stashSel = 0;
@@ -2110,7 +2545,8 @@ static void kill_local_spawns(void)
     if (!gm) return;
     for (i = 0; i < 10; i++) {
         uint8_t *a = AT(uint8_t *, gm, GM_KILL + 8 * i);
-        if (a && !mir_by_actor(a) && gate_member(gm, a) && !actor_gone(a))
+        /* maze: every monster of the cell (the authority's are streamed); never chests or bosses */
+        if (a && !mir_by_actor(a) && (gate_member(gm, a) || (maze_room(room_id()) && share_filter(a))) && !actor_gone(a))
             ((ActorFn)RF4(MON_RVA_Task_MarkForDestruction))(a);
     }
     for (g = 0; g < 2; g++) {
@@ -2163,14 +2599,14 @@ static void go_mirror(int from, const char *why)
 /* ---------------------------------------------------------------- who simulates (v2) */
 
 static int peer_rx_fresh(int p)  { return p >= 0 && p < MON_PLAYERS && s_peers[p].rx && s_tick - s_peers[p].rx < PEER_FRESH; }
-static int peer_on_room(int p)   { return peer_rx_fresh(p) && s_peers[p].room == room_id(); }
+static int peer_on_room(int p)   { return peer_rx_fresh(p) && s_peers[p].room == room_id() && s_peers[p].place == place_now(); }
 
 /* is player p still simulating my room? Its presence decides when fresh, else its stream */
 static int streamer_alive(int p)
 {
     if (p < 0 || p >= MON_PLAYERS) return 0;
     if (s_echo) return 1;
-    if (peer_rx_fresh(p)) return s_peers[p].room == room_id() && (s_peers[p].flags & MPF_AUTH);
+    if (peer_rx_fresh(p)) return peer_on_room(p) && (s_peers[p].flags & MPF_AUTH);
     return s_tick - s_lastRx < PEER_FRESH;
 }
 
@@ -2305,13 +2741,15 @@ static void handle(int from, const uint8_t *msg, int len, int echoSide)
             if (len >= (int)(sizeof *h + sizeof *p) && from >= 0 && from < MON_PLAYERS && from != me) {
                 s_peers[from].rx = s_tick ? s_tick : 1;
                 s_peers[from].room = h->room;
+                s_peers[from].place = h->place;
                 s_peers[from].flags = p->flags;
                 s_peers[from].stream = p->stream;
+                s_peers[from].cell = p->cell;
             }
             return;
         }
         if (h->to != MON_NOBODY && h->to != me) return;
-        if (h->room != room_id()) {
+        if (h->room != room_id() || h->place != place_now()) {
             /* a hit for a room we left: tell the attacker it was dropped */
             if (h->kind == MK_HIT && len >= (int)(sizeof(MonMsgHdr) + sizeof(MonHit)))
                 send_result(from, (const MonHit *)(msg + sizeof *h), MRF_DROPPED, 0, 0);
@@ -2346,6 +2784,7 @@ static void handle(int from, const uint8_t *msg, int len, int echoSide)
             const MonHandoff *hf = (const MonHandoff *)(msg + sizeof *h);
             s_peers[from].rx = s_tick ? s_tick : 1;
             s_peers[from].room = h->room;
+            s_peers[from].place = h->place;
             s_peers[from].flags = (uint8_t)((s_peers[from].flags & ~MPF_AUTH) | MPF_AWAY | (hf->flags & MPF_SPAWNED));
             if (s_role == ROLE_MIRROR && from == s_streamFrom) { s_roleSince = s_tick - SUCCESSION_GRACE; s_lastRx = s_tick - SUCCESSION_GRACE; }
             mp_log("monsters: player %d handed room %u over (epoch %08X)", from, h->room, hf->epoch);
@@ -2411,7 +2850,11 @@ static void echo_keys(void)
         for (i = 0; i < MON_IDS; i++) {
             Trk *t = &s_trk[i];
             if (!t->actor || t->killSent || !trk_in_slot(i)) { t->actor = NULL; continue; }
-            if (t->slot < 10) { AT(uint8_t *, gm, GM_KILL + 8 * t->slot) = NULL; if (AT(uint8_t, gm, GM_COUNT)) AT(uint8_t, gm, GM_COUNT)--; }
+            if (t->slot < 0) {                    /* a boss: out of the kill list if it is there */
+                int k;
+                for (k = 0; k < 10; k++)
+                    if (AT(uint8_t *, gm, GM_KILL + 8 * k) == t->actor) { AT(uint8_t *, gm, GM_KILL + 8 * k) = NULL; if (AT(uint8_t, gm, GM_COUNT)) AT(uint8_t, gm, GM_COUNT)--; }
+            } else if (t->slot < 10) { AT(uint8_t *, gm, GM_KILL + 8 * t->slot) = NULL; if (AT(uint8_t, gm, GM_COUNT)) AT(uint8_t, gm, GM_COUNT)--; }
             else AT(uint8_t *, gm, GM_GATE0 + 8 * (t->slot - 10)) = NULL;
             if (!actor_gone(t->actor)) ((ActorFn)RF4(MON_RVA_Task_MarkForDestruction))(t->actor);
             t->actor = NULL;
@@ -2425,6 +2868,253 @@ static void echo_keys(void)
         demote_all(1);
         s_echoAdoptAt = s_tick + 60;
         set_role_raw(ROLE_MIRROR, "echo test: parked");
+    }
+}
+
+/* ================================================================ maze floors (v3) */
+
+/* mirror: the authority populated our shared cell (Dungeon_MarkCurrentCellPopulated: types
+ * 2/6/8/9/11 -> 1, 10 -> 4). Copy its type, so this PC never populates the cell itself later (an
+ * adoption, a revisit) and its door barriers treat it as done. */
+static void maze_cell_sync(void)
+{
+    const Peer *p;
+    uint8_t *c = cur_cell(), t;
+    if (!c || s_streamFrom < 0 || s_streamFrom >= MON_PLAYERS) return;
+    p = &s_peers[s_streamFrom];
+    if (!peer_on_room(s_streamFrom) || !(p->cell & 0x80)) return;
+    t = (uint8_t)(p->cell & 0xF);
+    if (!CELL_DONE(t) || (*c & 0xF) == t) return;
+    mp_log("monsters: maze cell %d populated by player %d: type %u -> %u", (int)(c - dung()), s_streamFrom, *c & 0xF, t);
+    *c = (uint8_t)((*c & 0xF0) | t);
+}
+
+static RunEnt *run_find(uint32_t day, uint16_t mode)
+{
+    int i;
+    for (i = 0; i < RUNS; i++)
+        if ((s_runs[i].r.flags & MRUN_VALID) && s_runs[i].r.day_seed == day && s_runs[i].r.mode == mode) return &s_runs[i];
+    return NULL;
+}
+static RunEnt *run_slot(uint32_t day, uint16_t mode)
+{
+    RunEnt *e = run_find(day, mode);
+    uint32_t today = RF4V(uint32_t, MON_RVA_g_calendarDailyRandomSeed);
+    int i;
+    if (e) return e;
+    for (i = 0; i < RUNS; i++) if (!(s_runs[i].r.flags & MRUN_VALID)) return &s_runs[i];
+    for (i = 0; i < RUNS; i++) if (s_runs[i].r.day_seed != today) return &s_runs[i];   /* an older day's */
+    return &s_runs[s_tick % RUNS];
+}
+
+/* the run's seed: the host's synced daily seed and the area (every PC computes the same) */
+static uint32_t run_seed(uint32_t day, uint16_t mode)
+{
+    uint32_t h = fnv32(fnv32(2166136261u, day), 0x4D5A0000u | mode);
+    return h ? h : 1;
+}
+
+/* Dungeon_SpawnTaskAndInitForArea, just before its generator call: the agreed seed and run inputs */
+static void maze_apply_run(uint8_t *dw)
+{
+    uint32_t day = RF4V(uint32_t, MON_RVA_g_calendarDailyRandomSeed);
+    uint16_t mode = dung_mode();
+    RunEnt *e = run_find(day, mode);
+    if (e) {
+        AT(uint64_t, dw, DW_LCG) = AT(uint64_t, dw, DW_SEED) = e->r.seed;
+        AT(uint32_t, dw, DW_ROOMS) = e->r.rooms_q12;
+        AT(uint32_t, dw, DW_GROW) = e->r.grow;
+        AT(uint32_t, dw, DW_LEVEL) = e->r.level;
+        mp_log("monsters: maze area %u: run of day %08X (%s): seed %08X, rooms %u, level %u", mode, day,
+               (e->r.flags & MRUN_CANON) ? "host" : "own proposal", e->r.seed, e->r.rooms_q12 >> 12, e->r.level & 0xFFFF);
+        return;
+    }
+    e = run_slot(day, mode);
+    memset(e, 0, sizeof *e);
+    e->r.day_seed = day;
+    e->r.mode = mode;
+    e->r.seed = run_seed(day, mode);
+    e->r.rooms_q12 = AT(uint32_t, dw, DW_ROOMS);
+    e->r.grow = AT(uint32_t, dw, DW_GROW);
+    e->r.level = AT(uint32_t, dw, DW_LEVEL);
+    e->r.flags = (uint8_t)(MRUN_VALID | (me_player() == 0 ? MRUN_CANON : 0));
+    e->sendPending = 1;                          /* host: the decision; guest: a proposal */
+    AT(uint64_t, dw, DW_LCG) = AT(uint64_t, dw, DW_SEED) = e->r.seed;
+    mp_log("monsters: maze area %u: new run of day %08X (%s): seed %08X, rooms %u, level %u", mode, day,
+           me_player() == 0 ? "decided here" : "proposed to the host", e->r.seed, e->r.rooms_q12 >> 12, e->r.level & 0xFFFF);
+}
+
+/* zero the stack below this frame: the generator reads entries of its path array (rsp+0x40, 32 B)
+ * that a dead-end walk step never wrote, so leftover stack bytes would pick different cells */
+static __declspec(noinline) void stack_scrub(void)
+{
+    volatile uint8_t b[2048];
+    int i;
+    for (i = 0; i < (int)sizeof b; i++) b[i] = 0;
+}
+
+/* the generator with a deterministic environment: the floor guardian pick
+ * (Dungeon_PickAccessoryEncounterId + Dungeon_RollSpawnLevel) draws from the GLOBAL gameplay LCG, so
+ * that is seeded from the layout LCG for the call and restored afterwards */
+static uint16_t maze_generate(uint8_t *dw)
+{
+    uint64_t saved = RF4V(uint64_t, MON_RVA_g_mmixRandomState);
+    uint16_t r;
+    RF4V(uint64_t, MON_RVA_g_mmixRandomState) = AT(uint64_t, dw, DW_LCG) * 0x9E3779B97F4A7C15ull + AT(uint16_t, dw, DW_FLOOR);
+    stack_scrub();
+    r = ((GenFn)RF4(MON_RVA_Dungeon_GenerateLayout))(dw);
+    RF4V(uint64_t, MON_RVA_g_mmixRandomState) = saved;
+    s_genCount++;
+    mp_log("monsters: maze floor %u of area %u generated (start cell %u,%u, boss %u/%u)", AT(uint16_t, dw, DW_FLOOR), dung_mode(),
+           AT(uint16_t, dw, DW_CELL_X), AT(uint16_t, dw, DW_CELL_Y), AT(uint16_t, dw, 180), AT(uint16_t, dw, 182));
+    return r;
+}
+static uint16_t __fastcall gen_init_hook(uint8_t *dw)
+{
+    if (dw) maze_apply_run(dw);
+    return dw ? maze_generate(dw) : 0;
+}
+static uint16_t __fastcall gen_floor_hook(uint8_t *dw)
+{
+    return dw ? maze_generate(dw) : 0;
+}
+
+int monsters_place_poll(MsgPlace *out)
+{
+    uint32_t place, today;
+    uint16_t room;
+    int i;
+    if (!s_ok || !out || s_echo || !mp_world_ready()) return 0;
+    memset(out, 0, sizeof *out);
+    room = room_id();
+    place = place_now();
+    out->room = room;
+    out->place = place;
+    {
+        uint8_t *c = s_okMaze ? cur_cell() : NULL;
+        out->run.cell = (uint8_t)(c ? 0x80 | (*c & 0xF) : 0);
+    }
+    /* run records: proposals (guest) and decisions (host) first */
+    for (i = 0; i < RUNS; i++)
+        if (s_runs[i].sendPending && (s_runs[i].r.flags & MRUN_VALID)) {
+            uint8_t cell = out->run.cell;
+            s_runs[i].sendPending = 0;
+            out->run = s_runs[i].r;
+            out->run.cell = cell;
+            s_placeSent = place; s_placeSentRoom = room; s_placeSentAt = s_tick; s_cellSent = cell;
+            return 1;
+        }
+    if (place == s_placeSent && room == s_placeSentRoom && out->run.cell == s_cellSent && s_tick - s_placeSentAt < 60) return 0;
+    s_placeSent = place; s_placeSentRoom = room; s_placeSentAt = s_tick; s_cellSent = out->run.cell;
+    /* host: the periodic message carries today's decisions in turn (late joiners get them) */
+    today = RF4V(uint32_t, MON_RVA_g_calendarDailyRandomSeed);
+    if (me_player() == 0)
+        for (i = 0; i < RUNS; i++) {
+            RunEnt *e = &s_runs[(s_runCursor + i) % RUNS];
+            if ((e->r.flags & MRUN_CANON) && e->r.day_seed == today) {
+                uint8_t cell = out->run.cell;
+                out->run = e->r;
+                out->run.cell = cell;
+                s_runCursor = (s_runCursor + i + 1) % RUNS;
+                break;
+            }
+        }
+    return 1;
+}
+
+void monsters_on_place(int from, const uint8_t *msg, int len)
+{
+    const MsgPlace *m = (const MsgPlace *)msg;
+    RunEnt *e;
+    if (!s_ok || !msg || len < (int)sizeof *m || from < 0 || from >= MON_PLAYERS || from == me_player()) return;
+    /* a cell the sender stands in, populated: the same cell of my copy of that floor is done too */
+    if ((m->run.cell & 0x80) && CELL_DONE(m->run.cell & 0xF) && s_okMaze && maze_room(room_id()) && dung()
+        && m->place && (m->place >> 8) == (place_now() >> 8) && (m->place & 0xFF) < DW_GRID_BYTES) {
+        uint8_t *c = dung() + DW_GRID + (m->place & 0xFF), t = (uint8_t)(m->run.cell & 0xF);
+        if (!CELL_DONE(*c & 0xF) && (*c & 0xF) != 3) {
+            mp_log("monsters: maze cell %u populated by player %d: type %u -> %u", m->place & 0xFF, from, *c & 0xF, t);
+            *c = (uint8_t)((*c & 0xF0) | t);
+        }
+    }
+    if (!(m->run.flags & MRUN_VALID)) return;
+    if (me_player() == 0) {
+        /* host: the first record of a (day, area) wins; everyone hears the decision */
+        e = run_find(m->run.day_seed, m->run.mode);
+        if (e && (e->r.flags & MRUN_CANON)) {
+            if (memcmp(&e->r.seed, &m->run.seed, 16)) {
+                mp_log("monsters: player %d's maze run (area %u) differs from the decided one; it plays its own layout until it re-enters", from, m->run.mode);
+                e->sendPending = 1;
+            }
+            return;
+        }
+        e = run_slot(m->run.day_seed, m->run.mode);
+        e->r = m->run;
+        e->r.flags = MRUN_VALID | MRUN_CANON;
+        e->sendPending = 1;
+        mp_log("monsters: maze run of area %u decided by player %d's entry (seed %08X)", m->run.mode, from, m->run.seed);
+    } else if (from == 0 && (m->run.flags & MRUN_CANON)) {
+        e = run_slot(m->run.day_seed, m->run.mode);
+        if ((e->r.flags & MRUN_VALID) && memcmp(&e->r.seed, &m->run.seed, 16))
+            mp_log("monsters: the host decided maze run (area %u) differently; used from the next entry", m->run.mode);
+        e->r = m->run;
+        e->sendPending = 0;
+    }
+}
+
+uint32_t monsters_place_key(void)
+{
+    return (s_ok && mp_world_ready()) ? place_now() : 0;
+}
+
+/* ================================================================ test keys (RF4MP_TEST_WARP / RF4MP_TEST_BOSS) */
+
+/* Ctrl+F6: warp the player with the game's own hole-fall warp to RF4MP_TEST_WARP = "room,x,y[,area]"
+ * (whole units; area >= 0 first runs Dungeon_BeginArea, so room 442 starts a fresh run of that
+ * dungeon area). Ctrl+F5: spawn boss char RF4MP_TEST_BOSS 64 units right of the player into a free
+ * kill-list slot (as ProcDungeon spawns maze bosses), to test boss sharing without its event. */
+static void test_keys(void)
+{
+    static int keys, warpOk = -1, room, x, y, area = -1, bossChr;
+    int f6 = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_F6) & 0x8000);
+    int f5 = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_F5) & 0x8000);
+    int now = (f6 ? 1 : 0) | (f5 ? 2 : 0), pressed = now & ~keys;
+    uint8_t *me = party(0);
+    keys = now;
+    if (warpOk < 0) {
+        char v[64];
+        warpOk = 0;
+        if (GetEnvironmentVariableA("RF4MP_TEST_WARP", v, sizeof v) > 0) {
+            char *p = v;
+            room = strtol(p, &p, 10); if (*p == ',') p++;
+            x = strtol(p, &p, 10);    if (*p == ',') p++;
+            y = strtol(p, &p, 10);    if (*p == ',') { p++; area = strtol(p, &p, 10); }
+            warpOk = room > 0;
+        }
+        if (GetEnvironmentVariableA("RF4MP_TEST_BOSS", v, sizeof v) > 0) bossChr = atoi(v);
+    }
+    if (!pressed || !field_ok() || !me || actor_paused(me)) return;
+    if ((pressed & 1) && warpOk) {
+        if (area >= 0) ((BeginAreaFn)RF4(MON_RVA_Dungeon_BeginArea))((int16_t)area);
+        mp_log("monsters: test warp to room %d (%d, %d)%s", room, x, y, area >= 0 ? " as a dungeon entry" : "");
+        ((HoleWarpFn)RF4(MON_RVA_Actor_BeginHoleFallWarp))(me, (int16_t)room, (int16_t)x, (int16_t)y, AT(uint16_t, me, A_FACING));
+    }
+    if ((pressed & 2) && boss_char((uint32_t)bossChr)) {
+        uint8_t *gm = gate_mng(), *task, *a;
+        int i;
+        for (i = 0; gm && i < 10 && AT(uint8_t *, gm, GM_KILL + 8 * i); i++) {}
+        if (!gm || i == 10) { mp_log("monsters: test boss: no free kill-list slot"); return; }
+        task = (uint8_t *)((SpawnAtPosFn)RF4(MON_RVA_Actor_SpawnAtPos))(RF4V(void *, MON_RVA_g_gameMainTask), (uint16_t)bossChr, 0,
+                                                                        AT(int32_t, me, A_X) + (64 << 12), AT(int32_t, me, A_Y));
+        a = task ? AT(uint8_t *, task, T_WORK) : NULL;
+        if (!a) { mp_log("monsters: test boss %d: spawn failed", bossChr); return; }
+        if (AT(void *, a, A_STATS) && AT(int32_t, AT(uint8_t *, a, A_STATS), S_AI_SCRIPT) != -1) {
+            void *args[4];
+            args[0] = task; args[1] = a; args[2] = NULL; args[3] = (void *)(uintptr_t)1;   /* as ProcDungeon's descriptor */
+            ((ScriptSpawnFn)RF4(MON_RVA_MonsterScript_SpawnTask))(args);
+        }
+        AT(uint8_t *, gm, GM_KILL + 8 * i) = a;
+        AT(uint8_t, gm, GM_COUNT)++;
+        mp_log("monsters: test boss char %d spawned into kill-list slot %d", bossChr, i);
     }
 }
 
@@ -2467,19 +3157,41 @@ int monsters_install(uint8_t msg_type, int pvp_ok)
         h += hook_call(MON_RVA_PetSite, MON_RVA_MonsterFarm_HandlePet, (void *)tame_pet_hook);
         if (h != 3) mp_log("monsters: only %d/3 tame call sites hooked", h);
     }
+    /* v3: maze floors (both generator calls wrapped, or neither: a half-wrapped run would diverge) */
+    s_okMaze = !memcmp(RF4(s_sigMaze.rva), s_sigMaze.b, sizeof s_sigMaze.b);
+    if (!s_okMaze) mp_log("monsters: %s at +%X has unexpected bytes; maze floors stay per PC", s_sigMaze.name, s_sigMaze.rva);
+    else {
+        const uint8_t *a = (const uint8_t *)RF4(MON_RVA_GenSite_Init), *b = (const uint8_t *)RF4(MON_RVA_GenSite_NextFloor);
+        int okA = a[0] == 0xE8 && a + 5 + *(const int32_t *)(a + 1) == (const uint8_t *)RF4(MON_RVA_Dungeon_GenerateLayout);
+        int okB = b[0] == 0xE8 && b + 5 + *(const int32_t *)(b + 1) == (const uint8_t *)RF4(MON_RVA_Dungeon_GenerateLayout);
+        if (!okA || !okB || !hook_call(MON_RVA_GenSite_Init, MON_RVA_Dungeon_GenerateLayout, (void *)gen_init_hook)) {
+            s_okMaze = 0;
+            mp_log("monsters: maze generator call sites not as expected; maze floors stay per PC");
+        } else if (!hook_call(MON_RVA_GenSite_NextFloor, MON_RVA_Dungeon_GenerateLayout, (void *)gen_floor_hook)) {
+            /* the init wrapper stays installed (seed only); sharing is off */
+            s_okMaze = 0;
+            mp_log("monsters: next-floor generator call site not hooked; maze floors stay per PC");
+        }
+    }
+    s_okBoss = !memcmp(RF4(s_sigBoss.rva), s_sigBoss.b, sizeof s_sigBoss.b);
+    if (!s_okBoss) mp_log("monsters: %s at +%X has unexpected bytes; bosses stay per PC", s_sigBoss.name, s_sigBoss.rva);
+    s_okWarp = 1;
+    for (i = 0; i < (int)(sizeof s_sigWarp / sizeof s_sigWarp[0]); i++)
+        if (memcmp(RF4(s_sigWarp[i].rva), s_sigWarp[i].b, sizeof s_sigWarp[i].b)) s_okWarp = 0;
     pvp_set_monster_hit_cb(mon_pair_cb);
     memset(s_trk, 0, sizeof s_trk);
     memset(s_mir, 0, sizeof s_mir);
     s_ok = 1;
-    mp_log("monsters: installed v%d (state %u B, gate %u B; adoption %s, solid mirrors %s, taming %s)", MON_VER,
+    mp_log("monsters: installed v%d (state %u B, gate %u B; adoption %s, solid mirrors %s, taming %s, maze %s, bosses %s)", MON_VER,
            (unsigned)sizeof(MonState), (unsigned)sizeof(MonGate), s_okAdopt ? "on" : "off", s_okPush ? "on" : "off",
-           s_okTame ? "on" : "off");
+           s_okTame ? "on" : "off", s_okMaze ? "on" : "off", s_okBoss ? "on" : "off");
     return 1;
 }
 
 void monsters_tick(void)
 {
     uint16_t room;
+    uint32_t place;
     int i, fok;
     if (!s_ok) return;
     s_tick++;
@@ -2492,12 +3204,13 @@ void monsters_tick(void)
         return;
     }
     room = room_id();
-    if (room != s_room) {
+    place = place_now();
+    if (room != s_room || place != s_place) {
         /* the transition destroyed every actor of the old room; drop our links (destroy wrappers
          * already freed the mirror entries; mark any survivor). An authority says goodbye first, so
          * the players left on the old room adopt at once. */
-        if (s_role == ROLE_AUTH && s_room && !s_echo) send_presence_room(s_room, 0);
-        mir_remove_all("room changed");
+        if (s_role == ROLE_AUTH && s_room && !s_echo) send_presence_room(s_room, s_place, 0);
+        mir_remove_all(room != s_room ? "room changed" : "maze cell changed");
         trk_clear_all(0);
         memset(s_deadGen, 0, sizeof s_deadGen);
         memset(s_gateRec, 0, sizeof s_gateRec);
@@ -2507,8 +3220,14 @@ void monsters_tick(void)
         s_settle = 0;
         s_echoAdoptAt = 0;
         s_inTameN = s_tameOkN = 0;
-        set_role_raw(ROLE_OFF, "room changed");
+        memset(s_bossPend, 0, sizeof s_bossPend);
+        s_bossKilledN = s_bossDefeatedN = 0;
+        s_placeStream = 0;
+        set_role_raw(ROLE_OFF, room != s_room ? "room changed" : "maze cell changed");
+        if (maze_room(room)) mp_log("monsters: maze place %08X (area %u, floor %u)", place, dung_mode(),
+                                    dung() ? AT(uint16_t, dung(), DW_FLOOR) : 0);
         s_room = room;
+        s_place = place;
     }
     fok = field_ok();
     if (fok) { s_settle++; s_blip = 0; }
@@ -2521,16 +3240,21 @@ void monsters_tick(void)
     puppets_update();
     if (s_echo) echo_keys();
 
-    if (maze_room(room)) { if (s_role != ROLE_OFF) go_off("procedural dungeon floor"); }
+    if (maze_room(room) && !s_okMaze) { if (s_role != ROLE_OFF) go_off("procedural dungeon floor (maze sharing off)"); }
     else if (fok) role_tick();
+    /* maze: hold the cell's countdown until this PC simulates it or the authority's stream is here */
+    s_mazeHold = maze_room(room) && s_okMaze && !s_echo
+              && (s_role == ROLE_OFF || (s_role == ROLE_MIRROR && !s_placeStream));
+    if (fok && s_role == ROLE_MIRROR && maze_room(room)) maze_cell_sync();
     if (s_role == ROLE_AUTH && s_settle >= SETTLE_TICKS) { rearm_spawner(); s_spawned = 1; }
 
     /* presence: every PRESENCE_EVERY ticks and on a change (also while paused or fading: the others
      * must not take the room from a player whose world is merely stopped) */
-    if (!s_echo && !maze_room(room)) {
+    if (!s_echo && (!maze_room(room) || s_okMaze)) {
         uint8_t f = presence_flags();
-        if (f != s_lastPresFlags || s_tick % PRESENCE_EVERY == 0) { send_presence_room(room, f); s_lastPresFlags = f; }
+        if (f != s_lastPresFlags || s_tick % PRESENCE_EVERY == 0) { send_presence_room(room, place, f); s_lastPresFlags = f; }
     }
+    if (s_okWarp) test_keys();
 
     /* outgoing messages queued inside the hit system */
     while (s_outN) {
@@ -2579,9 +3303,10 @@ void monsters_world_unloading(void)
 {
     /* the game tears the task tree down; mirror destroy wrappers still run and free their entries */
     int i;
-    if (s_ok && s_role == ROLE_AUTH && s_room && !s_echo) send_presence_room(s_room, 0);   /* goodbye */
+    if (s_ok && s_role == ROLE_AUTH && s_room && !s_echo) send_presence_room(s_room, s_place, 0);   /* goodbye */
     for (i = 0; i < MAX_MIR; i++) if (s_mir[i].actor) s_mir[i].released = 1;
-    for (i = 0; i < MON_IDS; i++) { s_trk[i].actor = NULL; s_trk[i].killSent = 0; }
+    for (i = 0; i < MON_IDS; i++) { s_trk[i].actor = NULL; s_trk[i].killSent = 0; s_trk[i].gone = 0; }
+    /* s_bwrap stays: the teardown still runs the wrapped bosses' destroys, which need their originals */
     memset(s_pup, 0, sizeof s_pup);
     memset(s_hurtOf, 0, sizeof s_hurtOf);
     memset(s_gateRec, 0, sizeof s_gateRec);
@@ -2590,8 +3315,13 @@ void monsters_world_unloading(void)
     s_stashSel = 0;
     s_settle = 0;
     s_room = 0;
+    s_place = 0;
     s_spawned = 0;
     s_echoAdoptAt = 0;
+    s_mazeHold = 0;
+    s_placeStream = 0;
+    memset(s_bossPend, 0, sizeof s_bossPend);
+    s_bossKilledN = s_bossDefeatedN = 0;
     s_inHitN = s_inAtkN = s_outN = s_inTameN = s_tameOkN = 0;
 }
 

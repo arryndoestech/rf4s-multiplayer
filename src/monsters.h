@@ -21,14 +21,34 @@
  * rebuilt from their streamed Gen template with gate HP and wave counters, so the game's own
  * bookkeeping continues. A paused authority turns its own monsters into mirrors in place.
  *
- * Bosses, story/event monsters, procedural-dungeon floors (maps 442..453) and any monster that no
- * gate spawned are never shared: each PC runs those itself. */
+ * v3: PLACES. A place = room id + place key (monsters_place_key). Outside the procedural dungeon the
+ * key is 0 (a place is a room). On the maze floors (rooms 442..453, reused on every floor and cell)
+ * the key names the dungeon run, the floor and the current cell, so two players only share monsters
+ * when they stand in the same cell of the same floor of the same layout. The layout itself is made
+ * identical on every PC: the floor generator is wrapped (seed from the host's synced daily seed and
+ * the dungeon area, run inputs agreed through MsgPlace, the global RNG seeded for its guardian pick,
+ * its uninitialised path array zeroed). Maze monsters are then shared like gate monsters: the cell's
+ * contents spawn only on the authority (the spawn request is withheld elsewhere, which is what keeps
+ * ProcDungeon_SpawnRoomContentsByCellType from running), and the authority's "cell populated" type
+ * travels in MonPresence.
+ *
+ * v3: BOSSES (char 200..253, actor flag 0x800). Ids 12..15. The authority streams its bosses; on the
+ * other PCs the boss their own event spawned is DEMOTED IN PLACE into a mirror of the authority's
+ * boss (same char id), so each PC's event keeps its own actor, BGM and HP bar; in the maze (no event)
+ * and in echo mode a fresh mirror is spawned. KILL makes each PC run the game's own boss defeat
+ * (Boss_BeginDefeatSequence -> explosion -> Actor_OnDefeatedCleanup -> the defeat event of flag
+ * 0x10000), so each PC's story flags are set by its own event. Kill-list monsters on a place with a
+ * boss (effect summons) are shared like gate monsters; a mirror PC removes its own.
+ *
+ * Story/event monsters that are not bosses, and monsters on non-maze rooms that no gate spawned, are
+ * never shared: each PC runs those itself. */
 #pragma once
 #include <stdint.h>
 
-#define MON_VER        2       /* 2: epochs, presence, gates, handoff, taming, MonState.gate */
-#define MON_IDS        12      /* 0..9 = kill-list monsters, 10..11 = gates */
+#define MON_VER        3       /* 3: MonMsgHdr.place, bosses (ids 12..15), maze floors, MonPresence.cell */
+#define MON_IDS        16      /* 0..9 = kill-list monsters, 10..11 = gates, 12..15 = bosses */
 #define MON_GATE_ID0   10
+#define MON_BOSS_ID0   12
 #define MON_PLAYERS    4       /* player indices 0..3 */
 
 /* message kinds (MonMsgHdr.kind); every monster message travels as ONE proto type (M_MONSTER) */
@@ -42,6 +62,7 @@ enum { MK_STATES = 1, MK_EVENT, MK_HIT, MK_ATTACK, MK_RESULT,
 #define MSF_DYING       0x08   /* HP <= 0 on the authority (death knockback playing) */
 #define MSF_UNTOUCHABLE 0x10   /* control_flags 0x20 (Combat_ResolveHit would reject hits) */
 #define MSF_FRESH       0x20   /* spawned in the last 30 authority ticks: play the spawn puff */
+#define MSF_BOSS        0x40   /* a boss (id 12..15, actor flag 0x800) */
 
 /* MonHit.flags */
 #define MHF_PROJECTILE  0x01   /* the attack volume belonged to a spell/projectile (owner flag 0x100) */
@@ -76,10 +97,11 @@ typedef struct {
     uint8_t  kind;       /* MK_* */
     uint8_t  from;       /* sender's player index (0 = host) */
     uint8_t  to;         /* addressee's player index, MON_NOBODY = every player on the map */
-    uint16_t room;       /* sender's g_currentRoomId; receivers drop other rooms */
+    uint16_t room;       /* sender's g_currentRoomId; receivers drop other rooms (mp.c relays by it, offset 4) */
     uint8_t  count;      /* MK_STATES / MK_GATES: number of records */
     uint8_t  version;    /* MON_VER */
-} MonMsgHdr;             /* 8 bytes */
+    uint32_t place;      /* v3: sender's monsters_place_key(); receivers drop other places */
+} MonMsgHdr;             /* 12 bytes */
 
 /* MK_STATES = hdr + u32 authority tick + u32 epoch + count x MonState (unreliable; reliable once at a
  * handoff). The epoch names one simulation lineage: a fresh authority picks a new one, an adopter
@@ -149,7 +171,8 @@ typedef struct {
 typedef struct {
     uint8_t  flags;      /* MPF_* */
     uint8_t  stream;     /* player index whose monsters this PC shows (itself when MPF_AUTH), 0xFF none */
-    uint8_t  reserved[6];
+    uint8_t  cell;       /* v3, maze: 0x80 | the low nibble (cell type) of the sender's current maze cell */
+    uint8_t  reserved[5];
 } MonPresence;           /* 8 bytes */
 
 /* MK_GATES = hdr + u32 epoch + count x MonGate, every 30 authority ticks (unreliable) and reliably at a
@@ -194,12 +217,43 @@ typedef struct {
     int16_t  roll;       /* MonsterTame_RollAttemptWithItem: -1 invalid, 24..179 refused, 192 tamed */
     uint32_t reserved;
 } MonTameResult;         /* 8 bytes */
+
+/* ---------------------------------------------------------------- maze runs and places (v3) */
+/* The inputs of one dungeon run (Dungeon_SpawnTaskAndInitForArea's writes into the "dung" work),
+ * agreed per (host daily seed, dungeon area): the first PC to enter proposes its values, the host
+ * keeps the first one it sees and broadcasts it (MRUN_CANON); every PC that enters later uses it. */
+#define MRUN_VALID     0x01
+#define MRUN_CANON     0x02    /* decided by the host */
+typedef struct {
+    uint32_t day_seed;   /* g_calendarDailyRandomSeed (host-only synced region) when the run started */
+    uint16_t mode;       /* g_currentBossState_modeFlag: the dungeon area */
+    uint8_t  flags;      /* MRUN_* */
+    uint8_t  cell;       /* MsgPlace only, any flags: 0x80 | type of the sender's current maze cell (its
+                            index is place & 0xFF): a populated cell is marked on every PC of that floor */
+    uint32_t seed;       /* dung work +144 / +152 (the layout LCG) */
+    uint32_t rooms_q12;  /* +160 room count (Rosary = hard mode: 4096) */
+    uint32_t grow;       /* +164: lo16 per-floor room growth, hi16 floor countdown */
+    uint32_t level;      /* +176: lo16 base level (party levels in the default area), hi16 final boss */
+} MonMazeRun;            /* 24 bytes */
+
+/* M_PLACE (new proto message, mp.c): where a player is, and maze run records. Reliable, to every
+ * player in the session regardless of room (guest -> host, the host relays to the other guests).
+ * mp.c fills type/from, keeps s_peer[from].place = place for its same-map test, and passes the
+ * message to monsters_on_place(). */
+typedef struct {
+    uint8_t    type;     /* M_PLACE */
+    uint8_t    from;     /* sender's player index (the host overwrites it when relaying) */
+    uint16_t   room;     /* sender's g_currentRoomId */
+    uint32_t   place;    /* sender's monsters_place_key() */
+    MonMazeRun run;      /* flags 0 = no record in this message */
+} MsgPlace;              /* 32 bytes */
 #pragma pack(pop)
 
 typedef char mon_state_size_check[(sizeof(MonState) == 48) ? 1 : -1];
 typedef char mon_hit_size_check[(sizeof(MonHit) == 80) ? 1 : -1];
-typedef char mon_hdr_size_check[(sizeof(MonMsgHdr) == 8) ? 1 : -1];
+typedef char mon_hdr_size_check[(sizeof(MonMsgHdr) == 12) ? 1 : -1];
 typedef char mon_gate_size_check[(sizeof(MonGate) == 120) ? 1 : -1];
+typedef char mon_place_size_check[(sizeof(MsgPlace) == 32) ? 1 : -1];
 
 /* ---------------------------------------------------------------- API (mp.c) */
 /* Once, after pvp_install() and puppet_install(). msg_type = the proto enum value M_MONSTER that
@@ -226,6 +280,17 @@ void monsters_set_loot_rule(int killer_only);
  * (real monsters removed, the mirrors adopted) and Ctrl+F8 a pause handoff (real monsters turned into
  * mirrors in place, adopted back 60 ticks later). 0 = off. */
 void monsters_local_echo(int on, int32_t dx_q12);
+
+/* v3: the place key of this PC's current position: 0 outside the procedural dungeon (rooms are
+ * places), else (run/floor/layout hash << 8) | cell index. Two players are on the same map when
+ * their room ids AND place keys are equal (mp.c peer_on_my_map). */
+uint32_t monsters_place_key(void);
+/* v3: every tick, in a loop until it returns 0: 1 = send *out (type and from filled by mp.c) as
+ * M_PLACE, reliable, to every other player. Fires on a place change, every 60 ticks, and for every
+ * maze run record this PC proposes (guest) or decides (host). */
+int  monsters_place_poll(MsgPlace *out);
+/* v3: an M_PLACE arrived (after mp.c stored the place and, on the host, relayed it). */
+void monsters_on_place(int from_player, const uint8_t *msg, int len);
 
 /* ---------------------------------------------------------------- needed from mp.c (existing) */
 int  mp_map_authority(void);    /* 1: no lower player index on this map (v2: only RF4MP_MON_FORCE_MIRROR uses it) */
