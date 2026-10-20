@@ -137,6 +137,49 @@ Every packet starts with `u32 magic 'RF4M'`, `u8 type`.
   - About 347 functions read `g_playerActor[0]` directly, so talking, warps and beds act for P0 only.
   - Map transitions: re-staging of companions is untested.
 
+### Guest persistence: per-slot sidecar file (decided 2026-10-20, option C)
+
+The guest's own state lives in a sidecar next to the host's slot: `rf4_sNN_mp.sav` (for example
+`rf4_s05_mp.sav`, Newlywed slots use their own NN). The game's save format stays untouched.
+
+**Why it works without extra plumbing:**
+
+- **Steam Cloud:** RF4S's cloud rule (Steam appinfo `ufs`) is root `WinAppDataRoaming`, path
+  `Rune Factory 4 Special`, pattern `*.sav`, recursive, quota 10 MB, **at most 50 files**. So the
+  sidecar syncs automatically. Sidecars exist only for slots played in sessions, which keeps the count
+  low (19 `.sav` files today).
+- **Save-folder transfer:** it already packs every `rf4_*.sav`, so the guest receives the sidecars
+  with the saves.
+
+**Lifecycle (both PCs, so the guest's copy stays identical):**
+
+- **Load.** When a slot is applied (the save-apply hook), read `rf4_sNN_mp.sav` for that slot (from
+  `g_sys_activeSlotByBank` +0xE704B4 and the bank bit in `g_saveConfigFlags` +0xE704B0). Apply each
+  guest record to the guest body when it spawns. With no sidecar, the guest starts fresh.
+- **Save.** When the game writes slot NN, write the sidecar for NN from the live guest state. The
+  host's file is the one that persists; the guest's copy is discarded at the next join. A save into a
+  different slot writes that slot's sidecar, so copies follow the game's own save-to-slot.
+- **Not handled by the game:** its slot copy and delete never touch the sidecar. A stale sidecar for an
+  empty slot is harmless, because it is only read when that slot is loaded.
+
+**Format (little-endian, versioned):**
+
+| Offset | Field |
+|---|---|
+| 0 | magic `RF4G`, u16 version, u16 record count |
+| 8 | CRC-32 of everything after this field |
+| 12 | records |
+
+Each record is `{u64 guest_id, u32 size, payload}`:
+
+- `guest_id` is generated once per guest PC and kept in `rf4mp.ini`, so a world can hold several
+  guests (3-player later).
+- The payload holds: player name, gender and appearance; the 100-byte player record (level, stats);
+  40 skills `{level, xp}`; 11 equipment `Save_Item_t`; the backpack (only filled slots, as
+  `{u8 index, Save_Item_t}`); spells; the held item; and room for more fields by version.
+
+The runtime side (the guest body using its own bag, equipment and skills instead of the host's) is M5.
+
 ## 7. Quality-of-life fixes (`fixes.c`, every mode, also `mode=off`)
 
 | Fix | Site | What |
@@ -154,7 +197,7 @@ Every packet starts with `u32 magic 'RF4M'`, `u8 type`.
 | M2b | Replica from boot: storage redirect, save-folder transfer, first-frame start, movie sync | done (loopback) |
 | M3 | Sim camera midpoint + per-PC render view, leash | todo |
 | M4 | Menu ownership; guest-only menus; verify save-menu behaviour in sessions | todo |
-| M5 | Guest's own inventory and equipment; slot-0 assumptions (talk, warp, bed, death) | todo |
+| M5 | Guest's own inventory, equipment and skills, persisted in the per-slot sidecar `rf4_sNN_mp.sav` (§6); slot-0 assumptions (talk, warp, bed, death) | todo (storage decided) |
 | M6 | Desync recovery, relay or NAT punch, 3-player support | todo |
 
 ## 9. More than 2 players
