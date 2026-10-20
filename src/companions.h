@@ -1,4 +1,4 @@
-/* companions.c: the other players' companions and mounts on this PC. See docs_companions.md.
+/* companions.c: the other players' companions and mounts on this PC. See DESIGN.md.
  *
  * Each PC streams up to 3 actors that walk with its player: g_playerActor[1] and [2] (villager or
  * tamed-monster companions) and, while riding, the mount (player +0x108) when it is not one of those.

@@ -1,5 +1,5 @@
 /* hud.h - name tags over the other players, the small player list, and toast notifications
- * (hud.cpp, drawn by overlay.cpp with Dear ImGui's background draw list). See docs_hud.md.
+ * (hud.cpp, drawn by overlay.cpp with Dear ImGui's background draw list). See DESIGN.md.
  *
  * "player" below is the network player index 0..3 (0 = host; the panel shows it as "Player N+1").
  * "slot" is the puppet index 1..3 that puppet_actor() takes for that player on this PC

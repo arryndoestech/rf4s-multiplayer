@@ -1,4 +1,4 @@
-/* events.c: one PC at a time per story / one-shot event (see docs_events.md).
+/* events.c: one PC at a time per story / one-shot event (see DESIGN.md).
  *
  * Every scene the script VM starts goes through one of two funnels in RF4S.exe:
  *   - a "kick-off" call NpcAi_StepScriptActionStateMachine(vm, 0) right after the caller set

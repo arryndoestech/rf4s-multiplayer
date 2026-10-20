@@ -1,4 +1,4 @@
-/* Story / one-shot event tokens: one PC at a time per event (docs_events.md).
+/* Story / one-shot event tokens: one PC at a time per event (DESIGN.md).
  *
  * Every hook here runs on the game thread. RVAs were read from the RF4S.exe IDB (2026-10-20,
  * read-only); every call site is byte-checked by hook_call before it is redirected. */
@@ -320,7 +320,7 @@ static int read_flag(int bit, int width)
     return v;
 }
 
-/* The rule (docs_events.md section 3). Returns 0 for an ungated scene. */
+/* The rule (DESIGN.md section 3). Returns 0 for an ungated scene. */
 static int classify(const uint8_t *vm, EvClass *c)
 {
     const uint8_t *slot = *(uint8_t *const *)(vm + VM_BANK);

@@ -1,4 +1,4 @@
-/* monsters.c: shared field/dungeon monsters (v2). See monsters.h, docs_monsters.md and DESIGN.md.
+/* monsters.c: shared field/dungeon monsters (v2). See monsters.h, DESIGN.md and DESIGN.md.
  *
  * Game structures used (all verified in the RF4S.exe IDB, read-only):
  *   gate_mng work = *g_activeKillAggregateList (+0xE9ABE8), 0x78 bytes (GateMng_Init +0x1E61D0):
@@ -30,7 +30,7 @@
 #include "puppet.h"
 #include "monsters.h"
 
-/* pvp.c (export, see docs_monsters.md section 7): the pair-handler callback. The callback returns
+/* pvp.c (export, see DESIGN.md section 7): the pair-handler callback. The callback returns
  * 0 = not mine (pvp.c calls the original handler), 1 = handled and counted (return 0 to the game:
  * ring entry + "connected" bit), 2 = handled and rejected (return 1: nothing recorded). */
 typedef int (__fastcall *MonPairCb)(void *atk_vol, void *target_vol);
@@ -174,7 +174,7 @@ static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigWarp
 #define GW_TAIL         0xE0      /* 5 bytes: quota target, engaged count, state flags, ramp, paralyzed */
 #define GW_ENGAGED      0xE1      /* u8 */
 
-/* hit volume / AttackInfo (448 bytes, docs_pvp.md 1.1) */
+/* hit volume / AttackInfo (448 bytes, DESIGN.md 1.1) */
 #define HV_SERIAL      0x04
 #define HV_PRIO_TGT    0x89
 #define HV_CHANNEL     0x8A
@@ -510,7 +510,7 @@ static int32_t hp_of(const uint8_t *a)
     uint8_t *s = AT(uint8_t *, a, A_STATS);
     return s ? AT(int32_t, s, S_HP) : 0;
 }
-static uint8_t *resolve_owner(uint8_t *a, int *projectile)   /* as Combat_ResolveHit (docs_pvp.md 2.1) */
+static uint8_t *resolve_owner(uint8_t *a, int *projectile)   /* as Combat_ResolveHit (DESIGN.md 2.1) */
 {
     int i;
     *projectile = 0;
@@ -666,7 +666,7 @@ static void hit_from_volume(MonHit *h, uint8_t *a, uint8_t *owner, int proj)
     h->anchor_y = AT(int16_t, a, HV_Y);
     h->atk_flags = AT(uint32_t, a, AI_FLAGS);
     h->base_atk = AT(int32_t, a, AI_BASE);
-    /* replayed as a non-projectile on the other PC: undo the melee-only fire boost (docs_pvp.md 3) */
+    /* replayed as a non-projectile on the other PC: undo the melee-only fire boost (DESIGN.md 3) */
     if (proj && (h->atk_flags & 1)) h->base_atk = (int32_t)(((int64_t)h->base_atk * 4096 + 2176) / 4352);
     h->mult_q12 = AT(int32_t, a, AI_MULT);
     h->kb_x = AT(int32_t, a, AI_KB_X);
@@ -722,7 +722,7 @@ static void hit_feedback(uint8_t *src, uint8_t *a, uint8_t *b, uint8_t *victim)
     if (victim) ((SfxFn)RF4(MON_RVA_Sfx_PlayAtWorldPos))(SE_ATTACK_01, AT(int32_t, victim, A_X), AT(int32_t, victim, A_Y), 1.0f);
 }
 
-/* put a volume into this frame's HitTask pool (never twice: docs_pvp.md 2.1) */
+/* put a volume into this frame's HitTask pool (never twice: DESIGN.md 2.1) */
 static void register_volume(uint8_t *vol)
 {
     uint8_t *hs = RF4V(uint8_t *, MON_RVA_g_hitTaskScratchState);
@@ -2616,7 +2616,7 @@ static int streamer_alive(int p)
     return s_tick - s_lastRx < PEER_FRESH;
 }
 
-static int force_mirror(void)   /* test switch (docs_monsters.md 9c): never simulate while another player is here */
+static int force_mirror(void)   /* test switch (DESIGN.md 9c): never simulate while another player is here */
 {
     char v[8];
     return GetEnvironmentVariableA("RF4MP_MON_FORCE_MIRROR", v, sizeof v) > 0 && mp_map_others() > 0;

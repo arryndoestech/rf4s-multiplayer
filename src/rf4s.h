@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 /* ---- globals ---- */
-#define RVA_g_playerActor               0xE15078  /* Actor_t*[3]: 0 host, 1 guest body, 2 companion */
+#define RVA_g_playerActor               0xE15078  /* Actor_t*[3]: 0 this PC's player, 1..2 companions */
 #define RVA_g_gameMainTask              0xE12878  /* Task_t* */
 #define RVA_g_currentMapTask            0xE15188  /* Task_t* */
 #define RVA_g_currentScene              0xE98FA8  /* non-NULL during scenes/events */

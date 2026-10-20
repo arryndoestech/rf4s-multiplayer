@@ -1,6 +1,6 @@
 /* hud.cpp - name tags over the other players' puppets, a small player list, and toast lines.
  * Drawn by overlay.cpp just before SDL_GL_SwapWindow with ImGui's BACKGROUND draw list (no ImGui
- * windows, so nothing here takes input). See docs_hud.md for the evidence behind each number.
+ * windows, so nothing here takes input). See DESIGN.md for the evidence behind each number.
  *
  * World -> screen repeats the game's own model vertex path:
  *   Render_GatherViewProjMatricesToUniforms (+0x1BA1C0) copies g_currentCameraSettings
@@ -33,7 +33,7 @@ extern "C" {
 void mp_log(const char *fmt, ...);
 }
 
-/* ---- RF4S.exe (RVAs; not in rf4s.h yet - see docs_hud.md "rf4s.h additions") ---- */
+/* ---- RF4S.exe (RVAs; not in rf4s.h yet - see DESIGN.md "rf4s.h additions") ---- */
 #define HUD_RVA_g_playerNameBuffer          0xE94E60  /* char[19] UTF-8, Save_GetPlayerNameOrDefault (+0x89A30) */
 #define HUD_PLAYER_NAME_BUF                 19
 #define HUD_RVA_Text_LoadStringFromArchive  0x232290  /* (TextBuffer_t*, archive id, entry, unused) -> ok */

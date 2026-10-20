@@ -1,4 +1,4 @@
-/* monsters.c: shared field/dungeon monsters (v2). See docs_monsters.md and DESIGN.md.
+/* monsters.c: shared field/dungeon monsters (v2). See DESIGN.md and DESIGN.md.
  *
  * Per map ONE PC simulates the monsters: the "map authority". Everyone else on that map mirrors the
  * authority's monsters:

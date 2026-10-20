@@ -305,7 +305,7 @@ static void track_arrival(void)
 
 /* ------------------------------------------------------------------ the player's own character */
 
-/* Payload v2 (3,312 B), per player, kept in the sidecar: live stats (stats+0..+27), the 100-byte
+/* Payload v3 (3,328 B), per player, kept in the sidecar: live stats (stats+0..+27), the 100-byte
  * progression record (stats+416..+515: base stats, level u16 at +440, xp u32 at +444), the 40 skills
  * {u32 level, u32 xp} behind actor+0x138, the held item (actor+496, 28 B), outfit (actor+488), gender
  * (actor+568 bit 0x8000000), watering-can charges (ActorInner+1855), and the item records of the
@@ -855,6 +855,7 @@ static void guest_apply_self_now(void)
 }
 
 static void handle_msg(int peer, uint8_t *msg, int len);
+static int  s_msgReliable;   /* the message being handled came on the reliable channel */
 static void host_morning(void);
 
 /* Options changed (F9 window or the host's M_OPTIONS): apply them on the game thread. */
@@ -1057,7 +1058,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             if (cfg.mode == MODE_HOST) {   /* relay to the other guests on that room */
                 msg[2] = (uint8_t)peer;
                 for (i = 1; i < MAX_PEERS; i++)
-                    if (i != peer && s_peer[i].synced && s_peer[i].room == room) send_to(i, msg[1] != MK_STATES && msg[1] != MK_PRESENCE && msg[1] != MK_GATES, msg, len);
+                    if (i != peer && s_peer[i].synced && s_peer[i].room == room) send_to(i, s_msgReliable, msg, len);   /* same channel it came on (a handoff's last states are reliable) */
             }
             monsters_on_message(from, msg, len);
         }
@@ -1164,6 +1165,7 @@ static void pump_network(void)
                 {   int j; for (j = 0; j < MAX_PEERS; j++) hud_player_left(j); }
                 hud_toast("The host left - you continue alone"); }
         } else if (ev.type == NET_EV_MSG) {
+            s_msgReliable = ev.reliable;
             handle_msg(i, ev.data, ev.len);
         }
         net_free(ev.data);
@@ -1384,9 +1386,10 @@ int      mp_session_running(void) { return mp_others_present(); }
 int      mp_is_host(void)         { return cfg.mode != MODE_GUEST; }
 uint32_t mp_tick(void)            { return s_tick; }
 
-/* Shared monsters: per map, the lowest player index on that map simulates them (the host when it
- * is there). Another player counts as on my map when its state is fresh, it is in the field and its
- * room is mine. */
+/* Shared monsters: mp_map_authority() is the lowest-index rule monsters.c starts from; monsters.c
+ * makes authority sticky (whoever streams a room keeps it) and hands it over on leave or pause.
+ * Another player counts as on my map when its state is fresh, it is in the field, and its room and
+ * maze place key are mine. */
 static int peer_on_my_map(int i)
 {
     if (i == s_me || i < 0 || i >= MAX_PEERS || !s_peer[i].lastState) return 0;
