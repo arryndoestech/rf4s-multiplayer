@@ -52,6 +52,22 @@
 
 #define RVA_Player_SetCharacterVariantLestOrFrey 0x166060  /* (actor, int16 lest, char skip_rebuild) */
 
+/* quick join (quickjoin.c) */
+#define RVA_TitleStorySubmenuSite       0x13EE33  /* TitleMenu_Tick, main screen, DECIDE on Story Mode: mov qword [rbx+0x380], 1 (11 bytes) */
+#define TITLE_PENDING_SCREEN            0x380     /* title work: pending screen (qword, -1 none; 1 = the Story submenu) */
+#define TITLE_REINIT                    0x388     /* title work: byte, 1 = re-run the first-frame init on return */
+#define RVA_World_FireTrigger           0x87580   /* (fn) -> transition task, 0 if one is running: fade out, unload the map, spawn a task with init fn */
+#define RVA_Menu_OpenSaveLoadMenu       0x1554C0  /* (u16 mode): 1 = LOAD (Trigger_LoadMenu's call) */
+#define RVA_FadeTask_Init               0x241490  /* (float level, int frames, int) */
+#define RVA_g_currentTask               0xE159A0  /* Task_t*: the task whose init/tick is running */
+#define RVA_g_fadeTask                  0xE9E530  /* Task_t*: the screen fade; work +0x3C bit 2 = the fade has finished */
+#define RVA_g_npcStreamingController    0xE12D70  /* Task_t*; work +0x30 flags (the load menu sets 8) */
+#define RVA_g_saveSystemBuffer          0xE704A0  /* rf4_sys.sav in memory: u32 magic 'RF4D', u32 crc, 0x2450 bytes (g_saveConfigFlags at +0x10) */
+#define GSF_TITLE_MODE                  0x40000u  /* the title screen runs (MiniMap_Tick -> TitleMenu_Tick) */
+#define MAINWORK_FLAGS                  8         /* g_gameMainTask work +8: 4 = transition running, 0x10 = a save was loaded */
+#define MAINWORK_CHILD_BUSY             0x10      /* g_gameMainTask work byte: the transition's child task runs (load menu) */
+#define TASK_TICK                       0x38      /* Task_t: tick callback */
+
 /* shared world */
 #define RVA_g_farmMonsterMng            0xE9ABE0  /* -> farm monster manager; +252 u16 fodder bin */
 #define FARM_FODDER                     252

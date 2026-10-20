@@ -35,6 +35,8 @@
 #include "upnp.h"
 #include "companions.h"
 #include "charmodel.h"
+#include "savepack.h"
+#include "quickjoin.h"
 
 uint8_t *g_base;
 
@@ -517,98 +519,17 @@ static void send_to(int peer, int reliable, const void *msg, int len)
  * "/Rune Factory 4 Special". The guest redirects that base to <game>\rf4mp\guest, fills it with the
  * host's files, and so boots, lists and loads exactly what the host has. Its own saves are untouched. */
 #define STORAGE_PRODUCT "Rune Factory 4 Special"
-#define PACK_MAX  (16 << 20)
-#define PACK_NAME 48
 typedef HRESULT (WINAPI *SHGetFolderPathAFn)(HWND, int, HANDLE, DWORD, LPSTR);
 static SHGetFolderPathAFn s_origSHGetFolderPathA;
 static char s_realStorage[MAX_PATH];     /* <storage base>\Rune Factory 4 Special */
 static char s_effStorage[MAX_PATH];      /* the folder the game really uses (guest: the redirected copy) */
 
-static int is_save_file(const char *name)
-{
-    return !_strnicmp(name, "rf4_", 4) && strlen(name) > 4 && !_stricmp(name + strlen(name) - 4, ".sav");
-}
-
-/* Host: M_SAVES = [u8 type][u32 count] {char name[48]; u32 size} x count, then the files' data. */
-static uint8_t *pack_host_saves(int *outLen)
-{
-    WIN32_FIND_DATAA fd;
-    HANDLE h;
-    char pattern[MAX_PATH], path[MAX_PATH];
-    uint32_t count = 0, total = 5, off;
-    uint8_t *buf;
-    snprintf(pattern, sizeof pattern, "%s\\rf4_*.sav", s_realStorage);
-    if ((h = FindFirstFileA(pattern, &fd)) == INVALID_HANDLE_VALUE) { mp_log("no saves in %s", s_realStorage); return NULL; }
-    do {
-        if (is_save_file(fd.cFileName) && strlen(fd.cFileName) < PACK_NAME) { count++; total += PACK_NAME + 4 + fd.nFileSizeLow; }
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
-    if (total > PACK_MAX || !(buf = (uint8_t *)malloc(total))) return NULL;
-    buf[0] = M_SAVES;
-    off = 5 + count * (PACK_NAME + 4);
-    count = 0;
-    h = FindFirstFileA(pattern, &fd);
-    do {
-        FILE *f;
-        uint8_t *ent;
-        if (!is_save_file(fd.cFileName) || strlen(fd.cFileName) >= PACK_NAME || off + fd.nFileSizeLow > total) continue;
-        ent = buf + 5 + count * (PACK_NAME + 4);
-        memset(ent, 0, PACK_NAME);
-        strcpy((char *)ent, fd.cFileName);
-        snprintf(path, sizeof path, "%s\\%s", s_realStorage, fd.cFileName);
-        if (!(f = fopen(path, "rb"))) continue;
-        *(uint32_t *)(ent + PACK_NAME) = (uint32_t)fread(buf + off, 1, fd.nFileSizeLow, f);
-        fclose(f);
-        off += *(uint32_t *)(ent + PACK_NAME);
-        count++;
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
-    memcpy(buf + 1, &count, 4);
-    *outLen = (int)off;
-    mp_log("save folder packed: %u files, %u bytes", count, off);
-    return buf;
-}
-
-static void delete_old_saves(const char *folder)
-{
-    WIN32_FIND_DATAA fd;
-    HANDLE h;
-    char pattern[MAX_PATH], path[MAX_PATH];
-    snprintf(pattern, sizeof pattern, "%s\\rf4_*.sav", folder);
-    if ((h = FindFirstFileA(pattern, &fd)) == INVALID_HANDLE_VALUE) return;
-    do {
-        snprintf(path, sizeof path, "%s\\%s", folder, fd.cFileName);
-        DeleteFileA(path);
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
-}
+static uint8_t *pack_host_saves(int *outLen) { return savepack_build(s_realStorage, M_SAVES, outLen, mp_log); }
 
 /* Guest: write the received files into the redirected folder. */
 static int unpack_saves(const char *folder, const uint8_t *buf, int len)
 {
-    uint32_t count, i, off;
-    char path[MAX_PATH];
-    if (len < 5 || buf[0] != M_SAVES) return 0;
-    memcpy(&count, buf + 1, 4);
-    off = 5 + count * (PACK_NAME + 4);
-    if (count > 200 || off > (uint32_t)len) return 0;
-    delete_old_saves(folder);
-    for (i = 0; i < count; i++) {
-        const uint8_t *ent = buf + 5 + i * (PACK_NAME + 4);
-        char name[PACK_NAME];
-        uint32_t size;
-        FILE *f;
-        memcpy(name, ent, PACK_NAME); name[PACK_NAME - 1] = 0;
-        memcpy(&size, ent + PACK_NAME, 4);
-        if (off + size > (uint32_t)len || strpbrk(name, "\\/:") || !is_save_file(name)) return 0;
-        snprintf(path, sizeof path, "%s\\%s", folder, name);
-        if (!(f = fopen(path, "wb"))) return 0;
-        fwrite(buf + off, 1, size, f);
-        fclose(f);
-        off += size;
-    }
-    mp_log("host save folder written: %u files", count);
-    return 1;
+    return len >= 5 && buf[0] == M_SAVES && savepack_write(folder, buf, len, mp_log) >= 0;
 }
 
 /* Host: decide on a joining guest (runs on the network thread). */
@@ -970,6 +891,130 @@ static void guest_apply_self_now(void)
     mp_log("your character is in place (%s)", s_haveHostPayload ? "host's copy" : s_haveFilePayload ? "sidecar" : "new");
 }
 
+/* ------------------------------------------------------------------ quick join (quickjoin.c)
+ *
+ * The host tells its guests where it is (M_HOSTSTATE: in its world or not, which slot file, that
+ * file's stamp), on connect and whenever it changes; a save changes the stamp. A guest whose copy of
+ * that file is missing or older asks for the folder again (M_SAVESREQ -> M_SAVES) and rewrites its
+ * redirected folder, but only at the title, never while a world is loaded. With a current copy,
+ * Story Mode on the guest's title loads the host's slot directly (quickjoin.c). */
+
+static MsgHostState s_hostSent;        /* host: the state last sent */
+static MsgHostState s_hostState;       /* guest: the host's state */
+static int      s_haveHostState;
+static int      s_savesAsked;          /* guest: M_SAVESREQ out, no M_SAVES yet */
+static DWORD    s_savesAskedAt;
+static uint8_t *s_pendingPack;         /* guest: an M_SAVES that came while a world was loaded */
+static int      s_pendingPackLen;
+
+static void host_state_build(MsgHostState *m)
+{
+    int slot = world_ready() && s_curSlotFile >= 1 && s_curSlotFile <= 40 ? s_curSlotFile : -1;
+    memset(m, 0, sizeof *m);
+    m->type = M_HOSTSTATE;
+    m->in_world = (uint8_t)(world_ready() != 0);
+    m->slot_file = (int16_t)slot;
+    m->bank = (uint8_t)(slot > 20);
+    if (slot > 0) {
+        uint32_t size;
+        uint64_t mt;
+        if (savepack_stamp(s_effStorage, slot, &size, &mt)) { m->file_size = size; m->file_mtime = mt; }
+    }
+}
+
+/* Host, every 30 frames: send the state when it changed (a save shows as a new stamp once written). */
+static void host_state_tick(int force)
+{
+    MsgHostState m;
+    int i;
+    if (cfg.mode != MODE_HOST || !s_netUp) return;
+    if (!force && s_tick % 30) return;
+    host_state_build(&m);
+    if (!force && !memcmp(&m, &s_hostSent, sizeof m)) return;
+    s_hostSent = m;
+    for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].connected) send_to(i, 1, &m, sizeof m);
+    mp_log("host state: %s, slot file %d (%u bytes, stamp %016llX)", m.in_world ? "in the world" : "not in a world",
+           m.slot_file, m.file_size, (unsigned long long)m.file_mtime);
+}
+
+/* Guest: is our copy of the host's slot file the one the host has? */
+static int guest_copy_current(void)
+{
+    uint32_t size;
+    uint64_t mt;
+    if (!s_haveHostState || s_hostState.slot_file < 1 || !s_hostState.file_size) return 0;
+    return savepack_stamp(s_effStorage, s_hostState.slot_file, &size, &mt)
+        && size == s_hostState.file_size && mt == s_hostState.file_mtime;
+}
+
+static int guest_in_session(void) { return cfg.mode == MODE_GUEST && s_netUp && s_peer[0].connected; }
+
+void mp_quickjoin_fetch(void)
+{
+    uint8_t t = M_SAVESREQ;
+    if (!guest_in_session() || !guest_plays_host_world() || s_worldLoaded || s_pendingPack) return;
+    if (s_savesAsked && GetTickCount() - s_savesAskedAt < 30000) return;
+    s_savesAsked = 1;
+    s_savesAskedAt = GetTickCount();
+    send_to(0, 1, &t, 1);
+    mp_log("quick join: my copy of slot file %d is not the host's; asking for its save folder", s_hostState.slot_file);
+}
+
+/* Guest: write a received save folder (at the title only), then re-read rf4_sys.sav, which the game
+ * read at boot (the title's slot rows and the bank's current-slot words come from it). */
+static void guest_apply_pack(void)
+{
+    if (!s_pendingPack || s_worldLoaded || !quickjoin_at_title()) return;
+    if (unpack_saves(s_effStorage, s_pendingPack, s_pendingPackLen)) {
+        quickjoin_reload_system();
+        mp_log("quick join: save folder refreshed (slot file %d %s)", s_hostState.slot_file, guest_copy_current() ? "current" : "still older");
+    } else mp_log("quick join: the host's save folder could not be written");
+    free(s_pendingPack);
+    s_pendingPack = NULL;
+    s_savesAsked = 0;
+}
+
+static void guest_quickjoin_tick(void)
+{
+    if (cfg.mode != MODE_GUEST) return;
+    guest_apply_pack();
+    if (s_haveHostState && s_hostState.in_world && s_hostState.slot_file > 0 && !guest_copy_current()) mp_quickjoin_fetch();
+}
+
+int mp_quickjoin_state(int *slotFile)
+{
+    if (cfg.mode != MODE_GUEST || !guest_plays_host_world()) return QJ_OFF;
+    if (!s_netUp || !s_peer[0].connected) return QJ_NOT_CONNECTED;
+    if (slotFile) *slotFile = s_haveHostState ? s_hostState.slot_file : -1;
+    if (!s_haveHostState || !s_hostState.in_world) return QJ_HOST_AT_TITLE;
+    if (s_hostState.slot_file < 1) return QJ_HOST_UNSAVED;
+    if (s_pendingPack || !guest_copy_current()) return QJ_FETCHING;
+    return QJ_READY;
+}
+
+static uint64_t __fastcall load_just_init_hook(uint64_t region);
+uint64_t mp_quickjoin_load(unsigned region) { return load_just_init_hook(region); }
+
+/* F9 panel, guest at the title */
+int mp_quickjoin_line(char *buf, int n)
+{
+    int slot = -1, st = mp_quickjoin_state(&slot);
+    const char *host = hud_player_name(0);
+    if (st == QJ_OFF || s_worldLoaded) return 0;
+    if (!host[0]) host = "the host";
+    switch (st) {
+    case QJ_READY:
+        if (slot > 20) snprintf(buf, n, "Story Mode joins %s's world (Newlywed slot %d)", host, slot - 20);
+        else snprintf(buf, n, "Story Mode joins %s's world (slot %d)", host, slot);
+        break;
+    case QJ_NOT_CONNECTED: snprintf(buf, n, "Story Mode: not connected to the host"); break;
+    case QJ_HOST_AT_TITLE: snprintf(buf, n, "Story Mode: %s is not in a world yet", host); break;
+    case QJ_HOST_UNSAVED:  snprintf(buf, n, "Story Mode: %s has not saved its new game yet", host); break;
+    default:               snprintf(buf, n, "Story Mode: getting %s's save...", host); break;
+    }
+    return 1;
+}
+
 static void handle_msg(int peer, uint8_t *msg, int len);
 static int  s_msgReliable;   /* the message being handled came on the reliable channel */
 static void host_morning(void);
@@ -1259,6 +1304,37 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             else hud_toastf("Player %d saved - save the game to keep their progress", peer + 1);
         }
         break;
+    case M_HOSTSTATE:
+        if (cfg.mode == MODE_GUEST && len >= (int)sizeof(MsgHostState)) {
+            s_hostState = *(MsgHostState *)msg;
+            s_haveHostState = 1;
+            mp_log("host state: %s, slot file %d; my copy is %s", s_hostState.in_world ? "in the world" : "not in a world",
+                   s_hostState.slot_file, guest_copy_current() ? "current" : "missing or older");
+        }
+        break;
+    case M_SAVESREQ:
+        if (cfg.mode == MODE_HOST && peer > 0) {
+            int n;
+            MsgHostState hs;
+            uint8_t *pack = pack_host_saves(&n);
+            if (pack) { send_to(peer, 1, pack, n); free(pack); }
+            host_state_build(&hs);   /* and the matching state after it */
+            send_to(peer, 1, &hs, sizeof hs);
+            mp_log("player %d asked for the save folder again", peer + 1);
+        }
+        break;
+    case M_SAVES:   /* a refresh (the first one arrives inside guest_join): written at the title only */
+        if (cfg.mode == MODE_GUEST && len >= 5) {
+            uint8_t *c = (uint8_t *)malloc(len);
+            if (!c) break;
+            memcpy(c, msg, len);
+            free(s_pendingPack);
+            s_pendingPack = c;
+            s_pendingPackLen = len;
+            mp_log("quick join: the host's save folder arrived (%d bytes)%s", len, s_worldLoaded ? "; kept until the title" : "");
+            guest_apply_pack();
+        }
+        break;
     case M_TEXT:
         mp_log("host: %.*s", len - 1, (const char *)msg + 1);
         if (cfg.mode == MODE_GUEST) s_guestSynced = 0;
@@ -1289,6 +1365,11 @@ static void pump_network(void)
                 send_to(i, 1, &mo, sizeof mo);
             }
             if ((pack = pack_host_saves(&n)) != NULL) { send_to(i, 1, pack, n); free(pack); }
+            {   /* where the host is (quick join), after the folder */
+                MsgHostState hs;
+                host_state_build(&hs);
+                send_to(i, 1, &hs, sizeof hs);
+            }
         } else if (ev.type == NET_EV_DISCONNECT) {
             s_peer[i].connected = 0;
             s_peer[i].synced = 0;
@@ -1344,6 +1425,8 @@ static void session_frame(void)
     GUARDED("locks", locks_tick());
     GUARDED("events", events_tick());
     apply_options();
+    host_state_tick(0);
+    guest_quickjoin_tick();
     GUARDED("world", world_tick());
     if (cfg.mode == MODE_HOST) host_morning();
     if (ready != wasReady) {
@@ -1795,6 +1878,7 @@ void mp_init(void)
         || !hook_call(RVA_ShipSite_Sleep, RVA_ShippingBin_ProcessOvernight, (void *)shipping_sleep_hook))
         mp_log("shipping hooks failed; a guest's PC would add shipping income again");
     world_install();
+    if (cfg.mode == MODE_GUEST && !quickjoin_install()) mp_log("quick join unavailable: Story Mode opens its submenu as usual");
     overlay_install();
     locks_install();
     events_install();

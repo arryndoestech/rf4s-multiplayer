@@ -2,7 +2,7 @@
 
 > **Purpose.** Architecture, session flow, protocol, the shared-world catalogue, the per-feature designs (puppets, companions, character models, shared monsters, friendly fire, container locks, story events, options and HUD), and the record of every RF4S.exe structure, function and patch site the mod touches (§20).
 > **Verified** Every RVA was read from the RF4S.exe IDB (read-only); every patched site's bytes and every called function's first bytes are checked at runtime before the mod uses them. Protocol and session details were read from the code (`src/`, `tests/`) on 2026-10-20.
-> **Status.** 2026-10-20: state-sync build on branch `state-sync`, `PROTO` 13. Verified in game: `mode=local` (puppet, friendly fire, shared monsters with the echo, companion copies, character models), host + headless bot guest (join, snapshots, deltas, puppets, options, nights, locks, crop refresh, allocation, barn suspension), the ImGui panel (two QA passes, §17). Not yet run: two real games on two PCs (§18).
+> **Status.** 2026-10-20: state-sync build on branch `state-sync`, `PROTO` 15. Quick join (§3) verified in game with the game as the guest against `tests/bot_host.exe`. Verified in game: `mode=local` (puppet, friendly fire, shared monsters with the echo, companion copies, character models), host + headless bot guest (join, snapshots, deltas, puppets, options, nights, locks, crop refresh, allocation, barn suspension), the ImGui panel (two QA passes, §17). Not yet run: two real games on two PCs (§18).
 
 All addresses are `RF4S.exe+RVA`. "file +0xNNNN" is a field's offset in `rf4_sNN.sav`; the live save buffer `g_slotSave_checksum` (+0xE728F8) is file +0.
 
@@ -58,6 +58,8 @@ Up to 4 players (the host and 3 guests) on separate PCs share one world over the
 | `options.c`, `overlay.cpp` | session/per-PC options and the F9 ImGui panel (§14) |
 | `hud.cpp` | name tags, player list, toasts (§15) |
 | `sidecar.c` | the `rf4_sNN_mp.sav` container (§6) |
+| `savepack.c` | the save folder as one `M_SAVES` message; slot-file stamps (§3) |
+| `quickjoin.c` | guest quick join: Story Mode loads the host's slot (§3) |
 | `fixes.c` | quality-of-life patches, every mode (§16) |
 
 ## 3. Session flow
@@ -67,9 +69,19 @@ Up to 4 players (the host and 3 guests) on separate PCs share one world over the
 ### Join
 
 1. **Host.** At its first frame it opens UDP `port` (`net_host`), starts the port forwarding (`upnp_start`), and accepts guests at any time. `accept_guest` refuses a different `PROTO`, a different exe (PE `TimeDateStamp` and `SizeOfImage`), or a full session.
-2. **Guest.** The `SHELL32!SHGetFolderPathA` import is hooked. On the first `CSIDL_APPDATA` query (inside `MageEngine_GetStoragePath`) the guest connects (120 s timeout), applies the `M_OPTIONS` that arrives ahead of the saves, receives `M_SAVES` (every `rf4_*.sav` of the host, sidecars included; 5 min timeout), deletes the old `rf4_*.sav` in `<game>\rf4mp\guest\Rune Factory 4 Special\`, writes the host's files there, copies its own `Settings.plist` in, and returns `<game>\rf4mp\guest`. The game appends the product name, so the guest lists and loads exactly the host's files; its own saves are never touched. If joining fails, the guest plays solo with its own saves.
-3. **Host on connect:** `ss_peer_join`, the toast "Player N joined", then `M_OPTIONS`, then `M_SAVES`.
-4. The guest picks the host's slot on its own title screen.
+2. **Guest.** The `SHELL32!SHGetFolderPathA` import is hooked. On the first `CSIDL_APPDATA` query (inside `MageEngine_GetStoragePath`) the guest connects (120 s timeout), applies the `M_OPTIONS` that arrives ahead of the saves, receives `M_SAVES` (every `rf4_*.sav` of the host, sidecars included; 5 min timeout), deletes the old `rf4_*.sav` in `<game>\rf4mp\guest\Rune Factory 4 Special\`, writes the host's files there (each with the host's last-write time, so its stamp matches the host's file), copies its own `Settings.plist` in, and returns `<game>\rf4mp\guest`. The game appends the product name, so the guest lists and loads exactly the host's files; its own saves are never touched. If joining fails, the guest plays solo with its own saves.
+3. **Host on connect:** `ss_peer_join`, the toast "Player N joined", then `M_OPTIONS`, then `M_SAVES`, then `M_HOSTSTATE`.
+4. The guest presses Story Mode on its title: with the host in its world this loads the host's slot at once (Quick join, below). Otherwise the Story submenu opens and the guest picks the host's slot as in solo play.
+
+### Quick join (`quickjoin.c`, `savepack.c`)
+
+**Host state.** Every 30 frames the host builds `M_HOSTSTATE` (in its world = loaded and arrived; the slot file it plays, −1 at the title or for a new game not saved yet; the bank; the stamp of `rf4_sNN.sav` = size + last-write FILETIME) and sends it to every connected guest when it differs from the last one sent, and to each guest on connect after `M_SAVES`. Loading, returning to the title and saving all show up as a change (a save rewrites the file, so its stamp changes once written; a mid-write stamp is followed by the final one).
+
+**Guest copy.** A guest whose copy of that file is missing or has another stamp sends `M_SAVESREQ` (at most every 30 s, never while a world is loaded); the host answers with `M_SAVES` and `M_HOSTSTATE`. The guest writes a received folder only at the title (gsf 0x40000 up, no transition running: main work +8 bit 4 clear, no save task); one that arrives in the world waits in memory. After writing it re-reads `rf4_sys.sav` with `rf3BackupLoadJustInit(0)` (region 0 → `rf3BackupLoadSystemDataBuild`, the boot's own read), so the slot rows and the banks' current-slot words match the new files. The title reads `rf4_sys.sav` only at boot (`rf3LogoMain01`, when the buffer's magic is still 0); the load menu builds its rows from that buffer.
+
+**Story Mode.** On a guest the title's Story Mode dispatch (`TitleMenu_Tick` +0x13EE33, `mov qword [rbx+0x380], 1`, the pending-screen write that opens the Story submenu, after the DECIDE sound and fade) calls `story_pressed` through a thunk instead. Ready (connected, host in its world with a saved slot, our copy's stamp equal to the host's): it sets the bank as the submenus' Continue does (Story: `g_saveConfigFlags &= ~0x40`; Newlywed bank: gsf `&= 0xFFEFFFF7`, `|= 0x40`), title work +0x388 = 1 (re-init on return), and fires `World_FireTrigger(qj_init)` in place of `Trigger_LoadMenu`. The transition fades out, unloads the title and spawns a task with that init, as for the load menu. `qj_init` does what `Trigger_LoadMenu` and `Menu_OpenSaveLoadMenu` do to the game (gsf `|= 0x100000`, which makes the transition leave title mode; NPC streaming controller work +0x30 `|= 8`; equipment page slot flags bit 30 cleared; gsf `|= 0x100008`) and sets its tick. The first tick calls `rf3BackupLoadJustInit(slot + 21)` through the same function as the `SaveLoadMenu_DispatchAction` call-site hook (the sidecar note runs; `rf3BackupLoadDataBuild` stores the bank's current-slot word and tail-jumps into the hooked `rf3BackupLoadDataApply`). Then, as the load menu's wait and `SaveLoadMenu_TickClose` do: `FadeTask_Init(1.0, 4, 0)`, main work +8 `|= 0x10`, wait for the fade (fade work +0x3C bit 2 = finished), clear main work byte +16 and end the task (+0x20 `|= 0x100`). The transition sees bit 0x10 and runs `Game_OnReturnFromCutsceneOrLoad_RelinkAndDispatch`, which (gsf 0x100000 + 0x8) puts the player at the saved place: the normal arrival, `M_LOADED` and the host's check follow. If the file does not load, the task opens the normal load menu (`Menu_OpenSaveLoadMenu(1)`) and a toast says to pick the slot. Not ready: Story Mode opens its submenu as usual, with a toast: "The host is not in a world yet", "The host has not saved its new game yet", "Getting the host's save..." (a request goes out) or "Not connected to the host". The host, solo and local modes are untouched (the patch is installed on a guest only); Newlywed Mode is not intercepted (Story Mode joins either bank). The F9 panel shows the same on a guest at the title: "Story Mode joins <host>'s world (slot N)" ("Newlywed slot N" for files 21..40).
+
+Not reproduced from the load menu: its BGM switch, its 60-frame "Loading" text and `MageApplication` +0x199 (re-set every frame by `MiniMap_Tick`).
 
 ### Load
 
@@ -157,15 +169,15 @@ Datagram (little-endian, at most 1,200 bytes):
 
 Reliable channel: one fragment sequence per direction and peer, a window of 512 fragments (~600 KB), selective acks, resend after the RTO (RFC 6298 estimate, 300 ms initial, 40 ms..3 s, per-packet backoff) or once three later fragments are acked, AIMD congestion window (initial 32, minimum 16, slow start, halved once per RTT on loss). Reliable messages up to 64 MB, delivered once and in order. A peer silent for 30 s is dropped. Internet play needs the host's UDP port reachable (see Port forwarding); relay or hole punching is future work.
 
-### Session messages (`PROTO` 13)
+### Session messages (`PROTO` 15)
 
-The first byte of every message is its type. All little-endian, packed. Types 1..15 and 23 are in `proto.h`, 16..19 in `locks.h`, 20..22 in `events.h`, 24 in `world.h`. On the host, `from` is replaced by the actual sender before a relay; a relay goes to the synced guests other than the sender.
+The first byte of every message is its type. All little-endian, packed. Types 1..15, 23, 25 and 26 are in `proto.h`, 16..19 in `locks.h`, 20..22 in `events.h`, 24 in `world.h`. On the host, `from` is replaced by the actual sender before a relay; a relay goes to the synced guests other than the sender.
 
 | Message | Direction | Channel | Body after the type byte |
 |---|---|---|---|
 | `JoinBlob` (CONNECT blob) | g→h | — | u32 proto, u32 exe_stamp, u32 exe_size, u64 guest_id |
 | `JoinReply` (ACCEPT/REJECT blob) | h→g | — | u32 proto, u8 accepted, u8 you (peer id), char why[64] |
-| `M_SAVES` 1 | h→g | rel | u32 count, count × {char name[48], u32 size}, then the files' data (≤ 16 MB) |
+| `M_SAVES` 1 | h→g | rel | u32 count, count × {char name[48], u32 size, u64 last-write FILETIME}, then the files' data (≤ 16 MB; `savepack.c`); on connect and on `M_SAVESREQ` |
 | `M_PLAYER` 2 | both (host relays) | unrel | u8 from, u8 flags (`PF_IN_WORLD` 1, `PF_IN_BED` 2, `PF_NIGHT` 4), i16 slot_file, `PuppetState` (64 B v3, §7) |
 | `M_LOADED` 3 | g→h | rel | i16 slot_file (−1 = title); also "send me a full snapshot" |
 | `M_DELTA` 4 | both | rel | a state-sync delta (§5) |
@@ -188,6 +200,8 @@ The first byte of every message is its type. All little-endian, packed. Types 1.
 | `M_EVENTREPLY` 21 | h→g | rel | u8 seq, u8 granted, u8 holder, u32 key |
 | `M_EVENTNOTE` 22 | h→others | rel | u8 op (1 busy, 0 free), u8 player, u32 key, u32 id |
 | `M_SAVED` 23 | g→h | rel | none: the guest used its save menu (its `M_PAYLOAD` went just before) |
+| `M_HOSTSTATE` 25 | h→g | rel | u8 in_world, i16 slot_file (1..40, −1 none), u8 bank (Newlywed), u32 file size, u64 file last-write FILETIME; on connect and on change (§3 Quick join) |
+| `M_SAVESREQ` 26 | g→h | rel | none: my copy of your slot file is older; the host sends `M_SAVES` and `M_HOSTSTATE` |
 | `M_WALLOC` 24 | g→h (`WA_REQ` 1), h→g (`WA_GRANT` 2) | rel | u8 op, u8 seq, u8 pool (0..8 crop field, 9 registry), u8 want, u8 n, u8 idx[12] (§5) |
 
 **Monster kinds** (`M_MONSTER`, `MonMsgHdr.kind`, all bodies follow the 12-byte header; `to` = 0xFF for everyone on the place):
@@ -863,6 +877,8 @@ All drawing goes to ImGui's background draw list from the `SDL_GL_SwapWindow` ho
 
 **`mode=local`** (§3): puppet echo 30 frames late, 32 units right; PvP hits on the echo; companion copies beside the echo; the echo named "Echo" in the HUD; shared monsters with `RF4MP_MON_ECHO`.
 
+**Bot host** (`tests/bot_host.c`, `build_bot_host.bat`): `bot_host.exe <RF4S.exe> <save folder> [slot file] [port] [seconds]` plays the host for a real game started as the guest (one game instance). On connect it sends `M_OPTIONS` (`BOT_OPTIONS`, default 0x20D), `M_SAVES` of the folder (e.g. `rf4mp\test_host\Rune Factory 4 Special`) and `M_HOSTSTATE` {in the world, the slot file, its stamp}; it answers `M_SAVESREQ` and logs `M_LOADED`, player flags and uploads; no snapshots. Commands (`BOT_CMD`): `state W S`, `touch` (newer last-write time on the slot file, as a host save), `text T`, `quit`. Verified 2026-10-20: Story Mode on the guest's title loaded slot 3 straight away (`quick join: loading` → `save applied` → `arrived in the world` within 1 s, `M_LOADED` 3 at the bot); with the host at the title the toast showed and the submenu opened, and after `state 1 3` the next press joined; after `touch` the guest asked for the folder, rewrote it, re-read `rf4_sys.sav` and the press joined.
+
 **Bot guest** (`tests/bot_guest.c`, `build_bot.bat`): `bot_guest.exe <RF4S.exe> <slot file> [host] [port] [seconds]`. It joins with RF4S.exe's identity, receives the save folder, reports the slot as loaded, applies the full snapshot to a fake memory image, echoes the host's player state back 48 units to the left (the host sees a puppet), adds 500 G through a `gold` delta after 15 s, reports `PF_IN_BED` at `BOT_BED_AT` seconds (default 25, 0 = never) and runs its own night when it sees the host's `PF_NIGHT` while in bed, and logs every received delta by region. It polls a command file (`BOT_CMD`, default `bot_cmd.txt`; read, then deleted), one command per line: `bed 1|0`, `gold N`, `dump F`, `tile F S w0 w1 w2`, `till F X Y`, `clear F S`, `ask P N` (an allocation pool, §5), `give P`, `pools`, `ptill F X Y` (till from the pool like a real guest), `comp R C` / `comp off` (stream a companion of char C that is barn record R, 96 units left of the host), `saved` (send `M_SAVED`, as a guest's save menu does), `quit`.
 
 **Test knobs** (environment; read once unless noted):
@@ -966,7 +982,7 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | **Globals** | | | |
 | `g_playerActor[3]` | +0xE15078 | `Actor_t*[3]` inline; [0] = this PC's player, [1..2] companions | mp.c, puppet.c, pvp.c, world.c, monsters.c, companions.c, charmodel.c, hud.cpp |
 | party ActorInner array `g_partyInner` | +0xE15090 | `ActorInner_t*[3]`, adjacent to `g_playerActor` (creator's index 3); saved/restored | puppet.c |
-| `g_gameMainTask` | +0xE12878 | `Task_t*`; parent of puppets, mirrors, companion puppets; work (+0xB0) +8 bit 1, +16 transition child running | puppet.c, world.c, locks.c, monsters.c, companions.c, events.c |
+| `g_gameMainTask` | +0xE12878 | `Task_t*`; parent of puppets, mirrors, companion puppets; work (+0xB0) +8 bits 1, 4 (transition running), 0x10 (a save was loaded), +16 transition child running | puppet.c, world.c, locks.c, monsters.c, companions.c, events.c, quickjoin.c |
 | `g_currentMapTask` | +0xE15188 | non-NULL in the field | mp.c, puppet.c, pvp.c, world.c, monsters.c, companions.c, charmodel.c, hud.cpp |
 | `g_currentScene` | +0xE98FA8 | non-NULL in scenes/events; +4 scene type (target pick rule) | mp.c, puppet.c, pvp.c, world.c, monsters.c, companions.c, charmodel.c, events.c, hud.cpp |
 | `g_globalGameStateFlags` | +0xE94F6C | u32: 0x8000000 fade, 0x800000 arriving, 0x400000/0x1000 not in game, 0x800 field menu | mp.c, puppet.c, pvp.c, world.c, locks.c, monsters.c, companions.c, charmodel.c, events.c, hud.cpp |
@@ -977,7 +993,13 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | `g_runeMedals` | +0xE704CC | u32, payload v4 | mp.c |
 | system buffer flags | +0xE704B0..+0xE704C3 | region `sys_flags` | state_regions.h |
 | `g_playerEquipmentBonus` | +0xE7294C | 100-byte player record; +32 equip flags (outfit bits 18..23) | mp.c, puppet.c, charmodel.c |
-| `g_saveConfigFlags` | +0xE704B0 | u32 bit 0x40 = Newlywed bank | mp.c |
+| `g_saveConfigFlags` | +0xE704B0 | u32 bit 0x40 = Newlywed bank (quick join sets it per the host's bank) | mp.c, quickjoin.c |
+| system buffer (`rf4_sys.sav` in memory) | +0xE704A0 | u32 magic `RF4D` (0 = not read yet), u32 crc, 0x2450 bytes; re-read with `rf3BackupLoadJustInit(0)` after a refresh | quickjoin.c |
+| `g_saveTaskHandle` | +0xE70478 | `Task_t*`; quick join waits while a save task runs | mp.c, quickjoin.c |
+| `g_currentTask` | +0xE159A0 | `Task_t*` whose init/tick runs (+0x20 flags, +0x38 tick) | quickjoin.c |
+| `g_fadeTask` | +0xE9E530 | `Task_t*` → work +0x3C bit 2 = the fade has finished | quickjoin.c |
+| `g_npcStreamingController` | +0xE12D70 | `Task_t*` → work +0x30 flags (`|= 8` as the load menu) | quickjoin.c |
+| title work (`MiniMap_Tick` task work, docs/43 §2) | via the hook's rbx | +0x380 pending screen (qword, 1 = Story submenu), +0x388 re-init byte | quickjoin.c |
 | `g_itemDiscoveredBitset` | +0xE94110 | u32 word saved/restored around `Item_SpawnVisualTask` | puppet.c |
 | `g_fMenuTask` | +0xE94FD8 | `Task_t*` (HUD); NULLed during puppet destroy | puppet.c |
 | `g_hitTaskScratchState` | +0xE9E778 | +0 pool (256 ptrs), +0x30 u16 count | pvp.c, monsters.c |
@@ -1037,6 +1059,10 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | furniture actor | child of `g_gameMainTask` | +8 item+2048, +88/+92 place, +560 slot | world.c |
 | bed op VM | op 204 argument | vm +52 stack top, vm +40 stack, vm +0x88 replay | sleep.c |
 | **Functions called** | | | |
+| `World_FireTrigger(init)` | +0x87580 | `48 89 5C 24 10 56 48 83 EC 50`; quick join's transition (0 = one is running) | quickjoin.c |
+| `rf3BackupLoadJustInit(region)` | +0x80AB0 | 0 = `rf4_sys.sav`, 21..40 = slot; via `load_just_init_hook` for slots | mp.c, quickjoin.c |
+| `FadeTask_Init(level, frames, 0)` | +0x241490 | 1.0 / 4 after a load, as the load menu | quickjoin.c |
+| `Menu_OpenSaveLoadMenu(1)` | +0x1554C0 | quick join's fallback when the file does not load | quickjoin.c |
 | `Calendar_SetAbsoluteDateTimeAndAdvance(u32[6])` | +0x19C1F0 | host: another day | mp.c |
 | `Actor_ReapplyEquipmentAndRecomputeStats(actor)` | +0x16CF80 | after the payload apply | mp.c |
 | `Actor_RecomputeStats(actor)` | +0xB0180 | `48 8B C4 53 55 41 56 41 57 48 81 EC`; record push | world.c |
@@ -1130,6 +1156,7 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | save apply | +0x83DB6 E8, +0x82478 E9, +0x1549FE E8 (→ `rf3BackupLoadDataApply` +0x7F770) | world loaded; returns the original value | mp.c |
 | title boot task init | `lea rdx` at +0x829A1 (→ `Boot_TitleMode_FlagWorldResetPlayer` +0x82A10) | thunk clears world loaded | mp.c |
 | slot load | +0x157FB5 (E8 `rf3BackupLoadJustInit` +0x80AB0), +0x157F35 (E8 `rf3BackupContinueJustInit` +0x81010) | slot file + sidecar read | mp.c |
+| title Story Mode | +0x13EE33 in `TitleMenu_Tick` (`48 C7 83 80 03 00 00 01 00 00 00` → E8 thunk + 6-byte nop), guest only | quick join, else the original write | quickjoin.c |
 | slot save | +0x157A70 (E8 `rf3BackupSaveInit` +0x80630) | sidecar write / guest upload / costume outfit | mp.c |
 | sys save | +0x1580EA (E8 `rf3BackupSaveInit` +0x80630) | a guest skips the `rf4_sys.sav` write | mp.c |
 | shipping | +0x85710 (E8 in `Calendar_TimeAdvance`), +0x1EF780 (E8 in `Player_SleepInBed`) → `ShippingBin_ProcessOvernight` +0x5F000 | guest returns 0 | mp.c |

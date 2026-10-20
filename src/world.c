@@ -91,7 +91,6 @@
 #define RVA_WeatherSite_TaskTick       0x19E015   /* E8 in WeatherTask_Tick */
 
 #define RVA_Actor_RecomputeStats       0xB0180    /* (actor): derived stats from template + record + equipment; keeps HP/RP */
-#define MAINWORK_CHILD_BUSY 16    /* g_gameMainTask work +16: a transition's scene child is running */
 #define GF_REG_SUBEV_NOW   162
 #define GSF_NO_PLAYER      0x401000u
 

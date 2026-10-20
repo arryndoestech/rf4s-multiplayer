@@ -6,9 +6,11 @@
 #include "monsters.h"
 #include "companions.h"
 
-#define PROTO 14
+#define PROTO 15
 enum { M_SAVES = 1, M_PLAYER, M_LOADED, M_DELTA, M_FULL, M_PAYLOAD, M_TEXT, M_OPTIONS, M_PVP_HIT, M_PVP_RESULT, M_NAME, M_VITALS, M_MONSTER, M_COMPANIONS, M_PLACE };
 #define M_SAVED     23     /* g->h, reliable, type byte only: the guest used its save menu (its character was just sent) */
+#define M_HOSTSTATE 25     /* h->g, reliable: MsgHostState, on connect and whenever it changes (quick join) */
+#define M_SAVESREQ  26     /* g->h, reliable, type byte only: send me M_SAVES again (my copy of your slot is older) */
 #define PF_IN_WORLD 0x01   /* arrived in the field of a loaded world */
 #define PF_IN_BED   0x02   /* waiting in bed for the night (sleep.c) */
 #define PF_NIGHT    0x04   /* the night is being processed */
@@ -21,6 +23,10 @@ typedef struct { uint8_t type; uint8_t from; uint8_t flags; int16_t slotFile; Pu
 typedef struct { uint8_t type; int16_t slotFile; } MsgLoaded;
 typedef struct { uint8_t type; uint8_t hasPayload; uint32_t night; } MsgFull;            /* + snapshot */
 typedef struct { uint8_t type; uint32_t bits; } MsgOptions;                  /* host's session options */
+/* The host's world: in_world = loaded and arrived; slot_file 1..40 (-1 none: at the title, or a new
+ * game not saved yet); bank = the Newlywed bank (files 21..40, g_saveConfigFlags bit 0x40);
+ * file_size / file_mtime = the stamp of rf4_sNN.sav (size, last-write FILETIME; 0 = no file). */
+typedef struct { uint8_t type; uint8_t in_world; int16_t slot_file; uint8_t bank; uint32_t file_size; uint64_t file_mtime; } MsgHostState;
 typedef struct { uint8_t type, from, to; PvpHit h; } MsgPvpHit;             /* attacker -> victim (the host relays) */
 typedef struct { uint8_t type, from, to; PvpResult r; } MsgPvpResult;       /* victim -> attacker */
 typedef struct { uint8_t type, from; char name[24]; } MsgName;                /* reliable, UTF-8 */
