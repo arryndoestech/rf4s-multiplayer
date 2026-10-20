@@ -83,6 +83,7 @@ extern void pvp_set_monster_hit_cb(MonPairCb cb);
 #define MON_RVA_MonsterTame_Roll                  0x96F30   /* (monster, item record) -> -1 / 24..179 / 192 */
 #define MON_RVA_MonsterTame_Stash                 0x15E770  /* (monster, roll) reaction + finalize tick */
 #define MON_RVA_MonsterFarm_HandlePet             0x1E3FC0  /* (actor) -> 1 handled */
+#define MON_RVA_Player_HitCb_TrackInteract        0x1675B0  /* player interact volume +0x98: records ActorInner +1280 (give/brush target) */
 #define MON_RVA_TameSite_Give                     0x166E0F  /* E8 -> Roll in Player_TickFieldInteraction (give in hand) */
 #define MON_RVA_TameSite_Throw                    0xA43DB   /* E8 -> Roll in Combat_IsImmuneToHit (thrown food) */
 #define MON_RVA_PetSite                           0x174EBD  /* E8 -> HandlePet in Player_TickBrushOrShearPet */
@@ -141,6 +142,7 @@ static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigTame
     { MON_RVA_MonsterTame_Roll,                 {0x48,0x89,0x6C,0x24,0x10,0x48,0x89,0x74,0x24,0x18}, "MonsterTame_RollAttemptWithItem" },
     { MON_RVA_MonsterTame_Stash,                {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10}, "MonsterTame_StashRollResultAndBeginReaction" },
     { MON_RVA_MonsterFarm_HandlePet,            {0x48,0x89,0x5C,0x24,0x18,0x57,0x48,0x83,0xEC,0x20}, "MonsterFarm_HandlePetInteractionAndRollStatBump" },
+    { MON_RVA_Player_HitCb_TrackInteract,       {0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x20}, "Player_HitCb_TrackNearestInteractTarget" },
 };
 /* v3: a mismatch disables maze sharing (s_okMaze) / boss sharing (s_okBoss) / the test warp */
 static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigMaze =
@@ -1840,6 +1842,10 @@ static int mirror_hit(uint8_t *a, uint8_t *b, Mir *m)
      * as solid as a real monster. The mirror's own drift is discarded (mir_apply), so the other body
      * gives way by the push's half. No damage path: the handler only moves. */
     if (s_okPush && AT(void *, a, HV_CB_ATTACKER) == RF4(MON_RVA_Actor_CollideAndPushPairApart)) return 0;
+    /* the player's interaction volume: the game records the nearest candidate as the give/brush
+     * target (ActorInner +1280). Without it a mirror is never offered GIVE, so taming a mirror could
+     * not start; the roll and pet calls themselves are hooked (tame_roll_hook / tame_pet_hook). */
+    if (s_okTame && AT(void *, a, HV_CB_ATTACKER) == RF4(MON_RVA_Player_HitCb_TrackInteract)) return 0;
     if (m->untouchable) return 2;
     if (AT(void *, a, HV_CB_ATTACKER) != RF4(MON_RVA_Combat_ResolveHit)) return 2;
     owner = resolve_owner(src, &proj);
