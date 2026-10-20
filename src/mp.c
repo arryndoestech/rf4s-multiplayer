@@ -401,9 +401,19 @@ static void apply_self(const GuestPayload *g)
         *(uint16_t *)(actor + ACTOR_OUTFIT) = g->outfit;
         if (inner) inner[INNER_WATERING_CAN] = g->watering_can;
         if (g->version >= 3) apply_own_wallet(g);
-        if (g->is_frey != ((*(uint32_t *)(actor + ACTOR_CONTROL_FLAGS) & 0x8000000) == 0))
-            mp_log("note: your saved character is %s but this world's player is the other one; the model stays",
-                   g->is_frey ? "Frey" : "Lest");
+        if (g->is_frey != ((*(uint32_t *)(actor + ACTOR_CONTROL_FLAGS) & 0x8000000) == 0)) {
+            /* This world's player is the other character: switch the model, clip set, scale and the
+             * shop/minimap icons the way the game does it (Player_SetCharacterVariantLestOrFrey,
+             * arg 1 = Lest; 0 = also run its character-change transform and equipment rebuild). Only
+             * this PC sees it; the host's save keeps its own player. */
+            static const uint8_t head[] = { 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57, 0x48 };
+            if (!memcmp(RF4(RVA_Player_SetCharacterVariantLestOrFrey), head, sizeof head)) {
+                ((void (__fastcall *)(void *, int16_t, char))RF4(RVA_Player_SetCharacterVariantLestOrFrey))(actor, g->is_frey ? 0 : 1, 0);
+                mp_log("your character is %s: model switched", g->is_frey ? "Frey" : "Lest");
+            } else {
+                mp_log("note: your saved character is %s but the model switch is unavailable", g->is_frey ? "Frey" : "Lest");
+            }
+        }
     } else {
         memset(actor + ACTOR_HELD_ITEM, 0, 28);
     }
@@ -1416,6 +1426,10 @@ static void local_frame(void)
 {
     static int wasReady;
     int ready = world_ready();
+    if (ready && !wasReady && getenv("RF4MP_TEST_SWAP_GENDER")) {   /* test: put my own character back as the other gender */
+        static GuestPayload g;
+        if (capture_self(&g)) { g.is_frey = !g.is_frey; apply_self(&g); }
+    }
     if (ready != wasReady) { wasReady = ready; if (!ready) { puppet_world_unloading(); monsters_world_unloading(); companions_world_unloading(); } ss_reset(); world_reset(); events_reset(); locks_reset(); }
     if (ready && s_tick % (uint32_t)cfg.sync_every == 0) {
         int n = ss_collect(s_scratch, SCRATCH_BYTES);
