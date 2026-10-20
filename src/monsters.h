@@ -155,4 +155,5 @@ void monsters_local_echo(int on, int32_t dx_q12);
 int  mp_map_authority(void);    /* 1: this PC simulates the monsters of its current map */
 int  mp_map_others(void);       /* number of OTHER players in the field on this PC's current map */
 int  mp_player_index(void);     /* this PC's player index (0 = host) */
+int  mp_world_ready(void);      /* a save is loaded and the first arrival finished (mp.c world_ready()) */
 void mp_monster_send(int reliable, const void *msg, int len);   /* to every other player on this map */

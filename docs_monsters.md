@@ -47,6 +47,18 @@ addresses).
 
 ## 3. Roles
 
+**World gate.** Nothing touches an actor or the gate manager until `mp_world_ready()` (mp.c: a save
+applied and its first arrival finished). Before that `monsters_tick` only installs the gate tick
+(when `g_currentMapTask` and the gate manager exist, every hop NULL-checked) and forgets its state
+once. The hit callback and the target hook also return early without a world.
+`g_playerActor` (+0xE15078) is an inline `Actor_t*[3]`, read as `((Actor_t **)RF4(rva))[i]`.
+(Fixed 2026-10-20: an earlier build read it as a pointer to an array, which faulted on the title
+screen where slot 0 is NULL.)
+
+Because the spawn request is consumed during the arrival, before the world is ready, a PC that
+then becomes a mirror (OFF -> MIRROR) also removes its own gates and their monsters
+(`kill_local_spawns`, only actors still in a gate-manager slot).
+
 `compute_role()` each tick: OFF when the field is not ready (fade, arrival, title) or the room is a
 procedural-dungeon floor (442..453); otherwise AUTHORITY when `mp_map_authority()`, else MIRROR.
 A change is applied at once during the first 20 field-ok ticks on a room (the settle window), later

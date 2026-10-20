@@ -303,14 +303,15 @@ static __declspec(align(16)) uint8_t s_acc[272];
 static uint32_t  s_serial = 0x4D4F4E00;
 
 /* ---------------------------------------------------------------- small helpers */
-static uint8_t *party(int i)      { return RF4V(uint8_t **, MON_RVA_g_playerActor)[i]; }
+/* g_playerActor is an inline Actor_t*[3] at +0xE15078 (not a pointer to an array) */
+static uint8_t *party(int i)      { return (i >= 0 && i < 3) ? ((uint8_t **)RF4(MON_RVA_g_playerActor))[i] : NULL; }
 static uint32_t gsf(void)         { return RF4V(uint32_t, MON_RVA_g_globalGameStateFlags); }
 static uint16_t room_id(void)     { return RF4V(uint16_t, MON_RVA_g_currentRoomId); }
 static uint8_t *gate_mng(void)    { return RF4V(uint8_t *, MON_RVA_g_activeKillAggregateList); }
 static int maze_room(uint16_t r)  { return (uint16_t)(r - 442) <= 11; }
 static int field_ok(void)
 {
-    return party(0) && RF4V(void *, MON_RVA_g_currentMapTask) && gate_mng()
+    return mp_world_ready() && party(0) && RF4V(void *, MON_RVA_g_currentMapTask) && gate_mng()
         && !(gsf() & (GSF_ARRIVING_ | GSF_NOT_GAME | GSF_FADE_));
 }
 static void *tick_of(const uint8_t *a)
@@ -814,7 +815,7 @@ static void *__fastcall pick_target_hook(uint8_t *ctx)
     uint32_t sight, bestD;
     uint16_t fov;
     int i;
-    if (!s_ok || s_role != ROLE_AUTH || !ctx || !(AT(uint32_t, ctx, CTX_FLAGS) & CTXF_WILD)) return best;
+    if (!s_ok || s_role != ROLE_AUTH || !ctx || !mp_world_ready() || !(AT(uint32_t, ctx, CTX_FLAGS) & CTXF_WILD)) return best;
     me = AT(uint8_t *, ctx, CTX_ACTOR);
     if (!me || trk_id_of(me) < 0) return best;
     scene = RF4V(uint8_t *, MON_RVA_g_currentScene);
@@ -959,7 +960,8 @@ static void keep_clip(Mir *m, uint16_t id)
 
 static void install_hooks(Mir *m)
 {
-    uint8_t *task = AT(uint8_t *, m->actor, A_TASK);
+    uint8_t *task = m->actor ? AT(uint8_t *, m->actor, A_TASK) : NULL;
+    if (!task) return;
     AT(void *, task, T_TICK) = (void *)mir_noop;            /* non-NULL, or the scheduler skips pre/post too */
     AT(void *, task, T_POST_TICK) = (void *)mir_posttick;
     if (AT(void *, task, T_DESTROY) != (void *)mir_destroy) {
@@ -1187,7 +1189,7 @@ static int mirror_hit(uint8_t *a, uint8_t *b, Mir *m)
     MonHit *h = (MonHit *)(buf + sizeof(MonMsgHdr));
     uint8_t *src = AT(uint8_t *, a, HV_OWNER), *owner, *me = party(0);
     int proj, comp;
-    if (m->released || m->untouchable) return 2;
+    if (m->released || m->untouchable || !me) return 2;
     if (AT(void *, a, HV_CB_ATTACKER) != RF4(MON_RVA_Combat_ResolveHit)) return 2;
     owner = resolve_owner(src, &proj);
     comp = owner && (owner == party(1) || owner == party(2));
@@ -1332,7 +1334,7 @@ static int __fastcall mon_pair_cb(void *av, void *bv)
     uint8_t *a = (uint8_t *)av, *b = (uint8_t *)bv, *src, *o;
     Mir *m;
     int i, proj;
-    if (!s_ok || s_role == ROLE_OFF) return 0;
+    if (!s_ok || s_role == ROLE_OFF || !a || !b || !mp_world_ready()) return 0;
     for (i = 1; i <= PUPPET_MAX_PEERS; i++) if (b == s_hurt[i]) return auth_puppet_hit(a, b, i);
     if ((m = mir_by_actor(AT(uint8_t *, b, HV_OWNER))) != NULL && AT(uint8_t *, m->actor, A_BODY_VOL) == b)
         return mirror_hit(a, b, m);
@@ -1359,7 +1361,10 @@ static void __fastcall gate_tick(uint8_t *work)
 
 static void install_gate_tick(void)
 {
-    uint8_t *gm = gate_mng(), *task = gm ? AT(uint8_t *, gm, GM_TASK) : NULL;
+    uint8_t *gm, *task;
+    if (!RF4V(void *, MON_RVA_g_currentMapTask)) return;
+    gm = gate_mng();
+    task = gm ? AT(uint8_t *, gm, GM_TASK) : NULL;
     if (task && AT(void *, task, T_TICK) == RF4(MON_RVA_Encounter_TickMonsterSpawnSlots))
         AT(void *, task, T_TICK) = (void *)gate_tick;
 }
@@ -1374,6 +1379,29 @@ static void rearm_spawner(void)
         mp_log("monsters: spawn request %u released (this PC simulates room %u)", s_stashSel, room_id());
     }
     s_stashSel = 0;
+}
+
+/* entering MIRROR from OFF: gates this PC's spawner placed before the role was known (the request is
+ * consumed during the arrival, before mp's world-ready) go, with every kill-list monster that is not a
+ * mirror and that one of those gates spawned. Only actors still in a gate_mng slot are touched. */
+static void kill_local_spawns(void)
+{
+    uint8_t *gm = gate_mng();
+    int g, i;
+    if (!gm) return;
+    for (i = 0; i < 10; i++) {
+        uint8_t *a = AT(uint8_t *, gm, GM_KILL + 8 * i);
+        if (a && !mir_by_actor(a) && gate_member(gm, a) && !actor_gone(a))
+            ((ActorFn)RF4(MON_RVA_Task_MarkForDestruction))(a);
+    }
+    for (g = 0; g < 2; g++) {
+        uint8_t *w = AT(uint8_t *, gm, GM_GATE0 + 8 * g), *a = w ? AT(uint8_t *, w, GW_ACTOR) : NULL;
+        if (a && !actor_gone(a)) {
+            ((ActorFn)RF4(MON_RVA_Task_MarkForDestruction))(a);
+            if (!s_stashSel) s_stashSel = room_id();
+            mp_log("monsters: own gate %d removed (another player simulates room %u)", g, room_id());
+        }
+    }
 }
 
 static void set_role(int r)
@@ -1391,6 +1419,7 @@ static void set_role(int r)
         mir_remove_all("this PC is no longer a mirror");
         s_streamFrom = -1;
     }
+    if (r == ROLE_MIRROR && s_role != ROLE_AUTH) kill_local_spawns();
     if (r != ROLE_AUTH) trk_clear_all(0);
     s_role = r;
 }
@@ -1505,7 +1534,14 @@ void monsters_tick(void)
     uint16_t room;
     if (!s_ok) return;
     s_tick++;
-    install_gate_tick();
+    install_gate_tick();   /* NULL-safe; also during the arrival, so the spawn request is withheld */
+    if (!mp_world_ready()) {
+        /* title, boot, save loading, first arrival: no actor is touched. Forget everything once
+         * (destroy wrappers of any surviving mirror still free their entries). */
+        if (s_room || s_role != ROLE_OFF || s_streamFrom >= 0) monsters_world_unloading();
+        s_outN = 0;
+        return;
+    }
     room = room_id();
     if (room != s_room || !field_ok()) {
         if (room != s_room) {
