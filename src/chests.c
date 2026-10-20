@@ -16,15 +16,31 @@
  *   (Task_MarkForDestruction +0xA17A0), unless this PC's player is carrying it.
  * - The interaction call (+0x1669DC in Player_TickFieldInteraction) goes through open_hook: a chest
  *   or crate whose flag is already set is removed instead of opened or picked up.
- * Maze chests (chars 141/142, no flag) are not handled here (monsters.c shares the maze cells). */
+ *
+ * Maze chests (maps 442..453, chars 141 Treasure Chest / 142 Pretty Chest) have no flag: a type-6 cell
+ * spawns them on the place authority only (monsters.c withholds the cell contents elsewhere), into
+ * the gate manager's kill list, and their loot is rolled when opened. So:
+ * - the authority sends the place's chest list (char, x/y units) when it changes and every 60
+ *   frames (M_CHESTS kind 0, to the players on the room);
+ * - every other PC there spawns its own real chest for each one it lacks, the way the cell does
+ *   (Actor_SpawnFromSpawnDescriptor +0x1E9360), and removes its copies the list no longer has; it can
+ *   open them like any chest, and its loot is rolled here, as the game does for the opener;
+ * - whoever opens one (WorldObject_OnBreakDropLoot through open_hook) tells the room (kind 1): every
+ *   PC removes its chest with that char and position and remembers it as opened on this place.
+ * An adopting authority sends its copies as the place's chests. Mimics (104/105) are monsters and
+ * shared by monsters.c. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#include <stddef.h>
 #include "patch.h"
 #include "rf4s.h"
 
 int mp_world_ready(void);
+int  monsters_place_role(int *stream_from);   /* 0 off, 1 authority, 2 mirror */
+uint32_t monsters_place_key(void);
+void mp_monster_send(int reliable, const void *msg, int len);
 
 #define RVA_g_mapObjTypeInitTable      0x4CF530
 #define RVA_InitChest                  0x14B130   /* Actor_InitFlagGatedTreasure (type 44) */
@@ -47,6 +63,11 @@ int mp_world_ready(void);
 #define CHAR_TREASURE 143
 #define SF_CARRY    0x2000000  /* a crate (carry / throw object) */
 #define GSF_NO_WORLD 0x401000u
+#define RVA_g_activeKillAggregateList 0xE9ABE8   /* -> gate_mng work: +0x10 = 10 x Actor_t* kill list */
+#define RVA_Actor_SpawnFromSpawnDescriptor 0x1E9360   /* (desc {parent, 0, u16 char, u8 1, u16 x, u16 y}) -> actor */
+#define GM_KILL     0x10
+#define M_CHESTS    30
+#define MAZE_MAX    16
 
 typedef void (__fastcall *InitFn)(void *actor, void *desc);
 typedef void (__fastcall *OpenFn)(void *a1, void *a2, void *target);
@@ -56,6 +77,19 @@ typedef void (__fastcall *DestroyFn)(void *actor, void *arg);
 #define MAX_OBJ 96
 static struct { uint8_t *actor; int16_t flag; DestroyFn orig; } s_obj[MAX_OBJ];
 static int s_ok, s_tick;
+
+#pragma pack(push, 1)
+typedef struct { uint16_t chr; int16_t x, y; } MazeChest;   /* x/y in whole units (actor Q12 >> 12) */
+typedef struct { uint8_t type, kind, from, n; uint16_t room, pad; uint32_t place; MazeChest c[MAZE_MAX]; } MsgChests;
+#pragma pack(pop)
+/* this place's maze chests: our copies (actor + destroy wrapper), the last list, the opened ones */
+static struct { uint8_t *actor; MazeChest c; DestroyFn orig; } s_copy[MAZE_MAX];
+static MazeChest s_list[MAZE_MAX], s_opened[MAZE_MAX], s_sent[MAZE_MAX];
+static int       s_listN, s_openedN, s_sentN, s_listFrom = -1;
+static DWORD     s_listAt;
+static uint32_t  s_place;
+static int       s_sentTick;
+static void maze_opened_here(const MazeChest *c);
 
 static int flag_set(int id)
 {
@@ -87,6 +121,7 @@ static void __fastcall obj_destroy(void *actor, void *arg)
     int i = slot_of((uint8_t *)actor);
     DestroyFn orig = i >= 0 ? s_obj[i].orig : NULL;
     if (i >= 0) s_obj[i].actor = NULL;
+    for (i = 0; i < MAZE_MAX; i++) if (s_copy[i].actor == actor) { if (!orig) orig = s_copy[i].orig; s_copy[i].actor = NULL; }
     if (orig) orig(actor, arg);
 }
 
@@ -116,6 +151,168 @@ static void remove_obj(uint8_t *a, const char *why)
     ((ActorFn)RF4(RVA_Task_MarkForDestruction))(a);
 }
 
+/* ---------------------------------------------------------------- maze chests */
+
+static int same(const MazeChest *a, const MazeChest *b) { return a->chr == b->chr && a->x == b->x && a->y == b->y; }
+static int in_set(const MazeChest *set, int n, const MazeChest *c)
+{
+    int i;
+    for (i = 0; i < n; i++) if (same(&set[i], c)) return 1;
+    return 0;
+}
+static void key_of(const uint8_t *a, MazeChest *c)
+{
+    c->chr = (uint16_t)AT(uint32_t, a, A_CHAR);
+    c->x = (int16_t)(AT(int32_t, a, 0x58) >> 12);
+    c->y = (int16_t)(AT(int32_t, a, 0x5C) >> 12);
+}
+static int maze_chest(const uint8_t *a)
+{
+    uint32_t c;
+    if (!a || dying(a)) return 0;
+    c = AT(uint32_t, a, A_CHAR);
+    return c == 141 || c == 142;
+}
+
+static void send_chests(int kind, const MazeChest *c, int n, int reliable)
+{
+    MsgChests m;
+    memset(&m, 0, sizeof m);
+    m.type = M_CHESTS; m.kind = (uint8_t)kind; m.n = (uint8_t)n;
+    m.room = RF4V(uint16_t, RVA_g_currentRoomId);
+    m.place = s_place;
+    memcpy(m.c, c, sizeof(MazeChest) * n);
+    mp_monster_send(reliable, &m, (int)(offsetof(MsgChests, c) + sizeof(MazeChest) * n));
+}
+
+static void remember_opened(const MazeChest *c)
+{
+    if (in_set(s_opened, s_openedN, c)) return;
+    if (s_openedN < MAZE_MAX) s_opened[s_openedN++] = *c;
+    else { memmove(s_opened, s_opened + 1, sizeof(MazeChest) * (MAZE_MAX - 1)); s_opened[MAZE_MAX - 1] = *c; }
+}
+
+/* remove this PC's chest of that kind at that spot: a copy, or (authority) the kill-list chest */
+static void remove_maze_chest(const MazeChest *c, const char *why)
+{
+    uint8_t *gm = RF4V(uint8_t *, RVA_g_activeKillAggregateList);
+    MazeChest k;
+    int i;
+    for (i = 0; i < MAZE_MAX; i++)
+        if (s_copy[i].actor && same(&s_copy[i].c, c) && !dying(s_copy[i].actor)) {
+            ((ActorFn)RF4(RVA_Task_MarkForDestruction))(s_copy[i].actor);
+            mp_log("chests: maze chest %u at %d,%d %s; removed here", c->chr, c->x, c->y, why);
+        }
+    for (i = 0; gm && i < 10; i++) {
+        uint8_t *a = AT(uint8_t *, gm, GM_KILL + 8 * i);
+        if (!maze_chest(a)) continue;
+        key_of(a, &k);
+        if (same(&k, c)) {
+            ((ActorFn)RF4(RVA_Task_MarkForDestruction))(a);
+            mp_log("chests: maze chest %u at %d,%d %s; removed here", c->chr, c->x, c->y, why);
+        }
+    }
+}
+
+static void maze_opened_here(const MazeChest *c)
+{
+    if (!mp_others_present() || !s_place) return;
+    remember_opened(c);
+    send_chests(1, c, 1, 1);
+    mp_log("chests: opened maze chest %u at %d,%d; told the room", c->chr, c->x, c->y);
+}
+
+static void spawn_copy(const MazeChest *c)
+{
+    struct { void *parent; void *zero; uint16_t chr; uint8_t one, pad; uint16_t x, y; } d;
+    uint8_t *a, *t;
+    int i, f = -1;
+    for (i = 0; i < MAZE_MAX; i++) if (!s_copy[i].actor) { f = i; break; }
+    if (f < 0) return;
+    memset(&d, 0, sizeof d);
+    d.parent = RF4V(void *, RVA_g_gameMainTask);
+    d.chr = c->chr; d.one = 1; d.x = (uint16_t)c->x; d.y = (uint16_t)c->y;
+    if (!d.parent) return;
+    a = (uint8_t *)((uint8_t *(__fastcall *)(void *))RF4(RVA_Actor_SpawnFromSpawnDescriptor))(&d);
+    if (!a || !(t = AT(uint8_t *, a, 0))) return;
+    AT(uint16_t, a, 158) = 0;   /* as the cell does: facing */
+    AT(uint16_t, a, 156) = 0;
+    s_copy[f].actor = a;
+    s_copy[f].c = *c;
+    s_copy[f].orig = AT(DestroyFn, t, T_DESTROY);
+    AT(void *, t, T_DESTROY) = (void *)obj_destroy;
+    mp_log("chests: maze chest %u at %d,%d of player %d's floor spawned here", c->chr, c->x, c->y, s_listFrom + 1);
+}
+
+static void maze_reset(uint32_t place)
+{
+    int i;
+    for (i = 0; i < MAZE_MAX; i++)   /* copies of a place left behind (the transition usually took them) */
+        if (s_copy[i].actor && !dying(s_copy[i].actor)) ((ActorFn)RF4(RVA_Task_MarkForDestruction))(s_copy[i].actor);
+    s_listN = s_openedN = s_sentN = 0;
+    s_listFrom = -1;
+    s_place = place;
+}
+
+static void maze_tick(void)
+{
+    uint8_t *gm = RF4V(uint8_t *, RVA_g_activeKillAggregateList);
+    uint32_t place = monsters_place_key();
+    int from = -1, role = monsters_place_role(&from), i, n = 0;
+    MazeChest cur[MAZE_MAX];
+    if ((uint16_t)(RF4V(uint16_t, RVA_g_currentRoomId) - 442) > 11 || !place) { if (s_place) maze_reset(0); return; }
+    if (place != s_place) maze_reset(place);
+    if (role == 1) {   /* authority: this place's chests = the kill list's and our copies */
+        for (i = 0; gm && i < 10 && n < MAZE_MAX; i++) {
+            uint8_t *a = AT(uint8_t *, gm, GM_KILL + 8 * i);
+            if (maze_chest(a)) { key_of(a, &cur[n]); if (!in_set(s_opened, s_openedN, &cur[n])) n++; }
+        }
+        for (i = 0; i < MAZE_MAX && n < MAZE_MAX; i++)
+            if (s_copy[i].actor && !dying(s_copy[i].actor) && !in_set(cur, n, &s_copy[i].c)) cur[n++] = s_copy[i].c;
+        if (n != s_sentN || memcmp(cur, s_sent, sizeof(MazeChest) * n)) {
+            memcpy(s_sent, cur, sizeof(MazeChest) * n); s_sentN = n;
+            send_chests(0, cur, n, 1);
+            s_sentTick = s_tick;
+        } else if (s_tick - s_sentTick >= 60) {
+            send_chests(0, cur, n, 0);
+            s_sentTick = s_tick;
+        }
+        return;
+    }
+    s_sentN = -1;   /* a new authority term sends at once */
+    if (role != 2 || s_listFrom != from || GetTickCount() - s_listAt > 3000) return;
+    for (i = 0; i < s_listN; i++) {   /* spawn what the authority has and we lack */
+        int j, have = 0;
+        if (in_set(s_opened, s_openedN, &s_list[i])) continue;
+        for (j = 0; j < MAZE_MAX; j++) have |= s_copy[j].actor && same(&s_copy[j].c, &s_list[i]);
+        if (!have) spawn_copy(&s_list[i]);
+    }
+    for (i = 0; i < MAZE_MAX; i++)    /* remove what it no longer has */
+        if (s_copy[i].actor && !dying(s_copy[i].actor) && !in_set(s_list, s_listN, &s_copy[i].c)) {
+            ((ActorFn)RF4(RVA_Task_MarkForDestruction))(s_copy[i].actor);
+            mp_log("chests: maze chest %u at %d,%d is gone on the authority; removed here", s_copy[i].c.chr, s_copy[i].c.x, s_copy[i].c.y);
+        }
+}
+
+void chests_on_message(int from, const uint8_t *msg, int len)
+{
+    const MsgChests *m = (const MsgChests *)msg;
+    int n;
+    if (!s_ok || len < (int)offsetof(MsgChests, c) || !mp_world_ready()) return;
+    n = m->n > MAZE_MAX ? MAZE_MAX : m->n;
+    if (len < (int)(offsetof(MsgChests, c) + sizeof(MazeChest) * n)) return;
+    if (m->room != RF4V(uint16_t, RVA_g_currentRoomId) || !s_place || m->place != s_place) return;
+    __try {
+        if (m->kind == 0) {
+            memcpy(s_list, m->c, sizeof(MazeChest) * n);
+            s_listN = n; s_listFrom = from; s_listAt = GetTickCount();
+        } else if (m->kind == 1 && n == 1) {
+            remember_opened(&m->c[0]);
+            remove_maze_chest(&m->c[0], "was opened by another player");
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
 /* the player interacts with a chest (open) or a crate (pick up) */
 static void __fastcall open_hook(void *a1, void *a2, void *target)
 {
@@ -128,7 +325,17 @@ static void __fastcall open_hook(void *a1, void *a2, void *target)
             skip = 1;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) { skip = 0; }
-    if (!skip) ((OpenFn)RF4(RVA_WorldObject_OnBreakDropLoot))(a1, a2, target);
+    if (!skip) {
+        MazeChest mc;
+        int maze = 0;
+        __try {
+            maze = s_ok && t && (AT(uint32_t, t, A_CHAR) == 141 || AT(uint32_t, t, A_CHAR) == 142) && !dying(t)
+                && (uint16_t)(RF4V(uint16_t, RVA_g_currentRoomId) - 442) <= 11;
+            if (maze) { mc.chr = (uint16_t)AT(uint32_t, t, A_CHAR); mc.x = (int16_t)(AT(int32_t, t, 0x58) >> 12); mc.y = (int16_t)(AT(int32_t, t, 0x5C) >> 12); }
+        } __except (EXCEPTION_EXECUTE_HANDLER) { maze = 0; }
+        ((OpenFn)RF4(RVA_WorldObject_OnBreakDropLoot))(a1, a2, target);
+        __try { if (maze && dying(t)) maze_opened_here(&mc); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
 }
 
 int chests_install(void)
@@ -148,6 +355,7 @@ void chests_tick(void)
     uint8_t *me;
     int i;
     if (!s_ok || ++s_tick % 6 || !mp_world_ready() || !mp_others_present()) return;
+    maze_tick();
     me = RF4V(uint8_t *, RVA_g_playerActor);
     for (i = 0; i < MAX_OBJ; i++) {
         uint8_t *a = s_obj[i].actor;

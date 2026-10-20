@@ -185,7 +185,7 @@ Reliable channel: one fragment sequence per direction and peer, a window of 512 
 
 ### Session messages (`PROTO` 19)
 
-The first byte of every message is its type. All little-endian, packed. Types 1..15, 23, 25 and 26 are in `proto.h`, 16..19 in `locks.h`, 20..22 in `events.h`, 24 in `world.h`, 27 in `grounditems.h`, 28..29 in `scriptsync.h` (`M_FILEREQ` g->h, `M_FILE` h->g: custom scripts, §3). On the host, `from` is replaced by the actual sender before a relay; a relay goes to the synced guests other than the sender.
+The first byte of every message is its type. All little-endian, packed. Types 1..15, 23, 25 and 26 are in `proto.h`, 16..19 in `locks.h`, 20..22 in `events.h`, 24 in `world.h`, 27 in `grounditems.h`, 30 `M_CHESTS` in `chests.c` (§5 Chests and crates), 28..29 in `scriptsync.h` (`M_FILEREQ` g->h, `M_FILE` h->g: custom scripts, §3). On the host, `from` is replaced by the actual sender before a relay; a relay goes to the synced guests other than the sender.
 
 | Message | Direction | Channel | Body after the type byte |
 |---|---|---|---|
@@ -403,7 +403,16 @@ A map chest (MOBJ type 44, `Actor_InitFlagGatedTreasure` +0x14B130) and a breaka
 - Every 6 frames while a session runs, a remembered object whose flag is now set is removed as at room load (`Task_MarkForDestruction` +0xA17A0), unless this PC's player carries it (+0x108).
 - The interaction call (+0x1669DC in `Player_TickFieldInteraction`) goes through `open_hook`: a chest or crate whose flag is already set is removed instead of opened or picked up, so its loot never drops twice.
 
-Limits: two players opening the same chest inside one sync window (well under a second) both get its loot; a crate carried when the other player breaks its copy can still be thrown for a second roll (crate items are rolled per PC). Maze chests (chars 141/142, maps 442..453, no flag) are not covered. Not verified in game.
+Limits: two players opening the same chest inside one sync window (well under a second) both get its loot; a crate carried when the other player breaks its copy can still be thrown for a second roll (crate items are rolled per PC). Not verified in game.
+
+**Maze chests.** On maps 442..453 a type-6 cell spawns 1..9 chests (`ProcDungeon_SpawnRoomContentsByCellType` +0x1E6EE0: char 141 Treasure Chest 7/8 or 142 Pretty Chest, about 1/16 a mimic 104/105) with `Actor_SpawnFromSpawnDescriptor` (+0x1E9360, descriptor {parent `g_gameMainTask`, 0, u16 char, u8 1, u16 x, u16 y in units}) into the gate manager's kill list. They have no flag; their loot (1..4 items, `Shop_RollByCategory_Fallback` +0x97FD0 / `Shop_RollItemFromRandomCategory` +0x98060) is rolled when opened. The cell spawns on the place authority only (§10 Cells), so the other players had no chests. `M_CHESTS` (30, relayed like `M_MONSTER` to the players on that room; {u8 type, kind, from, n, u16 room, pad, u32 place} + n × {u16 char, i16 x, i16 y}):
+
+- **kind 0, the list:** the authority sends the place's chests (its kill-list chests 141/142 and any copies it holds after an adoption, minus the ones opened) when the list changes (reliable) and every 60 frames (unreliable).
+- **Mirror:** with a list under 3 s old from its stream source, it spawns a real chest of its own for each listed one it lacks, the way the cell does (facing +156/+158 = 0; not in the kill list, destroy wrapped), and removes the copies the list no longer has. It opens them like any chest: its loot is rolled here, for the opener.
+- **kind 1, opened:** whoever opens a maze chest (`open_hook`, after the original ran and destroyed it) tells the room; every PC removes its chest with that char and position (a copy or a kill-list chest) and keeps it in the place's opened set, so a stale list never brings it back.
+- A place change clears the lists (left-over copies are removed); mimics stay shared monsters (§10).
+
+Limits as for map chests: two players opening the same chest within one message's travel both get loot. Not verified in game.
 
 ### Allocation (`world.c`)
 
@@ -725,7 +734,7 @@ The floor rooms are reused on every floor and cell, so the place key names the r
 
 **Identical layout.** Both calls of `Dungeon_GenerateLayoutAndSelectBoss` (+0x17B750) are wrapped: +0x17B4A5 in `Dungeon_SpawnTaskAndInitForArea` (first floor) and +0x1409D0 in `Scene_FinalizeMajorTransition` (victory portal). The first wrapper applies the run inputs agreed for (host daily seed, area, run number): seed (+144 LCG and +152), room count (+160), growth/floors (+164), level/final boss (+176). **Runs (v4).** A PC entering an area where another player is on a run (`MsgPlace.in_mode` / `in_run`, heard in the last 200 ticks) joins that run; otherwise it starts run (highest number it knows for that day and area + 1), so re-entering gives a new layout while players who enter together share one. The seed is FNV of the host's synced daily seed, the area and the run number, so every PC computes the same seed; the first PC to enter proposes the other inputs, the host keeps the first record it sees per (day, area, run) and broadcasts it (`MRUN_CANON`) in `M_PLACE`, and re-sends today's decisions in turn every 60 ticks for late joiners; a PC whose own run differs plays it until it re-enters. Both wrappers zero 2 KB of stack below the call (the generator reads path-array entries a dead-end step never wrote) and seed the global gameplay LCG `g_mmixRandomState` (+0xE980A8) from the layout LCG for the call, restoring it afterwards (the floor guardian pick draws from it).
 
-**Cells.** Maze monsters are shared like gate monsters: the cell's contents spawn only on the authority (the withheld request keeps `ProcDungeon_SpawnRoomContentsByCellType` from running). While this PC is OFF, or a mirror without the stream yet, the countdown +100 is held at 2, so the room-clear check does not open the doors early. The authority's populated cell type (`Dungeon_MarkCurrentCellPopulated`: 1 or 4) travels in `MK_PRESENCE` and `M_PLACE`; every PC of that floor copies it into its grid, so a cell is never populated twice.
+**Cells.** Maze monsters are shared like gate monsters: the cell's contents spawn only on the authority (the withheld request keeps `ProcDungeon_SpawnRoomContentsByCellType` from running). While this PC is OFF, or a mirror without the stream yet, the countdown +100 is held at 2, so the room-clear check does not open the doors early. The authority's populated cell type (`Dungeon_MarkCurrentCellPopulated`: 1 or 4) travels in `MK_PRESENCE` and `M_PLACE`; every PC of that floor copies it into its grid, so a cell is never populated twice. The cell's treasure chests reach the other PCs through chests.c (§5 Chests and crates, maze chests).
 
 ### Bosses (char 200..253, flag 0x800, ids 12..15)
 

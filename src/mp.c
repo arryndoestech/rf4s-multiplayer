@@ -42,6 +42,7 @@
 #include "grounditems.h"
 int  chests_install(void);   /* chests.c */
 void chests_tick(void);
+void chests_on_message(int from, const uint8_t *msg, int len);
 #include "version.h"
 
 uint8_t *g_base;
@@ -1349,6 +1350,18 @@ static void handle_msg(int peer, uint8_t *msg, int len)
                     if (i != peer && s_peer[i].synced && s_peer[i].room == room) send_to(i, s_msgReliable, msg, len);   /* same channel it came on (a handoff's last states are reliable) */
             }
             monsters_on_message(from, msg, len);
+        }
+        break;
+    case 30:   /* M_CHESTS (chests.c): maze chests of a place, like M_MONSTER relayed to that room */
+        if (len >= 12) {
+            int from = cfg.mode == MODE_HOST ? peer : msg[2], i;
+            uint16_t room = *(uint16_t *)(msg + 4);
+            if (cfg.mode == MODE_HOST) {
+                msg[2] = (uint8_t)peer;
+                for (i = 1; i < MAX_PEERS; i++)
+                    if (i != peer && s_peer[i].synced && s_peer[i].room == room) send_to(i, s_msgReliable, msg, len);
+            }
+            chests_on_message(from, msg, len);
         }
         break;
     case M_PLACE:
