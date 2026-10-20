@@ -61,6 +61,7 @@ extern void pvp_set_monster_hit_cb(MonPairCb cb);
 #define MON_RVA_Monster_DistanceToTarget          0x23AA70  /* (int *pos_a, int *pos_b) -> sub-units (octagonal) */
 #define MON_RVA_Math_Atan2_Q12                    0x1B1900  /* (dx, dy) -> u16 angle */
 #define MON_RVA_Monster_PlaySpawnEntryFxAndSfx    0x15C970  /* (actor) */
+#define MON_RVA_Actor_DestroyAndFreeResources     0x9EDC0   /* Actor_AllocTask's default task +0x50 */
 
 static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sig[] = {
     { MON_RVA_Encounter_TickMonsterSpawnSlots,  {0x40,0x56,0x41,0x56,0x48,0x83,0xEC,0x68,0x33,0xF6}, "Encounter_TickMonsterSpawnSlots" },
@@ -84,6 +85,7 @@ static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sig[] =
     { MON_RVA_Monster_DistanceToTarget,         {0x44,0x8B,0x01,0x4C,0x8B,0xCA,0x8B,0x02,0xC1,0xF8}, "Monster_DistanceToTarget" },
     { MON_RVA_Math_Atan2_Q12,                   {0x45,0x33,0xD2,0x85,0xC9,0x7E,0x5E,0x85,0xD2,0x7E}, "Math_Atan2_Q12" },
     { MON_RVA_Monster_PlaySpawnEntryFxAndSfx,   {0x40,0x53,0x48,0x81,0xEC,0xA0,0x00,0x00,0x00,0x48}, "Monster_PlaySpawnEntryFxAndSfx" },
+    { MON_RVA_Actor_DestroyAndFreeResources,    {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C,0x24,0x10}, "Actor_DestroyAndFreeResources" },
 };
 
 /* ---------------------------------------------------------------- struct offsets */
@@ -259,6 +261,7 @@ typedef struct {
     uint16_t  keep[KEEP_CLIPS];
     int       nkeep;
     uint32_t  lastStamp;       /* authority stamp of the newest state */
+    uint32_t  ringPos;
     RingEnt   ring[RING];
     int       hidden, untouchable;
 } Mir;
@@ -560,10 +563,10 @@ static void trk_slot(int id, uint8_t *a, uint8_t *gm, int isGate)
     if (a != t->actor) {
         if (t->actor) trk_drop(id, 1);                  /* the old one was reaped */
         if (a && !actor_gone(a) && share_filter(a) && (isGate || gate_member(gm, a))) {
+            uint8_t gen = (uint8_t)(t->gen + 1);
             memset(t, 0, sizeof *t);
             t->actor = a;
-            t->gen = (uint8_t)(s_trk[id].gen + 1);
-            t->gen = (uint8_t)(t->gen ? t->gen : 1);
+            t->gen = gen ? gen : 1;
             t->chr = (uint16_t)AT(uint32_t, a, A_CHAR);
             t->spawnTick = s_tick;
             t->killer = MON_NOBODY;
@@ -604,43 +607,63 @@ static void trk_update(void)
     }
 }
 
+/* is `a` still in one of gate_mng's slots (then the game keeps it allocated) */
+static int in_game_slot(const uint8_t *a)
+{
+    uint8_t *gm = gate_mng();
+    int i;
+    if (!gm || !a) return 0;
+    for (i = 0; i < 10; i++) if (AT(uint8_t *, gm, GM_KILL + 8 * i) == a) return 1;
+    for (i = 0; i < 2; i++) {
+        uint8_t *w = AT(uint8_t *, gm, GM_GATE0 + 8 * i);
+        if (w && AT(uint8_t *, w, GW_ACTOR) == a) return 1;
+    }
+    return 0;
+}
+
+/* forget every tracked actor. Actors are only touched when they are provably still alive (still in
+ * a gate_mng slot on the same room): killActors = destroy them silently, and undo our control 0x40. */
 static void trk_clear_all(int killActors)
 {
     int i;
     for (i = 0; i < MON_IDS; i++) {
         Trk *t = &s_trk[i];
-        if (t->actor && killActors && !t->killSent && !actor_gone(t->actor))
-            ((ActorFn)RF4(MON_RVA_Task_MarkForDestruction))(t->actor);
-        if (t->actor && t->forcedNear && !t->killSent && !t->hadNearBit) AT(uint32_t, t->actor, A_CONTROL) &= ~0x40u;
+        if (t->actor && !t->killSent && room_id() == s_room && in_game_slot(t->actor)) {
+            if (t->forcedNear && !t->hadNearBit) AT(uint32_t, t->actor, A_CONTROL) &= ~0x40u;
+            if (killActors && !actor_gone(t->actor)) ((ActorFn)RF4(MON_RVA_Task_MarkForDestruction))(t->actor);
+        }
         t->actor = NULL;
         t->killSent = 0;
     }
 }
 
-/* monsters near a remote player must not freeze when they are outside THIS PC's camera range
- * (Actor_RecomputePerFrameVisibilityFlags sets control 0x20000000 unless 0x40 is set) */
+/* monsters near a remote player must not freeze or be auto-destroyed when they are outside THIS PC's
+ * camera range: Actor_RecomputePerFrameVisibilityFlags sets control 0x20000000 unless 0x40 is set, and
+ * Actor_PreTickFrameCleanupAndDecay destroys an actor with 0x20000000, its +56 timer at 0 and no 0x200 */
 static void trk_near_puppets(void)
 {
     int i, k;
     for (i = 0; i < MON_IDS; i++) {
         Trk *t = &s_trk[i];
-        int near = 0;
+        int isNear = 0;
         if (!t->actor || t->killSent) continue;
-        for (k = 1; k <= PUPPET_MAX_PEERS && !near; k++) {
+        for (k = 1; k <= PUPPET_MAX_PEERS && !isNear; k++) {
             int32_t dx, dy;
             if (!s_pup[k]) continue;
             dx = (AT(int32_t, t->actor, A_X) - AT(int32_t, s_pup[k], A_X)) >> 12;
             dy = (AT(int32_t, t->actor, A_Y) - AT(int32_t, s_pup[k], A_Y)) >> 12;
-            near = dx > -CULL_X && dx < CULL_X && dy > -CULL_Y && dy < CULL_Y;
+            isNear = dx > -CULL_X && dx < CULL_X && dy > -CULL_Y && dy < CULL_Y;
         }
-        if (near && !t->forcedNear) {
+        if (isNear && !t->forcedNear) {
             t->hadNearBit = (AT(uint32_t, t->actor, A_CONTROL) & 0x40) != 0;
             AT(uint32_t, t->actor, A_CONTROL) |= 0x40;
             t->forcedNear = 1;
-        } else if (!near && t->forcedNear) {
+        } else if (!isNear && t->forcedNear) {
             if (!t->hadNearBit) AT(uint32_t, t->actor, A_CONTROL) &= ~0x40u;
             t->forcedNear = 0;
         }
+        /* with 0x40 set the pre-tick also skips its u16 timer at +56: run that decrement here */
+        if (t->forcedNear && !t->hadNearBit && AT(uint16_t, t->actor, 0x38)) AT(uint16_t, t->actor, 0x38)--;
     }
 }
 
@@ -905,7 +928,8 @@ static void __fastcall mir_posttick(void *actor)
 static void __fastcall mir_destroy(void *actor, void *arg)
 {
     Mir *m = mir_by_actor((uint8_t *)actor);
-    DestroyFn orig = m ? m->origDestroy : NULL;
+    /* an entry reclaimed by mir_spawn (or lost) falls back to the default actor destroy */
+    DestroyFn orig = (m && m->origDestroy) ? m->origDestroy : (DestroyFn)RF4(MON_RVA_Actor_DestroyAndFreeResources);
     if (m) {
         int i;
         uint8_t *gm = gate_mng();
@@ -917,7 +941,7 @@ static void __fastcall mir_destroy(void *actor, void *arg)
         for (i = 0; i < m->nkeep; i++) ((ReleaseFn)RF4(MON_RVA_nsFileArchive_Release))(m->keep[i], 0);
         memset(m, 0, sizeof *m);
     }
-    if (orig) orig(actor, arg);
+    orig(actor, arg);
 }
 
 static void keep_clip(Mir *m, uint16_t id)
@@ -943,6 +967,9 @@ static void install_hooks(Mir *m)
         AT(void *, task, T_DESTROY) = (void *)mir_destroy;
     }
     AT(void *, m->actor, A_CB_ANIM_END) = (void *)mir_noop;
+    /* skip the camera-range test: Actor_PreTickFrameCleanupAndDecay destroys an actor that is outside
+     * the range (0x20000000) with its +56 timer at 0 and no control 0x200 */
+    AT(uint32_t, m->actor, A_CONTROL) |= 0x40;
 }
 
 /* removed without a death (DESPAWN, other stream, role change): the game's destroy, no fx, no rewards */
@@ -998,6 +1025,8 @@ static Mir *mir_spawn(const MonState *s, int32_t dx)
     uint8_t *task, *a, *stats, *gm = gate_mng();
     int i;
     for (i = 0; i < MAX_MIR; i++) if (!s_mir[i].actor) { m = &s_mir[i]; break; }
+    if (!m)   /* destroys never seen (world teardown): reclaim a released entry, leaking its clip refs */
+        for (i = 0; i < MAX_MIR; i++) if (s_mir[i].released) { m = &s_mir[i]; memset(m, 0, sizeof *m); break; }
     if (!m || !gm) return NULL;
     if (!((s->char_id >= 48 && s->char_id <= 253) || (s->char_id >= 359 && s->char_id < 392))) return NULL;
     task = (uint8_t *)((SpawnAtPosFn)RF4(MON_RVA_Actor_SpawnAtPos))(RF4V(void *, MON_RVA_g_gameMainTask),
@@ -1071,7 +1100,7 @@ static void on_states(int from, const uint8_t *msg, int len)
             if (s->flags & MSF_DYING) continue;
             if (!(m = mir_spawn(s, dx))) continue;
         }
-        r = &m->ring[stamp % RING];
+        r = &m->ring[m->ringPos++ % RING];
         r->stamp = stamp;
         r->have = 1;
         r->s = *s;
@@ -1445,11 +1474,12 @@ static void run_queue(InHit *q, int *head, int *count, int (*apply)(const InHit 
 
 /* ================================================================ API */
 
-int monsters_install(uint8_t msg_type)
+int monsters_install(uint8_t msg_type, int pvp_ok)
 {
     int i;
     s_ok = 0;
     s_msgType = msg_type;
+    if (!pvp_ok) { mp_log("monsters: pvp.c's pair-handler patch is missing; shared monsters disabled"); return 0; }
     for (i = 0; i < (int)(sizeof s_sig / sizeof s_sig[0]); i++) {
         if (memcmp(RF4(s_sig[i].rva), s_sig[i].b, sizeof s_sig[i].b)) {
             mp_log("monsters: %s at +%X has unexpected bytes; shared monsters disabled", s_sig[i].name, s_sig[i].rva);

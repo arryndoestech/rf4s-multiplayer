@@ -129,9 +129,11 @@ typedef char mon_hdr_size_check[(sizeof(MonMsgHdr) == 8) ? 1 : -1];
 
 /* ---------------------------------------------------------------- API (mp.c) */
 /* Once, after pvp_install() and puppet_install(). msg_type = the proto enum value M_MONSTER that
- * every monster message starts with. Verifies code bytes, hooks the two target-pick call sites and
- * registers the pair-handler callback with pvp.c. 0 = shared monsters disabled. */
-int  monsters_install(uint8_t msg_type);
+ * every monster message starts with; pvp_ok = what pvp_install() returned (without pvp.c's patched
+ * pair-handler call a local hit would run Combat_ResolveHit on a mirror, so 0 disables sharing).
+ * Verifies code bytes, hooks the two target-pick call sites and registers the pair-handler callback
+ * with pvp.c. 0 = shared monsters disabled. */
+int  monsters_install(uint8_t msg_type, int pvp_ok);
 /* Every frame on the game thread (mp.c tick hook, before Task_RunTickChain), AFTER puppet_tick()
  * and pvp_tick()/pvp_frame(). Also call it in mode=local. */
 void monsters_tick(void);

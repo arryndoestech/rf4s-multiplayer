@@ -60,6 +60,10 @@ typedef struct {
 
 typedef char pvp_hit_size_check[(sizeof(PvpHit) == 80) ? 1 : -1];
 
+/* monsters.c: hits between players and shared monsters (0 not mine, 1 counted, 2 rejected) */
+typedef int (__fastcall *PvpMonsterHitCb)(void *atk_vol, void *target_vol);
+void pvp_set_monster_hit_cb(PvpMonsterHitCb cb);
+
 int  pvp_install(void);                     /* verify bytes, patch the pair-handler call; once. 0 = PvP unavailable */
 void pvp_set_enabled(int on);               /* runtime toggle (host decides, mp.c distributes); default off */
 int  pvp_enabled(void);

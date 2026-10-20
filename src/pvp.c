@@ -249,6 +249,9 @@ static void on_puppet_hit(uint8_t *a, uint8_t *b)
 
 /* Replaces "call [a+98h]" in Hit_InvokePairHandlersAndRecordRecentHitId. a = attacker volume,
  * b = target volume. Returns what the handler returns (0 = hit counted). */
+static PvpMonsterHitCb s_monCb;
+void pvp_set_monster_hit_cb(PvpMonsterHitCb cb) { s_monCb = cb; }
+
 static int16_t __fastcall pvp_pair_cb(uint8_t *a, uint8_t *b)
 {
     PairFn fn;
@@ -258,6 +261,10 @@ static int16_t __fastcall pvp_pair_cb(uint8_t *a, uint8_t *b)
     if (AT(uint8_t, b, HV_CHANNEL) == CH_PVP) {
         if (s_on) on_puppet_hit(a, b);
         return 0;       /* counted: the target's ring records this hit window, the attacker gets 0x408 */
+    }
+    if (s_monCb) {      /* shared monsters (monsters.c): 0 not a shared-monster pair, 1 counted, 2 rejected */
+        int r = s_monCb(a, b);
+        if (r) return (int16_t)(r == 1 ? 0 : 1);
     }
     fn = AT(PairFn, a, HV_CB_ATTACKER);
     return fn ? fn(a, b) : 0;

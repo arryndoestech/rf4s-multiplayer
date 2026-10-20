@@ -2,18 +2,20 @@
  * Drawn by overlay.cpp just before SDL_GL_SwapWindow with ImGui's BACKGROUND draw list (no ImGui
  * windows, so nothing here takes input). See docs_hud.md for the evidence behind each number.
  *
- * World -> screen uses the game's own camera matrices, the same path as the game's debug
- * readout at RF4S.exe+0x8BB20 (it projects the player's model node through them):
- *   g_currentCameraSettings (+0xE6E8E8) +752: view, 4 rows of 3 floats (x axis, y axis, z axis,
- *     translation): v = p.x*V[0..2] + p.y*V[3..5] + p.z*V[6..8] + V[9..11]
- *   +848: projection, 16 floats, row-vector convention: clip = v.x*P[0..3] + v.y*P[4..7] +
- *     v.z*P[8..11] + P[12..15] (GfxCTR::FrustumProjectionUpdater: perspective, near 1, far 320000,
- *     frustum 0.12 high at the near plane, aspect 5:3 = 400x240 at distance 2000; up vector -y).
+ * World -> screen repeats the game's own model vertex path:
+ *   Render_GatherViewProjMatricesToUniforms (+0x1BA1C0) copies g_currentCameraSettings
+ *   (+0xE6E8E8) into the "View" uniform block: cameraMtx row j = (V[j], V[3+j], V[6+j], V[9+j])
+ *   from cam +752, projMtx row j = (P[j], P[4+j], P[8+j], P[12+j]) from cam +848. The shaders
+ *   (bundleMuteki mtk_body_v.glsl etc.) compute pos_v = cameraMtx . (p,1), clip = projMtx . pos_v,
+ *   then Rf4PolygonOffsetSetPosZ (rf4lib.glsl.inc) sets clip = (-clip.x, clip.y, z', w): the
+ *   PC shaders MIRROR X, compensating the camera's mirrored basis (LookAtTargetViewUpdater
+ *   +0x1ADC60 builds x = z cross up). So ndc.x = -clip.x / clip.w, ndc.y = clip.y / clip.w.
  *   The point is the actor's scene node translation (node = actor +0x18, trans +80): what
  *   Actor_SyncSceneNodeTransformAndAnim (+0xA0F60) writes, = (actor x + tile, actor y + height +
- *   tile, depth + 307200) / 4096 minus the map origin tile. Screen y grows downward (-y is up).
+ *   tile, depth + 307200) / 4096 minus the map-scroll origin. Screen y grows downward (-y is up).
  * NDC -> window: the game image is the frustum's aspect (P[5]/P[0]) fitted into the client area,
- * centred (hud_fit=stretch fills it instead). */
+ * centred (hud_fit=stretch fills it instead). feet_offset= (render units, + = down) shifts the
+ * projected feet point if the model's feet are not at the node origin (measured, see docs). */
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
@@ -41,6 +43,7 @@ void mp_log(const char *fmt, ...);
 #define HUD_CAM3D_VIEW                      752       /* view 4x3 (48 B) */
 #define HUD_CAM3D_PROJ                      848       /* 4x4 projection (64 B) */
 #define HUD_INNER_ACTION_FLAGS              0x758     /* ActorInner u32 */
+#define HUD_RVA_CameraState                 0xE980C0  /* CameraState_t: +0x10/+0x14 drawn centre, Q12 (debug log only) */
 #define HUD_NODE_FLAGS                      8         /* bit 0 = not drawn */
 #define HUD_NODE_TRANS                      80        /* float x, y, z (render units) */
 #define HUD_NODE_SCALE                      96        /* float x, y, z */
@@ -82,6 +85,7 @@ static char      s_polled[HUD_NAME_BYTES];
 static int       s_polledOnce;
 static int       s_isGuest, s_debug, s_stretch;
 static float     s_tagHeight = 42.0f;             /* render units above the feet */
+static float     s_feetDy = 0.0f;                 /* feet_offset=: node origin -> visible feet, render units (+ = down) */
 static float     s_listX = 6.0f, s_listY = 62.0f; /* logical px (240 high) */
 static char     *s_mapName[HUD_MAX_ROOMS];
 static uint8_t   s_mapTried[HUD_MAX_ROOMS];
@@ -200,6 +204,9 @@ extern "C" void hud_init(const char *ini, int isGuest)
     GetPrivateProfileStringA("mp", "tag_height", "42", buf, sizeof buf, ini);
     s_tagHeight = (float)atof(buf);
     if (s_tagHeight < 0 || s_tagHeight > 200) s_tagHeight = 42.0f;
+    GetPrivateProfileStringA("mp", "feet_offset", "0", buf, sizeof buf, ini);
+    s_feetDy = (float)atof(buf);
+    if (!(s_feetDy >= -100.0f && s_feetDy <= 100.0f)) s_feetDy = 0.0f;
     GetPrivateProfileStringA("mp", "hud_list_x", "6", buf, sizeof buf, ini);  s_listX = (float)atof(buf);
     GetPrivateProfileStringA("mp", "hud_list_y", "62", buf, sizeof buf, ini); s_listY = (float)atof(buf);
     mp_log("hud: name \"%s\"%s, fit %s, tag height %.0f%s", s_cfgName, isGuest ? " (guest)" : "",
@@ -441,12 +448,13 @@ static int project(const float V[12], const float P[16], const GameRect &r, cons
     float cy = vx * P[1] + vy * P[5] + vz * P[9]  + P[13];
     float cw = vx * P[3] + vy * P[7] + vz * P[11] + P[15];
     if (!(cw > 1e-6f)) return 0;
-    *sx = r.x + (cx / cw * 0.5f + 0.5f) * r.w;
+    *sx = r.x + (0.5f - cx / cw * 0.5f) * r.w;          /* the shaders negate clip x (Rf4PolygonOffsetSetPosZ) */
     *sy = r.y + (0.5f - cy / cw * 0.5f) * r.h;
     return 1;
 }
 
-/* actor -> its scene node translation and height scale; 0 = no node or not drawn */
+/* actor -> its feet point (scene node translation + feet_offset) and height scale;
+ * 0 = no node or not drawn */
 static int actor_point(void *actor, float out[3], float *scaleY)
 {
     __try {
@@ -456,6 +464,7 @@ static int actor_point(void *actor, float out[3], float *scaleY)
         memcpy(out, node + HUD_NODE_TRANS, 12);
         s = *(float *)(node + HUD_NODE_SCALE + 4);
         *scaleY = (s > 0.3f && s < 3.0f) ? s : 1.0f;
+        out[1] += s_feetDy * *scaleY;
         return _finite(out[0]) && _finite(out[1]) && _finite(out[2]);
     } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
 }
@@ -586,6 +595,11 @@ static void draw_debug(ImDrawList *dl, const float V[12], const float P[16], con
     uint8_t *me = player0();
     int ok = me && actor_point(me, p, &sy) && project(V, P, r, p, &x, &y);
     dl->AddRect(ImVec2(r.x, r.y), ImVec2(r.x + r.w, r.y + r.h), IM_COL32(255, 0, 255, 200));
+    {   /* green plus = centre of the assumed game image (where the camera axis lands) */
+        float cx = r.x + r.w * 0.5f, cy = r.y + r.h * 0.5f;
+        dl->AddLine(ImVec2(cx - 6, cy), ImVec2(cx + 6, cy), IM_COL32(0, 255, 0, 255), 1);
+        dl->AddLine(ImVec2(cx, cy - 6), ImVec2(cx, cy + 6), IM_COL32(0, 255, 0, 255), 1);
+    }
     if (ok) {
         float h[3] = { p[0], p[1] - s_tagHeight * sy, p[2] };
         dl->AddLine(ImVec2(x - 8, y), ImVec2(x + 8, y), IM_COL32(255, 0, 0, 255), 2);
@@ -602,6 +616,18 @@ static void draw_debug(ImDrawList *dl, const float V[12], const float P[16], con
                    V[0], V[1], V[2], V[3], V[4], V[5], V[6], V[7], V[8], V[9], V[10], V[11]);
             mp_log("hud debug: P %.5f %.5f %.5f %.5f | %.5f %.5f %.5f %.5f | %.5f %.5f %.5f %.5f | %.5f %.5f %.5f %.5f",
                    P[0], P[1], P[2], P[3], P[4], P[5], P[6], P[7], P[8], P[9], P[10], P[11], P[12], P[13], P[14], P[15]);
+            __try {
+                uint8_t *node = *(uint8_t **)(me + 0x18), *cs = (uint8_t *)RF4(HUD_RVA_CameraState);
+                uint8_t *mt = RF4V(uint8_t *, RVA_g_currentMapTask), *wb = mt ? *(uint8_t **)(mt + TASK_WORK_BUFFER) : NULL;
+                const float *R = node ? (const float *)(node + 32) : NULL, *S = node ? (const float *)(node + HUD_NODE_SCALE) : NULL;
+                mp_log("hud debug: camera state %.2f %.2f | map scroll tile %d %d | actor tile %d %d depth %.2f | feet_offset %.1f",
+                       *(int32_t *)(cs + 0x10) / 4096.0, *(int32_t *)(cs + 0x14) / 4096.0,
+                       wb ? *(int32_t *)(wb + 44) : -1, wb ? *(int32_t *)(wb + 48) : -1,
+                       *(int32_t *)(me + 0xCC), *(int32_t *)(me + 0xD0), *(int32_t *)(me + 0x60) / 4096.0, s_feetDy);
+                if (R) mp_log("hud debug: node rot %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | %.3f %.3f %.3f %.3f | scale %.3f %.3f %.3f | flags %08X",
+                              R[0], R[1], R[2], R[3], R[4], R[5], R[6], R[7], R[8], R[9], R[10], R[11], S[0], S[1], S[2],
+                              *(uint32_t *)(node + HUD_NODE_FLAGS));
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
         }
     }
 }

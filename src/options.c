@@ -21,6 +21,7 @@ static const OptDesc s_desc[OPT_COUNT] = {
     { "show_players",     "Show the other players on my map",         0, 1 },
     { "show_names",       "Show names above the other players",       0, 1 },
     { "show_player_list", "Show player list",                         0, 1 },
+    { "killer_loot",      "Monster drops only for the player who lands the kill", 1, 0 },
 };
 
 static volatile LONG s_val[OPT_COUNT];

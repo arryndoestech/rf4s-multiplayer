@@ -250,6 +250,24 @@ static void set_title(const char *text)
         }
 }
 
+/* ------------------------------------------------------------------ fault guard */
+
+/* Each subsystem's per-frame call runs inside a guard: a fault is logged once with the module and
+ * offset and that subsystem is switched off, so a bug in one feature never takes the game down. */
+static int guard_filter(EXCEPTION_POINTERS *ep, const char *name)
+{
+    HMODULE m = NULL;
+    char mod[MAX_PATH] = "?";
+    uintptr_t addr = (uintptr_t)ep->ExceptionRecord->ExceptionAddress;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)addr, &m))
+        GetModuleFileNameA(m, mod, sizeof mod);
+    mp_log("FAULT in %s: code %08lX at %s+%llX (access %llX); %s switched off", name, ep->ExceptionRecord->ExceptionCode,
+           strrchr(mod, '\\') ? strrchr(mod, '\\') + 1 : mod, (unsigned long long)(addr - (uintptr_t)m),
+           ep->ExceptionRecord->NumberParameters > 1 ? (unsigned long long)ep->ExceptionRecord->ExceptionInformation[1] : 0ull, name);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+#define GUARDED(name, call) do { static int off_; if (!off_) { __try { call; } __except (guard_filter(GetExceptionInformation(), name)) { off_ = 1; } } } while (0)
+
 /* ------------------------------------------------------------------ world lifetime */
 
 static volatile LONG s_worldLoaded;    /* a save was applied; cleared when the title boots */
@@ -833,6 +851,7 @@ static void apply_options(void)
     if (show != wasShow && !show) for (i = 1; i <= PUPPET_MAX_PEERS; i++) puppet_forget_peer(i);
     wasGold = gold; wasMat = mat; wasShow = show;
     pvp_set_enabled(options_get(OPT_FRIENDLY_FIRE));
+    monsters_set_loot_rule(options_get(OPT_KILLER_LOOT));
     if (cfg.mode == MODE_HOST && options_session_bits() != sentBits) {
         MsgOptions m;
         m.type = M_OPTIONS;
@@ -1007,6 +1026,18 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             else pvp_show_result(puppet_slot(from), &((MsgPvpResult *)msg)->r);
         }
         break;
+    case M_MONSTER:
+        if (len >= 8) {
+            int from = cfg.mode == MODE_HOST ? peer : msg[2], i;
+            uint16_t room = *(uint16_t *)(msg + 4);
+            if (cfg.mode == MODE_HOST) {   /* relay to the other guests on that room */
+                msg[2] = (uint8_t)peer;
+                for (i = 1; i < MAX_PEERS; i++)
+                    if (i != peer && s_peer[i].synced && s_peer[i].room == room) send_to(i, msg[1] != MK_STATES, msg, len);
+            }
+            monsters_on_message(from, msg, len);
+        }
+        break;
     case M_NAME:
         if (len >= (int)sizeof(MsgName)) {
             MsgName *m = (MsgName *)msg;
@@ -1073,6 +1104,7 @@ static void pump_network(void)
             if (cfg.mode == MODE_HOST && i > 0) { ss_peer_leave(i - 1); locks_player_left(i); events_player_left(i); }
             if (i == 0) { locks_reset(); events_reset(); }
             puppet_forget_peer(puppet_slot(i));
+            monsters_forget_player(i);
             mp_log("player %d left (reason %d)", i + 1, ev.code);
             if (hud_player_name(i)[0]) hud_toastf("%s left", hud_player_name(i)); else hud_toastf("Player %d left", i + 1);
             hud_player_left(i);
@@ -1094,15 +1126,15 @@ static void session_frame(void)
     int ready = world_ready();
 
     pump_network();
-    locks_tick();
-    events_tick();
+    GUARDED("locks", locks_tick());
+    GUARDED("events", events_tick());
     apply_options();
-    world_tick();
+    GUARDED("world", world_tick());
     if (cfg.mode == MODE_HOST) host_morning();
     if (ready != wasReady) {
         wasReady = ready;
         if (!ready) {   /* back at the title (or reloading) */
-            puppet_world_unloading();
+            puppet_world_unloading(); monsters_world_unloading();
             locks_reset(); events_reset();
             ss_reset(); world_reset();
             s_guestSynced = 0;
@@ -1131,9 +1163,10 @@ static void session_frame(void)
         if (cfg.mode == MODE_HOST) { for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_to(i, 0, &m, sizeof m); }
         else if (s_guestSynced) send_to(0, 0, &m, sizeof m);
     }
-    puppet_tick();
-    pvp_frame();
-    hud_frame();
+    GUARDED("puppet", puppet_tick());
+    GUARDED("pvp", pvp_frame());
+    GUARDED("monsters", monsters_tick());
+    GUARDED("hud", hud_frame());
 
     /* shared world deltas */
     if (ready && synced && !s_inNight && s_tick % (uint32_t)cfg.sync_every == 0) {
@@ -1294,8 +1327,22 @@ static int peer_on_my_map(int i)
 int mp_map_authority(void)
 {
     int i;
+    if (getenv("RF4MP_MON_FORCE_MIRROR")) { for (i = 0; i < MAX_PEERS; i++) if (peer_on_my_map(i)) return 0; }   /* test: the bot plays the authority */
     for (i = 0; i < s_me; i++) if (peer_on_my_map(i)) return 0;
     return 1;
+}
+
+int mp_player_index(void) { return s_me; }
+int mp_world_ready(void) { return world_ready(); }
+int mp_players_on_my_map(void);
+int mp_map_others(void) { return mp_players_on_my_map(); }
+
+/* monsters.c: to every other player on my map (a guest goes through the host, which relays). */
+void mp_monster_send(int reliable, const void *msg, int len)
+{
+    int i;
+    if (cfg.mode == MODE_GUEST) { send_to(0, reliable, msg, len); return; }
+    for (i = 1; i < MAX_PEERS; i++) if (peer_on_my_map(i)) send_to(i, reliable, msg, len);
 }
 
 int mp_players_on_my_map(void)
@@ -1336,17 +1383,17 @@ static void local_frame(void)
 {
     static int wasReady;
     int ready = world_ready();
-    if (ready != wasReady) { wasReady = ready; if (!ready) puppet_world_unloading(); ss_reset(); world_reset(); events_reset(); }
+    if (ready != wasReady) { wasReady = ready; if (!ready) puppet_world_unloading(); monsters_world_unloading(); ss_reset(); world_reset(); events_reset(); }
     if (ready && s_tick % (uint32_t)cfg.sync_every == 0) {
         int n = ss_collect(s_scratch, SCRATCH_BYTES);
         if (n > 0 && getenv("RF4MP_TRACE")) mp_log("frame %u: local world changes: %d bytes", s_tick, n);
     }
     apply_options();
-    locks_tick();
-    events_tick();
+    GUARDED("locks", locks_tick());
+    GUARDED("events", events_tick());
     if (ready && options_get(OPT_SHOW_PLAYERS)) puppet_local_echo(30, 32 << 12);
-    else puppet_world_unloading();
-    puppet_tick();
+    else puppet_world_unloading(); monsters_world_unloading();
+    GUARDED("puppet", puppet_tick());
     {   /* friendly fire on the echo: my hits on it come back to me */
         PvpHit h;
         PvpResult r;
@@ -1354,6 +1401,8 @@ static void local_frame(void)
         while (pvp_take_outgoing(&h)) pvp_apply_incoming(&h, h.victim);
         while (pvp_take_result(&r)) pvp_show_result(1, &r);
     }
+    monsters_local_echo(getenv("RF4MP_MON_ECHO") != NULL, 48 << 12);
+    GUARDED("monsters", monsters_tick());
     if (ready && options_get(OPT_SHOW_PLAYERS)) {   /* the echo gets a name and vitals like a real player */
         static int named;
         if (!named) { hud_set_player(1, 1, "Echo"); hud_toast("Local test: your echo is Player 2"); named = 1; }
@@ -1385,7 +1434,7 @@ static void __fastcall tick_hook(void *block)
         }
     }
     track_arrival();
-    hud_tick();
+    GUARDED("hud", hud_tick());
     {
         static int f9;
         int k = key_down(VK_F9) != 0;
@@ -1399,7 +1448,7 @@ static void __fastcall tick_hook(void *block)
         mp_log("Shift+F10: leaving the session");
         net_shutdown();
         s_netUp = 0;
-        puppet_world_unloading();
+        puppet_world_unloading(); monsters_world_unloading();
         locks_reset(); events_reset();
         {   int j; for (j = 0; j < MAX_PEERS; j++) hud_player_left(j); }
         hud_toast("You left the session");
@@ -1494,7 +1543,11 @@ void mp_init(void)
     overlay_install();
     locks_install();
     events_install();
-    if (!pvp_install()) mp_log("friendly fire unavailable (unexpected code bytes)");
+    {
+        int pvpOk = pvp_install();
+        if (!pvpOk) mp_log("friendly fire unavailable (unexpected code bytes)");
+        monsters_install(M_MONSTER, pvpOk);
+    }
     if (!puppet_install()) mp_log("puppets disabled (unexpected code bytes)");
     sleep_install();
     mp_log("hooks installed");

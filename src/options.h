@@ -10,6 +10,7 @@ enum {
     OPT_SHOW_PLAYERS,      /* this PC: show the other players' puppets */
     OPT_SHOW_NAMES,        /* this PC: name tags (and HP) above the other players (hud.cpp) */
     OPT_SHOW_PLAYER_LIST,  /* this PC: the small player list under the HP panel (hud.cpp) */
+    OPT_KILLER_LOOT,       /* session: a shared monster's drops and XP go only to the player who lands the kill */
     OPT_COUNT
 };
 

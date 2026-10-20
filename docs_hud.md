@@ -1,7 +1,10 @@
 # HUD: name tags, player list, toasts (hud.cpp)
 
-Status 2026-10-20: written and compiled (`/W4`, clean, into a scratch copy of the DLL). **Not run in
-game yet.** mp.c / proto.h integration is listed below, not done.
+Status 2026-10-20:
+- Written and integrated (mp.c `hud_frame`, M_NAME / M_VITALS).
+- First in-game debug run (`mode=local`) showed x mirrored. That is fixed (see "The GPU path, and the
+  x mirror") and compiles clean.
+- **Not yet re-tested.** About 14 logical px of y is still unexplained (`feet_offset=`).
 
 ## What it draws
 
@@ -33,6 +36,7 @@ there a toast, a known player, and the field visible? If not, the hook just call
   - a magenta rectangle shows the assumed game image;
   - a red cross marks your own player's projected feet;
   - a yellow circle marks the tag anchor above your head;
+  - a green plus marks the centre of the assumed game image;
   - every 5 s the log gets the actor position, node position, window position, rectangle, aspect, and
     the view and projection matrices.
 
@@ -58,6 +62,37 @@ through exactly these two matrices:
 hud.cpp does the same and also computes clip x (P[0], P[4], P[8], P[12]) and clip y
 (P[1], P[5], P[9], P[13]).
 
+**The GPU path, and the x mirror** (fixed 2026-10-20 after the first in-game debug run, which showed
+x mirrored around the image centre):
+- `Render_GatherViewProjMatricesToUniforms` (+0x1BA1C0) fills the 160-byte "View" uniform block
+  from the same camera: `projMtx` row j = (P[j], P[4+j], P[8+j], P[12+j]), `cameraMtx` row j =
+  (V[j], V[3+j], V[6+j], V[9+j]). It is called by `sub_4D91D0` from the top-screen render pass
+  (+0x2462E0), where `g_sceneViewManager` = the pass state, whose camera is
+  `g_currentCameraSettings`.
+- The model shaders (`Bundle\bundleMuteki\mtk_body_v.glsl`, `mtk_item_v.glsl`, ...) compute
+  `pos_v = cameraMtx . (p,1)` and `clip = projMtx . pos_v`, which is the same convention as above.
+  They then apply `Rf4PolygonOffsetSetPosZ` (`rf4lib.glsl.inc`):
+  `_pos = vec4(-_pos.x, _pos.y, <depth>, _pos.w)`. **The PC shaders negate clip x.**
+- They do this because the camera basis is mirrored. `LookAtTargetViewUpdater` (+0x1ADC60) builds
+  `x = z × up`, not `up × z`, so the logged V = diag(-1, -1, -1), t = (0, 0, -1500) has x pointing to
+  world -X.
+- So `ndc.x = -clip.x / clip.w` and `ndc.y = clip.y / clip.w`. hud.cpp's `project()` now negates x.
+
+**Still open: about 14 logical px of y.** In "Your Room" the red cross sat about 100 window px
+(≈ 14.5 logical px, ≈ 15 render units) above the visible feet. The camera cannot produce that:
+- P[8] / P[9] are zeroed by the frustum builder, so there is no lens shift;
+- V is axis-aligned, with the eye straight over node y = 0 (the logged node y was 0.00), so a node
+  at y = 0 projects onto the image's vertical centre.
+
+That leaves two explanations:
+- (a) the model's visible feet sit below its node origin;
+- (b) the game image is not vertically centred in the window the way the fit assumes.
+
+To tell them apart, the debug overlay now draws a green plus at the assumed image centre, and the
+log gets the camera state, the map-scroll tile, the actor tile/depth and the node rotation/scale.
+`feet_offset=` (render units, + is down, default 0) shifts the projected feet point and therefore
+the tags.
+
 **Projection type.** `GfxCTR_CreateLookAtCamera` (+0x2465E0) creates a
 `GfxCTR::FrustumProjectionUpdater` with these values:
 
@@ -77,8 +112,8 @@ Its builder (+0x1AE170) writes:
 - `P[14] = -n/(f-n)`
 
 So `w_clip = -v.z`, there is no 90-degree 3DS rotation (P[1] = P[4] = 0), and NDC +y is the top of
-the screen. At distance 2000 the frustum is exactly 400 x 240, which matches the 2D pass's
-"ortho 400x240, scale 2000, z -2000" in `Renderer_BindUniformBlock` (+0x3C3590).
+the screen. The creation defaults give 400 x 240 at distance 2000. At runtime the logged P was
+7.5 / 12.5, i.e. 400 x 240 at distance 1500, which matches the logged eye distance of 1500.
 
 **Which point to project.** The actor's scene node translation: node = `actor +0x18` (the same object
 as `actor +0x20`, the model, for players; `Player_CreatePlayerActorTask` stores one pointer into
