@@ -294,6 +294,22 @@ static int      s_curSlotFile = -1;    /* save file number (1..40) of the world 
 #define RVA_g_MonsterFarmTable 0xE98FB0   /* 200 x 36 B, +32 u32 flags (state_regions.h k_monsterTableOwn) */
 static int guest_plays_host_world(void);
 
+/* A new game loads no save: Game_BeginNewGame (+0x88790) builds the world with
+ * Game_NewGame_InitWorldData (+0x88AA0, called at +0x888A3). Without this the host's new game never
+ * counted as a world (world_ready stayed 0 even after its first save): guests were told "waiting for
+ * the host to enter a world" and were never synced. The slot is unknown until the first save. */
+#define RVA_Game_NewGame_InitWorldData 0x88AA0
+#define RVA_NewGameInitCallSite        0x888A3
+typedef int64_t (__fastcall *NewGameFn)(void);
+static int64_t __fastcall new_game_hook(void)
+{
+    int64_t r = ((NewGameFn)RF4(RVA_Game_NewGame_InitWorldData))();
+    s_worldLoaded = 1;
+    s_curSlotFile = -1;
+    mp_log("frame %u: new game started (no slot until its first save)", s_tick);
+    return r;
+}
+
 /* rf3BackupLoadDataApply returns a value its callers test: rf3BackupLoadDataBuild tail-jumps into it,
  * and a zero from there means "corrupt slot" to the load menu, which then runs SaveSlot_Clear on the
  * slot's listing in rf4_sys.sav. The hook must pass the return value through unchanged. */
@@ -2176,6 +2192,8 @@ void mp_init(void)
         for (i = 0; i < 3; i++) ok += hook_call(sites[i], RVA_rf3BackupLoadDataApply, (void *)load_apply_hook);
         if (ok != 3) mp_log("save-apply hooks: only %d/3", ok);
     }
+    if (!hook_call(RVA_NewGameInitCallSite, RVA_Game_NewGame_InitWorldData, (void *)new_game_hook))
+        mp_log("new-game hook failed; a host's new game is not seen as a world until it is loaded");
     if (!hook_title_boot()) mp_log("title boot hook failed; a return to title may not be noticed");
     if (!hook_call(RVA_LoadJustInitCallSite, RVA_rf3BackupLoadJustInit, (void *)load_just_init_hook)
         || !hook_call(RVA_ContinueJustInitCallSite, RVA_rf3BackupContinueJustInit, (void *)continue_just_init_hook)

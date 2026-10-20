@@ -119,6 +119,8 @@ Each frame, from the tick hook (before the game's tick): `track_arrival`, `hud_t
 
 **Fault guards.** Each subsystem's per-frame call runs inside `GUARDED(name, call)` (`mp.c`): a structured exception is logged once ("FAULT in monsters: code C0000005 at RF4S.exe+offset (access …); monsters switched off") and that call site is skipped for the rest of the session, so a bug in one feature never takes the game down. Guarded: `locks`, `events`, `world`, `puppet`, `companions`, `pvp`, `monsters`, `grounditems`, `hud` (`hud_tick` and `hud_frame`, each its own guard), `charmodel`. The guard covers the per-frame call only; hooks the game calls (pair callback, script ops, target pick, post-tick wrappers, the ground-item pickup, drop and destroy hooks) are not guarded (the ground-item hooks pass everything through once `grounditems_tick` has stopped running), except the clip remap inside `charmodel.c`'s post-tick, which has its own `__try`.
 
+**A host's new game.** A new game applies no save, so `load_apply_hook` never runs: `Game_BeginNewGame` (+0x88790) builds the world with `Game_NewGame_InitWorldData` (+0x88AA0), whose call at +0x888A3 goes through `new_game_hook`, which marks the world loaded with no slot file (−1) until its first save sets one. Before, a host playing a new game never counted as in a world, even after saving: its guests read "Waiting for the host to enter a world" and were never synced.
+
 ### Clock
 
 The clock region is minute..year (calendar work +4..+23, `SS_MAX_LEX`: the later time wins). Seconds stay local. Each PC's clock runs while its own game runs it. The write hook `clock_write_hook` decides how a received later time is applied:
