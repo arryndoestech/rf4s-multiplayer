@@ -512,7 +512,7 @@ Side effect in a session: unequipping with a full bag no longer falls back into 
 
 **`mode=local`** (§3): puppet echo 30 frames late, 32 units right; PvP hits on the echo; lock test knobs.
 
-**Bot guest** (`tests/bot_guest.c`, `build_bot.bat`): `bot_guest.exe <RF4S.exe> <slot file> [host] [port] [seconds]`. It joins with RF4S.exe's identity, receives the save folder, reports the slot as loaded, applies the full snapshot to a fake memory image, echoes the host's player state back 48 units to the left (the host sees a puppet), adds 500 G through a `gold` delta after 15 s, reports `PF_IN_BED` after 25 s, and logs every received delta by region.
+**Bot guest** (`tests/bot_guest.c`, `build_bot.bat`): `bot_guest.exe <RF4S.exe> <slot file> [host] [port] [seconds]`. It joins with RF4S.exe's identity, receives the save folder, reports the slot as loaded, applies the full snapshot to a fake memory image, echoes the host's player state back 48 units to the left (the host sees a puppet), adds 500 G through a `gold` delta after 15 s, reports `PF_IN_BED` at `BOT_BED_AT` seconds (0 = never) and runs its own night when it sees the host's `PF_NIGHT` while in bed, and logs every received delta by region. It also reads a command file (`bot_cmd.txt` or `BOT_CMD`), one command per line: `bed 1/0`, `gold N`, `dump F`, `tile F S w0 w1 w2`, `till F X Y`, `clear F S`, `quit` (fake crop-tile blocks make tile deltas work).
 
 **Verified in game (2026-10-20):**
 
@@ -521,8 +521,9 @@ Side effect in a session: unequipping with a full bag no longer falls back into 
 - ImGui panel: renders, and the mouse works (the user clicked it).
 - Friendly fire on the echo: hits applied with damage 14-16 and knockback.
 - Locks and world refresh installed with no regression in normal play.
+- QA pass (host + bot, `mode=local`): the nights handshake (host waits in bed, sleeps when the bot is in bed, morning snapshot sent, day 9 → 10 at 6:00); cancel leaves the bed with no night; container lock refusal on the shipping bin with the toast, opening after release; event gating (a map-enter scene refused while held, restarted after release); live crop refresh (debris removed and soil tilled by the bot appear on the host's farm without a reload); shared monsters with the echo (mirrors, hits applied on the authority, kill and despawn); companion copies beside the echo; leaving a map with mirrors and copies present.
 
-**Not yet verified:** two real game instances on two PCs; the nights handshake; container lock refusals; world refresh of crops, objects and furniture; a guest skipping the daily work; clock day jumps. Also untested: a guest's character applied from the sidecar in the state-sync build, the host's save writing guest records, `Toast_SpawnInstantMessage` in the field.
+**Not yet verified:** two real game instances on two PCs; a guest skipping the daily work; clock day jumps; the rider seated on a mount (the test save has no mount); the lock grant delay on a free box; event parking. Also untested: a guest's character applied from the sidecar in the state-sync build, the host's save writing guest records, `Toast_SpawnInstantMessage` in the field.
 
 ## 13. Status and open items
 
