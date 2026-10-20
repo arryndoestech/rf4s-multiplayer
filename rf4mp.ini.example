@@ -10,3 +10,12 @@ port=47774
 input_delay=3
 ; spawn the guest's body in the field (needs party slot 1 free)
 spawn_guest_body=1
+
+[fixes]
+; applied in every mode, also with mode=off
+; frame limiter: sleep instead of spinning while waiting for the next frame (much lower CPU use)
+frame_limiter=1
+; spin only for the last N ms of each frame
+frame_limiter_threshold_ms=2
+; fixes the intermittent crash when choosing Return to Title in the save menu
+return_to_title_fix=1

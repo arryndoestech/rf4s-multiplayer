@@ -1,230 +1,268 @@
 # RF4S Online Multiplayer: Design
 
 > **Purpose.** Architecture, milestones and the record of every RF4S.exe structure the mod touches.
-> **Verified** Every RVA in the structures table was read from the RF4S.exe IDB, and every hook site's bytes were checked there.
-> **Status.** 2026-10-20: design done; M0–M2 code written and builds; nothing tested in game yet.
+> **Verified** Every RVA below was read from the RF4S.exe IDB, and every patch site's bytes are checked at runtime before the mod writes them.
+> **Status.** 2026-10-20: two-instance loopback test passes. The guest joins at startup, both games run the title, the load, the arrival and the field in lockstep, the guest body spawns on the same tick on both, there are no desyncs, movies stay in sync and a 40 s stall survives. Not yet tested across two PCs or the internet.
 
 ## 1. Goal
 
-Two players on two PCs, playing in one world over the internet. The host's save is the world.
+Two players on two PCs share one world over the internet. The host's save is the world, and there is no dedicated server.
 The guest gets a real second player body: it can walk, fight, use tools and be targeted by monsters.
+The engine has 3 party slots, so the practical ceiling is 3 players (§9).
 
-## 2. Architecture: deterministic input lockstep
+## 2. Architecture: deterministic input lockstep, guest = replica from boot
 
-Both PCs run the full game simulation. Each frame they exchange only controller input, and both apply
-the same input to the same tick. The world never has to be serialised, because both copies compute
-identical state from identical input.
+Both PCs run the full game. Each frame they exchange only controller input, and both apply the same
+input to the same tick, so both compute the same world. Nothing is serialised.
 
-Why lockstep rather than state replication:
+The guest's game is a **replica of the host's from its first frame**:
 
-- **The game runs one fixed tick per frame, with no variable dt in gameplay.** `Engine_TickFrame_WithPacing`
-  (+0x89570) runs `Input_TickPadStickPointerAndMotion` then `Task_RunTickChain` once per call.
-- **World state is scattered across heap objects.** That includes the farm task, the gate manager, NPC
-  streaming and the barn. Replicating all of it would mean finding every system first.
-- **The engine was built for this.** It still has a stripped co-op layer: flag bit 0x2 spawns a "net_key"
-  task, and the player pre-tick reads an input source that was removed (the 0x1000 branch of
-  `Player_PreTick_InputMirrorRunFlagAndPassives`).
+1. **Storage redirect.** The guest's `SHGetFolderPathA` import is hooked. On the first
+   `CSIDL_APPDATA` query, the guest connects, receives the host's entire save folder (every
+   `rf4_*.sav`), writes it to `<game>\rf4mp\guest\Rune Factory 4 Special\` and returns
+   `<game>\rf4mp\guest`. `MageEngine_GetStoragePath` appends the product name, so the guest boots from
+   exactly the host's files. The guest keeps its own `Settings.plist`, and its own saves are never read
+   or written.
+2. **First-frame rendezvous.** Both games block in their first frame until the other is there, set
+   `g_mmixRandomState` to the host's seed and start the lockstep at tick 0.
+3. From then on, the title screen, the menus, the load, the arrival and the field are the same
+   simulation on both PCs. **Only the host navigates the title.** The guest's input drives its body only.
 
-Lockstep costs:
+Earlier designs started the session at the save load. That failed: the title screen runs a random live
+scene, and its state (actor positions, NPC records, RNG draws) leaks into the world after a load. A
+replica from boot has no leftovers to reconcile.
 
-- **Input delay:** D frames, default 3 (50 ms). If the remote input for a tick hasn't arrived, the game stalls.
-- **Every source of non-determinism must be removed.** See §5.
-- **Desyncs must be caught early.** Both sides exchange a state hash every 60 ticks.
+Why lockstep rather than replicating state:
+
+- **One fixed tick per frame, with no variable dt in gameplay.** `Engine_TickFrame_WithPacing` (+0x89570)
+  runs `Input_TickPadStickPointerAndMotion` then `Task_RunTickChain` once per call.
+- **World state is scattered across heap objects**, such as the farm task, the gate manager, NPC
+  streaming and the barn.
+- **The engine was built for it.** There is a stripped co-op layer: flag 0x2 spawns a "net_key" task, and
+  the player pre-tick has a removed input source under flag 0x1000.
 
 ### Players and slots
 
 | Player | Party slot | Body | Input source |
 |---|---|---|---|
-| Host (P0) | 0 (`g_playerActor[0]`) | the original player | written into the global pad block on **both** PCs |
-| Guest (P1) | 1 (`g_playerActor[1]`) | second `Player_CreatePlayerActorTask` actor | swapped into the pad block around **its** pre-tick only |
-
-The guest needs party slot 1 free, so only one companion can join while a guest is connected.
+| Host (P0) | 0 | the original player | written into the global pad block on **both** PCs (menus, UI, host body) |
+| Guest (P1) | first free of 1..2 | second `Player_CreatePlayerActorTask` actor | swapped into the pad block around **its** pre-tick only |
 
 ### Per-tick flow (both PCs)
 
-1. The game calls `Input_TickPadStickPointerAndMotion(NULL)`. Our hook replaces the call at
-   +0x89587 and lets the original poll the local pad.
-2. We copy the local pad block (200 bytes, +0xE98D10..+0xE98DD8) as this PC's input for tick `T+D`,
-   and send it with redundant copies of the previous frames.
-3. We wait until both players' inputs for tick `T` are known.
-4. We overwrite the global pad block with P0's input for `T`. Menus, the UI and the host body all read this.
-5. We stash P1's input for `T`. The pre-tick wrapper for the slot-1 actor swaps it into the pad block,
-   calls the real pre-tick (which copies it into that actor's ActorInner), then swaps P0's input back.
-   Verified: the pad globals +0xE98D48..+0xE98D5B are read by **no other `Player_*` function**. Everything
-   downstream reads the per-actor ActorInner copy.
+1. The tick hook replaces the call at +0x89587. The original poll runs against this PC's own *shadow*
+   copy of the pad block, so edge detection (pressed and released) stays local.
+2. The local block (200 B, +0xE98D10..+0xE98DD8) becomes this PC's input for tick `T+D` (D = 3) and is
+   sent with up to 6 redundant frames.
+3. Wait until both inputs for `T` are known (§4 explains how stalls are handled).
+4. Every 60 ticks, hash the state (RNG, seeds, gold, party transforms and HP, calendar, flags) and
+   exchange the hash.
+5. Write P0's block into the global pad block, and stash P1's block for the guest body's pre-tick wrapper.
+6. Spawn the guest body if needed (§6), then run the tick.
 
-### Camera (milestone M3)
+### Camera (M3, todo)
 
-The camera position is simulation state, not just a view. `Map_TickEntityArray`,
-`Actor_RecomputePerFrameVisibilityFlags`, weather and several script ops read `state` (+0xE980C0)
-+0x10/+0x14. So both PCs must run an identical **sim camera**. The plan:
+The camera position is simulation state. `Map_TickEntityArray`, `Actor_RecomputePerFrameVisibilityFlags`,
+weather and several script ops read `state` (+0xE980C0) +0x10/+0x14. Both PCs must therefore run an
+identical **sim camera**. The plan is a midpoint between the two players plus a leash, with a render-only
+offset toward the local player. Today both screens show the host-centred view.
 
-- The sim camera follows the midpoint of P0 and P1. A leash keeps the two players within one screen
-  of each other.
-- Each PC applies a **render-only** offset toward its own player during the draw, then restores the camera.
+### Menus (M4, todo)
 
-Until M3, the guest sees the host-centred camera.
-
-### Menus (milestone M4)
-
-Menus read the global pad block, which holds P0's input. Planned rule: the player who opens a menu owns
-it, and while it is open the global block gets the owner's input. The world clock already pauses in camp
-menus. Both screens show the menu at first; showing it only on the owner's screen comes later.
+Menus read the global pad block, which holds P0's input. The plan: whoever opens a menu owns it, and its
+input feeds the global block while the menu is open.
 
 ## 3. Session flow
 
-1. Both players install the mod and set `rf4mp.ini` (host: `mode=host`; guest: `mode=guest`, `host=<ip>`).
-2. The guest connects. HELLO and WELCOME check the protocol version and the exe identity
-   (PE timestamp and size).
-3. **(M2, implemented)** Both sit on the title screen. The host presses **F9**. START carries the host's
-   RNG state and a start delay. Both PCs apply it at the same session tick, and lockstep begins.
-4. **(M4, planned)** Before START, the host sends the save slot file. The guest writes it into an MP
-   storage folder (the storage-redirect technique). The session then begins with a forced load of that
-   slot on both PCs, which is a stronger sync point than the title screen.
-5. In the field, both PCs spawn the guest body on the same tick (§6).
+1. Both players install the mod and set `rf4mp.ini` (host: `mode=host`; guest: `mode=guest`,
+   `host=<ip>`). Environment variables `RF4MP_<KEY>` override the ini.
+2. The host starts the game. Its first frame waits; the window title says "waiting for player 2", and
+   **F10** plays solo. `lobby_seconds` sets an optional timeout.
+3. The guest starts the game. During startup it connects (HELLO/WELCOME check the protocol version and
+   the exe identity), receives the host's save folder and redirects its storage.
+4. Both reach their first frame, exchange READY and start at tick 0 with the host's seed.
+5. **Shift+F10** ends a session. After that, both games continue solo from the shared state.
 
-The guest never writes saves (M4: hook `Trigger_SaveMenu`). The host saves normally.
-
-## 4. Network protocol (UDP, default port 47774)
+## 4. Network protocol (UDP, default port 47774, PROTO 2)
 
 Every packet starts with `u32 magic 'RF4M'`, `u8 type`.
 
 | Type | Direction | Body |
 |---|---|---|
 | HELLO 1 | guest→host | u32 proto, u32 exe_timestamp, u32 exe_size |
-| WELCOME 2 | host→guest | u32 proto, u8 accepted |
-| START 3 | host→guest | u64 rng_state, u32 start_delay_ticks |
-| INPUT 4 | both | u32 first_tick, u8 count, count × 200-byte pad blocks, u32 ack_tick, u32 hash_tick, u64 hash |
+| WELCOME 2 | host→guest | u32 proto, u8 accepted, u64 seed, u32 input_delay |
+| READY 3 | both | — (at the first frame) |
+| INPUT 4 | both | u32 ack_tick, u32 hash_tick, u64 hash, u32 first_tick, u8 count, count × 200 B pad blocks |
 | BYE 5 | both | — |
+| XFER 6 | host→guest | u32 total, u32 offset, u16 len, data (1 KB chunks of the packed save folder) |
+| XFERSTAT 7 | guest→host | u32 chunks held, u32 first missing chunk, u8 done |
+| PING 8 | both | — (keep-alive, every 250 ms from a separate thread) |
+| VIDEOEND 9 | both | u32 movie number (§5) |
 
-Each INPUT packet carries the last up-to-8 unacked frames, so one lost packet costs nothing. Internet
-play needs the host's UDP port forwarded. A relay or hole punching is future work.
+- **Stalls.** A tick waits for the peer's input. Window drags, movies and loading all freeze the game
+  thread, but the keep-alive thread keeps sending, so only 30 s of total silence ends the session.
+  While waiting, the window stays responsive (`PeekMessage` with `PM_NOREMOVE`).
+- **Internet play** needs the host's UDP port forwarded. A relay or hole punching is future work.
 
 ## 5. Determinism checklist
 
 | Threat | Where | Fix | State |
 |---|---|---|---|
-| Boot RNG seeded from QPC | `g_mmixRandomState` +0xE980A8, store at +0x1B18E1 | host sends its value in START; both write it | M2 done |
-| Async loader uses a 5%-of-frame QPC budget | `g_asyncLoaderUseTimeBudget` +0xE17632 | set to 0 on session start | M2 done |
-| Menu timers use QPC "ticks elapsed" | `g_frameTickDeltaPtr` +0xE96028 [1], written by `Engine_TickFrameTimingInputAndMotion` +0x4C900 | patch that store to the constant 1 | M3 todo |
-| Other RNGs | `g_calendarDailyRandomSeed` +0xE94F98, `g_dungeonGenRngState` +0xE95D58, `g_voiceVariantRng` +0xE94FC8 | covered by the save-file sync point (M4); hashed now | partial |
-| Movie playback bypasses the tick | `Cutscene_PlayVideoById` +0x3C53C0 | stall the peer until both finish | M4 todo |
-| MU widget menus read SDL key/mouse events directly | responder chain (unverified) | route through the pad block, or block local keyboard on the guest | M4 investigate |
+| Boot RNG seeded from QPC | `g_mmixRandomState` +0xE980A8 | set to the host's seed at tick 0 on both | done |
+| Title screen state differs per PC | random live background scene | replica from boot (§2) | done |
+| Async loader QPC budget | `g_asyncLoaderUseTimeBudget` +0xE17632 | set to 0 at session start | done |
+| Menu and fade timers use QPC "ticks elapsed" | `g_frameTickDeltaPtr` +0xE96028 [1], `Engine_TickFrameTimingInputAndMotion` +0x4C900 | NOP the `jz` at +0x4C9C4 so the delta is always 1 | done |
+| Movies run a modal loop without ticks and end in real time | `Cutscene_PlayVideoById` +0x3C53C0 | both enter on the same tick. The movie loop's own poll (+0x3C5732) is hooked; when either side's movie ends, VIDEOEND makes the other skip it. In sessions every movie is skippable (`jz` at +0x3C5778 NOPed). | done |
+| Rendering draws from the gameplay RNG | draw lists (+0x89697), Muteki render (+0x1AA42) | RNG saved and restored around both | done (never triggered in tests) |
+| Save folder differs | storage | guest gets the host's files | done |
+| MU widget menus read SDL keys directly | responder chain | not observed so far; menus mirrored correctly | watch |
 | Steam callbacks | `Application_TickAndRender` | believed outside gameplay | unverified |
-| Prism (x64 emulation) vs native float behaviour | — | caught by the hash | unverified |
+| Native x64 vs Prism float behaviour | — | caught by the hash | unverified (both test instances run under Prism) |
 
 ## 6. Guest body
 
-- **Spawn trigger.** Evaluated inside the lockstep tick, so both PCs agree. The trigger fires when the
-  session is active, `g_playerActor[0]` exists, slot 1 is empty, there is no fade (state flags bit
-  0x8000000 clear) and no scene (`g_currentScene` == NULL).
-- **Spawn call.** `Player_CreatePlayerActorTask(g_gameMainTask)`. It puts the actor in the first free
-  slot (slot 1) and records the slot index at ActorInner+8.
-- **Placement.** Copy the host's x/y (Actor_t +0x58/+0x5C, Q12) plus a small offset.
-- **Known gaps:**
-  - It shares the host's inventory and equipment pointers (ActorInner +1656..1672).
-  - Party code treats slot 1 as a companion (gauge, XP share, re-teleport).
-  - About 347 functions read `g_playerActor` directly, so talking, warps and beds act for P0 only.
-  - Map transitions re-stage companions (`Scene_StageNpcsAndCompanions`), and it is untested whether
-    slot 1 survives one.
+- **World tracking.** A hook on every call into `rf3BackupLoadDataApply` (+0x83DB6 E8, +0x82478 E9 tail
+  jump, +0x1549FE E8) sets "world loaded". **It must pass the return value through:** the load menu treats
+  0 as a corrupt slot and calls `SaveSlot_Clear` on its `rf4_sys.sav` listing (a 2026-10-20 bug did
+  exactly that). A thunk on the title boot task's init (the `lea rdx` at +0x829A1 →
+  `Boot_TitleMode_FlagWorldResetPlayer` +0x82A10) clears the flag.
+- **Spawn.** Inside the lockstep tick, after the post-load arrival (state flag 0x800000 goes 1→0, on the
+  same tick on both), with no scene or fade and a free party slot (1 or 2), call
+  `Player_CreatePlayerActorTask(g_gameMainTask)`. The body is placed beside the host (x + 0x8000, Q12).
+- **Input.** The body's `Task_t+0x30` pre-tick pointer is replaced by a wrapper that swaps the guest's
+  pad block in around the real `Player_PreTick_InputMirrorRunFlagAndPassives`.
+- **Known gaps (M5):**
+  - It shares the host's inventory and equipment (ActorInner +1656..1672).
+  - Party code treats it as a companion.
+  - About 347 functions read `g_playerActor[0]` directly, so talking, warps and beds act for P0 only.
+  - Map transitions: re-staging of companions is untested.
 
-## 7. Milestones
+## 7. Quality-of-life fixes (`fixes.c`, every mode, also `mode=off`)
+
+| Fix | Site | What |
+|---|---|---|
+| Frame limiter | `call [__imp__Thrd_yield]` at +0x1A7C0, inside the 16 ms spin loop of `MageApplication_RenderScreen` (+0x1A794, 94 bytes checked) | a cave: `SDL_Delay(1)` (thunk +0x3F9FD6) while more than 2 ms remain (`g_lastFrameTime` +0xDEF550 + 0.016 − now), then `_Thrd_yield` (+0x443150). Same 60 fps; measured 77% → about 30% of a core. |
+| Return to Title crash | `call SaveLoadMenu_RefreshTitleLabelFont` at +0x157D84 in `rf3MenuSaveLoad_TickReturnToTitleFade` | NOP 5 bytes (docs/43 §10 "Fix A") |
+
+## 8. Milestones
 
 | # | Goal | State |
 |---|---|---|
-| M0 | Proxy DLL loads, verifies the exe, hooks the tick, logs | code written |
-| M1 | Guest body spawns and is driven by a separate input stream | code written |
-| M2 | UDP lockstep: handshake, START, input exchange, stall, desync hash | code written |
-| M3 | Determinism hardening (menu tick delta), midpoint sim camera + per-PC render view, leash | todo |
-| M4 | Save sync and load-slot sync point, guest never saves, menu ownership, cutscene/movie handling | todo |
-| M5 | Guest's own inventory and equipment, slot-0 assumptions (talk, warp, bed, death), guest companion | todo |
-| M6 | Desync recovery (resync from the host save at the next map transition), relay or NAT punch, UI | todo |
+| M0 | Proxy DLL, exe check, tick hook, log | done |
+| M1 | Guest body spawned and driven by its own input | done (spawn verified; driving not yet seen in game) |
+| M2 | UDP lockstep, desync hash, stalls, keep-alive | done (loopback) |
+| M2b | Replica from boot: storage redirect, save-folder transfer, first-frame start, movie sync | done (loopback) |
+| M3 | Sim camera midpoint + per-PC render view, leash | todo |
+| M4 | Menu ownership; guest-only menus; verify save-menu behaviour in sessions | todo |
+| M5 | Guest's own inventory and equipment; slot-0 assumptions (talk, warp, bed, death) | todo |
+| M6 | Desync recovery, relay or NAT punch, 3-player support | todo |
 
-## 8. Structures touched (RF4S.exe+RVA base pointers)
+## 9. More than 2 players
 
-Read from the IDB, image base irrelevant. Offsets are in bytes from the structure start.
+Lockstep scales to N inputs (the host would relay). The engine does not: `g_playerActor` has 3 slots, and
+monster targeting, party loops and the camera scan exactly those. 3 players (host + 2 guests, no
+companion) fits as is. 4–8 would need bodies outside the party array and patches to targeting, hit
+detection and transitions.
+
+## 10. Structures touched (RF4S.exe+RVA base pointers)
+
+All values were read from the IDB. Offsets are in bytes from the structure start.
 
 ### Globals
 
 | Name | RF4S.exe+RVA | Type | Used for |
 |---|---|---|---|
-| `g_playerActor[3]` | +0xE15078 | `Actor_t*[3]` | party slots: 0 = host, 1 = guest body (+0xE15080), 2 = companion (+0xE15088) |
+| `g_playerActor[3]` | +0xE15078 | `Actor_t*[3]` | party slots: 0 = host, 1/2 = guest body or companion |
 | party ActorInner array | +0xE15090 | `ActorInner_t*[3]` | written by the player creator |
 | `g_gameMainTask` | +0xE12878 | `Task_t*` | parent for the guest body |
-| `g_currentTask` | +0xE159A0 | `Task_t*` | — (read only for diagnostics) |
 | `g_currentMapTask` | +0xE15188 | `Task_t*` | field detection |
-| `g_currentScene` | +0xE98FA8 | ptr | non-NULL during scenes or events, which blocks the spawn |
-| `g_globalGameStateFlags` | +0xE94F6C | u32 | 0x8000000 fade, 0x2 remote-client (never set), 0x1000 co-op (**never set**, nulls `Player_GetActor`) |
-| `g_mmixRandomState` | +0xE980A8 | u64 | gameplay LCG `s = s*0x5D588B656C078965 + 0x269EC3`; synced and hashed |
+| `g_currentScene` | +0xE98FA8 | ptr | non-NULL in scenes or events, which blocks the spawn |
+| `g_globalGameStateFlags` | +0xE94F6C | u32 | 0x8000000 fade, 0x800000 arriving (map load until placed), 0x1000 co-op (**never set**) |
+| `g_mmixRandomState` | +0xE980A8 | u64 | gameplay LCG `s = s*0x5D588B656C078965 + 0x269EC3`; seeded at tick 0, hashed, fenced |
 | `g_calendarDailyRandomSeed` | +0xE94F98 | u32 | hashed |
 | `g_dungeonGenRngState` | +0xE95D58 | u32 | hashed |
 | `g_asyncLoaderUseTimeBudget` | +0xE17632 | u8 | forced to 0 |
-| `g_frameTickDeltaPtr` | +0xE96028 | ptr | M3 |
-| `g_calendarTask` | +0xE96008 | `Task_t*` | calendar work buffer hashed (first 64 B) |
-| `g_gameFlagsBuffer` | +0xE9E4B0 | ptr → 832 B bitset | hashed |
+| `g_frameTickDeltaPtr` | +0xE96028 | ptr → {now, delta, count} | delta pinned to 1 (patch +0x4C9C4) |
+| `g_calendarTask` | +0xE96008 | `Task_t*` | calendar work buffer, first 64 B hashed |
+| `g_gameFlagsBuffer` | +0xE9E4B0 | ptr → 16-byte header (heap pointer at +8) + flag bits | bytes 16..831 hashed |
 | gold and materials | +0xE94FA0..+0xE94FB0 | u32 × 5 | hashed |
-| `state` (camera state) | +0xE980C0 | `CameraState_t` (368 B) | M3; +0x10/+0x14 camera x/y feed entity streaming |
-| `g_currentPlayerTaskForCamera` | +0xE12D68 | `Task_t*` | M3 |
-| `g_coopPlayerTaskArray[3]` | +0xE12D50 | `Task_t*[3]` | dormant, not used |
-| `g_coopPlayerCount` | +0xE94F78 | u16 | dormant, not used |
+| `state` (camera) | +0xE980C0 | `CameraState_t` (368 B) | M3; +0x10/+0x14 camera x/y feed entity streaming |
+| `g_saveConfigFlags` | +0xE704B0 | u32 | bit 0x40 = save bank |
+| `g_sys_activeSlotByBank` | +0xE704B4 | u16[2] | current slot per bank (20 = new game) |
+| `g_saveSlotMetadata` | +0xE70990 | 164-byte rows [bank*20 + slot] | player and farm names (only copy on disk = rf4_sys.sav) |
+| `g_slotSave_checksum` | +0xE728F8 | u32 CRC + 140196-byte slot body | — |
+| `g_lastFrameTime` | +0xDEF550 | double | frame limiter |
 | `g_renderFrameCounter` | +0xE70490 | u32 | logging |
+| `g_coopPlayerTaskArray[3]`, `g_coopPlayerCount` | +0xE12D50, +0xE94F78 | — | dormant, not used |
 
-### Pad input block +0xE98D10 .. +0xE98DD8 (200 bytes, copied whole)
+### Pad input block +0xE98D10..+0xE98DD8 (200 bytes, copied whole)
 
 | RVA | Name | Meaning |
 |---|---|---|
-| +0xE98D10 | `g_inputButtonsReleasedEdge` | released edge bits |
-| +0xE98D14 | `g_inputButtonsPressedEdge` | pressed edge bits |
-| +0xE98D18 | `g_inputButtonsHeld` | held bits (A/B 0x1/0x2, X 0x4, Y 0x8, L 0x40, R 0x80, ZL/ZR 0x100/0x200, +/- 0x400/0x800, d-pad 0x1000..0x8000) |
-| +0xE98D1C..+0xE98D30 | stick L/R scaled and averaged | |
-| +0xE98D34 | `g_inputActivePadCount` | |
+| +0xE98D10.. | `g_inputButtonsReleasedEdge` .. | edge, held and stick words read by menus and UI |
 | +0xE98D38 | `g_inputState_HighBits` | mirrored to ActorInner +0x20 |
-| +0xE98D48 | `g_inputKeyBitsAtPlus6` | lo → ActorInner +0x0C (held); hi (+0xE98D4C) → ActorInner +0x10 (pressed) |
-| +0xE98D50 | (dword) | → ActorInner +0x18 |
-| +0xE98D54 | `g_inputAnalogBits` | → ActorInner +0x14 |
-| +0xE98D58 | (2 × i16 stick) | → ActorInner +0x24 / +0x28 |
-| +0xE98DC4 | `g_inputState_StickInput` | |
-| (excluded) +0xE98DD8 | `g_motionSensorHandlePool` | handles, local only |
+| +0xE98D3C | — | `Input_GetButtonsReleasedEdge(0)[1]` (that function returns base + 40): the movie loop's skip test (bit 0x200) |
+| +0xE98D48 | `g_inputKeyBitsAtPlus6` | lo → ActorInner +0x0C (held); hi +0xE98D4C → +0x10 (pressed; also read by `TitleMenu_Tick`) |
+| +0xE98D50 / +0xE98D54 | dword / `g_inputAnalogBits` | → ActorInner +0x18 / +0x14 |
+| +0xE98D58 | 2 × i16 stick | → ActorInner +0x24 / +0x28 |
+| +0xE98DC4 | `g_inputState_StickInput` | read by `TitleMenu_Tick` |
+| (excluded) +0xE98DD8 | `g_motionSensorHandlePool` | local handles |
 
-### Task_t (pool entries, work buffer at +176)
+### Task_t (work buffer at +0xB0)
 
 | Offset | Field |
 |---|---|
 | +0x20 | flags (0x100 kill, 0x200 suspended, 0x4000 done this tick) |
 | +0x28 | `hook_input_tick` |
-| +0x30 | `hook_pre_tick` (player: `Player_PreTick_InputMirrorRunFlagAndPassives` +0x165060), **replaced for slot ≥ 1** |
-| +0x38 | `tick_callback` (rewritten every state change by `Player_ProcessInput`) |
-| +0x40 | `hook_post_tick` (player: `Player_PostTick_StatusDamageAndFloatingWidget`) |
+| +0x30 | `hook_pre_tick` (player: `Player_PreTick_InputMirrorRunFlagAndPassives` +0x165060), **replaced for the guest body** |
+| +0x38 | `tick_callback` (rewritten on every state change) |
+| +0x40 | `hook_post_tick` |
 | +0x48 | `hook_late_tick` |
-| +0x50 | destroy hook (player: `Player_DestroyPlayerActorTask` +0x164FE0) |
-| +0xB0 | `work_buffer` (the Actor_t for actor tasks) |
+| +0x50 | destroy hook (`Player_DestroyPlayerActorTask` +0x164FE0) |
+| +0xB0 | `work_buffer` (the Actor_t) |
 
 ### Actor_t (600-byte task work buffer)
 
 | Offset | Field |
 |---|---|
-| +0x00 | `Task_t*` back pointer |
+| +0x00 | `Task_t*` |
 | +0x54 | room/map id |
 | +0x58 / +0x5C | x / y (Q12) |
 | +0x9C | facing |
-| +0x130 | stats (`ActorStats_t*` / `PlayerStats_t*`; hp at +0) |
+| +0x130 | stats (hp at +0) |
 | +0x1A8 | `ActorInner_t*` (players only, 0x7D0 bytes) |
 
-### ActorInner_t (player action state, 0x7D0 bytes)
+### ActorInner_t (0x7D0 bytes)
 
 | Offset | Field |
 |---|---|
 | +0x00 | owner `Actor_t*` |
-| +0x08 | player slot index (0..2) |
-| +0x0C / +0x10 | held / pressed buttons (copied from the pad block by the pre-tick) |
-| +0x14 / +0x18 / +0x20 | analog bits, extra word, high bits |
+| +0x08 | party slot index |
+| +0x0C / +0x10 | held / pressed (copied from the pad block by the pre-tick) |
+| +0x14 / +0x18 / +0x20 | analog, extra, high bits |
 | +0x24 / +0x28 | stick x / y |
-| +1656..+1672 | inventory, backpack and rune pointers, copied from `g_itemDatabase` (+0xE6EED0) — shared with the host |
+| +1656..+1672 | inventory, backpack and rune pointers (shared with the host) |
 
-### Functions hooked or called
+### Title menu work (`TitleMenu_Tick` +0x13D800)
 
-| Function | RF4S.exe+RVA | How |
+| Offset | Field |
+|---|---|
+| +884 / +888 | menu and submenu index |
+| +908 | idle counter: fade at 4650, attract movie after 4680 frames |
+
+### Code sites hooked or patched
+
+| Site | RF4S.exe+RVA | How |
 |---|---|---|
-| `Engine_TickFrame_WithPacing` | +0x89570 | the call at **+0x89587** (`E8 rel32` → `Input_TickPadStickPointerAndMotion` +0x1C1780) is redirected to our tick hook |
-| `Player_PreTick_InputMirrorRunFlagAndPassives` | +0x165060 | wrapped per actor via Task_t +0x30 (data pointer, no code patch) |
-| `Player_CreatePlayerActorTask(parent)` | +0x164980 | called once to spawn the guest body |
+| frame input poll in `Engine_TickFrame_WithPacing` | +0x89587 (E8 → +0x1C1780) | tick hook |
+| draw-list setup | +0x89697 (E8 → `Renderer_BeginFrameSetupDualScreenDrawLists` +0x246140) | RNG fence |
+| Muteki screen render | +0x1AA42 (E8 → `MutekiApplication_RenderScreen` +0x3E54F0) | RNG fence |
+| save apply | +0x83DB6 E8, +0x82478 E9, +0x1549FE E8 (→ `rf3BackupLoadDataApply` +0x7F770) | world-loaded flag; returns the original value |
+| title boot task init | `lea rdx` at +0x829A1 (→ +0x82A10) | thunk clears world-loaded |
+| movie loop input poll | +0x3C5732 (E8 → +0x1C1780) | movie sync |
+| movie skippable branch | +0x3C5778 `74 16` → NOP | sessions only |
+| frame tick delta branch | +0x4C9C4 `74 0C` → NOP | sessions only |
+| `SHELL32!SHGetFolderPathA` | import table | storage redirect (guest) / `storage` override |
+| frame limiter | +0x1A7C0 `FF 15` call → cave | every mode |
+| Return to Title fix | +0x157D84 `E8 B7 D4 FF FF` → NOP | every mode |
+| `Player_CreatePlayerActorTask(parent)` | +0x164980 | called to spawn the guest body |

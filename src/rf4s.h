@@ -20,18 +20,47 @@
 #define RVA_g_gameFlagsBuffer           0xE9E4B0  /* ptr -> 832-byte bitset */
 #define RVA_g_goldAndMaterials          0xE94FA0  /* u32 x 5 */
 #define RVA_g_renderFrameCounter        0xE70490  /* u32 */
+#define RVA_g_slotSaveChecksum          0xE728F8  /* u32 CRC, then the slot body (g_saveBuffer_start +0xE728FC) */
+#define SAVE_SLOT_BYTES                 (4 + 140196)
+#define RVA_g_saveConfigFlags           0xE704B0  /* u32; bit 0x40 selects the save bank */
+#define RVA_g_sys_activeSlotByBank      0xE704B4  /* u16[2] active slot per bank (20 = new game) */
+#define RVA_g_saveSlotMetadata          0xE70990  /* 164-byte entries [bank*20 + slot]: player_name, farm_name_0..4 */
+#define SAVE_META_BYTES                 164
 
 /* pad input block, copied whole (stops before g_motionSensorHandlePool +0xE98DD8) */
 #define RVA_PadBlock                    0xE98D10
 #define PAD_BLOCK_SIZE                  0xC8
 
 #define GSF_FADE                        0x8000000u
+#define GSF_ARRIVING                    0x800000u  /* set from map load until the arrival is placed */
 
 /* ---- code ---- */
 #define RVA_TickCallSite                0x89587   /* E8 rel32 inside Engine_TickFrame_WithPacing */
 #define RVA_Input_TickPadStickPointerAndMotion 0x1C1780
+#define RVA_DrawListsCallSite           0x89697   /* E8 in Engine_TickFrame_WithPacing (skipped on slow frames) */
+#define RVA_Renderer_BeginFrameSetupDualScreenDrawLists 0x246140
+#define RVA_RenderScreenCallSite        0x1AA42   /* E8 in MageApplication_RenderScreen, after the tick */
+#define RVA_MutekiApplication_RenderScreen 0x3E54F0  /* (app, screen index) */
 #define RVA_Player_PreTick              0x165060  /* Player_PreTick_InputMirrorRunFlagAndPassives */
 #define RVA_Player_CreatePlayerActorTask 0x164980
+/* every call into rf3BackupLoadDataApply */
+#define RVA_ApplySite_BootMainWorld     0x83DB6   /* E8, Game_BootMainWorld */
+#define RVA_ApplySite_LoadDataBuild     0x82478   /* E9 tail jump, rf3BackupLoadDataBuild */
+#define RVA_ApplySite_TitleCharSelect   0x1549FE  /* E8, TitleCharSelect_Tick */
+#define RVA_VideoLoopInputCallSite      0x3C5732  /* E8 Input_TickPadStickPointerAndMotion inside Cutscene_PlayVideoById's modal loop */
+#define RVA_VideoSkippableBranch        0x3C5778  /* jz (skippable flag clear) in that loop; NOP = always test the skip button */
+#define RVA_VideoSkipEdgeWord           0xE98D3C  /* Input_GetButtonsReleasedEdge(0)[1] = +0xE98D10 + 40 + 4: the word the movie loop tests for 0x200 (confirm) */
+#define RVA_TitleBootInitLea            0x829A1   /* lea rdx, Boot_TitleMode_FlagWorldResetPlayer in CushionTask_TickAndSpawnBoot */
+#define RVA_Boot_TitleMode              0x82A10   /* Boot_TitleMode_FlagWorldResetPlayer (task init) */
+#define RVA_FrameTickDeltaBranch        0x4C9C4   /* jz in Engine_TickFrameTimingInputAndMotion; NOP = delta always 1 */
+/* fixes.c */
+#define RVA_LimiterLoop                 0x1A794   /* frame-limiter spin in MageApplication_RenderScreen */
+#define RVA_LimiterYieldCall            0x1A7C0   /* FF 15 call [__imp__Thrd_yield] inside it */
+#define RVA_g_lastFrameTime             0xDEF550  /* double, seconds */
+#define RVA_imp_Thrd_yield              0x443150  /* __imp__Thrd_yield */
+#define RVA_SDL_Delay_thunk             0x3F9FD6  /* SDL_Delay import thunk (jmp [IAT]) */
+#define RVA_ReturnToTitleLabelCall      0x157D84  /* E8 call SaveLoadMenu_RefreshTitleLabelFont in rf3MenuSaveLoad_TickReturnToTitleFade */
+#define RVA_rf3BackupLoadDataApply      0x7F770   /* rf3BackupLoadDataApply(char is_continue) */
 
 /* ---- struct offsets ---- */
 #define TASK_FLAGS          0x20
@@ -50,6 +79,7 @@
 
 #define CALENDAR_HASH_BYTES 64
 #define GAMEFLAGS_BYTES     832
+#define GAMEFLAGS_HDR       16    /* header with a heap pointer at +8; flags follow */
 
 typedef void (__fastcall *PreTickFn)(void *actor);
 typedef void (__fastcall *InputTickFn)(void *block);
