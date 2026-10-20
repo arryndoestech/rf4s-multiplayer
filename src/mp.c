@@ -17,6 +17,7 @@
 #include <string.h>
 #include "rf4s.h"
 #include "patch.h"
+#include "sidecar.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -39,7 +40,7 @@ void mp_log(const char *fmt, ...)
     fflush(s_log);
 }
 
-enum { MODE_OFF, MODE_HOST, MODE_GUEST };
+enum { MODE_OFF, MODE_HOST, MODE_GUEST, MODE_LOCAL };   /* LOCAL: one game, scripted guest, no network */
 
 static struct {
     int  mode;
@@ -49,6 +50,8 @@ static struct {
     int  spawn_guest;  /* spawn the guest body in the field */
     int  lobby_secs;   /* host: how long the first frame waits for a guest (0 = until F10) */
     char storage[MAX_PATH];  /* optional: use this folder instead of %APPDATA% (testing on copies) */
+    uint64_t guest_id;       /* this PC's player identity in sidecar records (generated once) */
+    int  view_follow;        /* 1: shift each PC's view toward its own player (moves the HUD too - off) */
 } cfg;
 
 /* RF4MP_<KEY> environment variables override the ini, so two instances can share one folder. */
@@ -74,13 +77,28 @@ static void load_config(void)
     char ini[MAX_PATH], buf[64];
     snprintf(ini, sizeof ini, "%s\\rf4mp.ini", s_dir);
     cfg_str("mode", "off", buf, sizeof buf, ini);
-    cfg.mode = !_stricmp(buf, "host") ? MODE_HOST : !_stricmp(buf, "guest") ? MODE_GUEST : MODE_OFF;
+    cfg.mode = !_stricmp(buf, "host") ? MODE_HOST : !_stricmp(buf, "guest") ? MODE_GUEST
+             : !_stricmp(buf, "local") ? MODE_LOCAL : MODE_OFF;
     cfg_str("host", "127.0.0.1", cfg.host, sizeof cfg.host, ini);
     cfg.port        = cfg_int("port", 47774, ini);
     cfg.delay       = cfg_int("input_delay", 3, ini);
     cfg.spawn_guest = cfg_int("spawn_guest_body", 1, ini);
     cfg.lobby_secs  = cfg_int("lobby_seconds", 0, ini);
     cfg_str("storage", "", cfg.storage, sizeof cfg.storage, ini);
+    cfg.view_follow = cfg_int("view_follow", 0, ini);
+    {
+        char id[32];
+        cfg_str("guest_id", "", id, sizeof id, ini);
+        cfg.guest_id = _strtoui64(id, NULL, 16);
+        if (!cfg.guest_id) {   /* first run: make one and keep it */
+            LARGE_INTEGER q;
+            QueryPerformanceCounter(&q);
+            cfg.guest_id = ((uint64_t)GetTickCount() << 32) ^ (uint64_t)q.QuadPart ^ ((uint64_t)GetCurrentProcessId() << 16);
+            cfg.guest_id |= 1;
+            snprintf(id, sizeof id, "%016llX", (unsigned long long)cfg.guest_id);
+            WritePrivateProfileStringA("mp", "guest_id", id, ini);
+        }
+    }
     if (cfg.delay < 1) cfg.delay = 1;
     if (cfg.delay > 15) cfg.delay = 15;
 }
@@ -194,7 +212,7 @@ static void *hook_import(const char *dll, const char *func, void *dest)
 /* ------------------------------------------------------------------ net protocol */
 
 #define MAGIC      0x4D344652u   /* 'RF4M' */
-#define PROTO      2
+#define PROTO      3
 #define RING       256
 #define MAX_REDUND 6
 
@@ -203,7 +221,7 @@ enum { S_IDLE, S_CONNECTING, S_CONNECTED, S_RUNNING };
 
 #pragma pack(push, 1)
 typedef struct { uint32_t magic; uint8_t type; } PkHdr;
-typedef struct { PkHdr h; uint32_t proto, exeStamp, exeSize; } PkHello;
+typedef struct { PkHdr h; uint32_t proto, exeStamp, exeSize; uint64_t guestId; } PkHello;
 typedef struct { PkHdr h; uint32_t proto; uint8_t accepted; uint64_t seed; uint32_t delay; } PkWelcome;
 typedef struct { PkHdr h; uint32_t total, off; uint16_t len; } PkXfer;          /* + len bytes */
 typedef struct { PkHdr h; uint32_t have, firstMissing; uint8_t done; } PkXferStat;
@@ -222,6 +240,7 @@ static volatile DWORD s_lastHeard;     /* last packet from the peer (any type, i
 static volatile LONG  s_netStop;
 static uint64_t    s_seed;             /* RNG seed both games start the session with */
 static int         s_peerReady;
+static uint64_t    s_peerGuestId;      /* host: the connected guest's id */
 /* movies: Cutscene_PlayVideoById runs its own modal loop (no ticks). Both games enter it on the same
  * tick; it ends in real time or on a skip. Movies are numbered per session; when either side's movie
  * ends, the other side's same movie is skipped, so neither player waits through the rest. */
@@ -430,6 +449,123 @@ static volatile LONG s_worldLoaded;    /* a save was applied; cleared when the t
 static int      s_arrived;             /* the first arrival after the load has finished */
 static int      s_wasArriving;
 
+/* ---- guest state in the per-slot sidecar (DESIGN.md section 6) ----
+ * Payload v1 = what the guest body owns today: live stats (stats+0..+27), the 100-byte progression
+ * record (stats+416..+515: base stats, level u16 at +440, xp u32 at +444), the 40 skills
+ * {u32 level, u32 xp} behind actor+0x138, the held item (actor+496, 28 B), outfit (actor+488),
+ * gender (actor+568 bit 0x8000000) and watering-can charges (ActorInner+1855). Inventory follows
+ * in M5 (the body still shares the host's g_itemDatabase pages). */
+#define GUEST_PAYLOAD_VERSION 1
+#pragma pack(push, 1)
+typedef struct {
+    uint16_t version, reserved;
+    uint8_t  stats_live[28];
+    uint8_t  record[100];
+    uint8_t  skills[320];
+    uint8_t  held[28];
+    uint16_t outfit;
+    uint8_t  is_frey;
+    uint8_t  watering_can;
+} GuestPayloadV1;
+#pragma pack(pop)
+
+static char s_realStorage[MAX_PATH];     /* <storage base>\Rune Factory 4 Special */
+static char s_effStorage[MAX_PATH];      /* the folder the game really uses (guest: the redirected copy) */
+static float    s_viewOff[2];        /* per-PC render view offset (camera section) */
+static int      s_curSlotFile = -1;   /* save file number (1..40) of the world being played */
+static GuestPayloadV1 s_pendingGuest; /* loaded from the sidecar, applied when the body spawns */
+static int      s_havePendingGuest;
+
+static uint64_t guest_record_id(void) { return cfg.mode == MODE_HOST ? s_peerGuestId : cfg.guest_id; }   /* local: own id */
+
+static void sidecar_path(char *out, size_t n, int fileNo)
+{
+    snprintf(out, n, "%s\\rf4_s%02d_mp.sav", s_effStorage[0] ? s_effStorage : ".", fileNo);
+}
+
+static int file_no_for_region(unsigned region)
+{
+    int n = (int)region - 20;                  /* regions 21..40 = slots 0..19 */
+    if (n < 1 || n > 20) return -1;
+    if (RF4V(uint32_t, RVA_g_saveConfigFlags) & 0x40) n += 20;   /* Newlywed bank: files 21..40 */
+    return n;
+}
+
+static void guest_capture(GuestPayloadV1 *g, uint8_t *actor)
+{
+    uint8_t *stats = *(uint8_t **)(actor + ACTOR_STATS), *skills = *(uint8_t **)(actor + ACTOR_SKILLS);
+    uint8_t *inner = *(uint8_t **)(actor + ACTOR_INNER);
+    memset(g, 0, sizeof *g);
+    g->version = GUEST_PAYLOAD_VERSION;
+    if (stats) { memcpy(g->stats_live, stats, 28); memcpy(g->record, stats + STATS_RECORD, 100); }
+    if (skills) memcpy(g->skills, skills, 320);
+    memcpy(g->held, actor + ACTOR_HELD_ITEM, 28);
+    g->outfit = *(uint16_t *)(actor + ACTOR_OUTFIT);
+    g->is_frey = (*(uint32_t *)(actor + ACTOR_CONTROL_FLAGS) & 0x8000000) == 0;
+    if (inner) g->watering_can = inner[INNER_WATERING_CAN];
+}
+
+static void guest_apply(const GuestPayloadV1 *g, uint8_t *actor)
+{
+    uint8_t *stats = *(uint8_t **)(actor + ACTOR_STATS), *skills = *(uint8_t **)(actor + ACTOR_SKILLS);
+    uint8_t *inner = *(uint8_t **)(actor + ACTOR_INNER);
+    if (stats) { memcpy(stats, g->stats_live, 28); memcpy(stats + STATS_RECORD, g->record, 100); }
+    if (skills) memcpy(skills, g->skills, 320);
+    memcpy(actor + ACTOR_HELD_ITEM, g->held, 28);
+    *(uint16_t *)(actor + ACTOR_OUTFIT) = g->outfit;
+    if (inner) inner[INNER_WATERING_CAN] = g->watering_can;
+}
+
+/* rf3BackupLoadJustInit(region) / rf3BackupContinueJustInit(region): remember which file is loaded
+ * and read its sidecar (both PCs read the same file contents, so the result is deterministic). */
+typedef uint64_t (__fastcall *RegionFn)(uint64_t region);
+static void note_loaded_region(unsigned region)
+{
+    char path[MAX_PATH];
+    uint32_t len = 0;
+    int n = file_no_for_region(region);
+    if (n < 0) return;
+    s_curSlotFile = n;
+    s_havePendingGuest = 0;
+    sidecar_path(path, sizeof path, n);
+    if (cfg.mode != MODE_OFF && sidecar_load(path, guest_record_id(), (uint8_t *)&s_pendingGuest, sizeof s_pendingGuest, &len)
+        && len == sizeof s_pendingGuest && s_pendingGuest.version == GUEST_PAYLOAD_VERSION) {
+        s_havePendingGuest = 1;
+        mp_log("tick %u: slot file %d: guest record loaded (level %u)", s_tick, n,
+               (unsigned)*(uint16_t *)(s_pendingGuest.record + (STATS_LEVEL - STATS_RECORD)) + 1);
+    } else {
+        mp_log("tick %u: slot file %d: no guest record (fresh guest)", s_tick, n);
+    }
+}
+static uint64_t __fastcall load_just_init_hook(uint64_t region)
+{
+    note_loaded_region((unsigned)(uint16_t)region);
+    return ((RegionFn)RF4(RVA_rf3BackupLoadJustInit))(region);
+}
+static uint64_t __fastcall continue_just_init_hook(uint64_t region)
+{
+    note_loaded_region((unsigned)(uint16_t)region);
+    return ((RegionFn)RF4(RVA_rf3BackupContinueJustInit))(region);
+}
+
+/* rf3BackupSaveInit(task, region): the save menu writing slot region-21. Write the sidecar for it. */
+typedef void (__fastcall *SaveInitFn)(void *task, uint64_t region);
+static void __fastcall save_init_hook(void *task, uint64_t region)
+{
+    char path[MAX_PATH];
+    int n = file_no_for_region((unsigned)(uint16_t)region);
+    ((SaveInitFn)RF4(RVA_rf3BackupSaveInit))(task, region);
+    if (n < 0) return;
+    s_curSlotFile = n;
+    if (s_guestBody && guest_record_id()) {
+        GuestPayloadV1 g;
+        guest_capture(&g, (uint8_t *)s_guestBody);
+        sidecar_path(path, sizeof path, n);
+        mp_log("tick %u: saving guest record to slot file %d: %s", s_tick, n,
+               sidecar_store(path, guest_record_id(), (const uint8_t *)&g, sizeof g) ? "ok" : "FAILED");
+    }
+}
+
 /* Replaces Task_t+0x30 for the guest's body: feeds that body the guest's input. */
 static void __fastcall guest_pretick(void *actor)
 {
@@ -469,6 +605,17 @@ static void maybe_spawn_guest(void)
         if (s_wasArriving && !arriving) s_arrived = 1;
         s_wasArriving = arriving;
     }
+    if (s_guestBody && in_field()) {
+        /* leash: keep the guest within LEASH of the host, so the midpoint camera window (and its
+         * actor culling, +-200 x +-120 units around the camera) always holds both players */
+        uint8_t *gb = (uint8_t *)s_guestBody, *hb = (uint8_t *)p[0];
+        int32_t *gx = (int32_t *)(gb + ACTOR_X), *gy = (int32_t *)(gb + ACTOR_Y);
+        int32_t hx = *(int32_t *)(hb + ACTOR_X), hy = *(int32_t *)(hb + ACTOR_Y);
+        if (*gx > hx + LEASH_X) *gx = hx + LEASH_X;
+        if (*gx < hx - LEASH_X) *gx = hx - LEASH_X;
+        if (*gy > hy + LEASH_Y) *gy = hy + LEASH_Y;
+        if (*gy < hy - LEASH_Y) *gy = hy - LEASH_Y;
+    }
     if (!cfg.spawn_guest || !s_arrived || s_guestBody || !in_field()) return;
     for (k = 1; k < 3; k++) if (!p[k]) { free = k; break; }
     if (free < 0) {
@@ -484,7 +631,8 @@ static void maybe_spawn_guest(void)
     *(int32_t *)(g + ACTOR_Y) = *(int32_t *)(host + ACTOR_Y);
     s_guestBody = g;
     wrap_guest_pretick();
-    mp_log("tick %u: guest body spawned in slot %d", s_tick, free);
+    if (s_havePendingGuest) guest_apply(&s_pendingGuest, g);
+    mp_log("tick %u: guest body spawned in slot %d%s", s_tick, free, s_havePendingGuest ? " (restored from sidecar)" : "");
 }
 
 /* The world exists from the moment a save is applied ... */
@@ -610,6 +758,7 @@ static void handle_packet(const uint8_t *buf, int n, SOCKADDR_IN *from)
             const PkHello *p = (const PkHello *)buf;
             PkWelcome w = { { MAGIC, PK_WELCOME }, PROTO, 0, 0, 0 };
             w.accepted = p->proto == PROTO && p->exeStamp == s_exeStamp && p->exeSize == s_exeSize;
+            s_peerGuestId = p->guestId;
             w.seed = s_seed;
             w.delay = cfg.delay;
             s_peer = *from; s_havePeer = 1;
@@ -691,7 +840,8 @@ static void net_poll(void)
         fl = sizeof from;
     }
     if (cfg.mode == MODE_GUEST && s_state == S_CONNECTING && GetTickCount() - s_lastHello > 500) {
-        PkHello hp = { { MAGIC, PK_HELLO }, PROTO, s_exeStamp, s_exeSize };
+        PkHello hp = { { MAGIC, PK_HELLO }, PROTO, s_exeStamp, s_exeSize, 0 };
+        hp.guestId = cfg.guest_id;
         net_send(&hp, sizeof hp);
         s_lastHello = GetTickCount();
     }
@@ -713,7 +863,6 @@ static int key_down(int vk)
 #define STORAGE_PRODUCT "Rune Factory 4 Special"
 typedef HRESULT (WINAPI *SHGetFolderPathAFn)(HWND, int, HANDLE, DWORD, LPSTR);
 static SHGetFolderPathAFn s_origSHGetFolderPathA;
-static char s_realStorage[MAX_PATH];     /* <appdata>\Rune Factory 4 Special */
 
 static int is_save_file(const char *name)
 {
@@ -838,6 +987,7 @@ static HRESULT WINAPI storage_hook(HWND hwnd, int csidl, HANDLE token, DWORD fla
         mp_log("storage base set to %s", cfg.storage);
     }
     snprintf(s_realStorage, sizeof s_realStorage, "%s\\%s", out, STORAGE_PRODUCT);
+    strcpy(s_effStorage, s_realStorage);
     if (cfg.mode != MODE_GUEST) return hr;
 
     snprintf(base, sizeof base, "%s\\rf4mp", s_dir);
@@ -856,6 +1006,7 @@ static HRESULT WINAPI storage_hook(HWND hwnd, int csidl, HANDLE token, DWORD fla
     snprintf(dst, sizeof dst, "%s\\Settings.plist", folder);
     CopyFileA(src, dst, FALSE);
     strcpy(out, base);
+    strcpy(s_effStorage, folder);
     mp_log("save folder redirected to %s", folder);
     return hr;
 }
@@ -946,6 +1097,66 @@ static void first_frame_rendezvous(void)
     set_title("Rune Factory 4 Special");
 }
 
+/* ------------------------------------------------------------------ camera */
+
+/* Simulation camera: Camera_TickFrame commits its follow focus (host + lead) via
+ * Camera_CommitTargetAndClampToBounds(state, focus). With a guest body in the field the focus becomes
+ * the midpoint of that focus and the guest, on both PCs (it is simulation state). */
+typedef uint64_t (__fastcall *CommitTargetFn)(void *state, const int32_t *focus);
+static uint64_t __fastcall commit_target_hook(void *state, const int32_t *focus)
+{
+    if (s_state == S_RUNNING && s_guestBody && in_field()) {
+        int32_t f[3];
+        uint8_t *g = (uint8_t *)s_guestBody;
+        f[0] = (int32_t)(((int64_t)focus[0] + *(int32_t *)(g + ACTOR_X)) / 2);
+        f[1] = (int32_t)(((int64_t)focus[1] + *(int32_t *)(g + ACTOR_Y)) / 2);
+        f[2] = focus[2];
+        return ((CommitTargetFn)RF4(RVA_Camera_CommitTargetAndClampToBounds))(state, f);
+    }
+    return ((CommitTargetFn)RF4(RVA_Camera_CommitTargetAndClampToBounds))(state, focus);
+}
+
+/* Per-PC view (render only): just before the top screen's view matrix is built from the 3D camera
+ * (g_currentCameraSettings, eye floats at +468/+472, look-at vector *(cam+1024) +32/+36), shift eye
+ * and look-at by this PC's player minus the simulation camera, clamped to the map bounds, eased;
+ * build the matrix; restore the four floats. Nothing the simulation reads is changed. */
+typedef void (__fastcall *BuildViewFn)(void *cam);
+static void __fastcall build_view_hook(void *cam)
+{
+    uint8_t *c = (uint8_t *)cam, *look, *me;
+    uint8_t *st = (uint8_t *)RF4(RVA_CameraState);
+    float want[2] = { 0, 0 }, saved[4];
+    int active = cfg.view_follow && s_state == S_RUNNING && s_guestBody && in_field() && c;
+    me = active ? (s_me ? (uint8_t *)s_guestBody : (uint8_t *)party()[0]) : NULL;
+    if (me) {
+        int32_t x = *(int32_t *)(me + ACTOR_X), y = *(int32_t *)(me + ACTOR_Y);
+        if (*(uint32_t *)st & 1) {     /* clamp like the game clamps its own target */
+            int32_t x0 = *(int32_t *)(st + CAM_BOUNDS_MIN), y0 = *(int32_t *)(st + CAM_BOUNDS_MIN + 4);
+            int32_t x1 = *(int32_t *)(st + CAM_BOUNDS_MAX), y1 = *(int32_t *)(st + CAM_BOUNDS_MAX + 4);
+            if (x < x0) x = x0; if (x > x1) x = x1;
+            if (y < y0) y = y0; if (y > y1) y = y1;
+        }
+        want[0] = (float)(x - *(int32_t *)(st + CAM_POS)) / 4096.0f;
+        want[1] = (float)(y - *(int32_t *)(st + CAM_POS + 4)) / 4096.0f;
+    }
+    s_viewOff[0] += (want[0] - s_viewOff[0]) * 0.25f;
+    s_viewOff[1] += (want[1] - s_viewOff[1]) * 0.25f;
+    if (!c || (s_viewOff[0] * s_viewOff[0] + s_viewOff[1] * s_viewOff[1]) < 0.01f) {
+        ((BuildViewFn)RF4(RVA_Camera_BuildViewMatrices))(cam);
+        return;
+    }
+    look = *(uint8_t **)(c + CAM3D_LOOKAT_PTR);
+    saved[0] = *(float *)(c + CAM3D_EYE); saved[1] = *(float *)(c + CAM3D_EYE + 4);
+    *(float *)(c + CAM3D_EYE) += s_viewOff[0]; *(float *)(c + CAM3D_EYE + 4) += s_viewOff[1];
+    if (look) {
+        saved[2] = *(float *)(look + LOOKAT_POS); saved[3] = *(float *)(look + LOOKAT_POS + 4);
+        *(float *)(look + LOOKAT_POS) += s_viewOff[0]; *(float *)(look + LOOKAT_POS + 4) += s_viewOff[1];
+    }
+    ((BuildViewFn)RF4(RVA_Camera_BuildViewMatrices))(cam);
+    *(float *)(c + CAM3D_EYE) = saved[0]; *(float *)(c + CAM3D_EYE + 4) = saved[1];
+    if (look) { *(float *)(look + LOOKAT_POS) = saved[2]; *(float *)(look + LOOKAT_POS + 4) = saved[3]; }
+}
+
 /* ------------------------------------------------------------------ RNG fence around rendering */
 
 /* The draw-list setup (skipped on slow frames) and the Muteki screen render (particles, UI redraw)
@@ -1002,6 +1213,35 @@ static void __fastcall video_input_hook(void *block)
         RF4V(uint32_t, RVA_VideoSkipEdgeWord) |= 0x200;
 }
 
+/* ------------------------------------------------------------------ local test mode */
+
+/* mode=local: one game, no network. The guest body is driven by a synthetic pad block: the stick
+ * words the player pre-tick mirrors (+0xE98D58 x / +0xE98D5A y, i16, full deflection 145) come from
+ * the numpad (8/2/4/6, when the window has focus) or, with RF4MP_LOCAL_WALK=1, from a fixed walk
+ * pattern (right, left, down, up, 150 ticks each, starting when the body spawns). Buttons stay up. */
+#define LOCAL_STICK 145
+static uint32_t s_localSpawnTick;
+
+static void local_guest_input(uint8_t *out)
+{
+    int x = 0, y = 0;
+    memcpy(out, s_shadow, PAD_BLOCK_SIZE);           /* keeps device/pad-count words sane */
+    memset(out + (0xE98D10 - RVA_PadBlock), 0, 0x0C); /* released / pressed / held edges */
+    memset(out + (0xE98D38 - RVA_PadBlock), 0, 4);    /* high bits */
+    memset(out + (0xE98D48 - RVA_PadBlock), 0, 0x14); /* key bits, analog bits, sticks */
+    if (key_down(VK_NUMPAD6)) x += LOCAL_STICK;
+    if (key_down(VK_NUMPAD4)) x -= LOCAL_STICK;
+    if (key_down(VK_NUMPAD2)) y += LOCAL_STICK;
+    if (key_down(VK_NUMPAD8)) y -= LOCAL_STICK;
+    if (!x && !y && s_guestBody && getenv("RF4MP_LOCAL_WALK")) {
+        uint32_t t = (s_tick - s_localSpawnTick) % 600;
+        if (t < 150) x = LOCAL_STICK; else if (t < 300) x = -LOCAL_STICK;
+        else if (t < 450) y = LOCAL_STICK; else y = -LOCAL_STICK;
+    }
+    *(int16_t *)(out + (0xE98D58 - RVA_PadBlock)) = (int16_t)x;
+    *(int16_t *)(out + (0xE98D5A - RVA_PadBlock)) = (int16_t)y;
+}
+
 /* ------------------------------------------------------------------ the tick hook */
 
 static void __fastcall tick_hook(void *block)
@@ -1019,7 +1259,39 @@ static void __fastcall tick_hook(void *block)
     memcpy(s_shadow, pad, PAD_BLOCK_SIZE);
     s_shadowValid = 1;
 
-    if (firstFrame) { firstFrame = 0; first_frame_rendezvous(); }
+    if (firstFrame) {
+        firstFrame = 0;
+        if (cfg.mode == MODE_LOCAL) { s_seed = RF4V(uint64_t, RVA_g_mmixRandomState); session_start(); }
+        else first_frame_rendezvous();
+    }
+    if (cfg.mode == MODE_LOCAL) {   /* one game: the host plays from the keyboard/pad, the guest is synthetic */
+        void *before = s_guestBody;
+        local_guest_input(s_curP1);
+        maybe_spawn_guest();
+        if (s_guestBody && s_guestBody != before) s_localSpawnTick = s_tick;
+        wrap_guest_pretick();
+        if (s_guestBody && getenv("RF4MP_LOCAL_SAVE_AT_TICK") && s_tick == (uint32_t)atoi(getenv("RF4MP_LOCAL_SAVE_AT_TICK"))
+            && s_curSlotFile > 0) {   /* test hook: the save path's capture + store, without the save menu */
+            GuestPayloadV1 g;
+            char path[MAX_PATH];
+            guest_capture(&g, (uint8_t *)s_guestBody);
+            sidecar_path(path, sizeof path, s_curSlotFile);
+            mp_log("tick %u: test save of guest record to slot file %d: %s", s_tick, s_curSlotFile,
+                   sidecar_store(path, guest_record_id(), (const uint8_t *)&g, sizeof g) ? "ok" : "FAILED");
+        }
+        if (getenv("RF4MP_TRACE") && s_guestBody && s_tick % 30 == 0) {
+            uint8_t *g = (uint8_t *)s_guestBody, *h = (uint8_t *)party()[0], *st = (uint8_t *)RF4(RVA_CameraState);
+            uint8_t *gs = *(uint8_t **)(g + ACTOR_STATS);
+            mp_log("  L%u host %d,%d guest %d,%d cam %d,%d view %.1f,%.1f guest lvl %u hp %d", s_tick,
+                   *(int32_t *)(h + ACTOR_X) >> 12, *(int32_t *)(h + ACTOR_Y) >> 12,
+                   *(int32_t *)(g + ACTOR_X) >> 12, *(int32_t *)(g + ACTOR_Y) >> 12,
+                   *(int32_t *)(st + CAM_POS) >> 12, *(int32_t *)(st + CAM_POS + 4) >> 12,
+                   s_viewOff[0], s_viewOff[1],
+                   gs ? (unsigned)*(uint16_t *)(gs + STATS_LEVEL) + 1 : 0, gs ? *(int32_t *)gs : -1);
+        }
+        s_tick++;
+        return;
+    }
     net_poll();
     if (s_inVideo) {   /* the movie loop returned: tell the peer, whose same movie is then skipped */
         s_inVideo = 0;
@@ -1118,7 +1390,7 @@ void mp_init(void)
     {
         char path[MAX_PATH];
         snprintf(path, sizeof path, "%s\\rf4mp_%s.log", s_dir,
-                 cfg.mode == MODE_HOST ? "host" : cfg.mode == MODE_GUEST ? "guest" : "solo");
+                 cfg.mode == MODE_HOST ? "host" : cfg.mode == MODE_GUEST ? "guest" : cfg.mode == MODE_LOCAL ? "local" : "solo");
         s_log = fopen(path, "w");
         snprintf(path, sizeof path, "%s\\rf4mp.ini", s_dir);
         fixes_apply(path);
@@ -1128,7 +1400,9 @@ void mp_init(void)
     s_exeStamp = nt->FileHeader.TimeDateStamp;
     s_exeSize = nt->OptionalHeader.SizeOfImage;
     s_me = cfg.mode == MODE_GUEST ? 1 : 0;
-    mp_log("rf4mp loaded: mode %s, exe %08X/%u", cfg.mode == MODE_HOST ? "host" : "guest", s_exeStamp, s_exeSize);
+    if (cfg.mode == MODE_LOCAL && getenv("RF4MP_VIEW") && !_stricmp(getenv("RF4MP_VIEW"), "guest")) s_me = 1;
+    mp_log("rf4mp loaded: mode %s, exe %08X/%u", cfg.mode == MODE_HOST ? "host" : cfg.mode == MODE_GUEST ? "guest" : "local",
+           s_exeStamp, s_exeSize);
 
     s_origInputTick = (InputTickFn)RF4(RVA_Input_TickPadStickPointerAndMotion);
     s_origPreTick = (PreTickFn)RF4(RVA_Player_PreTick);
@@ -1150,6 +1424,13 @@ void mp_init(void)
         if (ok != 3) mp_log("save-apply hooks: only %d/3", ok);
     }
     if (!hook_title_boot()) mp_log("title boot hook failed; the guest body may outlive a return to title");
+    if (!hook_call(RVA_LoadJustInitCallSite, RVA_rf3BackupLoadJustInit, (void *)load_just_init_hook)
+        || !hook_call(RVA_ContinueJustInitCallSite, RVA_rf3BackupContinueJustInit, (void *)continue_just_init_hook)
+        || !hook_call(RVA_SaveInitCallSite, RVA_rf3BackupSaveInit, (void *)save_init_hook))
+        mp_log("sidecar hooks failed; guest progress will not be saved");
+    if (!hook_call(RVA_CommitTargetCallSite, RVA_Camera_CommitTargetAndClampToBounds, (void *)commit_target_hook)
+        || !hook_call(RVA_BuildViewCallSite, RVA_Camera_BuildViewMatrices, (void *)build_view_hook))
+        mp_log("camera hooks failed; both screens follow the host");
     if (!hook_call(RVA_VideoLoopInputCallSite, RVA_Input_TickPadStickPointerAndMotion, (void *)video_input_hook))
         mp_log("movie hook failed; a player may wait out the other's movies");
     {

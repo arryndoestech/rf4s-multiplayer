@@ -2,7 +2,7 @@
 
 > **Purpose.** Architecture, milestones and the record of every RF4S.exe structure the mod touches.
 > **Verified** Every RVA below was read from the RF4S.exe IDB, and every patch site's bytes are checked at runtime before the mod writes them.
-> **Status.** 2026-10-20: two-instance loopback test passes. The guest joins at startup, both games run the title, the load, the arrival and the field in lockstep, the guest body spawns on the same tick on both, there are no desyncs, movies stay in sync and a 40 s stall survives. Not yet tested across two PCs or the internet.
+> **Status.** 2026-10-20: two-instance loopback passes (replica from boot, no desyncs). The shared midpoint camera, leash and guest sidecar (v1: stats, level/xp, skills, held item) are verified in single-instance `mode=local` (two instances on this VM crash VMware's graphics driver). Not yet tested across two PCs.
 
 ## 1. Goal
 
@@ -60,12 +60,28 @@ Why lockstep rather than replicating state:
 5. Write P0's block into the global pad block, and stash P1's block for the guest body's pre-tick wrapper.
 6. Spawn the guest body if needed (§6), then run the tick.
 
-### Camera (M3, todo)
+### Camera (M3)
 
 The camera position is simulation state. `Map_TickEntityArray`, `Actor_RecomputePerFrameVisibilityFlags`,
-weather and several script ops read `state` (+0xE980C0) +0x10/+0x14. Both PCs must therefore run an
-identical **sim camera**. The plan is a midpoint between the two players plus a leash, with a render-only
-offset toward the local player. Today both screens show the host-centred view.
+weather and several script ops read `state` (+0xE980C0) +0x10/+0x14, so both PCs run the same
+**simulation camera**.
+
+- **Shared midpoint camera (done).** `Camera_TickFrame` commits its follow focus (host + lead) through
+  `Camera_CommitTargetAndClampToBounds(state, focus)` (call at +0x9D9E7). With a guest body in the
+  field, the hook passes the midpoint of that focus and the guest instead. The game then clamps it to the
+  map bounds (`state` +0xAC / +0xB8, valid when `state` +0 bit 0) and eases toward it as usual.
+- **Leash (done).** Inside the lockstep tick, the guest is clamped to ±320 × ±160 world units of the host.
+  With the camera at the midpoint, each player then stays at least 40 units inside the 400 × 240 view,
+  and inside the actor culling window (`state.pos` ±200 × ±120, `Actor_RecomputePerFrameVisibilityFlags`
+  +0x9FA80), outside which actors are hidden and frozen.
+- **Per-PC view (built, off by default: `view_follow=0`).** It shifts the 3D camera's eye (+468/+472)
+  and look-at point (`*(cam+1024)` +32/+36) of `g_currentCameraSettings` (+0xE6E8E8) around
+  `sub_4CD910` (call +0x24614B, which builds the view, inverse and projection matrices at +752/+800/+848),
+  then restores them. It works for the world, but **the HUD is drawn through the same camera and slides
+  with it**. Doing it properly needs the world and HUD draw passes separated (todo).
+
+Verified in `mode=local`: host y 154 and guest y 354 gave a camera y of 254; the leash stopped the guest
+exactly at the limit; the HUD stays put with `view_follow=0`.
 
 ### Menus (M4, todo)
 
@@ -131,6 +147,13 @@ Every packet starts with `u32 magic 'RF4M'`, `u8 type`.
   `Player_CreatePlayerActorTask(g_gameMainTask)`. The body is placed beside the host (x + 0x8000, Q12).
 - **Input.** The body's `Task_t+0x30` pre-tick pointer is replaced by a wrapper that swaps the guest's
   pad block in around the real `Player_PreTick_InputMirrorRunFlagAndPassives`.
+- **Finding: the guest can trigger map exits.** Walking the guest body into a room exit warped the whole
+  party, and the guest body survived the transition. Whether a guest may lead warps is a rule still to
+  decide (M5).
+- **Finding: stats seeding.** A fresh guest body copies the host's last saved progression record.
+  `Equipment_ApplyBonuses`, run by `Actor_RecomputeAllStats` (call +0xADEB7), copies the global
+  `g_playerEquipmentBonus` (+0xE7294C) into stats+416, so an equipment change could overwrite the
+  guest's restored record with the host's. Swap the global around that call for the guest (M5).
 - **Known gaps (M5):**
   - It shares the host's inventory and equipment (ActorInner +1656..1672).
   - Party code treats it as a companion.
@@ -178,7 +201,23 @@ Each record is `{u64 guest_id, u32 size, payload}`:
   40 skills `{level, xp}`; 11 equipment `Save_Item_t`; the backpack (only filled slots, as
   `{u8 index, Save_Item_t}`); spells; the held item; and room for more fields by version.
 
-The runtime side (the guest body using its own bag, equipment and skills instead of the host's) is M5.
+**Implemented (v1 payload, `GuestPayloadV1`, 484 B):** live stats (stats+0..+27), the 100-byte
+progression record (stats+416..+515: level u16 at +440, xp u32 at +444), 40 skills `{u32 level, u32 xp}`
+behind actor+0x138, the held item (actor+496, 28 B), outfit (actor+488), gender (actor+568 bit
+0x8000000) and watering-can charges (ActorInner+1855).
+
+- **Which file:** taken from the region argument of `rf3BackupLoadJustInit` (call +0x157FB5) and
+  `rf3BackupContinueJustInit` (call +0x157F35). `g_sys_activeSlotByBank` is not written on Continue or on
+  save, so it can't be trusted.
+- **On load:** the record is read there and applied when the body spawns.
+- **On save:** `rf3BackupSaveInit(task, region)` (call +0x157A70, once per slot save on the main thread;
+  the slot body is built before it returns) writes the record for that region's file.
+- **Who reads it:** both PCs (the guest reads its redirected copy). The record is keyed by the guest ID
+  (generated once into `rf4mp.ini`, sent in HELLO).
+- **Verified (`mode=local`, test trigger `RF4MP_LOCAL_SAVE_AT_TICK`):** the capture wrote a 508-byte
+  file with a valid CRC. Patching its level to 50 brought the body back at level 50.
+- **Not yet exercised:** the real save-menu path. The bag and equipment still use the host's
+  `g_itemDatabase` (M5).
 
 ## 7. Quality-of-life fixes (`fixes.c`, every mode, also `mode=off`)
 
@@ -195,9 +234,9 @@ The runtime side (the guest body using its own bag, equipment and skills instead
 | M1 | Guest body spawned and driven by its own input | done (spawn verified; driving not yet seen in game) |
 | M2 | UDP lockstep, desync hash, stalls, keep-alive | done (loopback) |
 | M2b | Replica from boot: storage redirect, save-folder transfer, first-frame start, movie sync | done (loopback) |
-| M3 | Sim camera midpoint + per-PC render view, leash | todo |
+| M3 | Shared midpoint camera + leash; per-PC view | camera + leash done; per-PC view built but off (HUD moves) |
 | M4 | Menu ownership; guest-only menus; verify save-menu behaviour in sessions | todo |
-| M5 | Guest's own inventory, equipment and skills, persisted in the per-slot sidecar `rf4_sNN_mp.sav` (§6); slot-0 assumptions (talk, warp, bed, death) | todo (storage decided) |
+| M5 | Guest's own inventory, equipment and skills, persisted in the per-slot sidecar `rf4_sNN_mp.sav` (§6); slot-0 assumptions (talk, warp, bed, death) | sidecar v1 done (stats, level/xp, skills, held item); bag/equipment todo |
 | M6 | Desync recovery, relay or NAT punch, 3-player support | todo |
 
 ## 9. More than 2 players
@@ -206,6 +245,18 @@ Lockstep scales to N inputs (the host would relay). The engine does not: `g_play
 monster targeting, party loops and the camera scan exactly those. 3 players (host + 2 guests, no
 companion) fits as is. 4–8 would need bodies outside the party array and patches to targeting, hit
 detection and transitions.
+
+## 9a. Testing
+
+- **`mode=local`:** one game, no network. The guest body is driven by a synthetic pad block: the stick
+  words +0xE98D58/+0xE98D5A (full deflection 145) from the numpad, or a fixed walk pattern with
+  `RF4MP_LOCAL_WALK=1`. It covers spawn, leash, camera and sidecar.
+- **Test hooks:** `RF4MP_VIEW=guest` renders the guest's view; `RF4MP_LOCAL_SAVE_AT_TICK=N` runs the
+  save path's capture + store at tick N.
+- **Two-instance loopback:** covers the lockstep and the network. On this VM it has crashed the VMware
+  SVGA 3D driver (`vm3dmp.sys`), so prefer a second PC.
+- **Always use a copy of the saves.** `storage=<folder>` / `RF4MP_STORAGE` points the game at a base
+  folder that holds `Rune Factory 4 Special\`.
 
 ## 9b. Future: dedicated server (after everything runs)
 
@@ -256,6 +307,8 @@ All values were read from the IDB. Offsets are in bytes from the structure start
 | `g_saveSlotMetadata` | +0xE70990 | 164-byte rows [bank*20 + slot] | player and farm names (only copy on disk = rf4_sys.sav) |
 | `g_slotSave_checksum` | +0xE728F8 | u32 CRC + 140196-byte slot body | — |
 | `g_lastFrameTime` | +0xDEF550 | double | frame limiter |
+| `g_playerEquipmentBonus` | +0xE7294C | 100-byte record | the host's saved progression record (save file 0x54); seeds new player bodies |
+| `g_currentCameraSettings` | +0xE6E8E8 | 3D camera object | eye +468/+472/+476 (float), look-at `*(+1024)` +32.., matrices +752 view / +800 inverse / +848 projection |
 | `g_renderFrameCounter` | +0xE70490 | u32 | logging |
 | `g_coopPlayerTaskArray[3]`, `g_coopPlayerCount` | +0xE12D50, +0xE94F78 | — | dormant, not used |
 
@@ -293,7 +346,11 @@ All values were read from the IDB. Offsets are in bytes from the structure start
 | +0x54 | room/map id |
 | +0x58 / +0x5C | x / y (Q12) |
 | +0x9C | facing |
-| +0x130 | stats (hp at +0) |
+| +0x130 | stats (hp at +0; +416..+515 progression record: level u16 +440, xp u32 +444) |
+| +0x138 | skills -> 40 × {u32 level, u32 xp} |
+| +488 | outfit variant (u16) |
+| +496 | held item (Save_Item_t, 28 B) |
+| +568 | control flags (0x8000000 = Lest; 0x20000000 = outside the culling window) |
 | +0x1A8 | `ActorInner_t*` (players only, 0x7D0 bytes) |
 
 ### ActorInner_t (0x7D0 bytes)
@@ -305,7 +362,8 @@ All values were read from the IDB. Offsets are in bytes from the structure start
 | +0x0C / +0x10 | held / pressed (copied from the pad block by the pre-tick) |
 | +0x14 / +0x18 / +0x20 | analog, extra, high bits |
 | +0x24 / +0x28 | stick x / y |
-| +1656..+1672 | inventory, backpack and rune pointers (shared with the host) |
+| +1656..+1672 | inventory, backpack and rune pointers (shared with the host; the serializer reads `g_itemDatabase` directly) |
+| +1855 | watering-can charges (u8) |
 
 ### Title menu work (`TitleMenu_Tick` +0x13D800)
 
@@ -330,3 +388,7 @@ All values were read from the IDB. Offsets are in bytes from the structure start
 | frame limiter | +0x1A7C0 `FF 15` call → cave | every mode |
 | Return to Title fix | +0x157D84 `E8 B7 D4 FF FF` → NOP | every mode |
 | `Player_CreatePlayerActorTask(parent)` | +0x164980 | called to spawn the guest body |
+| slot load | +0x157FB5 (E8 `rf3BackupLoadJustInit` +0x80AB0), +0x157F35 (E8 `rf3BackupContinueJustInit` +0x81010) | remember the file, read the sidecar |
+| slot save | +0x157A70 (E8 `rf3BackupSaveInit` +0x80630) | write the sidecar |
+| camera focus commit | +0x9D9E7 (E8 `Camera_CommitTargetAndClampToBounds` +0x1AF440) | midpoint focus |
+| view build | +0x24614B (E8 `sub_4CD910` +0x1AD910) | per-PC view (off by default) |

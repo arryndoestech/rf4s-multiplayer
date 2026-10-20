@@ -62,6 +62,30 @@
 #define RVA_ReturnToTitleLabelCall      0x157D84  /* E8 call SaveLoadMenu_RefreshTitleLabelFont in rf3MenuSaveLoad_TickReturnToTitleFade */
 #define RVA_rf3BackupLoadDataApply      0x7F770   /* rf3BackupLoadDataApply(char is_continue) */
 
+/* sidecar: slot load / save */
+#define RVA_LoadJustInitCallSite        0x157FB5  /* E8 rf3BackupLoadJustInit(region) in SaveLoadMenu_DispatchAction */
+#define RVA_rf3BackupLoadJustInit       0x80AB0
+#define RVA_ContinueJustInitCallSite    0x157F35  /* E8 rf3BackupContinueJustInit(region) */
+#define RVA_rf3BackupContinueJustInit   0x81010
+#define RVA_SaveInitCallSite            0x157A70  /* E8 rf3BackupSaveInit(task, region 21..40) - slot save, main thread */
+#define RVA_rf3BackupSaveInit           0x80630
+
+/* camera */
+#define RVA_CameraState                 0xE980C0  /* CameraState_t `state` (368 B) */
+#define CAM_POS                         0x10      /* int32[3] Q12, the drawn centre */
+#define CAM_BOUNDS_MIN                  0xAC      /* int32[3] Q12; valid when flags (+0) bit 0 */
+#define CAM_BOUNDS_MAX                  0xB8
+#define RVA_CommitTargetCallSite        0x9D9E7   /* E8 in Camera_TickFrame */
+#define RVA_Camera_CommitTargetAndClampToBounds 0x1AF440  /* (state, const int32 focus[3]) */
+#define RVA_BuildViewCallSite           0x24614B  /* E8 in Renderer_BeginFrameSetupDualScreenDrawLists (top screen) */
+#define RVA_Camera_BuildViewMatrices    0x1AD910  /* sub_4CD910(cam): view +752, inverse +800, projection +848 */
+#define RVA_g_currentCameraSettings     0xE6E8E8  /* 3D camera object (top screen) */
+#define CAM3D_EYE                       468       /* float x, y, z: camera world translation */
+#define CAM3D_LOOKAT_PTR                1024      /* -> object with the look-at point */
+#define LOOKAT_POS                      32        /* float x, y, z */
+#define LEASH_X                         (320 << 12)  /* guest within +-320 x +-160 world units of the host: */
+#define LEASH_Y                         (160 << 12)  /* each player then stays >= 40 units inside the 400x240 view */
+
 /* ---- struct offsets ---- */
 #define TASK_FLAGS          0x20
 #define TASK_HOOK_PRE_TICK  0x30
@@ -73,9 +97,16 @@
 #define ACTOR_Y             0x5C   /* Q12 */
 #define ACTOR_FACING        0x9C
 #define ACTOR_STATS         0x130
+#define ACTOR_SKILLS        0x138   /* -> 40 x {u32 level, u32 xp} (400 B allocated) */
+#define ACTOR_OUTFIT        488     /* u16 outfit variant */
+#define ACTOR_HELD_ITEM     496     /* Save_Item_t held in hand, 28 B */
+#define ACTOR_CONTROL_FLAGS 568     /* bit 0x8000000 = Lest (clear = Frey) */
+#define STATS_RECORD        416     /* 100-byte progression record (EquipmentBonusRecord_t) */
+#define STATS_LEVEL         440     /* u16 level (record +24) */
 #define ACTOR_INNER         0x1A8
 
 #define INNER_SLOT_INDEX    0x08
+#define INNER_WATERING_CAN  1855
 
 #define CALENDAR_HASH_BYTES 64
 #define GAMEFLAGS_BYTES     832
