@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include "options.h"
 
 typedef struct { const char *key, *label; int session, def; } OptDesc;
@@ -28,15 +29,30 @@ static volatile LONG s_val[OPT_COUNT];
 static volatile LONG s_version;
 static volatile LONG s_isGuest;
 static char s_ini[MAX_PATH];
+static volatile LONG s_model;   /* [mp] model: this PC's character (charmodel.c) */
 
 void options_load(const char *ini, int isGuest)
 {
     int i;
+    char env[16];
     strncpy(s_ini, ini, sizeof s_ini - 1);
     s_isGuest = isGuest;
     for (i = 0; i < OPT_COUNT; i++)
         s_val[i] = GetPrivateProfileIntA("options", s_desc[i].key, s_desc[i].def, s_ini) != 0;
+    s_model = GetPrivateProfileIntA("mp", "model", 0, s_ini);
+    if (GetEnvironmentVariableA("RF4MP_MODEL", env, sizeof env)) s_model = atoi(env);
     InterlockedIncrement(&s_version);
+}
+
+int options_model(void) { return (int)s_model; }
+
+void options_set_model(int id)
+{
+    char v[16];
+    if (s_model == id) return;
+    s_model = id;
+    snprintf(v, sizeof v, "%d", id);
+    WritePrivateProfileStringA("mp", "model", v, s_ini);
 }
 
 int  options_get(int id)      { return id >= 0 && id < OPT_COUNT ? (int)s_val[id] : 0; }

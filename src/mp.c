@@ -34,6 +34,7 @@
 #include "events.h"
 #include "upnp.h"
 #include "companions.h"
+#include "charmodel.h"
 
 uint8_t *g_base;
 
@@ -352,7 +353,7 @@ static int capture_self(GuestPayload *g)
     if (stats) { memcpy(g->stats_live, stats, 28); memcpy(g->record, stats + STATS_RECORD, 100); }
     if (skills) memcpy(g->skills, skills, 320);
     memcpy(g->held, actor + ACTOR_HELD_ITEM, 28);
-    g->outfit = *(uint16_t *)(actor + ACTOR_OUTFIT);
+    g->outfit = (uint16_t)charmodel_real_outfit(*(uint16_t *)(actor + ACTOR_OUTFIT));
     g->is_frey = (*(uint32_t *)(actor + ACTOR_CONTROL_FLAGS) & 0x8000000) == 0;
     if (inner) g->watering_can = inner[INNER_WATERING_CAN];
     for (i = 0; i < EQUIP_SLOTS; i++) memcpy(g->equip[i], pe + PAGE_HDR + SLOT_SIZE * i, ITEM_REC);
@@ -378,6 +379,7 @@ static void apply_self(const GuestPayload *g)
     uint8_t *actor = (uint8_t *)party()[0], *stats, *skills, *inner, *pe = item_page(0), *pb = item_page(1), *pr = item_page(2);
     int i;
     if (!actor || !pe || !pb || !pr) return;
+    charmodel_suspend();
     stats = *(uint8_t **)(actor + ACTOR_STATS); skills = *(uint8_t **)(actor + ACTOR_SKILLS);
     inner = *(uint8_t **)(actor + ACTOR_INNER);
     for (i = 0; i < EQUIP_SLOTS; i++) {
@@ -420,6 +422,7 @@ static void apply_self(const GuestPayload *g)
     ((PreTickFn)RF4(RVA_Actor_ReapplyEquipmentAndRecomputeStats))(actor);   /* models, quick-slots, stats */
     if (g && stats) memcpy(stats, g->stats_live, 28);                        /* current HP/RP after the recompute */
     ((PreTickFn)RF4(RVA_Player_PostLoadRefreshEquippedSlots))(actor);       /* HUD icons */
+    charmodel_resume();
 }
 
 /* ------------------------------------------------------------------ network messages */
@@ -733,7 +736,9 @@ static void __fastcall save_init_hook(void *task, uint64_t region)
 {
     char path[MAX_PATH];
     int n = file_no_for_region((unsigned)(uint16_t)region), i;
+    charmodel_presave();
     ((SaveInitFn)RF4(RVA_rf3BackupSaveInit))(task, region);
+    charmodel_postsave();
     if (n < 0) return;
     if (cfg.mode == MODE_GUEST) { upload_self(1); mp_log("saved: your character was sent to the host (the host's save keeps it)"); return; }
     s_curSlotFile = n;
@@ -1492,6 +1497,7 @@ static void __fastcall tick_hook(void *block)
     }
     track_arrival();
     GUARDED("hud", hud_tick());
+    GUARDED("charmodel", charmodel_tick());
     {
         static int f9;
         int k = key_down(VK_F9) != 0;
@@ -1607,6 +1613,7 @@ void mp_init(void)
     }
     if (!puppet_install()) mp_log("puppets disabled (unexpected code bytes)");
     if (!companions_install()) mp_log("companion puppets disabled (unexpected code bytes)");
+    charmodel_install();
     sleep_install();
     mp_log("hooks installed");
 }

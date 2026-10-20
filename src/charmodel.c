@@ -1,0 +1,690 @@
+/* charmodel.c: "play as any character" (see charmodel.h and DESIGN.md).
+ *
+ * Model side: Player_TransformToCharacterById (+0x165EB0) does what the game's own appearance change
+ * does: actor +0x0C = char, scale +0x88 = rf3NpcParam rec +28, model_res_id +0x220 = rec +300 + 933
+ * (char < 48 or >= 254) / + 12584 (48..253), +0x22C = model + 1, anim base +0x222 = 14497 / 14255 by
+ * rec +60, then Actor_SpawnCharacterChangeTransformTask (the "char_change" task attaches +0x220, or
+ * +0x22C - 1 + outfit when actor +488 != 0, two frames later), Actor_ReapplyEquipmentAndRecomputeStats,
+ * Actor_RecomputeStats. Revert = the same function with 0 (only valid while transformed: it flips
+ * Lest/Frey by the current model).
+ *
+ * Crash guards: the outfit variant is "model + outfit - 1", which for any costume lands on another file
+ * (the next NPC, a clip, a texture). So while a costume is on, actor +488 = 0 (the real outfit is kept
+ * here and written back into the record's bits 18..23) and +0x22C = 933, which makes
+ * Actor_ApplyNpcOutfitVariant (+0xA49B0: wardrobe, swimsuit festival, script op 25/26) return at once.
+ *
+ * Clip side (own-rig characters only): see cm_posttick. Every clip of a monster set is
+ * set +0 .. +n-1, set = rec +302 + 12584, and the game's ladder is shared with the human one up to
+ * index 12 (wait, fidget, walk, run, 4 hurts, 3 knockdowns, getup, lie); index 13 + k = attack k
+ * (Actor_BeginAttackOrSkill: ordinal = anim_offset + 14). */
+#include <windows.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "rf4s.h"
+#include "patch.h"
+#include "options.h"
+#include "charmodel.h"
+
+/* ---------------------------------------------------------------- RF4S.exe RVAs */
+#define CM_RVA_g_playerActor                0xE15078  /* Actor_t*[3] */
+#define CM_RVA_g_currentMapTask             0xE15188
+#define CM_RVA_g_currentScene               0xE98FA8
+#define CM_RVA_g_globalGameStateFlags       0xE94F6C
+#define CM_RVA_g_playerAppearanceCharId     0xE9AC38  /* u32: the save's own appearance change (slot +0x20740) */
+#define CM_RVA_g_playerEquipmentBonus       0xE7294C  /* 100-byte record; +32 equip_flags (outfit bits 18..23) */
+#define CM_RVA_g_fileArchivePathTable       0x57AD30  /* 18179 x 256 B UTF-16 "rom:/..." paths, by file index */
+
+#define CM_RVA_Player_TransformToCharacterById 0x165EB0 /* (actor, u16 char): 0 = back to Lest/Frey */
+#define CM_RVA_Player_PostTick              0x165D10  /* Player_PostTick_StatusDamageAndFloatingWidget: task +0x40 of the player */
+#define CM_RVA_Sprite_Tick3DAnimations_Type1 0x1BAD90 /* (model): advance +392 by +384, sample +368, write the pose */
+#define CM_RVA_Actor_FreeAnimObject         0x1B6710  /* (model): frees the anim object at +368 */
+#define CM_RVA_Actor_ApplyAnimArchiveToWidget 0x1B6390 /* (model, clip data): (re)builds the anim object at +368 */
+#define CM_RVA_nsFileArchive_Load           0x241A50  /* (index, flags, 0, 0) -> data, refcounted */
+#define CM_RVA_nsFileArchive_Release        0x241B80  /* (index, 0) */
+#define CM_RVA_Text_LoadStringFromArchive   0x232290  /* (TextBuffer*, archive, entry, 0) */
+#define CM_RVA_Memory_Free                  0x1B1410  /* (0, ptr) */
+
+#define CM_ARC_NPC_PARAM    14812   /* rom:/param/rf3NpcParam.bin: record = data + 308*id + 28 */
+#define CM_ARC_NPC_NAMES    16369   /* rom:/textAndData/text/rf3TxtNpc_split2_1 (.jpn id; the game swaps the locale), entry = char id */
+#define CM_PARAM_COUNT      392
+#define CM_PATHS            18179
+
+static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; } s_sig[] = {
+    { CM_RVA_Player_TransformToCharacterById, 16, {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xEC,0x20,0x0F}, "Player_TransformToCharacterById" },
+    { CM_RVA_Player_PostTick,               16, {0x48,0x89,0x5C,0x24,0x18,0x57,0x48,0x83,0xEC,0x20,0x48,0x8B,0xB9,0xA8,0x01,0x00}, "Player_PostTick_StatusDamageAndFloatingWidget" },
+    { CM_RVA_Sprite_Tick3DAnimations_Type1, 16, {0x40,0x53,0x48,0x83,0xEC,0x30,0xF7,0x05,0xF0,0x57,0xC6,0x00,0x00,0x01,0x00,0x00}, "Sprite_Tick3DAnimations_Type1" },
+    { CM_RVA_Actor_FreeAnimObject,          16, {0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x20,0x48,0x8B,0x99,0x70,0x01,0x00}, "Actor_FreeAnimObject" },
+    { CM_RVA_Actor_ApplyAnimArchiveToWidget,10, {0x48,0x85,0xC9,0x0F,0x84,0x6B,0x03,0x00,0x00,0x55}, "Actor_ApplyAnimArchiveToWidget" },
+    { CM_RVA_nsFileArchive_Load,            10, {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C,0x24,0x10}, "nsFileArchive_Load" },
+    { CM_RVA_nsFileArchive_Release,         10, {0x40,0x53,0x57,0x41,0x56,0x48,0x83,0xEC,0x40,0x48}, "nsFileArchive_Release" },
+    { CM_RVA_Text_LoadStringFromArchive,    12, {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x6C,0x24,0x18,0x57,0x48}, "Text_LoadStringFromArchive" },
+    { CM_RVA_Memory_Free,                   12, {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x54,0x24,0x10,0x57,0x48}, "Memory_Free" },
+};
+
+/* ---------------------------------------------------------------- offsets */
+#define A_TASK          0x000
+#define A_CHAR_ALT      0x00C   /* written by the transform (current appearance char) */
+#define A_NODE          0x018
+#define A_MODEL         0x020
+#define A_STATS         0x130
+#define A_ANIM_ORD      0x1CC   /* anim ordinal (Player_StartAnimSequence) */
+#define A_ANIM_ID       0x1D0   /* bound clip file index */
+#define A_MODEL_RES     0x1D8   /* attached model file index */
+#define A_OUTFIT        0x1E8   /* u16 */
+#define A_MODEL_BASE    0x220   /* u16 model_res_id */
+#define A_ANIM_BASE     0x222   /* u16 */
+#define A_OUTFIT_BASE   0x22C   /* i32 */
+#define A_CONTROL       0x238   /* 0x8000000 Lest, 0x4 char change pending */
+#define T_POST_TICK     0x040
+#define T_WORK          0x0B0
+
+#define M_FLAGS         8       /* bit 1 paused, bit 2 loop, bit 3 ended */
+#define M_ARCHIVE       168     /* bound clip data */
+#define M_ATTACHED      352
+#define M_ANIM          368     /* N3DSkeletalAnimationObject* */
+#define M_ANIM2         376     /* secondary (material) animation */
+#define M_RATE          384
+#define M_TIME_PREV     388
+#define M_TIME          392
+#define ANIMOBJ_RES     56      /* -> resource; resource +8 = end time (float) */
+
+#define STATS_RECORD_FLAGS 448  /* record +32: equip_flags, outfit bits 18..23 */
+#define STATS_EQ_TASK   248     /* +248/+256/+264 "equip" Task_t* */
+#define EQW_HIDE        0x20000u /* equip task work +32: HeldItemSpriteTask_TickMain forces the model hidden */
+
+#define CF_LEST         0x8000000u
+#define CF_CHAR_CHANGE  0x4u
+#define GSF_BUSY        (0x8000000u | 0x800000u | 0x400000u | 0x1000u)   /* fade, arriving, not in game */
+#define OUTFIT_LOCK     933     /* +0x22C value that makes Actor_ApplyNpcOutfitVariant return */
+#define HUMAN_CLIPS     242     /* 14497..14738 / 14255..14496 */
+#define TIME_SENTINEL   (-12345.0f)
+
+#define AT(T, p, off) (*(T *)((uint8_t *)(p) + (off)))
+
+typedef void  (__fastcall *ActorFn)(void *actor);
+typedef void *(__fastcall *TransformFn)(void *actor, uint16_t chr);
+typedef void  (__fastcall *ApplyAnimFn)(void *model, void *archive);
+typedef void *(__fastcall *LoadFn)(int index, int flags, int64_t a3, int64_t a4);
+typedef void  (__fastcall *ReleaseFn)(int index, int a2);
+typedef struct { char *ptr; uint32_t len; uint32_t pad; } TextBuffer;
+typedef char  (__fastcall *LoadStrFn)(TextBuffer *out, unsigned int archive, int64_t entry, int64_t unused);
+typedef void  (__fastcall *MemFreeFn)(int64_t pool, void *ptr);
+
+/* ---------------------------------------------------------------- the list */
+typedef struct {
+    uint16_t id;
+    uint16_t model;      /* file index of the .bfres */
+    uint16_t clipBase;   /* own rig: first clip; 0 for the human rig */
+    uint8_t  nClips;     /* own rig: clips in the set */
+    uint8_t  kind;       /* 0 default, 1 human rig, 2 own rig */
+    char     name[48];
+} Entry;
+
+#define MAX_ENTRIES 400
+static Entry s_list[MAX_ENTRIES];
+static volatile LONG s_listReady;
+static int s_count;
+
+/* ---------------------------------------------------------------- state */
+static int  s_ok;
+static volatile LONG s_want;     /* chosen char id */
+static volatile LONG s_suspended;
+static int  s_test;              /* RF4MP_TEST_MODEL: not stored */
+static int  s_cur;               /* char id applied by us (0 = none) */
+static const Entry *s_entry;     /* entry of s_cur */
+static uint8_t *s_actor;         /* the actor s_cur was applied to */
+static uint16_t s_realOutfit;
+static int  s_fails, s_lastTry;
+static uint32_t s_frame;
+static int  s_remapOff;          /* a fault in the clip remap: off for the session */
+static int  s_leaks;
+static int  s_settled;           /* field up, no fade / arrival (set by charmodel_tick) */
+static uint8_t *s_wrapTask;      /* task whose +0x40 we replaced */
+static struct { uint8_t *task; int had; } s_hide[3];
+
+/* the monster clip sampled on top of the human one */
+static struct {
+    uint8_t *model;      /* model the object was built for */
+    void    *obj;        /* N3DSkeletalAnimationObject (our own; never in +368 outside our calls) */
+    uint16_t clip;       /* bound clip (we hold one archive ref) */
+    uint32_t lastH;      /* the game's clip the last sample followed */
+    float    phase;      /* loop clock in the monster clip */
+    float    lastT, lastRate;
+    int      loop, valid;
+} s_m;
+
+static uint8_t **party(void) { return (uint8_t **)RF4(CM_RVA_g_playerActor); }
+static uint32_t gsf(void)    { return RF4V(uint32_t, CM_RVA_g_globalGameStateFlags); }
+
+static const wchar_t *path_of(uint32_t idx)
+{
+    if (!idx || idx >= CM_PATHS) return L"";
+    return (const wchar_t *)RF4(CM_RVA_g_fileArchivePathTable + 256u * idx);
+}
+
+static int path_ends(uint32_t idx, const wchar_t *ext)
+{
+    const wchar_t *p = path_of(idx);
+    size_t n = wcsnlen(p, 127), e = wcslen(ext);
+    return n > e && !_wcsicmp(p + n - e, ext);
+}
+
+/* the path table is where this exe keeps it (checked once); if not, every id passes, as before */
+static int table_ok(void)
+{
+    static int ok = -1;
+    if (ok < 0) ok = !wcsncmp(path_of(CM_ARC_NPC_PARAM), L"rom:/param/rf3NpcParam.bin", 26);
+    return ok;
+}
+
+int charmodel_is_model_file(uint32_t idx) { return !table_ok() || path_ends(idx, L".bfres"); }
+int charmodel_is_clip_file(uint32_t idx)  { return !table_ok() || path_ends(idx, L".bfskl"); }
+
+/* ---------------------------------------------------------------- building the list (game thread) */
+
+static void load_name(int id, char *out, int n)
+{
+    TextBuffer tb = { NULL, 0, 0 };
+    char *at;
+    out[0] = 0;
+    ((LoadStrFn)RF4(CM_RVA_Text_LoadStringFromArchive))(&tb, CM_ARC_NPC_NAMES, id, 0);
+    if (tb.ptr) {
+        strncpy_s(out, n, tb.ptr, _TRUNCATE);
+        ((MemFreeFn)RF4(CM_RVA_Memory_Free))(0, tb.ptr);
+    }
+    if ((at = strstr(out, "\xEF\xBC\xA0")) != NULL) *at = 0;   /* a fullwidth @ control token */
+    {
+        size_t k = strlen(out);
+        while (k && (out[k - 1] == ' ' || out[k - 1] == '\n' || out[k - 1] == '\r')) out[--k] = 0;
+    }
+}
+
+/* the clip set of an own-rig character: consecutive .bfskl files sharing the first one's name stem
+ * ("rom:/mons/M18_0_" for M18_0_00.bfskl) */
+static int count_clips(uint16_t base)
+{
+    const wchar_t *p0 = path_of(base);
+    size_t n = wcsnlen(p0, 127), stem;
+    int k;
+    if (n < 9 || _wcsicmp(p0 + n - 8, L"00.bfskl")) return path_ends(base, L".bfskl") ? 1 : 0;
+    stem = n - 8;
+    for (k = 1; k < 64; k++) {
+        const wchar_t *p = path_of(base + k);
+        if (!path_ends(base + k, L".bfskl") || wcsncmp(p, p0, stem)) break;
+    }
+    return k;
+}
+
+static void build_list(void)
+{
+    const uint8_t *data = (const uint8_t *)((LoadFn)RF4(CM_RVA_nsFileArchive_Load))(CM_ARC_NPC_PARAM, 2, 0, 0);
+    int id, i, n = 0;
+    if (!data) return;
+    memset(s_list, 0, sizeof s_list);
+    s_list[0].kind = 0;
+    strcpy_s(s_list[0].name, sizeof s_list[0].name, "Default (your save's character)");
+    n = 1;
+    for (int pass = 1; pass <= 2; pass++) {   /* human rigs first, then own rigs */
+        for (id = 1; id < CM_PARAM_COUNT && n < MAX_ENTRIES; id++) {
+            const uint8_t *rec = data + 308 * id + 28;   /* = the CharTemplate (Char_GetTemplate) */
+            int16_t mi = *(const int16_t *)(rec + 272), si = *(const int16_t *)(rec + 274);
+            uint16_t model, clip = 0;
+            int kind, nc = 0, dup = 0;
+            Entry *e;
+            if (mi == -1 || si == 0) continue;
+            model = (uint16_t)(mi + ((uint16_t)(id - 48) <= 0xCD ? 12584 : 933));   /* as the transform computes it */
+            if (!path_ends(model, L".bfres")) continue;                             /* texture rows crash Resource_AttachToTask */
+            if (model == 1217 || model == 1233) continue;                           /* Lest / Frey themselves ("Earthmate" 310/311) */
+            kind = si == -1 ? 1 : 2;
+            if (kind != pass) continue;
+            if (kind == 2) {
+                clip = (uint16_t)(si + 12584);
+                nc = count_clips(clip);
+                if (nc < 4) continue;                                               /* no walk/run: not playable */
+            }
+            for (i = 1; i < n; i++)   /* the same body twice (travellers, soldiers, re-used bosses) */
+                if (s_list[i].model == model && s_list[i].clipBase == clip) { dup = 1; break; }
+            if (dup) continue;
+            e = &s_list[n];
+            e->id = (uint16_t)id;
+            e->model = model;
+            e->clipBase = clip;
+            e->nClips = (uint8_t)nc;
+            e->kind = (uint8_t)kind;
+            load_name(id, e->name, sizeof e->name);
+            if (!e->name[0] || e->name[0] == '?') snprintf(e->name, sizeof e->name, "%s (%d)", e->name[0] ? e->name : "Character", id);
+            else
+                for (i = 1; i < n; i++)
+                    if (!strcmp(s_list[i].name, e->name)) {
+                        char tmp[48];
+                        snprintf(tmp, sizeof tmp, "%s (%d)", e->name, id);
+                        strcpy_s(e->name, sizeof e->name, tmp);
+                        break;
+                    }
+            n++;
+        }
+    }
+    ((ReleaseFn)RF4(CM_RVA_nsFileArchive_Release))(CM_ARC_NPC_PARAM, 0);
+    s_count = n;
+    MemoryBarrier();
+    InterlockedExchange(&s_listReady, 1);
+    mp_log("charmodel: %d characters", n - 1);
+}
+
+static const Entry *entry_of(int id)
+{
+    int i;
+    if (!s_listReady || id <= 0) return NULL;
+    for (i = 1; i < s_count; i++) if (s_list[i].id == id) return &s_list[i];
+    return NULL;
+}
+
+/* ---------------------------------------------------------------- clip mapping */
+
+/* human clip index (file - anim base, DESIGN: 00_000 .. 00_500) -> index in a monster set */
+static int map_index(int h, int n)
+{
+    int idx, atk = n > 13 ? n - 13 : 0;
+    if (h < 0 || h >= HUMAN_CLIPS) idx = 0;
+    else if (h <= 12) idx = h;                                    /* wait, fidget, walk, run, hurts, downs, getup, lie */
+    else switch (h) {
+        case 14: case 22: case 37: case 43: case 51: case 55: case 73: case 91: case 103:
+        case 115: case 131: case 154: case 156: case 184:
+            idx = 2; break;                                       /* walks (holding, charging, climbing, umbrella) */
+        case 15: case 33: case 157: case 182:
+            idx = 3; break;                                       /* runs */
+        case 16: case 18: case 19: case 20: case 25: case 26:
+        case 36: case 42: case 50: case 54: case 72: case 90: case 102: case 114: case 130: case 153: case 183:
+            idx = 1; break;                                       /* take, put, set, eat, pick up; charging */
+        case 31: case 237: case 240:
+            idx = 8; break;                                       /* down, damage down, fall */
+        case 234: case 235: case 236:
+            idx = 10; break;                                      /* faint */
+        default:
+            if ((h >= 27 && h <= 30) || (h >= 34 && h <= 154) || (h >= 158 && h <= 181))
+                idx = atk ? 13 + h % atk : 1;                     /* tools, weapons, spells, specials */
+            else
+                idx = 0;                                          /* hold, sleep, ride, emotes, talk */
+            break;
+    }
+    if (idx >= n) idx = (idx >= 13 && n > 1) ? 1 : 0;
+    return idx;
+}
+
+static float clip_len(void *obj)
+{
+    uint8_t *res = obj ? AT(uint8_t *, obj, ANIMOBJ_RES) : NULL;
+    return res ? (float)(int)AT(float, res, 8) : 0.0f;
+}
+
+/* ---------------------------------------------------------------- the monster anim object */
+
+/* Free our object through the game's own Actor_FreeAnimObject (swapped into +368 for the call). Only
+ * while the model it was built for is still alive; otherwise it is lost (a few KB). */
+static void free_m(uint8_t *liveModel)
+{
+    if (s_m.obj) {
+        if (liveModel && s_m.model == liveModel) {
+            void *keep = AT(void *, liveModel, M_ANIM);
+            AT(void *, liveModel, M_ANIM) = s_m.obj;
+            ((ActorFn)RF4(CM_RVA_Actor_FreeAnimObject))(liveModel);
+            AT(void *, liveModel, M_ANIM) = keep;
+        } else {
+            s_leaks++;
+            mp_log("charmodel: model rebuilt under the costume clip; one anim object dropped (%d so far)", s_leaks);
+        }
+    }
+    if (s_m.clip) ((ReleaseFn)RF4(CM_RVA_nsFileArchive_Release))(s_m.clip, 0);
+    memset(&s_m, 0, sizeof s_m);
+}
+
+/* Bind `clip` into our object with the game's Actor_ApplyAnimArchiveToWidget: our object is swapped into
+ * +368 for the call (NULL the first time: the game allocates one) and every field it writes is restored. */
+static int bind_m(uint8_t *model, uint16_t clip)
+{
+    void *arc, *obj, *was;
+    uint8_t save[8];
+    uint32_t flags;
+    float rate;
+    void *arcPtr;
+    if (!AT(void *, model, M_ATTACHED) || !charmodel_is_clip_file(clip)) return 0;
+    if (s_m.obj && s_m.model != model) free_m(NULL);   /* built for an older model: lost */
+    arc = ((LoadFn)RF4(CM_RVA_nsFileArchive_Load))(clip, 0x40, 0, 0);
+    if (!arc) return 0;
+    was = AT(void *, model, M_ANIM);
+    arcPtr = AT(void *, model, M_ARCHIVE);
+    flags = AT(uint32_t, model, M_FLAGS);
+    rate = AT(float, model, M_RATE);
+    memcpy(save, (uint8_t *)model + M_TIME_PREV, 8);
+    AT(void *, model, M_ANIM) = s_m.obj;
+    ((ApplyAnimFn)RF4(CM_RVA_Actor_ApplyAnimArchiveToWidget))(model, arc);
+    obj = AT(void *, model, M_ANIM);
+    AT(void *, model, M_ANIM) = was;
+    AT(void *, model, M_ARCHIVE) = arcPtr;
+    AT(uint32_t, model, M_FLAGS) = flags;
+    AT(float, model, M_RATE) = rate;
+    memcpy((uint8_t *)model + M_TIME_PREV, save, 8);
+    if (!obj) { ((ReleaseFn)RF4(CM_RVA_nsFileArchive_Release))(clip, 0); return 0; }
+    if (s_m.clip) ((ReleaseFn)RF4(CM_RVA_nsFileArchive_Release))(s_m.clip, 0);
+    s_m.obj = obj;
+    s_m.model = model;
+    s_m.clip = clip;
+    s_m.phase = 0;
+    return 1;
+}
+
+/* Sample our object at time t into the model's pose buffer: Sprite_Tick3DAnimations_Type1 with our
+ * object in +368, no secondary animation, a tiny rate (pre-subtracted) and the loop bit (no clamp, no
+ * "ended" bit); every field it touches is restored, so the game's clip keeps its own time and flags. */
+static void sample_m(uint8_t *model, float t)
+{
+    void *a1 = AT(void *, model, M_ANIM), *a2 = AT(void *, model, M_ANIM2);
+    uint32_t flags = AT(uint32_t, model, M_FLAGS);
+    float rate = AT(float, model, M_RATE), tp = AT(float, model, M_TIME_PREV), tc = AT(float, model, M_TIME);
+    const float rs = 1.0f / 1024;
+    AT(void *, model, M_ANIM) = s_m.obj;
+    AT(void *, model, M_ANIM2) = NULL;
+    AT(float, model, M_RATE) = rs;
+    AT(float, model, M_TIME) = t - rs;
+    AT(uint32_t, model, M_FLAGS) = (flags | 4u) & ~2u;
+    ((ActorFn)RF4(CM_RVA_Sprite_Tick3DAnimations_Type1))(model);
+    AT(void *, model, M_ANIM) = a1;
+    AT(void *, model, M_ANIM2) = a2;
+    AT(float, model, M_RATE) = rate;
+    AT(float, model, M_TIME_PREV) = tp;
+    AT(float, model, M_TIME) = tc;
+    AT(uint32_t, model, M_FLAGS) = flags;
+}
+
+static void remap(uint8_t *a, uint8_t *model, int ticked)
+{
+    const Entry *e = s_entry;
+    uint32_t hid = AT(uint32_t, a, A_ANIM_ID);
+    int base = AT(uint16_t, a, A_ANIM_BASE);
+    uint16_t want;
+    void *hobj;
+    float lh, lm, rate, t;
+    if (!e || e->kind != 2 || !s_settled || !AT(void *, model, M_ATTACHED)) return;   /* no new object while a map may be torn down */
+    if (hid != s_m.lastH) { s_m.lastH = hid; ticked = 1; }   /* a new game clip wrote its first pose: cover it */
+    want = (uint16_t)(e->clipBase + map_index(hid ? (int)hid - base : -1, e->nClips));
+    if (!s_m.obj || s_m.model != model || s_m.clip != want) {
+        if (!bind_m(model, want)) { s_m.valid = 0; return; }
+        ticked = 1;   /* the bind wrote the clip's first pose: draw the mapped time now */
+    }
+    if (!ticked) return;   /* the game did not tick the clip (hit-stop, paused): the pose buffer still holds ours */
+    hobj = AT(void *, model, M_ANIM);
+    lh = clip_len(hobj);
+    lm = clip_len(s_m.obj);
+    rate = AT(float, model, M_RATE);
+    if (lm <= 0) return;
+    if ((AT(uint32_t, model, M_FLAGS) & 4u) || lh <= 0) {   /* looping (walk, run, idle): the monster clip at its own pace */
+        s_m.phase += rate;
+        while (s_m.phase >= lm) s_m.phase -= lm;
+        if (s_m.phase < 0) s_m.phase = 0;
+        t = s_m.phase;
+        s_m.lastRate = rate;
+        s_m.loop = 1;
+    } else {                                                 /* one-shot: stretched over the human clip's length */
+        t = AT(float, model, M_TIME) / lh * lm;
+        if (t > lm - 0.01f) t = lm - 0.01f;
+        if (t < 0) t = 0;
+        s_m.lastRate = rate * lm / lh;
+        s_m.loop = 0;
+    }
+    sample_m(model, t);
+    s_m.lastT = t;
+    s_m.valid = 1;
+}
+
+/* The player's post-tick (task +0x40), while an own-rig costume is on: the original runs untouched
+ * (physics, statuses, hit volumes, transform sync and the human clip's tick), then the mapped monster
+ * clip is sampled over the pose. The tick of the human clip is detected by +388 (the previous time,
+ * written only by Sprite_Tick3DAnimations_Type1 and the clip bind). */
+static void __fastcall cm_posttick(void *actor)
+{
+    uint8_t *a = (uint8_t *)actor, *model = AT(uint8_t *, a, A_MODEL);
+    int armed = 0, ticked;
+    float tp = 0;
+    if (!s_remapOff && a == s_actor && model && model == AT(uint8_t *, a, A_NODE)) {
+        tp = AT(float, model, M_TIME_PREV);
+        AT(float, model, M_TIME_PREV) = TIME_SENTINEL;
+        armed = 1;
+    }
+    ((ActorFn)RF4(CM_RVA_Player_PostTick))(actor);
+    if (!armed) return;
+    if (AT(uint8_t *, a, A_MODEL) != model) return;   /* the model was rebuilt during the post-tick */
+    ticked = AT(float, model, M_TIME_PREV) != TIME_SENTINEL;
+    if (!ticked) AT(float, model, M_TIME_PREV) = tp;
+    __try {
+        remap(a, model, ticked);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        s_remapOff = 1;
+        mp_log("charmodel: fault in the clip remap; monster clips off for this session");
+    }
+}
+
+/* ---------------------------------------------------------------- apply / revert */
+
+static void unwrap(void)
+{
+    if (s_wrapTask && AT(void *, s_wrapTask, T_POST_TICK) == (void *)cm_posttick)
+        AT(void *, s_wrapTask, T_POST_TICK) = RF4(CM_RVA_Player_PostTick);
+    s_wrapTask = NULL;
+}
+
+static void unhide(uint8_t *a)
+{
+    uint8_t *stats = a ? AT(uint8_t *, a, A_STATS) : NULL;
+    int k;
+    for (k = 0; k < 3; k++) {
+        uint8_t *t = s_hide[k].task, *w;
+        if (t && stats && AT(uint8_t *, stats, STATS_EQ_TASK + 8 * k) == t && !s_hide[k].had && (w = AT(uint8_t *, t, T_WORK)) != NULL)
+            AT(uint32_t, w, 32) &= ~EQW_HIDE;
+        s_hide[k].task = NULL;
+    }
+}
+
+/* held models hang on hand / head bones a monster skeleton does not have: hide them (the game's own
+ * equip-task bit; mirrored to the other players through PuppetState.equip_hide) */
+static void hide_equipment(uint8_t *a)
+{
+    uint8_t *stats = AT(uint8_t *, a, A_STATS);
+    int k;
+    if (!stats) return;
+    for (k = 0; k < 3; k++) {
+        uint8_t *t = AT(uint8_t *, stats, STATS_EQ_TASK + 8 * k), *w;
+        if (!t || (w = AT(uint8_t *, t, T_WORK)) == NULL) continue;
+        if (s_hide[k].task != t) { s_hide[k].task = t; s_hide[k].had = (AT(uint32_t, w, 32) & EQW_HIDE) != 0; }
+        AT(uint32_t, w, 32) |= EQW_HIDE;
+    }
+}
+
+/* the record keeps the real outfit (Save_SerializePlayerEquipment packs actor +488 into bits 18..23) */
+static void keep_outfit_bits(uint8_t *a)
+{
+    uint8_t *stats = AT(uint8_t *, a, A_STATS);
+    uint32_t bits = ((uint32_t)s_realOutfit & 0x3F) << 18;
+    uint32_t *rec = (uint32_t *)((uint8_t *)RF4(CM_RVA_g_playerEquipmentBonus) + 32);
+    *rec = (*rec & ~0xFC0000u) | bits;
+    if (stats) AT(uint32_t, stats, STATS_RECORD_FLAGS) = (AT(uint32_t, stats, STATS_RECORD_FLAGS) & ~0xFC0000u) | bits;
+}
+
+static void apply(uint8_t *a, const Entry *e)
+{
+    uint16_t of = AT(uint16_t, a, A_OUTFIT);
+    if (!s_cur) s_realOutfit = of;          /* first costume: remember what the player wears */
+    else if (of) s_realOutfit = of;         /* someone dressed the player meanwhile */
+    free_m(AT(uint8_t *, a, A_MODEL));
+    AT(uint16_t, a, A_OUTFIT) = 0;          /* char_change attaches +0x220, never +0x22C - 1 + outfit */
+    ((TransformFn)RF4(CM_RVA_Player_TransformToCharacterById))(a, e->id);
+    AT(int32_t, a, A_OUTFIT_BASE) = OUTFIT_LOCK;
+    if (e->kind == 2)                        /* own rig: keep the player's own clip set (state machine, weapon tables) */
+        AT(uint16_t, a, A_ANIM_BASE) = (AT(uint32_t, a, A_CONTROL) & CF_LEST) ? 14497 : 14255;
+    s_cur = e->id;
+    s_entry = e;
+    s_actor = a;
+    keep_outfit_bits(a);
+    mp_log("charmodel: you are %s (char %u, model %u, %s)", e->name, e->id, e->model,
+           e->kind == 2 ? "own clips remapped" : "human clips");
+}
+
+static void revert(uint8_t *a)
+{
+    uint32_t app = RF4V(uint32_t, CM_RVA_g_playerAppearanceCharId);
+    uint16_t base;
+    free_m(a ? AT(uint8_t *, a, A_MODEL) : NULL);
+    unwrap();
+    unhide(a);
+    if (a && a == s_actor) {
+        AT(uint16_t, a, A_OUTFIT) = s_realOutfit;
+        base = AT(uint16_t, a, A_MODEL_BASE);
+        if (app && app < CM_PARAM_COUNT)           /* the save's own appearance change, as PlayerSetup_PostLoadFinalize applies it */
+            ((TransformFn)RF4(CM_RVA_Player_TransformToCharacterById))(a, (uint16_t)app);
+        else if (base != 1217 && base != 1233)     /* only while transformed: with 0 it flips Lest/Frey by the model */
+            ((TransformFn)RF4(CM_RVA_Player_TransformToCharacterById))(a, 0);
+        mp_log("charmodel: back to your own character");
+    }
+    s_cur = 0;
+    s_entry = NULL;
+    s_actor = NULL;
+}
+
+/* ---------------------------------------------------------------- API */
+
+void charmodel_install(void)
+{
+    char buf[32];
+    int i;
+    s_ok = 0;
+    for (i = 0; i < (int)(sizeof s_sig / sizeof s_sig[0]); i++)
+        if (memcmp(RF4(s_sig[i].rva), s_sig[i].b, s_sig[i].n)) {
+            mp_log("charmodel: %s at +%X has unexpected bytes; character choice off", s_sig[i].name, s_sig[i].rva);
+            return;
+        }
+    if (!table_ok()) {
+        mp_log("charmodel: file table not where expected; character choice off");
+        return;
+    }
+    s_ok = 1;
+    s_want = options_model();
+    if (GetEnvironmentVariableA("RF4MP_TEST_MODEL", buf, sizeof buf)) { s_want = atoi(buf); s_test = 1; }
+    mp_log("charmodel: installed, chosen char %ld%s", (long)s_want, s_test ? " (RF4MP_TEST_MODEL)" : "");
+}
+
+void charmodel_set(int id)
+{
+    if (id < 0 || id >= CM_PARAM_COUNT) id = 0;
+    InterlockedExchange(&s_want, id);
+    s_fails = 0;
+    if (!s_test) options_set_model(id);
+}
+
+int charmodel_get(void) { return (int)s_want; }
+
+int charmodel_count(void) { return s_listReady ? s_count : 0; }
+const char *charmodel_name(int i) { return (s_listReady && i >= 0 && i < s_count) ? s_list[i].name : ""; }
+int charmodel_id(int i) { return (s_listReady && i >= 0 && i < s_count) ? s_list[i].id : 0; }
+int charmodel_kind(int i) { return (s_listReady && i >= 0 && i < s_count) ? s_list[i].kind : 0; }
+
+const char *charmodel_name_of(int id)
+{
+    const Entry *e;
+    static char buf[32];
+    if (id <= 0) return s_listReady ? s_list[0].name : "Default";
+    if ((e = entry_of(id)) != NULL) return e->name;
+    snprintf(buf, sizeof buf, "char %d", id);
+    return buf;
+}
+
+void charmodel_suspend(void)
+{
+    InterlockedExchange(&s_suspended, 1);
+    if (s_ok && s_cur) revert(party()[0]);
+}
+
+void charmodel_resume(void) { InterlockedExchange(&s_suspended, 0); }
+
+int charmodel_real_outfit(int current) { return s_cur ? s_realOutfit : current; }
+
+void charmodel_presave(void)
+{
+    uint8_t *a = s_ok ? party()[0] : NULL;
+    if (a && s_cur && a == s_actor) AT(uint16_t, a, A_OUTFIT) = s_realOutfit;
+}
+
+void charmodel_postsave(void)
+{
+    uint8_t *a = s_ok ? party()[0] : NULL;
+    if (a && s_cur && a == s_actor) AT(uint16_t, a, A_OUTFIT) = 0;
+}
+
+void charmodel_capture_anim(PuppetState *o)
+{
+    if (!s_ok || !s_cur || !s_entry || s_entry->kind != 2 || !s_m.valid || s_remapOff || party()[0] != s_actor) return;
+    o->anim = s_m.clip;
+    o->anim_time = s_m.lastT;
+    {
+        float r = s_m.lastRate * 256.0f;
+        o->anim_rate_q8 = (int16_t)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
+    }
+    if (s_m.loop) o->flags |= PST_ANIM_LOOP; else o->flags &= ~PST_ANIM_LOOP;
+}
+
+void charmodel_tick(void)
+{
+    uint8_t *a;
+    const Entry *e;
+    int want, settled;
+    if (!s_ok) return;
+    s_frame++;
+    a = party()[0];
+    if (!s_listReady && a && !(gsf() & 0x401000u)) build_list();   /* text and params are up once a world exists */
+    s_settled = 0;
+    if (s_actor && a && a != s_actor) {      /* the player was rebuilt (load, title): nothing of ours is on it */
+        free_m(NULL);
+        s_wrapTask = NULL;
+        memset(s_hide, 0, sizeof s_hide);
+        s_cur = 0; s_entry = NULL; s_actor = NULL;
+    }
+    if (!a || !s_listReady) return;
+    settled = RF4V(void *, CM_RVA_g_currentMapTask) && !(gsf() & GSF_BUSY);
+    s_settled = settled;
+    if (!settled) {                          /* map change / fade: free the costume clip while its model is alive */
+        if (s_m.obj && s_m.model == AT(uint8_t *, a, A_MODEL)) free_m(s_m.model);
+        return;
+    }
+    if (s_cur) keep_outfit_bits(a);
+    if (s_suspended || RF4V(void *, CM_RVA_g_currentScene)) return;   /* changes wait for the end of scenes */
+
+    want = (int)s_want;
+    e = entry_of(want);
+    if (!e) want = 0;
+    if (want != s_cur) {
+        if (s_cur) revert(a);
+        if (e) apply(a, e);
+        s_fails = 0;
+        s_lastTry = (int)s_frame;
+    } else if (s_cur && !(AT(uint32_t, a, A_CONTROL) & CF_CHAR_CHANGE)) {
+        /* something reset the model (stats recompute, a scene, a load) or dressed the player: again */
+        if ((AT(uint16_t, a, A_MODEL_BASE) != s_entry->model || AT(uint16_t, a, A_OUTFIT) != 0)
+            && s_fails < 5 && (int)s_frame - s_lastTry > 60) {
+            s_fails++;
+            s_lastTry = (int)s_frame;
+            mp_log("charmodel: the game reset the model (base %u, outfit %u); applying again",
+                   AT(uint16_t, a, A_MODEL_BASE), AT(uint16_t, a, A_OUTFIT));
+            apply(a, s_entry);
+        }
+        if (AT(uint16_t, a, A_MODEL_BASE) == s_entry->model) AT(int32_t, a, A_OUTFIT_BASE) = OUTFIT_LOCK;
+    }
+    if (!s_cur || !s_entry || s_entry->kind != 2) { if (s_wrapTask) unwrap(); return; }
+    hide_equipment(a);
+    {
+        uint8_t *task = AT(uint8_t *, a, A_TASK);
+        if (task && !s_remapOff) {
+            void *pt = AT(void *, task, T_POST_TICK);
+            if (pt == RF4(CM_RVA_Player_PostTick)) { AT(void *, task, T_POST_TICK) = (void *)cm_posttick; s_wrapTask = task; }
+            /* another post-tick (set by the game) is left alone: no remap until it is back */
+        }
+    }
+}

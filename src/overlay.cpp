@@ -14,6 +14,8 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <string.h>
+#include <ctype.h>
 #include "imgui.h"
 #include "backends/imgui_impl_opengl3.h"
 #include "backends/imgui_impl_win32.h"
@@ -22,6 +24,7 @@ extern "C" {
 #include "options.h"
 #include "overlay.h"
 #include "hud.h"
+#include "charmodel.h"
 void mp_log(const char *fmt, ...);
 void *mp_hook_import(const char *dll, const char *func, void *dest);
 int  mp_status(char *buf, int n);                 /* session summary for the panel */
@@ -100,6 +103,49 @@ static int init_once(void)
     return 1;
 }
 
+/* case-insensitive substring */
+static int name_matches(const char *name, const char *filter)
+{
+    size_t n = strlen(filter), i;
+    if (!n) return 1;
+    for (; *name; name++) {
+        for (i = 0; i < n && name[i]; i++)
+            if (tolower((unsigned char)name[i]) != tolower((unsigned char)filter[i])) break;
+        if (i == n) return 1;
+    }
+    return 0;
+}
+
+/* "My character" (charmodel.c): the model this PC's player wears; the others see it too */
+static void draw_character_combo(void)
+{
+    static char filter[32];
+    int n = charmodel_count(), cur = charmodel_get(), i, lastKind = -1;
+    if (n <= 0) { ImGui::TextDisabled("My character: available once a save is loaded"); return; }
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
+    if (ImGui::BeginCombo("My character", charmodel_name_of(cur), ImGuiComboFlags_HeightLarge)) {
+        if (ImGui::IsWindowAppearing()) { filter[0] = 0; ImGui::SetKeyboardFocusHere(); }
+        ImGui::InputTextWithHint("##charfilter", "search", filter, sizeof filter);
+        for (i = 0; i < n; i++) {
+            int id = charmodel_id(i), kind = charmodel_kind(i);
+            bool sel = id == cur;
+            const char *name = charmodel_name(i);
+            if (i && !name_matches(name, filter)) continue;
+            if (kind != lastKind && kind) {
+                ImGui::SeparatorText(kind == 1 ? "People" : "Monsters (own moves)");
+                lastKind = kind;
+            }
+            ImGui::PushID(i);
+            if (ImGui::Selectable(name, sel)) charmodel_set(id);
+            if (sel) ImGui::SetItemDefaultFocus();
+            ImGui::PopID();
+        }
+        ImGui::EndCombo();
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Only how you look: your moves, reach and hits stay your own.\nThe other players see it too.");
+}
+
 static void draw_panel(void)
 {
     ImGuiIO &io = ImGui::GetIO();
@@ -132,6 +178,7 @@ static void draw_panel(void)
         v = options_get(i) != 0;
         if (ImGui::Checkbox(options_label(i), &v)) options_set(i, v);
     }
+    draw_character_combo();
     ImGui::Spacing();
     if (ImGui::Button("Close")) s_open = 0;
     ImGui::End();

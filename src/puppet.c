@@ -18,6 +18,7 @@
 #include "rf4s.h"
 #include "patch.h"
 #include "puppet.h"
+#include "charmodel.h"
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs (move to rf4s.h) */
 #define PUP_RVA_g_playerActor            0xE15078  /* Actor_t*[3] */
@@ -478,6 +479,7 @@ static void apply_appearance(Peer *p, uint8_t *a, const PuppetState *s)
     uint32_t cf = AT(uint32_t, a, A_CONTROL_FLAGS);
     if (s->scale) AT(int32_t, a, A_SCALE_X) = AT(int32_t, a, A_SCALE_X + 4) = AT(int32_t, a, A_SCALE_X + 8) = s->scale;
     if (!s->model_res || s->model_res >= 0x8000 || s->model_res == AT(uint32_t, a, A_MODEL_RES)) return;
+    if (!charmodel_is_model_file(s->model_res)) return;   /* a texture row would crash Resource_AttachToTask */
     AT(uint32_t, a, A_CONTROL_FLAGS) = (s->flags & PST_LEST) ? (cf | CF_LEST) : (cf & ~CF_LEST);
     if (s->model_base) AT(uint16_t, a, A_MODEL_BASE) = s->model_base;
     if (s->anim_base) AT(uint16_t, a, A_ANIM_BASE) = s->anim_base;
@@ -495,7 +497,7 @@ static void apply_anim(Peer *p, Body *b, uint8_t *a, const PuppetState *s, float
     uint32_t cur = AT(uint32_t, a, A_ANIM_ID);
     float rate = s->anim_rate_q8 / 256.0f;
     if (!model) return;
-    if (s->anim && s->anim < 0x8000 && (s->anim != cur || p->animDirty)) {
+    if (s->anim && s->anim < 0x8000 && (s->anim != cur || p->animDirty) && charmodel_is_clip_file(s->anim)) {
         /* load the new clip before releasing the old one, so a shared archive never drops to 0 refs */
         void *arc = ((LoadFn)RF4(PUP_RVA_nsFileArchive_Load))(s->anim, 0x40, 0, 0);
         if (arc) {
@@ -763,6 +765,7 @@ int puppet_capture(PuppetState *o)
         if (AT(uint16_t, stats, STATS_HELD) && ent && !(o->flags & PST_RIDING) && (AT(uint32_t, ent, A_STATUS_FLAGS) & SF_ITEM))
             o->carried = AT(uint16_t, ent, I_ITEM_RECORD) & 0x7FF;
     }
+    charmodel_capture_anim(o);   /* an own-rig costume: the monster clip actually drawn, not the human one */
     return o->map;
 }
 
