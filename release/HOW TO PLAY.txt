@@ -1,0 +1,69 @@
+RUNE FACTORY 4 SPECIAL - ONLINE CO-OP (test build)
+===================================================
+
+Up to 4 players share one world: the host's save. Everyone plays their own
+character, can be on different maps, and has their own menus.
+
+Nothing in your game is replaced. The mod is two files you add next to the game:
+  rf4mp.exe        - start the game with this to play with the mod
+  rf4mpdriver.dll  - the mod itself
+Starting RF4S.exe (or the game from Steam) is still the normal, unmodded game.
+Steam must be running when you start rf4mp.exe.
+
+Both players must use files from the SAME zip. Different builds refuse to connect.
+
+
+INSTALL (both players)
+----------------------
+1. In Steam: right-click Rune Factory 4 Special > Manage > Browse local files.
+   That opens the folder with RF4S.exe.
+2. Copy rf4mp.exe, rf4mpdriver.dll and rf4mp.ini into that folder.
+3. Open rf4mp.ini with Notepad and set it up (see below).
+
+To uninstall: delete those three files (and any rf4mp_*.log files).
+
+
+HOST (the player whose save is the world)
+-----------------------------------------
+1. In rf4mp.ini set:   mode=host
+2. Start rf4mp.exe and load your save (or start a New Game and save it once at
+   the diary on day 1 - a guest can only join a world that has been saved once).
+3. Press F9 in game. The panel shows your "Join address". Give it to the guest.
+   - If it says the router did not open the port, forward UDP port 47774 to the
+     PC shown there in your router's settings.
+4. Play. Only the host's saves keep the world. Save as usual; the guests'
+   characters are saved alongside your save.
+
+
+GUEST (joining a friend)
+------------------------
+1. In rf4mp.ini set:   mode=guest
+                       host=<the host's join address, without the :47774>
+                       name=<your name>
+2. Wait until the host is in their world, then start rf4mp.exe.
+   The game downloads the host's saves while it starts (your own saves are not
+   touched - the guest plays on a copy in the game folder's rf4mp\guest folder).
+3. On the title screen press STORY MODE: you join the host's world directly.
+   If the host is not ready yet, a message says so and you join automatically
+   as soon as they are.
+4. Your character (level, skills, bag, equipment) is your own and is kept on the
+   host's PC whenever the host saves.
+
+
+IN GAME
+-------
+F9          options panel: shared gold / materials / shipping bin, friendly fire,
+            "My character" (play as any villager or monster), player list
+Shift+F10   leave the session
+- The night passes when everyone is in bed (option in F9).
+- Story events play for the player who triggers them; the others see a note.
+- A storage box can be open on one PC at a time.
+
+
+IF SOMETHING GOES WRONG
+-----------------------
+The logs are next to RF4S.exe: rf4mp_host.log or rf4mp_guest.log.
+Send them to the host along with what happened.
+
+This is a test build: back up your save folder before playing
+(%APPDATA%\Rune Factory 4 Special).
