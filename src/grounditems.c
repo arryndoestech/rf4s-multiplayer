@@ -1,0 +1,927 @@
+/* grounditems.c - shared ground items (DESIGN.md section 5, "Ground items").
+ *
+ * The game's ground item is an "item" actor made by Item_SpawnVisualTask (+0xE9A20). A dropped or
+ * thrown one flies with Projectile_TickPhysicsAndLanding (+0xEB040, installed by
+ * Item_ApplyThrowVelocity); on landing the game snaps x/y to the tile grid, clears the thrower (+0x108)
+ * and installs Actor_TickFlyingProjectile_FallAndLand (+0xEA5C0), the resting tick (expiry timer at
+ * actor +580: only counts down while 10 or more ground items exist, then a sparkle and
+ * Task_MarkForDestruction). The player picks one up with Player_PickUpOrCarry (+0x1720E0), called for
+ * an actor target at +0x1673BB in Player_TickFieldInteraction: the item becomes the carried entity
+ * (player +0x108) and equipment slot 0.
+ *
+ * Here:
+ *   - items this player's actions put on the ground are watched until they rest, then shared:
+ *     the carried item of g_playerActor[0] (thrown or put down), and what the hooked
+ *     ItemDrop_SpawnInWorld (+0xE9840) call sites drop (crop harvest, tool hits on rocks / stumps /
+ *     weeds, chests and breakables, a held item that no longer fits, shearing);
+ *   - the host keeps the table of live shared items, relays them to the players on the same place
+ *     and arbitrates every pickup (first claim wins);
+ *   - copies are spawned with ItemDrop_SpawnInWorld(record, x, y, exact = 1): no position jitter, no
+ *     RNG draw; the gameplay RNG and the recipe-discovered word are saved and restored around it;
+ *   - copies (not the sharer's own item) never expire locally (+580 held at its full value), so
+ *     expiry follows the sharer's game;
+ *   - a copy that vanishes on its own (expiry, water, eaten by a barn monster) is reported and removed
+ *     everywhere; leaving the map removes nothing (the host drops items of places nobody is on).
+ * Nothing is patched beyond E8 redirects. */
+#include <windows.h>
+#include <string.h>
+#include <stdlib.h>
+#include "rf4s.h"
+#include "patch.h"
+#include "grounditems.h"
+#include "monsters.h"
+#include "hud.h"
+
+/* ---------------------------------------------------------------- RF4S.exe RVAs */
+#define GI_RVA_ItemDrop_SpawnInWorld     0xE9840   /* (u16 *record, x, y, char exact) -> item task; exact: no jitter, no RNG */
+#define GI_RVA_Player_PickUpOrCarry      0x1720E0  /* (player, target actor) */
+#define GI_RVA_PickupSite                0x1673BB  /* E8 Player_PickUpOrCarry in Player_TickFieldInteraction (actor targets) */
+#define GI_RVA_Task_MarkForDestruction   0xA17A0   /* (actor) */
+#define GI_RVA_ItemDestroy               0xE9E30   /* j_Actor_DestroyAndFreeResources: an item task's +0x50 (Item_SpawnVisualTask) */
+#define GI_RVA_ItemRestTick              0xEA5C0   /* Actor_TickFlyingProjectile_FallAndLand: resting on the ground (compared) */
+#define GI_RVA_ItemFlightTick            0xEB040   /* Projectile_TickPhysicsAndLanding: in flight (compared) */
+#define GI_RVA_PendingDestroyTick        0xA1850   /* Actor_TickPendingDestroyCountdown: marked for destruction (compared) */
+#define GI_RVA_Player_TickIdle           0x1701A0  /* player states a granted pickup may start from (compared) */
+#define GI_RVA_Player_TickMovementStep   0x171010
+#define GI_RVA_Player_TickHoldingItem    0x1725C0
+#define GI_RVA_g_mmixRandomState         0xE980A8  /* u64 gameplay LCG */
+#define GI_RVA_g_itemDiscoveredBitset    0xE94110  /* u32[]: Item_SpawnVisualTask sets the bit of ids 1025..1082 */
+
+static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; } s_sig[] = {
+    { GI_RVA_ItemDrop_SpawnInWorld,    16, {0x40,0x53,0x55,0x56,0x48,0x83,0xEC,0x30,0x41,0x0F,0xB6,0xD9,0x41,0x8B,0xF0,0x8B}, "ItemDrop_SpawnInWorld" },
+    { GI_RVA_Player_PickUpOrCarry,     16, {0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x20,0x48,0x8B,0xF9,0x48,0x8B,0xDA}, "Player_PickUpOrCarry" },
+    { GI_RVA_Task_MarkForDestruction,  10, {0x48,0x85,0xC9,0x0F,0x84,0xA5,0x00,0x00,0x00,0x53}, "Task_MarkForDestruction" },
+    { GI_RVA_ItemDestroy,               5, {0xE9,0x8B,0x4F,0xFB,0xFF}, "j_Actor_DestroyAndFreeResources" },
+    { GI_RVA_ItemRestTick,             12, {0x40,0x53,0x48,0x81,0xEC,0xA0,0x00,0x00,0x00,0x48,0x8B,0x05}, "Actor_TickFlyingProjectile_FallAndLand" },
+    { GI_RVA_ItemFlightTick,           12, {0x40,0x53,0x57,0x41,0x57,0x48,0x81,0xEC,0x90,0x01,0x00,0x00}, "Projectile_TickPhysicsAndLanding" },
+    { GI_RVA_PendingDestroyTick,       10, {0x0F,0xB7,0x41,0x36,0x66,0x85,0xC0,0x74,0x08,0x66}, "Actor_TickPendingDestroyCountdown" },
+    { GI_RVA_Player_TickIdle,          10, {0x48,0x89,0x5C,0x24,0x18,0x57,0x48,0x83,0xEC,0x20}, "Player_TickIdle" },
+    { GI_RVA_Player_TickMovementStep,  10, {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x6C,0x24,0x18}, "Player_TickMovementStep" },
+    { GI_RVA_Player_TickHoldingItem,   10, {0x40,0x53,0x48,0x83,0xEC,0x20,0x8B,0x91,0x58,0x01}, "Player_TickHoldingItem" },
+};
+
+/* ItemDrop_SpawnInWorld call sites whose item lands because of this PC's player (E8, checked) */
+static const struct { uint32_t site; const char *what; } s_dropSite[] = {
+    { 0x1864B1, "crop harvest" },           { 0x1866A8, "crop harvest" },   /* Crop_BumpStatsAndRollHarvestDropAndNpcEvent */
+    { 0x18AE64, "tool hit" }, { 0x18B259, "tool hit" }, { 0x18B2AA, "tool hit" }, { 0x18B449, "tool hit" },
+    { 0x18B50B, "tool hit" }, { 0x18B923, "tool hit" }, { 0x18BB68, "tool hit" }, { 0x18BD68, "tool hit" },
+    { 0x18BF6E, "tool hit" }, { 0x18BFC3, "tool hit" },                     /* TileObject_ApplyToolHit */
+    { 0x16652C, "chest" },                  { 0x16670C, "breakable" },      /* WorldObject_OnBreakDropLoot */
+    { 0x167E0F, "hand overflow" }, { 0x167E97, "hand overflow" },
+    { 0x167F68, "hand overflow" }, { 0x167FAF, "hand overflow" },          /* Actor_ReconcileHeldAndEquipSlots (bag full) */
+    { 0x1722AC, "hand swap" },                                              /* Player_AttachHeldItem: the old held stack */
+    { 0x1E3CD6, "shearing" },               { 0x1E3F27, "shearing" },       /* Monster_ShearWoolyOnHit_111_176 */
+};
+
+/* ---------------------------------------------------------------- offsets */
+#define T_TICK          0x38
+#define T_DESTROY       0x50       /* called as (actor, arg) in the destroy phase */
+#define A_STATUS        0x10
+#define SF_ITEM         0x10
+#define SF_RIDING       0x4000
+#define A_X             0x58       /* Q12 */
+#define A_Y             0x5C
+#define A_CARRIER       0x108      /* item: its carrier / thrower; player: the carried entity */
+#define STATS_HELD      178        /* u16 carried item id */
+#define INNER_COOLDOWN  1859       /* u8, interaction cooldown (Player_TickFieldInteraction) */
+#define INNER_ACTION    1880       /* u32 action flags; & 0x108 = input locked */
+#define A_RECORD        380        /* 28-byte Save_Item_t */
+#define A_REST_TIMER    580        /* u32 resting item's expiry timer */
+#define REST_TIMER_FULL 360
+#define GSF_NO_WORLD    0x401000u
+
+/* ---------------------------------------------------------------- tuning */
+#define MAX_COPIES      128
+#define MAX_WATCH       32
+#define MAX_ENTRIES     512
+#define MAX_PENDING     64
+#define SETTLE_TICKS    20         /* field ok on one place this long before anything is shared or spawned */
+#define REST_TICKS      2          /* resting this many ticks: landed */
+#define GONE_DELAY      10         /* a vanished copy is reported only if the field is still up this much later */
+#define CLAIM_TIMEOUT   300        /* host: a grant nobody finished is freed */
+#define GRANT_WAIT      30         /* guest: try the granted pickup this long */
+#define REPLY_WAIT      300        /* guest: give up on an unanswered claim */
+#define WATCH_TTL       900        /* a dropped item that never rests is forgotten */
+#define PENDING_TTL     600
+#define PICK_RANGE      (48 << 12)
+#define ECHO_DX         (32 << 12)
+#define SPAWNS_PER_TICK 4
+#define PAUSE_MAX       600        /* guest: sharing pauses this long while unsynced (a resync) before it ends */
+#define PURGE_AFTER     1800       /* host: an item on a place nobody has been on this long is dropped */
+#define REMOVED_RING    512        /* host: ids taken or gone (a late re-announce of one is answered with a despawn) */
+
+typedef void *(__fastcall *DropFn)(void *record, int x, int y, char exact);
+typedef void  (__fastcall *PickFn)(void *player, void *target);
+typedef void  (__fastcall *ActorFn)(void *actor);
+typedef void  (__fastcall *DestroyFn)(void *actor, void *arg);
+
+#define AT(T, p, off) (*(T *)((uint8_t *)(p) + (off)))
+
+typedef struct { uint64_t id; uint8_t *actor; uint8_t used, origin, echo, gone, goneCounts; uint32_t goneAt, seenAt; } Copy;
+typedef struct { uint8_t *actor; uint8_t used, rest; uint32_t since; } Watch;
+typedef struct { uint64_t id; uint16_t room; uint32_t place; int32_t x, y; uint8_t rec[28]; int claimBy; uint32_t claimAt, seenOn; uint8_t used; } Entry;
+typedef struct { MsgGround m; uint32_t at; uint8_t used, echo; } Pending;
+
+static int      s_ok;                 /* installed */
+static int      s_active;             /* sharing this frame */
+static int      s_paused;             /* guest: unsynced for a moment; tracked items cannot be picked up */
+static uint32_t s_pauseTicks;
+static int      s_echo;
+static int      s_me;
+static uint32_t s_lastTick;           /* heartbeat: the hooks pass everything through when the tick stopped */
+static uint32_t s_serial;
+
+static uint16_t s_room;               /* this PC's place */
+static uint32_t s_place;
+static int      s_haveRoom, s_settle, s_settled, s_wasOut;
+static int      s_enterValid;         /* guest: GI_ENTER sent for (s_enterRoom, s_enterPlace) */
+static uint16_t s_enterRoom;
+static uint32_t s_enterPlace;
+static uint32_t s_enterAt;            /* guest: when GI_ENTER went out (copies not listed since are stale) */
+
+static Copy     s_copy[MAX_COPIES];
+static Watch    s_watch[MAX_WATCH];
+static Pending  s_pend[MAX_PENDING];
+static Entry    s_ent[MAX_ENTRIES];   /* host */
+static int      s_pOn[4];             /* host: guest p's last GI_ENTER */
+static uint16_t s_pRoom[4];
+static uint32_t s_pPlace[4];
+static uint64_t s_removed[REMOVED_RING];
+static uint32_t s_removedPos;
+
+static struct { int active, granted; uint64_t id; uint16_t held; uint32_t sentAt, grantedAt; } s_claim;   /* guest: one pickup at a time */
+
+static uint32_t tick(void)         { return mp_tick(); }
+static uint8_t *player(void)       { return RF4V(uint8_t *, RVA_g_playerActor); }
+static uint32_t gsf(void)          { return RF4V(uint32_t, RVA_g_globalGameStateFlags); }
+static int      in_scene(void)     { return RF4V(void *, RVA_g_currentScene) != NULL; }
+static uint64_t msg_id(const MsgGround *m) { return ((uint64_t)m->owner << 32) | m->serial; }
+
+static int field_ok(void)
+{
+    return player() && RF4V(void *, RVA_g_currentMapTask) && !(gsf() & (GSF_ARRIVING | GSF_FADE | GSF_NO_WORLD))
+        && mp_world_ready();
+}
+
+static void *tick_of(const uint8_t *a)
+{
+    uint8_t *t = AT(uint8_t *, a, 0);
+    return t ? AT(void *, t, T_TICK) : NULL;
+}
+static int resting(const uint8_t *a) { return tick_of(a) == RF4(GI_RVA_ItemRestTick) && !AT(void *, a, A_CARRIER); }
+static int dying(const uint8_t *a)   { return tick_of(a) == RF4(GI_RVA_PendingDestroyTick); }
+static void kill_actor(uint8_t *a)   { if (a && !dying(a)) ((ActorFn)RF4(GI_RVA_Task_MarkForDestruction))(a); }
+
+/* ---------------------------------------------------------------- lifetime (destroy wrapper) */
+
+static void forget_actor(uint8_t *a)
+{
+    int i;
+    for (i = 0; i < MAX_WATCH; i++) if (s_watch[i].used && s_watch[i].actor == a) s_watch[i].used = 0;
+    for (i = 0; i < MAX_COPIES; i++)
+        if (s_copy[i].used && s_copy[i].actor == a) {
+            s_copy[i].actor = NULL;
+            s_copy[i].gone = 1;
+            s_copy[i].goneAt = tick();
+            s_copy[i].goneCounts = (uint8_t)field_ok();   /* a map unload runs behind a fade: not counted */
+        }
+}
+
+/* The item task's destroy: forget the actor, then the original. Installed only over the original. */
+static void __fastcall item_destroy_hook(void *actor, void *arg)
+{
+    forget_actor((uint8_t *)actor);
+    ((DestroyFn)RF4(GI_RVA_ItemDestroy))(actor, arg);
+}
+
+static int hook_destroy(uint8_t *a)
+{
+    uint8_t *t = AT(uint8_t *, a, 0);
+    if (!t) return 0;
+    if (AT(void *, t, T_DESTROY) == RF4(GI_RVA_ItemDestroy)) AT(void *, t, T_DESTROY) = (void *)item_destroy_hook;
+    return AT(void *, t, T_DESTROY) == (void *)item_destroy_hook;
+}
+
+/* ---------------------------------------------------------------- tables */
+
+static Copy *copy_by_actor(const uint8_t *a)
+{
+    int i;
+    for (i = 0; i < MAX_COPIES; i++) if (a && s_copy[i].used && !s_copy[i].gone && s_copy[i].actor == a) return &s_copy[i];
+    return NULL;
+}
+static Copy *copy_by_id(uint64_t id, int echo)
+{
+    int i;
+    for (i = 0; i < MAX_COPIES; i++)
+        if (s_copy[i].used && s_copy[i].id == id && s_copy[i].echo == echo) return &s_copy[i];
+    return NULL;
+}
+static Copy *copy_new(void)
+{
+    int i;
+    for (i = 0; i < MAX_COPIES; i++)
+        if (!s_copy[i].used) { memset(&s_copy[i], 0, sizeof s_copy[i]); s_copy[i].used = 1; s_copy[i].seenAt = tick(); return &s_copy[i]; }
+    return NULL;
+}
+static Watch *watch_of(const uint8_t *a)
+{
+    int i;
+    for (i = 0; i < MAX_WATCH; i++) if (s_watch[i].used && s_watch[i].actor == a) return &s_watch[i];
+    return NULL;
+}
+static void watch_add(uint8_t *a)
+{
+    int i;
+    if (!a || watch_of(a) || copy_by_actor(a) || !hook_destroy(a)) return;
+    for (i = 0; i < MAX_WATCH; i++)
+        if (!s_watch[i].used) { s_watch[i].actor = a; s_watch[i].used = 1; s_watch[i].rest = 0; s_watch[i].since = tick(); return; }
+}
+static Entry *entry_find(uint64_t id)
+{
+    int i;
+    for (i = 0; i < MAX_ENTRIES; i++) if (s_ent[i].used && s_ent[i].id == id) return &s_ent[i];
+    return NULL;
+}
+
+/* Remove every local copy of `id` except `keep` (and their queued spawns); a copy still on the
+ * ground is destroyed the way the game destroys an item. */
+static void copies_drop_id(uint64_t id, const uint8_t *keep)
+{
+    int i;
+    for (i = 0; i < MAX_COPIES; i++)
+        if (s_copy[i].used && s_copy[i].id == id) {
+            uint8_t *a = s_copy[i].actor;
+            s_copy[i].used = 0;
+            if (a && a != keep && !s_copy[i].gone && !AT(void *, a, A_CARRIER)) kill_actor(a);
+        }
+    for (i = 0; i < MAX_PENDING; i++) if (s_pend[i].used && msg_id(&s_pend[i].m) == id) s_pend[i].used = 0;
+}
+
+static void clear_local(int destroyCopies)
+{
+    int i;
+    if (destroyCopies)
+        for (i = 0; i < MAX_COPIES; i++)
+            if (s_copy[i].used && !s_copy[i].gone && !s_copy[i].origin && s_copy[i].actor && !AT(void *, s_copy[i].actor, A_CARRIER))
+                kill_actor(s_copy[i].actor);
+    memset(s_copy, 0, sizeof s_copy);
+    memset(s_watch, 0, sizeof s_watch);
+    memset(s_pend, 0, sizeof s_pend);
+}
+
+/* ---------------------------------------------------------------- messages */
+
+static void msg_init(MsgGround *m, int kind, uint64_t id)
+{
+    memset(m, 0, sizeof *m);
+    m->type = M_GROUND;
+    m->kind = (uint8_t)kind;
+    m->from = (uint8_t)s_me;
+    m->ver = GI_VER;
+    m->owner = (uint8_t)(id >> 32);
+    m->serial = (uint32_t)id;
+}
+static void send_host(int kind, uint64_t id, int arg)
+{
+    MsgGround m;
+    msg_init(&m, kind, id);
+    m.arg = (uint8_t)arg;
+    mp_ground_send(0, &m, sizeof m);
+}
+
+static int peer_on(int p, uint16_t room, uint32_t place)
+{
+    return p > 0 && p < 4 && mp_peer_synced(p) && s_pOn[p] && s_pRoom[p] == room && s_pPlace[p] == place;
+}
+
+static void entry_msg(const Entry *e, MsgGround *m, int kind)
+{
+    msg_init(m, kind, e->id);
+    m->from = 0;
+    m->room = e->room; m->place = e->place; m->x = e->x; m->y = e->y;
+    memcpy(m->item, e->rec, sizeof m->item);
+}
+
+static void queue_spawn(const MsgGround *m, int echo)
+{
+    int i, old = 0;
+    for (i = 0; i < MAX_PENDING; i++)
+        if (s_pend[i].used && msg_id(&s_pend[i].m) == msg_id(m) && s_pend[i].echo == echo) { s_pend[i].m = *m; s_pend[i].at = tick(); return; }
+    for (i = 0; i < MAX_PENDING; i++) {
+        if (!s_pend[i].used) break;
+        if (s_pend[i].at < s_pend[old].at) old = i;
+    }
+    if (i == MAX_PENDING) i = old;   /* full: the oldest goes */
+    s_pend[i].m = *m;
+    s_pend[i].at = tick();
+    s_pend[i].used = 1;
+    s_pend[i].echo = (uint8_t)echo;
+}
+
+/* ---------------------------------------------------------------- host table */
+
+static void local_despawn(uint64_t id, int toast)
+{
+    if (s_claim.active && s_claim.id == id) {
+        s_claim.active = 0;
+        if (toast) hud_toast("Someone else picked that up");
+    }
+    copies_drop_id(id, NULL);
+}
+
+/* Remove an entry everywhere: DESPAWN to every synced guest but `except`, and this PC's copies when
+ * local (the host's own pickup has already removed them). */
+static void remove_entry(Entry *e, int except, int reason, int local)
+{
+    MsgGround m;
+    int p;
+    entry_msg(e, &m, GI_DESPAWN);
+    m.arg = (uint8_t)reason;
+    for (p = 1; p < 4; p++) if (p != except && mp_peer_synced(p)) mp_ground_send(p, &m, sizeof m);
+    if (local) local_despawn(e->id, 0);
+    s_removed[s_removedPos++ % REMOVED_RING] = e->id;
+    e->used = 0;
+}
+
+static int removed_before(uint64_t id)
+{
+    int i;
+    for (i = 0; i < REMOVED_RING; i++) if (s_removed[i] == id) return 1;
+    return 0;
+}
+
+/* A new shared item from player `from` (0 = the host). Returns 1 (added or known), 0 when the table
+ * is full, -1 when that id was taken or went earlier (a late re-announce). */
+static int host_spawn(int from, const MsgGround *m)
+{
+    Entry *e = NULL;
+    int i, p;
+    uint64_t id = msg_id(m);
+    if (!id) return 0;
+    if (entry_find(id)) return 1;
+    if (removed_before(id)) return -1;
+    for (i = 0; i < MAX_ENTRIES; i++) if (!s_ent[i].used) { e = &s_ent[i]; break; }
+    if (!e) return 0;
+    memset(e, 0, sizeof *e);
+    e->used = 1; e->id = id; e->room = m->room; e->place = m->place; e->x = m->x; e->y = m->y;
+    memcpy(e->rec, m->item, sizeof e->rec);
+    e->claimBy = -1;
+    e->seenOn = tick();
+    {
+        MsgGround out;
+        entry_msg(e, &out, GI_SPAWN);
+        for (p = 1; p < 4; p++) if (p != from && peer_on(p, e->room, e->place)) mp_ground_send(p, &out, sizeof out);
+        if (from != 0 && s_settled && s_room == e->room && s_place == e->place) queue_spawn(&out, 0);
+        if (from == 0 && s_echo) queue_spawn(&out, 1);
+    }
+    return 1;
+}
+
+/* Player p arrived on (room, place): every live item there goes to it (p = 0: this PC's copies). */
+static void host_enter(int p, uint16_t room, uint32_t place)
+{
+    int i;
+    if (p > 0 && p < 4) { s_pOn[p] = room != 0xFFFF; s_pRoom[p] = room; s_pPlace[p] = place; }
+    if (room == 0xFFFF) return;
+    for (i = 0; i < MAX_ENTRIES; i++) {
+        MsgGround m;
+        if (!s_ent[i].used || s_ent[i].room != room || s_ent[i].place != place) continue;
+        entry_msg(&s_ent[i], &m, GI_SPAWN);
+        if (p == 0) { queue_spawn(&m, 0); if (s_echo) queue_spawn(&m, 1); }
+        else mp_ground_send(p, &m, sizeof m);
+    }
+}
+
+static int host_claim(int p, uint64_t id)
+{
+    Entry *e = entry_find(id);
+    if (!e) return GIG_GONE;
+    if (e->claimBy >= 0 && e->claimBy != p) return GIG_CLAIMED;
+    e->claimBy = p;
+    e->claimAt = tick();
+    return GIG_GRANTED;
+}
+
+static void host_taken(int p, uint64_t id)
+{
+    Entry *e = entry_find(id);
+    if (!e) return;
+    if (e->claimBy >= 0 && e->claimBy != p)
+        mp_log("ground items: player %d took item %u/%u that player %d holds a grant for", p + 1, (unsigned)(id >> 32), (unsigned)id, e->claimBy + 1);
+    remove_entry(e, p, GID_TAKEN, p != 0);
+}
+
+static void host_release(int p, uint64_t id)
+{
+    Entry *e = entry_find(id);
+    if (e && e->claimBy == p) e->claimBy = -1;
+}
+
+static void host_gone(int p, uint64_t id)
+{
+    Entry *e = entry_find(id);
+    if (!e || (e->claimBy >= 0 && e->claimBy != p)) return;   /* someone is picking it up: that decides */
+    remove_entry(e, p, GID_GONE, 1);
+}
+
+static void host_tick(void)
+{
+    int i, p;
+    for (p = 1; p < 4; p++) if (!mp_peer_synced(p)) s_pOn[p] = 0;
+    for (i = 0; i < MAX_ENTRIES; i++)
+        if (s_ent[i].used && s_ent[i].claimBy >= 0 && tick() - s_ent[i].claimAt > CLAIM_TIMEOUT) s_ent[i].claimBy = -1;
+    if (tick() % 60 == 0) {   /* items of places nobody is on are dropped (nobody has a copy) */
+        int dropped = 0;
+        for (i = 0; i < MAX_ENTRIES; i++) {
+            int on;
+            if (!s_ent[i].used) continue;
+            on = s_haveRoom && s_room == s_ent[i].room && s_place == s_ent[i].place;
+            for (p = 1; p < 4 && !on; p++) on = peer_on(p, s_ent[i].room, s_ent[i].place);
+            if (on) s_ent[i].seenOn = tick();
+            else if (tick() - s_ent[i].seenOn > PURGE_AFTER) { s_ent[i].used = 0; dropped++; }
+        }
+        if (dropped) mp_log("ground items: %d item(s) on places nobody was on for %d s were dropped", dropped, PURGE_AFTER / 60);
+    }
+}
+
+/* ---------------------------------------------------------------- sharing and pickup */
+
+static void report_gone(uint64_t id)
+{
+    if (mp_is_host()) host_gone(0, id);
+    else send_host(GI_GONE, id, 0);
+}
+
+static void report_taken(uint64_t id)
+{
+    if (mp_is_host()) host_taken(0, id);
+    else send_host(GI_TAKEN, id, 0);
+}
+
+static void report_release(uint64_t id)
+{
+    if (mp_is_host()) host_release(0, id);
+    else send_host(GI_RELEASE, id, 0);
+}
+
+static int can_share(void)
+{
+    return s_settled && field_ok() && !in_scene() && (mp_is_host() || s_enterValid);
+}
+
+static void share(uint8_t *a)
+{
+    MsgGround m;
+    Copy *c = copy_new();
+    uint64_t id;
+    if (!c) { mp_log("ground items: too many shared items here; item %u stays local", AT(uint16_t, a, A_RECORD) & 0x7FF); return; }
+    if (!++s_serial) ++s_serial;
+    id = ((uint64_t)(uint8_t)s_me << 32) | s_serial;
+    c->id = id; c->actor = a; c->origin = 1;
+    msg_init(&m, GI_SPAWN, id);
+    m.room = s_room; m.place = s_place;
+    m.x = AT(int32_t, a, A_X); m.y = AT(int32_t, a, A_Y);
+    memcpy(m.item, a + A_RECORD, sizeof m.item);
+    if (mp_is_host()) {
+        if (host_spawn(0, &m) <= 0) { c->used = 0; mp_log("ground items: the table is full; item %u stays local", AT(uint16_t, a, A_RECORD) & 0x7FF); return; }
+    } else mp_ground_send(0, &m, sizeof m);
+    mp_log("ground items: shared item %u x%u as %u/%u at (%d, %d) room %u", AT(uint16_t, a, A_RECORD) & 0x7FF, AT(uint16_t, a, A_RECORD) >> 11,
+           (unsigned)s_me, s_serial, m.x >> 12, m.y >> 12, s_room);
+}
+
+/* After the game's pickup ran on a shared item: it is in the hand now (this player's own item from
+ * here on; thrown again it is shared under a new id), and every other copy goes. */
+static void finish_pickup(uint64_t id, uint8_t *a)
+{
+    uint8_t *p = player();
+    if (p && AT(uint8_t *, p, A_CARRIER) == a) {
+        copies_drop_id(id, a);
+        watch_add(a);
+        report_taken(id);
+        mp_log("ground items: picked up %u/%u", (unsigned)(id >> 32), (unsigned)id);
+    } else {
+        report_release(id);
+        mp_log("ground items: pickup of %u/%u did not happen; released", (unsigned)(id >> 32), (unsigned)id);
+    }
+}
+
+static void refused(uint64_t id, int why)
+{
+    if (why == GIG_GONE) { local_despawn(id, 0); hud_toast("Someone else picked that up"); }
+    else hud_toast("Someone else is picking that up");
+}
+
+static int live(void) { return s_ok && s_active && tick() - s_lastTick <= 2; }
+
+/* E8 at +0x1673BB: the game decided to pick up `target`. A shared item asks the host first. */
+static void __fastcall pickup_hook(void *pl, void *target)
+{
+    PickFn orig = (PickFn)RF4(GI_RVA_Player_PickUpOrCarry);
+    Copy *c;
+    uint8_t *stats;
+    if (!s_ok || tick() - s_lastTick > 2 || pl != (void *)player() || !(c = copy_by_actor((uint8_t *)target))) { orig(pl, target); return; }
+    if (!s_active) { hud_toast("Reconnecting to the host - try again in a moment"); return; }   /* paused: no arbitration */
+    if (mp_is_host()) {
+        uint64_t id = c->id;
+        int r = host_claim(0, id);
+        if (r == GIG_GRANTED) { orig(pl, target); finish_pickup(id, (uint8_t *)target); }
+        else refused(id, r);
+        return;
+    }
+    if (s_claim.active) return;   /* one request at a time; this press is dropped */
+    stats = AT(uint8_t *, pl, ACTOR_STATS);
+    memset(&s_claim, 0, sizeof s_claim);
+    s_claim.active = 1;
+    s_claim.id = c->id;
+    s_claim.held = stats ? AT(uint16_t, stats, STATS_HELD) : 0;
+    s_claim.sentAt = tick();
+    send_host(GI_CLAIM, c->id, 0);
+}
+
+/* E8 at the drop sites: the original, then watch the item until it rests. */
+static void *__fastcall drop_hook(void *rec, int x, int y, char exact)
+{
+    uint8_t *task = (uint8_t *)((DropFn)RF4(GI_RVA_ItemDrop_SpawnInWorld))(rec, x, y, exact);
+    if (task && live()) {
+        uint8_t *a = AT(uint8_t *, task, TASK_WORK_BUFFER);
+        if (a && (AT(uint32_t, a, A_STATUS) & SF_ITEM)) watch_add(a);
+    }
+    return task;
+}
+
+/* The granted pickup runs only from the states the game's own press accepts. */
+static int pickup_gates(uint8_t *a)
+{
+    uint8_t *p = player(), *pt, *stats, *inner;
+    void *tk;
+    int32_t dx, dy;
+    if (!p || !a || !field_ok() || in_scene()) return 0;
+    if (!(pt = AT(uint8_t *, p, 0))) return 0;
+    tk = AT(void *, pt, T_TICK);
+    if (tk != RF4(GI_RVA_Player_TickIdle) && tk != RF4(GI_RVA_Player_TickMovementStep) && tk != RF4(GI_RVA_Player_TickHoldingItem)) return 0;
+    if (AT(uint32_t, p, A_STATUS) & SF_RIDING) return 0;
+    stats = AT(uint8_t *, p, ACTOR_STATS);
+    inner = AT(uint8_t *, p, ACTOR_INNER);
+    if (!stats || !inner || AT(uint16_t, stats, STATS_HELD) != s_claim.held) return 0;
+    if ((AT(uint32_t, inner, INNER_ACTION) & 0x108) || inner[INNER_COOLDOWN]) return 0;
+    if (!resting(a) || dying(a)) return 0;
+    dx = AT(int32_t, a, A_X) - AT(int32_t, p, A_X);
+    dy = AT(int32_t, a, A_Y) - AT(int32_t, p, A_Y);
+    return dx >= -PICK_RANGE && dx <= PICK_RANGE && dy >= -PICK_RANGE && dy <= PICK_RANGE;
+}
+
+static void claim_tick(void)
+{
+    Copy *c;
+    if (!s_claim.active) return;
+    if (!s_claim.granted) {
+        if (tick() - s_claim.sentAt > REPLY_WAIT) s_claim.active = 0;
+        return;
+    }
+    c = copy_by_id(s_claim.id, 0);
+    if (!c || c->gone || !c->actor) { send_host(GI_RELEASE, s_claim.id, 0); s_claim.active = 0; return; }
+    if (pickup_gates(c->actor)) {
+        uint8_t *a = c->actor;
+        uint64_t id = s_claim.id;
+        s_claim.active = 0;
+        ((PickFn)RF4(GI_RVA_Player_PickUpOrCarry))(player(), a);
+        finish_pickup(id, a);
+    } else if (tick() - s_claim.grantedAt > GRANT_WAIT) {
+        send_host(GI_RELEASE, s_claim.id, 0);
+        s_claim.active = 0;
+        mp_log("ground items: granted pickup of %u/%u not possible any more; released", (unsigned)(s_claim.id >> 32), (unsigned)s_claim.id);
+    }
+}
+
+/* ---------------------------------------------------------------- per-frame scans */
+
+static void scan_copies(void)
+{
+    int i;
+    for (i = 0; i < MAX_COPIES; i++) {
+        Copy *c = &s_copy[i];
+        uint8_t *a, *carrier;
+        if (!c->used) continue;
+        if (c->gone) {
+            if (tick() - c->goneAt >= GONE_DELAY) {
+                uint64_t id = c->id;
+                int counts = c->goneCounts && field_ok();
+                c->used = 0;
+                if (counts) { report_gone(id); mp_log("ground items: %u/%u vanished here (expired or used up)", (unsigned)(id >> 32), (unsigned)id); }
+            }
+            continue;
+        }
+        if (!(a = c->actor)) { c->used = 0; continue; }
+        carrier = AT(uint8_t *, a, A_CARRIER);
+        if (carrier) {
+            uint64_t id = c->id;
+            if (carrier == player()) {   /* picked up by a path the hook does not see: it is ours now */
+                copies_drop_id(id, a);
+                watch_add(a);
+                report_taken(id);
+                mp_log("ground items: %u/%u picked up outside the pickup hook", (unsigned)(id >> 32), (unsigned)id);
+            } else {                     /* carried off by something else here (a barn monster): gone */
+                c->used = 0;
+                report_gone(id);
+            }
+            continue;
+        }
+        if (!c->origin && tick_of(a) == RF4(GI_RVA_ItemRestTick)) AT(uint32_t, a, A_REST_TIMER) = REST_TIMER_FULL;
+    }
+}
+
+static void scan_hand(void)
+{
+    uint8_t *p = player(), *h = p ? AT(uint8_t *, p, A_CARRIER) : NULL;
+    if (h && (AT(uint32_t, h, A_STATUS) & SF_ITEM) && !copy_by_actor(h)) watch_add(h);
+}
+
+static void scan_watches(void)
+{
+    int i;
+    uint8_t *p = player();
+    for (i = 0; i < MAX_WATCH; i++) {
+        Watch *w = &s_watch[i];
+        uint8_t *a = w->actor, *carrier;
+        if (!w->used) continue;
+        if (!a || dying(a)) { w->used = 0; continue; }
+        carrier = AT(uint8_t *, a, A_CARRIER);
+        if (carrier && tick_of(a) != RF4(GI_RVA_ItemFlightTick)) {   /* in a hand (the thrower stays at +0x108 in flight) */
+            if (carrier == p) { w->since = tick(); w->rest = 0; } else w->used = 0;
+            continue;
+        }
+        if (resting(a)) {
+            if (++w->rest >= REST_TICKS && can_share()) { w->used = 0; share(a); }
+        } else {
+            w->rest = 0;
+            if (tick() - w->since > WATCH_TTL) w->used = 0;
+        }
+    }
+}
+
+static uint8_t *spawn_copy(const MsgGround *m, int32_t dx)
+{
+    uint8_t rec[32], *task, *a;
+    uint32_t *disc, discSave;
+    uint64_t rng;
+    uint16_t id = *(const uint16_t *)m->item & 0x7FF;
+    if (!id || *(const uint16_t *)m->item < 0x800) return NULL;   /* no item or count 0 */
+    memset(rec, 0, sizeof rec);
+    memcpy(rec, m->item, sizeof m->item);
+    disc = (uint32_t *)RF4(GI_RVA_g_itemDiscoveredBitset) + (id >> 5);
+    discSave = *disc;
+    rng = RF4V(uint64_t, GI_RVA_g_mmixRandomState);
+    task = (uint8_t *)((DropFn)RF4(GI_RVA_ItemDrop_SpawnInWorld))(rec, m->x + dx, m->y, 1);
+    RF4V(uint64_t, GI_RVA_g_mmixRandomState) = rng;
+    *disc = discSave;
+    if (!task || !(a = AT(uint8_t *, task, TASK_WORK_BUFFER))) return NULL;
+    if (!hook_destroy(a)) { kill_actor(a); return NULL; }
+    return a;
+}
+
+static void run_pending(void)
+{
+    int i, n = 0;
+    if (in_scene()) return;
+    for (i = 0; i < MAX_PENDING && n < SPAWNS_PER_TICK; i++) {
+        Pending *q = &s_pend[i];
+        uint64_t id;
+        uint8_t *a;
+        Copy *c;
+        if (!q->used) continue;
+        if (q->m.room != s_room || q->m.place != s_place) { if (tick() - q->at > PENDING_TTL) q->used = 0; continue; }
+        id = msg_id(&q->m);
+        q->used = 0;
+        if (copy_by_id(id, q->echo)) continue;
+        if (!mp_is_host() && q->echo) continue;
+        if (mp_is_host() && !entry_find(id)) continue;   /* removed meanwhile */
+        n++;
+        if (!(c = copy_new())) continue;
+        if (!(a = spawn_copy(&q->m, q->echo ? ECHO_DX : 0))) { c->used = 0; mp_log("ground items: could not spawn item %u", *(uint16_t *)q->m.item & 0x7FF); continue; }
+        c->id = id; c->actor = a; c->echo = q->echo;
+        mp_log("ground items: spawned %u/%u (item %u x%u)%s", (unsigned)(id >> 32), (unsigned)id, *(uint16_t *)q->m.item & 0x7FF,
+               *(uint16_t *)q->m.item >> 11, q->echo ? " as the echo" : "");
+    }
+}
+
+/* ---------------------------------------------------------------- place */
+
+static void place_changed(void)
+{
+    if (s_claim.active) {
+        if (s_claim.granted) report_release(s_claim.id);
+        s_claim.active = 0;
+    }
+    clear_local(1);
+}
+
+static void arrived(void)
+{
+    if (mp_is_host()) host_enter(0, s_room, s_place);
+    else s_enterValid = 0;
+}
+
+static void track_place(void)
+{
+    uint16_t room;
+    uint32_t place;
+    if (!field_ok()) { s_settle = 0; s_wasOut = 1; return; }
+    room = RF4V(uint16_t, RVA_g_currentRoomId);
+    place = monsters_place_key();
+    if (!s_haveRoom || room != s_room || place != s_place) {
+        place_changed();
+        s_room = room; s_place = place; s_haveRoom = 1;
+        s_settled = 0; s_settle = 0;
+    } else if (s_wasOut && s_settled) {   /* back from a fade on the same place: arrive again (the host re-sends, copies are deduplicated) */
+        s_settled = 0; s_settle = 0;
+    }
+    s_wasOut = 0;
+    if (!s_settled && ++s_settle >= SETTLE_TICKS) { s_settled = 1; arrived(); }
+}
+
+static void end_sharing(int destroyCopies)
+{
+    clear_local(destroyCopies);
+    memset(s_ent, 0, sizeof s_ent);
+    memset(s_pOn, 0, sizeof s_pOn);
+    memset(&s_claim, 0, sizeof s_claim);
+    s_enterValid = 0;
+    s_haveRoom = s_settled = s_settle = 0;
+}
+
+/* ---------------------------------------------------------------- public */
+
+int grounditems_install(void)
+{
+    int i, n = 0;
+    for (i = 0; i < (int)(sizeof s_sig / sizeof s_sig[0]); i++)
+        if (memcmp(RF4(s_sig[i].rva), s_sig[i].b, s_sig[i].n)) {
+            mp_log("ground items: %s (+%X) has unexpected bytes; shared ground items off", s_sig[i].name, s_sig[i].rva);
+            return 0;
+        }
+    if (!hook_call(GI_RVA_PickupSite, GI_RVA_Player_PickUpOrCarry, (void *)pickup_hook)) {
+        mp_log("ground items: pickup hook failed; shared ground items off");
+        return 0;
+    }
+    for (i = 0; i < (int)(sizeof s_dropSite / sizeof s_dropSite[0]); i++) {
+        if (hook_call(s_dropSite[i].site, GI_RVA_ItemDrop_SpawnInWorld, (void *)drop_hook)) n++;
+        else mp_log("ground items: drop site +%X (%s) not hooked; those items stay local", s_dropSite[i].site, s_dropSite[i].what);
+    }
+    s_serial = GetTickCount() << 8;
+    s_ok = 1;
+    mp_log("ground items: installed (%d/%d drop sites)", n, (int)(sizeof s_dropSite / sizeof s_dropSite[0]));
+    return 1;
+}
+
+void grounditems_tick(int local_echo)
+{
+    int active;
+    if (!s_ok) return;
+    s_lastTick = tick();
+    s_echo = local_echo;
+    active = mp_world_ready() && (local_echo || mp_session_running());
+    if (!active) {
+        if (s_active) { s_active = 0; s_paused = 1; s_pauseTicks = 0; }
+        /* the host shares with nobody now; a guest waits a moment (a resync) before its copies go */
+        if (s_paused && (mp_is_host() || local_echo || !mp_world_ready() || ++s_pauseTicks > PAUSE_MAX)) {
+            end_sharing(mp_world_ready());
+            s_paused = 0;
+            mp_log("ground items: sharing stopped");
+        }
+        return;
+    }
+    if (s_paused) { s_paused = 0; s_enterValid = 0; mp_log("ground items: sharing resumed"); }   /* re-enter: the host lists the place again */
+    s_active = 1;
+    s_me = mp_player_index();
+    track_place();
+    if (!s_settled) return;
+    if (!mp_is_host() && (!s_enterValid || s_enterRoom != s_room || s_enterPlace != s_place)) {
+        MsgGround m;
+        int i;
+        msg_init(&m, GI_ENTER, 0);
+        m.room = s_room; m.place = s_place;
+        mp_ground_send(0, &m, sizeof m);
+        s_enterValid = 1; s_enterRoom = s_room; s_enterPlace = s_place; s_enterAt = tick();
+        for (i = 0; i < MAX_COPIES; i++) {   /* my own items here again (the host may have dropped them meanwhile) */
+            Copy *c = &s_copy[i];
+            if (!c->used || !c->origin || c->gone || !c->actor || !resting(c->actor)) continue;
+            msg_init(&m, GI_SPAWN, c->id);
+            m.room = s_room; m.place = s_place;
+            m.x = AT(int32_t, c->actor, A_X); m.y = AT(int32_t, c->actor, A_Y);
+            memcpy(m.item, c->actor + A_RECORD, sizeof m.item);
+            mp_ground_send(0, &m, sizeof m);
+        }
+    }
+    scan_copies();
+    scan_hand();
+    scan_watches();
+    run_pending();
+    claim_tick();
+    if (mp_is_host()) host_tick();
+}
+
+int grounditems_on_message(int peer, const uint8_t *msg, int len)
+{
+    const MsgGround *m = (const MsgGround *)msg;
+    uint64_t id;
+    if (len < 1 || msg[0] != M_GROUND) return 0;
+    if (len < (int)sizeof(MsgGround) || m->ver != GI_VER || !s_ok) return 1;
+    id = msg_id(m);
+    if (mp_is_host()) {
+        MsgGround r;
+        if (peer < 1 || peer > 3 || !mp_peer_synced(peer)) return 1;
+        switch (m->kind) {
+        case GI_ENTER:   /* every live item there, then this marker: the list is complete */
+            host_enter(peer, m->room, m->place);
+            msg_init(&r, GI_ENTER, 0);
+            r.from = 0; r.room = m->room; r.place = m->place;
+            mp_ground_send(peer, &r, sizeof r);
+            break;
+        case GI_SPAWN:
+            if (m->owner != peer) break;
+            switch (host_spawn(peer, m)) {
+            case 0:    /* not shared: the owner keeps it as a plain item */
+                msg_init(&r, GI_DESPAWN, id);
+                r.from = 0; r.arg = GID_UNSHARED;
+                mp_ground_send(peer, &r, sizeof r);
+                mp_log("ground items: the table is full; player %d's item stays local", peer + 1);
+                break;
+            case -1:   /* taken or gone while that player was away from the session: its copy goes */
+                msg_init(&r, GI_DESPAWN, id);
+                r.from = 0; r.arg = GID_TAKEN;
+                mp_ground_send(peer, &r, sizeof r);
+                mp_log("ground items: player %d re-announced %u/%u, which is gone; removed there", peer + 1, (unsigned)(id >> 32), (unsigned)id);
+                break;
+            }
+            break;
+        case GI_CLAIM:
+            msg_init(&r, GI_GRANT, id);
+            r.from = 0;
+            r.arg = (uint8_t)host_claim(peer, id);
+            mp_ground_send(peer, &r, sizeof r);
+            break;
+        case GI_TAKEN:   host_taken(peer, id); break;
+        case GI_RELEASE: host_release(peer, id); break;
+        case GI_GONE:    host_gone(peer, id); break;
+        }
+        return 1;
+    }
+    if (peer != 0 || !s_active) return 1;
+    switch (m->kind) {
+    case GI_SPAWN: {
+        Copy *c = copy_by_id(id, 0);
+        if (c) c->seenAt = tick(); else queue_spawn(m, 0);
+        break;
+    }
+    case GI_ENTER:   /* the host listed my place: copies (and queued spawns) it did not list are gone */
+        if (s_enterValid && m->room == s_room && m->place == s_place) {
+            int i;
+            for (i = 0; i < MAX_COPIES; i++)
+                if (s_copy[i].used && !s_copy[i].origin && !s_copy[i].gone && s_copy[i].seenAt <= s_enterAt) local_despawn(s_copy[i].id, 1);
+            for (i = 0; i < MAX_PENDING; i++) if (s_pend[i].used && s_pend[i].at <= s_enterAt) s_pend[i].used = 0;
+        }
+        break;
+    case GI_GRANT:
+        if (!s_claim.active || s_claim.id != id || s_claim.granted) break;
+        if (m->arg == GIG_GRANTED) { s_claim.granted = 1; s_claim.grantedAt = tick(); }
+        else { s_claim.active = 0; refused(id, m->arg); }
+        break;
+    case GI_DESPAWN:
+        if (m->arg == GID_UNSHARED) {   /* the host could not share my item: it stays a plain local item */
+            int i;
+            for (i = 0; i < MAX_COPIES; i++) if (s_copy[i].used && s_copy[i].id == id) s_copy[i].used = 0;
+            break;
+        }
+        local_despawn(id, 1);
+        break;
+    }
+    return 1;
+}
+
+void grounditems_player_left(int peer, int disconnected)
+{
+    int i;
+    if (!s_ok || !mp_is_host() || peer < 1 || peer > 3) return;
+    if (disconnected && s_pOn[peer])   /* its own items on its place stay on its PC as plain items: remove the shared copies */
+        for (i = 0; i < MAX_ENTRIES; i++)
+            if (s_ent[i].used && (int)(s_ent[i].id >> 32) == peer && s_ent[i].room == s_pRoom[peer] && s_ent[i].place == s_pPlace[peer])
+                remove_entry(&s_ent[i], peer, GID_OWNER_LEFT, 1);
+    s_pOn[peer] = 0;
+    for (i = 0; i < MAX_ENTRIES; i++) if (s_ent[i].used && s_ent[i].claimBy == peer) s_ent[i].claimBy = -1;
+}
+
+void grounditems_session_end(void)
+{
+    if (!s_ok) return;
+    if (s_active) mp_log("ground items: session ended; other players' items removed here");
+    end_sharing(1);
+    s_active = s_paused = 0;
+}
+
+void grounditems_reset(void)
+{
+    if (!s_ok) return;
+    end_sharing(0);
+    s_active = s_paused = 0;
+}

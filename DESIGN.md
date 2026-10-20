@@ -2,7 +2,7 @@
 
 > **Purpose.** Architecture, session flow, protocol, the shared-world catalogue, the per-feature designs (puppets, companions, character models, shared monsters, friendly fire, container locks, story events, options and HUD), and the record of every RF4S.exe structure, function and patch site the mod touches (§20).
 > **Verified** Every RVA was read from the RF4S.exe IDB (read-only); every patched site's bytes and every called function's first bytes are checked at runtime before the mod uses them. Protocol and session details were read from the code (`src/`, `tests/`) on 2026-10-20.
-> **Status.** 2026-10-20: state-sync build on branch `state-sync`, `PROTO` 15. Quick join (§3) verified in game with the game as the guest against `tests/bot_host.exe`. Verified in game: `mode=local` (puppet, friendly fire, shared monsters with the echo, companion copies, character models), host + headless bot guest (join, snapshots, deltas, puppets, options, nights, locks, crop refresh, allocation, barn suspension), the ImGui panel (two QA passes, §17). Not yet run: two real games on two PCs (§18).
+> **Status.** 2026-10-20: state-sync build on branch `state-sync`, `PROTO` 16. Quick join (§3) verified in game with the game as the guest against `tests/bot_host.exe`. Verified in game: `mode=local` (puppet, friendly fire, shared monsters with the echo, companion copies, character models), host + headless bot guest (join, snapshots, deltas, puppets, options, nights, locks, crop refresh, allocation, barn suspension), the ImGui panel (two QA passes, §17). Not yet run: two real games on two PCs (§18).
 
 All addresses are `RF4S.exe+RVA`. "file +0xNNNN" is a field's offset in `rf4_sNN.sav`; the live save buffer `g_slotSave_checksum` (+0xE728F8) is file +0.
 
@@ -23,6 +23,7 @@ Up to 4 players (the host and 3 guests) on separate PCs share one world over the
 - **Each guest's own character** (record, skills, items, optionally wallet), uploaded to the host, which keeps it in the per-slot sidecar `rf4_sNN_mp.sav` when it saves (§6).
 - **Monsters per map:** one PC on a map (the map authority) simulates them; the others show mirrors (§10).
 - **One-shot events:** a story or town-event scene runs on one PC at a time, arbitrated by the host with event tokens (§13).
+- **Ground items** a player drops, throws or knocks loose: shown to the players on the same place, picked up by one of them, arbitrated by the host (§5 Ground items).
 
 **You are slot 0 on your own PC.** Each player's character is the game's normal player (`g_playerActor[0]`, the global item pages, the global 100-byte record). Menus, HUD, camera, dialogue, tools, fishing, KO and map exits then work natively on that PC, with no input, page or camera swaps.
 
@@ -32,9 +33,9 @@ Up to 4 players (the host and 3 guests) on separate PCs share one world over the
 
 | Owner | What |
 |---|---|
-| Host | the final value of every shared region; host-only regions (weather, daily seed, gossip topic, today's request NPC); the container lock table and every thrown-in deposit; the event-token table; the allocation pools (crop tiles, furniture registry); the maze-run decisions; shipping-bin processing; the daily world work (crop growth, barn day, farm-monster field work, weather field effects, debris roll); the morning after a night; saving the world and every guest's sidecar record; the session options |
+| Host | the final value of every shared region; host-only regions (weather, daily seed, gossip topic, today's request NPC); the container lock table and every thrown-in deposit; the event-token table; the table of shared ground items and every pickup decision; the allocation pools (crop tiles, furniture registry); the maze-run decisions; shipping-bin processing; the daily world work (crop growth, barn day, farm-monster field work, weather field effects, debris roll); the morning after a night; saving the world and every guest's sidecar record; the session options |
 | Map authority (any PC, per room or maze cell) | the monsters of that place: gates, waves, AI, HP, kills (§10) |
-| Each PC | its own player on slot 0 and everything local to it: menus, HUD, camera, dialogue, the scenes it holds a token for, map loading, NPC positions and AI, drops, effects, its own companions, puppets and mirrors of the others, its character model, the clock's seconds |
+| Each PC | its own player on slot 0 and everything local to it: menus, HUD, camera, dialogue, the scenes it holds a token for, map loading, NPC positions and AI, monster drops and map-load items, effects, its own companions, puppets and mirrors of the others, its character model, the clock's seconds |
 | Guest | its own character; the host persists it at its next save (the guest's save menu writes nothing; it uploads the character, §3 Saving) |
 
 ### Pieces
@@ -51,6 +52,7 @@ Up to 4 players (the host and 3 guests) on separate PCs share one world over the
 | `companions.c` | the other players' companions and mounts, barn monsters out with another player (§8) |
 | `charmodel.c` | play as any character (§9) |
 | `monsters.c` | shared monsters, maze floors, bosses (§10) |
+| `grounditems.c` | shared ground items: sharing, copies, host-arbitrated pickup (§5) |
 | `pvp.c` | friendly fire; the pair-handler patch the monsters share (§11) |
 | `locks.c` | one player per shared box (§12) |
 | `events.c` | story and one-shot event tokens (§13) |
@@ -97,13 +99,13 @@ Each frame, from the tick hook (before the game's tick): `track_arrival`, `hud_t
 
 - **Player state every frame**, unreliable: `M_PLAYER` (flags, slot file, 64-byte `PuppetState`). Guest → host; the host sends its own to every synced guest and relays each guest's to the other synced guests.
 - **Companions every 2 frames**, unreliable: `M_COMPANIONS` (§8), routed like `M_PLAYER`.
-- `puppet_tick`, `companions_tick`, friendly fire (`pvp_frame`: `pvp_tick`, outgoing hits and results), `monsters_tick`, then up to 4 `M_PLACE` messages from `monsters_place_poll` (§10), then `hud_frame` (`M_NAME` on change and every 300 frames, `M_VITALS` every 30 frames; §15).
+- `puppet_tick`, `companions_tick`, friendly fire (`pvp_frame`: `pvp_tick`, outgoing hits and results), `monsters_tick`, `grounditems_tick` (§5 Ground items), then up to 4 `M_PLACE` messages from `monsters_place_poll` (§10), then `hud_frame` (`M_NAME` on change and every 300 frames, `M_VITALS` every 30 frames; §15).
 - **Region deltas every `sync_every` frames** (6 = 100 ms), reliable, while the world is ready, someone is synced and no night is running: a guest sends `ss_collect`; the host sends `ss_collect_for_peer` to each synced guest. A guest whose engine reports `ss_need_full` (dropped data or a moved heap block) sends `M_LOADED` again and gets a fresh full snapshot.
 - **Character upload:** a guest sends `M_PAYLOAD` every 600 frames (10 s) when its payload hash changed, and always when its save menu saves and on shutdown.
 - **Shipping only on the host.** `ShippingBin_ProcessOvernight` is called at 8:00 from `Calendar_TimeAdvance` and from `Player_SleepInBed`. On a synced guest both calls return 0 and leave the bin alone; the host empties the bin and its gold and bin changes sync.
 - **Saving.** The host's save (`rf3BackupSaveInit` call site +0x157A70) writes every known guest's latest payload into that slot's sidecar. A menu save is two `rf3BackupSaveInit` calls: kind slot+1 at +0x1580EA (`Save_UserSlot_Init`: the slot's row, occupancy bit and current-slot word, written to `rf4_sys.sav`) and kind slot+21 at +0x157A70 (the slot file). A guest whose save folder is the redirected copy skips both, so nothing is written there. With no save task, `g_saveTaskHandle` stays NULL and `SaveLoadMenu_TickAwaitSaveComplete` goes on at once to its "saved" text. The busy bit (+0xE15990 bit 4, set by the caller) and `g_saveSlotKind/Index` end as after a real save (`SaveTask_OnDestroy` restores the bit from the task's copy; the task saves and restores the slot globals around its write). Connected and synced, the guest uploads its payload, sends `M_SAVED` and shows "Your character was sent to the host: it is saved with the host's next save"; the host shows "<name> saved - save the game to keep their progress". Without the host: "Not saved: this is the host's world and the host is not connected". The sidecar is written only with the host's world save (an earlier write would let a guest's bag run ahead of the world's boxes). Around the host's call `charmodel_presave` / `charmodel_postsave` put the real outfit back into actor +488 (§9). Not done: a host option that lets a guest trigger a host save.
 
-**Fault guards.** Each subsystem's per-frame call runs inside `GUARDED(name, call)` (`mp.c`): a structured exception is logged once ("FAULT in monsters: code C0000005 at RF4S.exe+offset (access …); monsters switched off") and that call site is skipped for the rest of the session, so a bug in one feature never takes the game down. Guarded: `locks`, `events`, `world`, `puppet`, `companions`, `pvp`, `monsters`, `hud` (`hud_tick` and `hud_frame`, each its own guard), `charmodel`. The guard covers the per-frame call only; hooks the game calls (pair callback, script ops, target pick, post-tick wrappers) are not guarded, except the clip remap inside `charmodel.c`'s post-tick, which has its own `__try`.
+**Fault guards.** Each subsystem's per-frame call runs inside `GUARDED(name, call)` (`mp.c`): a structured exception is logged once ("FAULT in monsters: code C0000005 at RF4S.exe+offset (access …); monsters switched off") and that call site is skipped for the rest of the session, so a bug in one feature never takes the game down. Guarded: `locks`, `events`, `world`, `puppet`, `companions`, `pvp`, `monsters`, `grounditems`, `hud` (`hud_tick` and `hud_frame`, each its own guard), `charmodel`. The guard covers the per-frame call only; hooks the game calls (pair callback, script ops, target pick, post-tick wrappers, the ground-item pickup, drop and destroy hooks) are not guarded (the ground-item hooks pass everything through once `grounditems_tick` has stopped running), except the clip remap inside `charmodel.c`'s post-tick, which has its own `__try`.
 
 ### Clock
 
@@ -131,9 +133,9 @@ The clock region is minute..year (calendar work +4..+23, `SS_MAX_LEX`: the later
 
 ### Leave
 
-- **Shift+F10** (any PC with the network up): `net_shutdown`, puppets, mirrors and companion puppets dropped, `locks_reset`, `events_reset`, the HUD's players forgotten, the toast "You left the session", peers cleared; the game continues solo from the current state.
-- **Disconnect** (BYE or 30 s of silence). Host: the guest's snapshot, locks, event tokens and allocation reservations are freed, the barn monsters it had out go home (`companions_return_monsters`), its puppet and companion puppets are removed, `monsters_forget_player` lets its map's mirrors adopt at once, and the toast "<name> left". Guest, when the host leaves: `locks_reset`, `events_reset`, unsynced, solo, the toast "The host left - you continue alone". Saves stay on the host.
-- Back at the title: `puppet_world_unloading`, `monsters_world_unloading`, `companions_world_unloading`, `locks_reset`, `events_reset`, `ss_reset`, `world_reset`, every peer unsynced.
+- **Shift+F10** (any PC with the network up): `net_shutdown`, puppets, mirrors and companion puppets dropped, `locks_reset`, `events_reset`, `grounditems_session_end` (other players' ground items removed here, this player's own stay as plain items), the HUD's players forgotten, the toast "You left the session", peers cleared; the game continues solo from the current state.
+- **Disconnect** (BYE or 30 s of silence). Host: the guest's snapshot, locks, event tokens and allocation reservations are freed, the barn monsters it had out go home (`companions_return_monsters`), its puppet and companion puppets are removed, `monsters_forget_player` lets its map's mirrors adopt at once, its shared ground items on the place it was on are removed everywhere (`grounditems_player_left`; its PC keeps them), and the toast "<name> left". Guest, when the host leaves: `locks_reset`, `events_reset`, `grounditems_session_end`, unsynced, solo, the toast "The host left - you continue alone". Saves stay on the host.
+- Back at the title: `puppet_world_unloading`, `monsters_world_unloading`, `companions_world_unloading`, `locks_reset`, `events_reset`, `grounditems_reset`, `ss_reset`, `world_reset`, every peer unsynced.
 
 ### Local mode
 
@@ -169,9 +171,9 @@ Datagram (little-endian, at most 1,200 bytes):
 
 Reliable channel: one fragment sequence per direction and peer, a window of 512 fragments (~600 KB), selective acks, resend after the RTO (RFC 6298 estimate, 300 ms initial, 40 ms..3 s, per-packet backoff) or once three later fragments are acked, AIMD congestion window (initial 32, minimum 16, slow start, halved once per RTT on loss). Reliable messages up to 64 MB, delivered once and in order. A peer silent for 30 s is dropped. Internet play needs the host's UDP port reachable (see Port forwarding); relay or hole punching is future work.
 
-### Session messages (`PROTO` 15)
+### Session messages (`PROTO` 16)
 
-The first byte of every message is its type. All little-endian, packed. Types 1..15, 23, 25 and 26 are in `proto.h`, 16..19 in `locks.h`, 20..22 in `events.h`, 24 in `world.h`. On the host, `from` is replaced by the actual sender before a relay; a relay goes to the synced guests other than the sender.
+The first byte of every message is its type. All little-endian, packed. Types 1..15, 23, 25 and 26 are in `proto.h`, 16..19 in `locks.h`, 20..22 in `events.h`, 24 in `world.h`, 27 in `grounditems.h`. On the host, `from` is replaced by the actual sender before a relay; a relay goes to the synced guests other than the sender.
 
 | Message | Direction | Channel | Body after the type byte |
 |---|---|---|---|
@@ -203,6 +205,20 @@ The first byte of every message is its type. All little-endian, packed. Types 1.
 | `M_HOSTSTATE` 25 | h→g | rel | u8 in_world, i16 slot_file (1..40, −1 none), u8 bank (Newlywed), u32 file size, u64 file last-write FILETIME; on connect and on change (§3 Quick join) |
 | `M_SAVESREQ` 26 | g→h | rel | none: my copy of your slot file is older; the host sends `M_SAVES` and `M_HOSTSTATE` |
 | `M_WALLOC` 24 | g→h (`WA_REQ` 1), h→g (`WA_GRANT` 2) | rel | u8 op, u8 seq, u8 pool (0..8 crop field, 9 registry), u8 want, u8 n, u8 idx[12] (§5) |
+| `M_GROUND` 27 | both (host arbitrates and relays) | rel | `MsgGround` (56 B): u8 kind, u8 from, u8 arg, u16 room, u16 ver (1), u32 place, u32 serial, u8 owner, u8 reserved[3], i32 x, y, u8 item[28] (kinds below, §5 Ground items) |
+
+**Ground-item kinds** (`M_GROUND`, `MsgGround.kind`; an item's network id is (owner player, serial)):
+
+| Kind | Direction | Meaning |
+|---|---|---|
+| `GI_ENTER` 1 | g→h, h→g | guest: I am settled on (room, place); the host answers with a `GI_SPAWN` for every live item there, then `GI_ENTER` back as the end of the list (copies the list did not name are removed) |
+| `GI_SPAWN` 2 | owner→h→players on the place | a shared item at (x, y) with its record; also every listed item after `GI_ENTER`, and a guest's own items again after each of its `GI_ENTER` |
+| `GI_CLAIM` 3 | g→h | may I pick up this item? |
+| `GI_GRANT` 4 | h→g | arg 1 granted, 2 refused (someone holds a grant), 0 refused (gone) |
+| `GI_TAKEN` 5 | g→h | picked up; the host removes it everywhere else |
+| `GI_RELEASE` 6 | g→h | granted but not picked up (the player moved on); free again |
+| `GI_GONE` 7 | g→h | my copy vanished on its own (expiry, water, a barn monster); removed everywhere |
+| `GI_DESPAWN` 8 | h→g | remove your copy; arg 1 taken, 2 gone, 3 its owner left, 4 the table is full (to the owner only: keep it as a plain item) |
 
 **Monster kinds** (`M_MONSTER`, `MonMsgHdr.kind`, all bodies follow the 12-byte header; `to` = 0xFF for everyone on the place):
 
@@ -403,7 +419,7 @@ Verified with the bot: registry slots 63 and 62 granted, freed when it left.
 | clock seconds, calendar work +24.. (previous time, increment, flags, running byte +60, rolled mask +64) | per-PC; seconds would make the clock region change every frame |
 | weather +0x3C accumulator, +0x62..+0x6F wind | advanced every tick from the gameplay RNG |
 | villager +188/+192/+196 (room, x, y), +20, +48, +72..+88, +64 actor pointer | NPC positions are local; runtime state the loader resets |
-| NPC AI, drops, effects | local to each PC; drops exist only on the PC that rolled them |
+| NPC AI, monster drops, map-load and scripted items, effects | local to each PC; such drops exist only on the PC that rolled them. Items a player drops, throws or knocks loose are shared (Ground items) |
 | companions (`g_playerActor[1..2]`) | each PC runs its own party; the others see copies (§8). Two players can recruit the same villager at once |
 | monsters | not memory regions: shared per place by the map authority's stream (§10) |
 | live farm-monster positions (`Save_SerializeMonsterFarm` roster, file +0x1D9D0), monster_table location, x/y, work state, actor-here bit | local; per-PC bytes `k_monsterTableOwn` |
@@ -423,6 +439,33 @@ Verified with the bot: registry slots 63 and 62 granted, freed when it left.
 8. **Classes decided:** `family_name` (+0xE3CBB7, written by `ScriptVMOp_CommitMarriageToSpouseAndFireAchievements`, read by NPC names, dialogue codes and the calendar) is the world's family name: shared HW. `tame_ring` (`g_monsterTameRecentItemsRing_3slot`, read and written by `MonsterTame_RollAttemptWithItem`) is world state used by whichever PC rolls (the map authority, §10): shared HW; two authorities rolling in one window keep the host's ring.
 9. **`Calendar_SetAbsoluteDateTimeAndAdvance` sets calendar work +64 to 0xFFFF**; whether readers of +64 (`RuneMedal_PassiveTick` tests bit 2) do extra work is untested.
 10. **Check, then take:** a quest script that counts items and then takes them with op 428 can lose the race between the two ops.
+
+### Ground items (`grounditems.c`)
+
+Players on the same place see the items each of them drops, throws or knocks loose, and only one of them can pick each up. The host keeps the table of live shared items and decides every pickup.
+
+**How the game handles a ground item.** An item on the ground is an "item" actor made by `Item_SpawnVisualTask` (+0xE9A20): status +0x10 bit 0x10, the 28-byte record at +380, task destroy (+0x50) `j_Actor_DestroyAndFreeResources` (+0xE9E30). `ItemDrop_SpawnInWorld(record, x, y, exact)` (+0xE9840) spawns one and gives it a small throw: with `exact` = 0 it jitters the spot and the velocity from the gameplay LCG `g_mmixRandomState` (+0xE980A8), with 1 (or in a scene of type 6) it drops straight down at (x, y) and draws nothing. `Item_ApplyThrowVelocity` (+0xEA960) installs the flight tick `Projectile_TickPhysicsAndLanding` (+0xEB040); the thrower stays at +0x108 in flight. On landing the game snaps x/y to the tile grid (`& 0xFFFFF000`), clears +0x108 and calls `Actor_ReleaseHeldEntityAsProjectile` (+0xEA2F0), which installs the resting tick `Actor_TickFlyingProjectile_FallAndLand` (+0xEA5C0); an item that lands on water or a pit (tile bits 0x18) or a wall (4) is destroyed. The resting tick holds the expiry timer at +580 at 360 while fewer than 10 items are counted by the NPC streaming controller (work +62); with more it counts down (faster the more there are) and at 0 plays two sparkles (one jittered from the LCG) and `Task_MarkForDestruction` (+0xA17A0). Items of category 52 (+0x10 bit 0x1000) bounce while resting and draw the LCG on each bounce. The player's pickup press on an actor target ends in `Player_PickUpOrCarry(player, item)` (+0x1720E0) at +0x1673BB in `Player_TickFieldInteraction`, after its gates (no riding, no scene of type 2, interaction cooldown ActorInner +1859 and input lock +1880 & 0x108 clear, held id rules); `Player_AttachHeldItem` makes the item the carried entity (player +0x108, item +0x108 = player, stats +178 = id, equipment slot 0 = record). A thrown or put-down item is the same actor flying again; putting it in the bag destroys it.
+
+**What is shared.** An item that comes to rest on this PC because of this player, once its tick is the resting tick with no carrier for 2 ticks, this PC is settled on its place (20 field-ok ticks), no scene runs and (guest) its `GI_ENTER` has gone out:
+
+- this player's carried item (`g_playerActor[0]` +0x108 with the item bit), thrown or put down;
+- what these `ItemDrop_SpawnInWorld` call sites drop (redirected through `hook_call`): crop harvest (+0x1864B1, +0x1866A8 in `Crop_BumpStatsAndRollHarvestDropAndNpcEvent`), tool hits on rocks, stumps and weeds (10 sites in `TileObject_ApplyToolHit`, also the host's farm monsters' field work), chests and breakables (+0x16652C, +0x16670C in `WorldObject_OnBreakDropLoot`), a held or equipped item that no longer fits the bag (4 sites in `Actor_ReconcileHeldAndEquipSlots`), the old held stack when a pickup does not merge (+0x1722AC in `Player_AttachHeldItem`), shearing a Wooly (+0x1E3CD6, +0x1E3F27).
+
+Not shared (each PC keeps its own, as before): monster drops (`Actor_OnDefeatedCleanup`, the on-hit drops in `Combat_GetStatusProcMask` and `Combat_ApplyDamageAndEffects`; with `killer_loot` only the killer's PC rolls them, otherwise every PC rolls its own, §10), items a map spawns on load (`Scene_SpawnRandomItemField`, `ProcDungeon_ScatterRandomFloorItems`, search spots, the barn's daily produce and random drops), scripted drops (`Script_VMOp_Drop*`, items an NPC hands over or drops in a scene), NPC behaviour drops, and items in flight (others see a thrown item when it lands).
+
+**Ids and the table.** The sharer gives the item the id (its player index, a serial started from the tick count) and sends `GI_SPAWN` {room, place key, x, y, record}; the host adds it to its table (512 entries; full: `GI_DESPAWN` 4 to the owner, which keeps a plain item) and relays it to every synced guest whose last `GI_ENTER` names that place. A place is `g_currentRoomId` plus `monsters_place_key()` (§10). A guest sends `GI_ENTER` each time it is settled on a place (also after a fade on the same place and when its sync resumes) and with it re-announces its own items still resting there; the host answers with every live item there and a closing `GI_ENTER`, after which the guest removes copies and queued spawns that were not listed. An id the host removed earlier (taken, gone, owner left; a ring of the last 512) is answered with `GI_DESPAWN` 1 when it is announced again, so a guest that missed a removal while resyncing cannot bring an item back.
+
+**Copies.** A PC on that place spawns the item with the game's own `ItemDrop_SpawnInWorld(record, x, y, 1)` as a child of `g_gameMainTask` (at most 4 per tick, not during a scene): the same spot, a short drop, no RNG draw. `g_mmixRandomState` and the `g_itemDiscoveredBitset` word of the id (+0xE94110; `Item_SpawnVisualTask` marks ids 1025..1082 discovered) are saved and restored around it. A copy's expiry timer +580 is held at 360 every tick, so copies never expire on their own: expiry follows the sharer's PC. A category-52 copy (fish) still bounces and draws this PC's LCG while it lies there, as any resting fish does. Every tracked item's task destroy +0x50 is swapped for a wrapper that forgets the actor and calls the original (only when it is still the original), so the tables never hold a freed actor.
+
+**Pickup.** The call at +0x1673BB goes through `pickup_hook`. A target that is no shared item, or another player's press, runs the original. On the host the claim is decided at once: granted → the original runs, then the item is the host's carried item and every other copy goes (`GI_DESPAWN` 1); refused → nothing happens and a toast says "Someone else is picking that up" (another player holds a grant) or "Someone else picked that up". On a guest the press only sends `GI_CLAIM` (one at a time; the press is used up). The host grants the first claim and refuses later ones while the grant stands (a grant nobody finishes is freed after 300 ticks). With the grant the guest calls `Player_PickUpOrCarry` itself from its tick, within 30 ticks and only while the player could press again: player tick `Player_TickIdle` (+0x1701A0), `Player_TickMovementStep` (+0x171010) or `Player_TickHoldingItem` (+0x1725C0), not riding, held id as at the press, cooldown and input lock clear, no scene, the item still resting within 48 units; then `GI_TAKEN` (removed everywhere else) or `GI_RELEASE` (free again). So the winner's item goes through the game's own pickup into its own hand; a loser's press does nothing, and its copy vanishes with the `GI_DESPAWN`. The picked-up item is this player's carried item from then on: thrown again, it is shared under a new id. A shared item that becomes this player's carried item by another path is reported `GI_TAKEN` at once; one carried off by something else here (a barn monster) is reported `GI_GONE`.
+
+**Vanishing.** A copy (or the sharer's own item) destroyed here while the field is up (expiry, water, eaten) is reported `GI_GONE` 10 ticks later if the field is still up; the host removes it everywhere, unless another player holds a grant for it (then that pickup decides). Leaving the place reports nothing: the transition destroys every actor behind a fade, and the tables of the old place are dropped (a copy still alive then is destroyed). The host drops the items of a place nobody has been on (the host itself or a synced guest by its last `GI_ENTER`) for 30 s; until then a player who comes back gets them again (its own items as copies, since its originals went with the map).
+
+**Session changes.** A guest that disconnects: its items on the place it was on are removed everywhere (its PC keeps them as plain items); its grants are freed. `M_LOADED`: only its place and grants are forgotten. On a guest whose sync drops for a moment (a resync, a lone night) sharing pauses for up to 600 ticks: tracked items cannot be picked up ("Reconnecting to the host - try again in a moment"); when the sync is back it enters again, else sharing ends. Sharing ends at once on the host when no guest is synced, and on any PC on Shift+F10 or when the host leaves (`grounditems_session_end`): copies of other players' items are destroyed, this PC's own items stay as plain items. A world unload forgets everything.
+
+**Echo test** (`mode=local` + `RF4MP_GI_ECHO`): this PC is the host, and every item it shares gets a second copy 32 units to the right, as a guest would see it. Picking up either one removes the other; the original expiring removes the copy.
+
+**Limits.** Items in flight are not shown to others. A copy's own effect on landing (the throw sound) plays on every PC. A script that removes an item id (`g_lastRemovedItemIdForScript`) destroys the resting items of that id on its PC, which then reports them gone everywhere. Two players' pickups of the same item are serialized by the host, so a guest's pickup waits one round trip.
 
 ## 6. Players
 
@@ -690,7 +733,7 @@ Not shown: the 241 spike-armour flash (effect 0x154 every 16 frames while moving
 
 ### Drops and XP
 
-Default ("everyone on the map"): every PC on the place runs the full cleanup for each shared kill, so every player gets the kill XP and rolls its own drops (instanced loot; items are never replicated, nothing can be duplicated between players). Prince Points are earned per PC and `prince_points` sums them, and a request that counts kills counts on each PC. Option `killer_loot` (§14): only the killer's PC gets XP and drops; the authority still gets the PP for a remote kill.
+Default ("everyone on the map"): every PC on the place runs the full cleanup for each shared kill, so every player gets the kill XP and rolls its own drops (instanced loot; items are never replicated, nothing can be duplicated between players; monster drops are not shared as ground items, §5 Ground items). Prince Points are earned per PC and `prince_points` sums them, and a request that counts kills counts on each PC. Option `killer_loot` (§14): only the killer's PC gets XP and drops; the authority still gets the PP for a remote kill.
 
 ### Echo test (`mode=local` + `RF4MP_MON_ECHO`)
 
@@ -899,6 +942,7 @@ All drawing goes to ImGui's background draw list from the `SDL_GL_SwapWindow` ho
 | Ctrl+F4 | authority: the first tracked boss dies through the game's own defeat (HP 0, `Boss_BeginDefeatSequence` through `defeat_hook`, killer = this player, `MEF_FORCED`); every PC on the place runs its defeat |
 | `RF4MP_TEST_INTRO_SKIP=1` | every map-entry scene (type 6 / 15) that spawns event actors runs without its cutscene, also alone (one-game test of §13 boss rooms) |
 | `RF4MP_MON_FORCE_MIRROR` | never simulate monsters while another player is on the map (the bot as fake authority) |
+| `RF4MP_GI_ECHO` | `mode=local`: every ground item this PC shares gets an echo copy 32 units right (§5 Ground items) |
 | `RF4MP_TEST_MODEL=<char>` | apply that character model without storing it (§9) |
 | `RF4MP_TEST_SWAP_GENDER` | `mode=local`: when the world becomes ready, re-apply this PC's own character as the other gender (tests the Frey/Lest switch, §6) |
 | `RF4MP_LOCKTEST=busy=0x10,frames=1800,delay=20` | a pretend player 3 holds the masked boxes for `frames` after the world is ready; the host's own grants arrive `delay` frames late |
@@ -919,7 +963,7 @@ All drawing goes to ImGui's background draw list from the `SDL_GL_SwapWindow` ho
 - **QA pass 1** (host + bot, `mode=local`): the nights handshake (host waits in bed, sleeps when the bot is in bed, morning snapshot sent, day 9 → 10 at 6:00); cancel leaves the bed with no night; container lock refusal on the shipping bin with the toast, opening after release; event gating (a map-enter scene refused while held, restarted after release); live crop refresh (debris removed and soil tilled by the bot appear on the host's farm without a reload); shared monsters with the echo (mirrors, hits applied on the authority, kill and despawn); companion copies beside the echo; leaving a map with mirrors and copies present.
 - **QA pass 2** (host + bot, `mode=local`): shared monsters v2: mirrors, solid mirrors, adoption (Ctrl+F7) and the pause handoff (Ctrl+F8) PASS. Maze: place keys and an identical layout PASS. Bosses: tracked, mirrored and adopted PASS; the kill is not verified (the echo's hits were rejected). Character models: Clorica, Chipsqueek and Bane Dragon PASS; the F9 combo back to Default PASS. Barn suspension with the bot (`comp`) PASS. Regression including nights PASS. Feeding a mirror was fixed afterwards (984f3c7: the player's interaction volume may record a mirror) but not verified in game. One unexplained game close during a room change in the first run, not reproduced.
 
-**Not yet verified:** two real game instances on two PCs; a guest skipping the daily work; clock day jumps; the rider seated on a mount (the test save has no mount); the lock grant delay on a free box; event parking on a guest; a boss kill on a mirror PC; feeding/taming a mirror; the HUD tag placement after the x-mirror fix (the y offset above). Also untested: a guest's character applied from the sidecar in the state-sync build, the host's save writing guest records, `Toast_SpawnInstantMessage` in the field.
+**Not yet verified:** two real game instances on two PCs; shared ground items (not run at all yet, also not the echo test); a guest skipping the daily work; clock day jumps; the rider seated on a mount (the test save has no mount); the lock grant delay on a free box; event parking on a guest; a boss kill on a mirror PC; feeding/taming a mirror; the HUD tag placement after the x-mirror fix (the y offset above). Also untested: a guest's character applied from the sidecar in the state-sync build, the host's save writing guest records, `Toast_SpawnInstantMessage` in the field.
 
 ## 18. Status and open items
 
@@ -943,6 +987,7 @@ All drawing goes to ImGui's background draw list from the `SDL_GL_SwapWindow` ho
 | S15 | Character models | done; verified locally |
 | S16 | Two-PC test | todo |
 | S17 | Relay or NAT punch; 3-player test; dedicated server (§19) | todo |
+| S18 | Shared ground items (sharing, copies, host-arbitrated pickup, expiry) | built 2026-10-20; not run in game |
 
 **Open items**
 
@@ -965,6 +1010,7 @@ All drawing goes to ImGui's background draw list from the `SDL_GL_SwapWindow` ho
 17. One unexplained game close during a room change (QA 2, first run, not reproduced).
 18. `rf4_sys.sav`: sys flags shared (`sys_flags`), medals per player (payload v4), slot rows per PC (§5 System file). `sys_flags` after a guest marriage not verified in game.
 19. **Boss-room intro skip** for late joiners (§13 Boss rooms): not verified in game; the action-table wrapping touches 20 op slots for every scene (pass-through unless skipping).
+20. **Shared ground items** (§5 Ground items): built, not run in game. To check: the echo test (drop, throw, a crop, a rock; pick up the echo; pick up the original; ten or more items for expiry), then two PCs (both press on one item: one gets it, the other's copy vanishes; leave and come back within 30 s; a guest disconnecting with items down). Open: items in flight, scripted drops, monster drops (stay per PC).
 
 ## 19. Future: dedicated server (after everything runs)
 
@@ -1006,7 +1052,7 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | `g_fadeTask` | +0xE9E530 | `Task_t*` → work +0x3C bit 2 = the fade has finished | quickjoin.c |
 | `g_npcStreamingController` | +0xE12D70 | `Task_t*` → work +0x30 flags (`|= 8` as the load menu) | quickjoin.c |
 | title work (`MiniMap_Tick` task work, docs/43 §2) | via the hook's rbx | +0x380 pending screen (qword, 1 = Story submenu), +0x388 re-init byte | quickjoin.c |
-| `g_itemDiscoveredBitset` | +0xE94110 | u32 word saved/restored around `Item_SpawnVisualTask` | puppet.c |
+| `g_itemDiscoveredBitset` | +0xE94110 | u32 word saved/restored around `Item_SpawnVisualTask` (a puppet's carried item, a ground-item copy) | puppet.c, grounditems.c |
 | `g_fMenuTask` | +0xE94FD8 | `Task_t*` (HUD); NULLed during puppet destroy | puppet.c |
 | `g_hitTaskScratchState` | +0xE9E778 | +0 pool (256 ptrs), +0x30 u16 count | pvp.c, monsters.c |
 | `g_currentMapTiles` | +0xE95D50 | "ffarm" work: +4 displayed field, +72 tile ptrs, +144 soil ptrs, +216 object records, +224 dynamic tiles, +9 count | world.c, state_regions.h |
@@ -1028,7 +1074,7 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | `g_encounterArchiveTable` | +0x4DB1E0 | u16 pairs {first room, first Gen archive} per zone | monsters.c |
 | `g_currentBossState` | +0xE95CF0 | → "dung" work (below); NULL outside the maze | monsters.c |
 | `g_currentBossState_modeFlag` | +0xE95CF8 | u16 dungeon area | monsters.c |
-| `g_mmixRandomState` | +0xE980A8 | u64 gameplay LCG, seeded and restored around the maze generator | monsters.c |
+| `g_mmixRandomState` | +0xE980A8 | u64 gameplay LCG, seeded and restored around the maze generator; saved and restored around a ground-item copy's spawn | monsters.c, grounditems.c |
 | `g_eventActorMng` | +0xE98E08 | → +32 + 40·i actor*, +1280 u32 count | monsters.c |
 | `g_currentSceneContext` | +0xE3CB10 | +0 SceneState (+0xB8 entry-type count, +0xD8 → map bank slot), +8 VM, +0x10 pending pc, +25 interaction id, +56 & 7 op state (ops 375/376), +0x74 control (0x300200), +0x78 aux bit 0, byte 161 bed sequence state | locks.c, sleep.c, events.c |
 | `g_gameEventQueue` | +0xE3CCB0 | 32 × 8 B, u16 kind at +0 (0 = empty); head written with kind 14 | events.c |
@@ -1052,6 +1098,7 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | anim object | model +368 | +56 → resource (+8 end time float) | charmodel.c |
 | equip task work | stats +248/+256/+264 → task | +32 bit 0x20000 forced hidden | puppet.c, charmodel.c |
 | hit volume (448 B) | actor +0xE8/+0xF0 | +0 shape/ring index, +4 serial, +8..+0x87 dedup ring, +0x89 priority, +0x8A channel, +0x8B mask, +0x8C flags, +0x90 owner, +0x98/+0xA0 handlers, +0xB0..+0xB4 position, +0x150/+0x152 offsets, +304..+354 AttackInfo | pvp.c, monsters.c |
+| ground item actor (`Item_SpawnVisualTask`) | task work | task +0x38 tick (flight `Projectile_TickPhysicsAndLanding`, resting `Actor_TickFlyingProjectile_FallAndLand`, dying `Actor_TickPendingDestroyCountdown`), task +0x50 destroy; actor +0x10 bit 0x10 item, +0x58/+0x5C x/y (tile-snapped on landing), +0x108 carrier / thrower in flight (NULL resting), +380 record (28 B), +580 u32 expiry timer while resting (held at 360 on copies); player: +0x108 carried entity, stats +178 held id, ActorInner +1859 interaction cooldown, +1880 & 0x108 input lock | grounditems.c |
 | gate_mng work (0x78 B) | `*g_activeKillAggregateList` | +0/+8 gate behaviour work, +16..+95 10 kill-list actors, +96 u8 cursor, +97 u8 count, +98 u16 spawn request, +100 u32 countdown, +104 task | monsters.c |
 | gate behaviour work (0xF0 B) | gate_mng +0/+8 | +0 gate actor, +8 pattern, +12 entry, +0x38..+0x3F wave, +0x40..+0x8F spawn records, +0x90 10 × members, +0xE0..+0xE4 tail (+0xE1 engaged) | monsters.c |
 | monster AI ctx | actor +0x128 (script task work) | +0 actor, +8 target, +0x18 leader, +0x28 flags (bit 3 wild) | monsters.c |
@@ -1108,9 +1155,9 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | `Encounter_TickMonsterSpawnSlots` | +0x1E6240 | `40 56 41 56 48 83 EC 68 33 F6`; gate_mng tick (wrapped by pointer) | monsters.c |
 | `Monster_PickClosestVisibleTargetFromParty` | +0x1C6A70 | `40 55 41 55 41 56 41 57 48 83` | monsters.c |
 | `Actor_AdvanceLevelByDays` | +0xB32D0 | `66 44 89 44 24 18 48 89 4C 24` | monsters.c |
-| `Task_MarkForDestruction` | +0xA17A0 | `48 85 C9 0F 84 A5 00 00 00 53` | world.c, monsters.c |
+| `Task_MarkForDestruction` | +0xA17A0 | `48 85 C9 0F 84 A5 00 00 00 53` | world.c, monsters.c, grounditems.c |
 | `Actor_OnDefeatedCleanup` | +0xA8E00 | `40 55 53 48 8D 6C 24 D8 48 81` | monsters.c |
-| `Actor_TickPendingDestroyCountdown` (compared) | +0xA1850 | `0F B7 41 36 66 85 C0 74 08 66`; dying test | world.c, monsters.c |
+| `Actor_TickPendingDestroyCountdown` (compared) | +0xA1850 | `0F B7 41 36 66 85 C0 74 08 66`; dying test | world.c, monsters.c, grounditems.c |
 | `Monster_TickExpandThenFadeAwayDeath` (compared) | +0xA97C0 | `40 53 48 83 EC 20 0F B7 81 40` | monsters.c |
 | `Monster_DistanceToTarget` / `Math_Atan2_Q12` | +0x23AA70 / +0x1B1900 | `44 8B 01 4C 8B CA 8B 02 C1 F8` / `45 33 D2 85 C9 7E 5E 85 D2 7E` | monsters.c |
 | `Monster_PlaySpawnEntryFxAndSfx` | +0x15C970 | `40 53 48 81 EC A0 00 00 00 48` | monsters.c |
@@ -1135,6 +1182,11 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | `Actor_PostTickEnvAndSetSpriteMotionFlagFromVelocityX` (compared) | +0x162B50 | `40 53 48 83 EC 20 48 8B D9 E8`; 164/165/249 | monsters.c |
 | `N3DAnimationObject_RefreshCurrentTimeFromVtable` | +0x3C5F40 | `40 53 48 83 EC 20 F3 0F 10 51`; 205/206 phase on a mirror | monsters.c |
 | `InventorySlot_ShiftAndDecChargesU5` | +0x46170 | `48 89 5C 24 08 0F B6 DA 4C 8B`; thrown food at a mirror | monsters.c |
+| `ItemDrop_SpawnInWorld(record, x, y, exact)` | +0xE9840 | `40 53 55 56 48 83 EC 30 41 0F B6 D9 41 8B F0 8B`; a ground-item copy (exact = 1) | grounditems.c |
+| `Player_PickUpOrCarry(player, item)` | +0x1720E0 | `48 89 5C 24 08 57 48 83 EC 20 48 8B F9 48 8B DA`; a granted pickup on a guest | grounditems.c |
+| `j_Actor_DestroyAndFreeResources` | +0xE9E30 | `E9 8B 4F FB FF`; an item task's destroy, called by the destroy wrapper | grounditems.c |
+| `Actor_TickFlyingProjectile_FallAndLand` / `Projectile_TickPhysicsAndLanding` (compared) | +0xEA5C0 / +0xEB040 | `40 53 48 81 EC A0 00 00 00 48 8B 05` / `40 53 57 41 57 48 81 EC 90 01 00 00`; resting / in flight | grounditems.c |
+| `Player_TickIdle` / `Player_TickMovementStep` / `Player_TickHoldingItem` (compared) | +0x1701A0 / +0x171010 / +0x1725C0 | `48 89 5C 24 18 57 48 83 EC 20` / `48 89 5C 24 10 48 89 6C 24 18` / `40 53 48 83 EC 20 8B 91 58 01`; the states a granted pickup starts from | grounditems.c |
 | 222 part table | +0x4BB790 | u8[14] mesh indices (data, read) | monsters.c |
 | script op handlers 2, 4, 110, 125, 129, 142, 145, 149, 152, 160, 162, 164, 169, 190, 195, 197, 387, 496, 498, 502 | +0x1FAB50, +0x1FABC0, +0x1FCF20, +0x1FBFA0, +0x1FC6D0, +0x204510, +0x204A00, +0x204C50, +0x204F70, +0x214390, +0x214960, +0x214BC0, +0x215930, +0x20B830, +0x20BE50, +0x20BF20, +0x21A680, +0x201F50, +0x2024E0, +0x202EE0 | the originals the boss-intro wrappers call | events.c |
 | `Dungeon_BeginArea` / `Actor_BeginHoleFallWarp` | +0x17AED0 / +0xAAB40 | test warp only | monsters.c |
@@ -1198,10 +1250,13 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | camp menu figure spawn | +0x23569 `FF 15 C9 B6 E4 00` (call [+0xE6EC38]) → `E8` thunk → `cm_figure_spawn` + `90` | costume on the Equipment-tab figure | charmodel.c |
 | camp menu figure tick | +0x2268B `FF 15 AF C5 E4 00` (call [+0xE6EC40]) → `E8` register-keeping thunk + `90`, then jmp [+0xE6EC40] | own-rig wait clip, held items hidden | charmodel.c |
 | frame limiter | +0x1A7C0 `FF 15` call → cave (loop +0x1A794, 94 B checked) | every mode | fixes.c |
+| ground-item pickup | +0x1673BB (`E8 20 AD 00 00` → `Player_PickUpOrCarry` +0x1720E0 in `Player_TickFieldInteraction`) | `pickup_hook`: host-arbitrated pickup of a shared item | grounditems.c |
+| ground-item drops | +0x1864B1, +0x1866A8, +0x18AE64, +0x18B259, +0x18B2AA, +0x18B449, +0x18B50B, +0x18B923, +0x18BB68, +0x18BD68, +0x18BF6E, +0x18BFC3, +0x16652C, +0x16670C, +0x167E0F, +0x167E97, +0x167F68, +0x167FAF, +0x1722AC, +0x1E3CD6, +0x1E3F27 (E8 → `ItemDrop_SpawnInWorld` +0xE9840) | `drop_hook`: the item is watched until it rests, then shared | grounditems.c |
 | Return to Title fix | +0x157D84 `E8 B7 D4 FF FF` → NOP | every mode | fixes.c |
 | **Runtime pointer swaps (no code bytes)** | | | |
 | gate_mng task +0x38 | `Encounter_TickMonsterSpawnSlots` → `gate_tick` | spawn request withheld on non-authorities | monsters.c |
 | mirror / demoted monster tasks | +0x38, +0x40, +0x50, actor +0x48; parked script / behaviour task +0x38 | inert mirrors | monsters.c |
 | tracked boss task +0x50 | destroy wrapper | boss lifetime | monsters.c |
+| tracked ground-item tasks +0x50 | `j_Actor_DestroyAndFreeResources` → `item_destroy_hook` (forget, then the original) | item lifetime | grounditems.c |
 | companion puppet tasks; suspended barn actors | +0x30/+0x38/+0x40/+0x50, actor +0x48 | inert copies / suspension | companions.c |
 | this PC's player task +0x40 | `Player_PostTick_StatusDamageAndFloatingWidget` → `cm_posttick` (own-rig costume only) | monster clip remap | charmodel.c |

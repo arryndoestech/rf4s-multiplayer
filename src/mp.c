@@ -37,6 +37,7 @@
 #include "charmodel.h"
 #include "savepack.h"
 #include "quickjoin.h"
+#include "grounditems.h"
 
 uint8_t *g_base;
 
@@ -1135,6 +1136,14 @@ static void release_held(void)
 }
 
 void mp_lock_send(int peer, const void *msg, int len) { send_to(peer, 1, msg, len); }
+void mp_ground_send(int peer, const void *msg, int len) { send_to(peer, 1, msg, len); }
+/* grounditems.c: does player i share this PC's world right now (host: a synced guest; guest: the host)? */
+int mp_peer_synced(int i)
+{
+    if (i < 0 || i >= MAX_PEERS || i == s_me) return 0;
+    if (cfg.mode == MODE_GUEST) return i == 0 && s_guestSynced;
+    return cfg.mode == MODE_HOST && s_peer[i].synced;
+}
 void mp_world_send(int peer, const void *msg, int len) { send_to(peer, 1, msg, len); }
 
 static void handle_msg(int peer, uint8_t *msg, int len)
@@ -1143,6 +1152,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
     if (locks_on_message(peer, msg, len)) return;
     if (events_on_message(peer, msg, len)) return;
     if (world_on_message(peer, msg, len)) return;
+    if (grounditems_on_message(peer, msg, len)) return;
     switch (msg[0]) {
     case M_PLAYER:
         if (len >= (int)sizeof(MsgPlayer)) {
@@ -1167,6 +1177,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             s_peer[peer].place = 0;
             locks_player_left(peer); events_player_left(peer);
             world_player_left(peer); companions_return_monsters(puppet_slot(peer));
+            grounditems_player_left(peer, 0);
             ss_peer_leave(peer - 1);
             ss_peer_join(peer - 1);
             mp_log("player %d %s", peer + 1, s_peer[peer].slotFile < 0 ? "is at the title" : "loaded a save");
@@ -1374,8 +1385,8 @@ static void pump_network(void)
         } else if (ev.type == NET_EV_DISCONNECT) {
             s_peer[i].connected = 0;
             s_peer[i].synced = 0;
-            if (cfg.mode == MODE_HOST && i > 0) { ss_peer_leave(i - 1); locks_player_left(i); events_player_left(i); world_player_left(i); }
-            if (i == 0) { locks_reset(); events_reset(); }
+            if (cfg.mode == MODE_HOST && i > 0) { ss_peer_leave(i - 1); locks_player_left(i); events_player_left(i); world_player_left(i); grounditems_player_left(i, 1); }
+            if (i == 0) { locks_reset(); events_reset(); grounditems_session_end(); }
             puppet_forget_peer(puppet_slot(i));
             if (cfg.mode == MODE_HOST && i > 0) companions_return_monsters(puppet_slot(i));
             companions_forget_peer(puppet_slot(i));
@@ -1434,7 +1445,7 @@ static void session_frame(void)
         wasReady = ready;
         if (!ready) {   /* back at the title (or reloading) */
             puppet_world_unloading(); monsters_world_unloading(); companions_world_unloading();
-            locks_reset(); events_reset();
+            locks_reset(); events_reset(); grounditems_reset();
             ss_reset(); world_reset();
             s_guestSynced = 0;
             for (i = 0; i < MAX_PEERS; i++) s_peer[i].synced = 0;
@@ -1475,6 +1486,7 @@ static void session_frame(void)
     GUARDED("companions", companions_tick());
     GUARDED("pvp", pvp_frame());
     GUARDED("monsters", monsters_tick());
+    GUARDED("grounditems", grounditems_tick(0));
     {   /* maze places (monsters.c) */
         MsgPlace pm;
         int k;
@@ -1715,7 +1727,7 @@ static void local_frame(void)
         static GuestPayload g;
         if (capture_self(&g)) { g.is_frey = !g.is_frey; apply_self(&g); }
     }
-    if (ready != wasReady) { wasReady = ready; if (!ready) { puppet_world_unloading(); monsters_world_unloading(); companions_world_unloading(); } ss_reset(); world_reset(); events_reset(); locks_reset(); }
+    if (ready != wasReady) { wasReady = ready; if (!ready) { puppet_world_unloading(); monsters_world_unloading(); companions_world_unloading(); } ss_reset(); world_reset(); events_reset(); locks_reset(); grounditems_reset(); }
     if (ready && s_tick % (uint32_t)cfg.sync_every == 0) {
         int n = ss_collect(s_scratch, SCRATCH_BYTES);
         if (n > 0 && getenv("RF4MP_TRACE")) mp_log("frame %u: local world changes: %d bytes", s_tick, n);
@@ -1738,6 +1750,7 @@ static void local_frame(void)
     }
     monsters_local_echo(getenv("RF4MP_MON_ECHO") != NULL, 48 << 12);
     GUARDED("monsters", monsters_tick());
+    GUARDED("grounditems", grounditems_tick(ready && getenv("RF4MP_GI_ECHO") != NULL));   /* shared ground items with an echo copy */
     if (ready && options_get(OPT_SHOW_PLAYERS)) {   /* the echo gets a name and vitals like a real player */
         static int named;
         if (!named) { hud_set_player(1, 1, "Echo"); hud_toast("Local test: your echo is Player 2"); named = 1; }
@@ -1786,7 +1799,7 @@ static void __fastcall tick_hook(void *block)
         net_shutdown();
         s_netUp = 0;
         puppet_world_unloading(); monsters_world_unloading(); companions_world_unloading();
-        locks_reset(); events_reset();
+        locks_reset(); events_reset(); grounditems_session_end();
         {   int j; for (j = 0; j < MAX_PEERS; j++) hud_player_left(j); }
         hud_toast("You left the session");
         memset(s_peer, 0, sizeof s_peer);
@@ -1890,6 +1903,7 @@ void mp_init(void)
     }
     if (!puppet_install()) mp_log("puppets disabled (unexpected code bytes)");
     if (!companions_install()) mp_log("companion puppets disabled (unexpected code bytes)");
+    if (!grounditems_install()) mp_log("shared ground items disabled");
     charmodel_install();
     sleep_install();
     mp_log("hooks installed");
