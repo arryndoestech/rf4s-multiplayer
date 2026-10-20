@@ -2,7 +2,7 @@
 
 > **Purpose.** Architecture, milestones and the record of every RF4S.exe structure the mod touches.
 > **Verified** Every RVA below was read from the RF4S.exe IDB, and every patch site's bytes are checked at runtime before the mod writes them.
-> **Status.** 2026-10-20: two-instance loopback passes (replica from boot, no desyncs). The shared midpoint camera, leash and guest sidecar (v1: stats, level/xp, skills, held item) are verified in single-instance `mode=local` (two instances on this VM crash VMware's graphics driver). Not yet tested across two PCs.
+> **Status.** 2026-10-20: two-instance loopback passes (replica from boot, no desyncs). Verified in single-instance `mode=local`: the camera (shared midpoint + leash + per-PC view with the HUD held in place), the guest's own equipment/bag/rune pages and record, and the sidecar v2 round trip. Two instances on this VM crash VMware's graphics driver. Not yet tested across two PCs.
 
 ## 1. Goal
 
@@ -74,14 +74,27 @@ weather and several script ops read `state` (+0xE980C0) +0x10/+0x14, so both PCs
   With the camera at the midpoint, each player then stays at least 40 units inside the 400 × 240 view,
   and inside the actor culling window (`state.pos` ±200 × ±120, `Actor_RecomputePerFrameVisibilityFlags`
   +0x9FA80), outside which actors are hidden and frozen.
-- **Per-PC view (built, off by default: `view_follow=0`).** It shifts the 3D camera's eye (+468/+472)
-  and look-at point (`*(cam+1024)` +32/+36) of `g_currentCameraSettings` (+0xE6E8E8) around
-  `sub_4CD910` (call +0x24614B, which builds the view, inverse and projection matrices at +752/+800/+848),
-  then restores them. It works for the world, but **the HUD is drawn through the same camera and slides
-  with it**. Doing it properly needs the world and HUD draw passes separated (todo).
+- **Per-PC view (done, `view_follow=1` by default).** Each PC draws its view centred on its own
+  player, clamped to the map bounds and eased. It is render-only:
+  1. Around `sub_4CD910` (call +0x24614B), the view matrices of `g_currentCameraSettings` (+0xE6E8E8)
+     are built twice. The unshifted view and inverse view (cam +752..+847) are saved; then the eye
+     (+468/+472) and look-at (`*(cam+1024)` +32/+36) are shifted, the matrices rebuilt, and eye/look-at
+     restored.
+  2. The HUD is drawn through the same camera. So around the frame's render pass (call +0x89732 →
+     +0x3C27A0), every HUD sprite gets the same offset added to its draw position (sprite +80/+84, added
+     to its vertices at draw time), and has it removed afterwards. A HUD sprite is `work+8` of a task
+     below `g_fMenuTask` (+0xE94FD8), `g_minimapTask` (+0xE95C50) or `g_bottomHudTask` (+0xE12870). It
+     is accepted only if it is a type-2 node in the shape draw list (`g_shapeDrawList_tail` +0xE98CD0,
+     linked through +24), so nothing else is written (about 110 sprites per frame).
+  3. Afterwards the unshifted matrices are put back, so the next tick sees nothing changed.
+     World-anchored sprites (companion gauges, damage numbers) correctly move with the world.
+  4. **Menus and dialogue are never drawn shifted.** The offset snaps to 0 while any of these hold:
+     game-state flag 0x800 (bag/camp menu), the host's input-lock bits (ActorInner +0x758 & 0x40108:
+     menus, talk, events), or a stopped clock (calendar work +60 = 0).
 
 Verified in `mode=local`: host y 154 and guest y 354 gave a camera y of 254; the leash stopped the guest
-exactly at the limit; the HUD stays put with `view_follow=0`.
+exactly at the limit; with the view shift on (offset −80), the HP/RP panel, clock bar, buttons and minimap stayed in place
+while the world moved, Forte's gauge stayed on Forte, and the bag menu opened unshifted.
 
 ### Menus (M4, todo)
 
@@ -150,10 +163,28 @@ Every packet starts with `u32 magic 'RF4M'`, `u8 type`.
 - **Finding: the guest can trigger map exits.** Walking the guest body into a room exit warped the whole
   party, and the guest body survived the transition. Whether a guest may lead warps is a rule still to
   decide (M5).
-- **Finding: stats seeding.** A fresh guest body copies the host's last saved progression record.
-  `Equipment_ApplyBonuses`, run by `Actor_RecomputeAllStats` (call +0xADEB7), copies the global
-  `g_playerEquipmentBonus` (+0xE7294C) into stats+416, so an equipment change could overwrite the
-  guest's restored record with the host's. Swap the global around that call for the guest (M5).
+- **The guest's own items (done).** The guest body's ActorInner +1656/+1664/+1672 point at its own
+  equipment (0x280 B, 11 slots), bag (0xBB0 B, 60 slots) and rune (0x610 B, 30 slots) pages.
+  - **Layout:** each page is cloned byte for byte from the host's page (header: +0 → slots, +8 slot
+    count, +11 type, +16 table; 48-byte slots: 28-byte item, +28 flags, +32 → header), with the inner
+    pointers re-pointed at the clone.
+  - **Contents:** the item records come from the sidecar. A new guest gets a copy of the host's worn
+    gear and an empty bag.
+  - **Rebuild:** `Actor_ReapplyEquipmentAndRecomputeStats` (+0x16CF80) then rebuilds models,
+    quick-slots and stats.
+  - **What follows the guest:** stats, attacks, weapon models, spells, item use and pickups all go
+    through the actor, so they now use the guest's items.
+  - **Still the host's:** `TileObject_ApplyToolHit` (tool strength on rocks/stumps) and the fishing rod
+    readers read `g_playerActor[0]`, as do menus and the HUD.
+- **The guest's own record (done).** `Equipment_ApplyBonuses` (+0xAE150) copies the global 100-byte
+  record `g_playerEquipmentBonus` (+0xE7294C: HP, RP, base stats, level, xp, flags) into an actor's
+  stats+416. `Save_SerializePlayerEquipment` (+0xAE750) copies it back, for any player-type actor, and
+  also when an actor is destroyed.
+  - **The fix:** all 4 + 7 call sites are hooked. For the guest (or while it is being created), the
+    global is swapped with the guest's own record around the call.
+  - **What it fixes:** the guest starts from its own record, and destroying the guest body no longer
+    writes the guest's HP/RP/level over the host's.
+  - **Verified:** the host record hash stayed constant over the whole run.
 - **Known gaps (M5):**
   - It shares the host's inventory and equipment (ActorInner +1656..1672).
   - Party code treats it as a companion.
@@ -201,7 +232,8 @@ Each record is `{u64 guest_id, u32 size, payload}`:
   40 skills `{level, xp}`; 11 equipment `Save_Item_t`; the backpack (only filled slots, as
   `{u8 index, Save_Item_t}`); spells; the held item; and room for more fields by version.
 
-**Implemented (v1 payload, `GuestPayloadV1`, 484 B):** live stats (stats+0..+27), the 100-byte
+**Implemented (payload version 2, 3,312 B):** version 1's fields plus the equipment (11), bag (60)
+  and rune (30) item records and the bag slot count. Version 1 (484 B) held: live stats (stats+0..+27), the 100-byte
 progression record (stats+416..+515: level u16 at +440, xp u32 at +444), 40 skills `{u32 level, u32 xp}`
 behind actor+0x138, the held item (actor+496, 28 B), outfit (actor+488), gender (actor+568 bit
 0x8000000) and watering-can charges (ActorInner+1855).
@@ -216,8 +248,9 @@ behind actor+0x138, the held item (actor+496, 28 B), outfit (actor+488), gender 
   (generated once into `rf4mp.ini`, sent in HELLO).
 - **Verified (`mode=local`, test trigger `RF4MP_LOCAL_SAVE_AT_TICK`):** the capture wrote a 508-byte
   file with a valid CRC. Patching its level to 50 brought the body back at level 50.
-- **Not yet exercised:** the real save-menu path. The bag and equipment still use the host's
-  `g_itemDatabase` (M5).
+- **Verified (version 2):** a fresh guest got the host's weapon (item 362) and an empty bag. Writing an
+  item into bag slot 0 of the saved file brought the guest back with it.
+- **Not yet exercised:** the real save-menu path.
 
 ## 7. Quality-of-life fixes (`fixes.c`, every mode, also `mode=off`)
 
@@ -234,9 +267,9 @@ behind actor+0x138, the held item (actor+496, 28 B), outfit (actor+488), gender 
 | M1 | Guest body spawned and driven by its own input | done (spawn verified; driving not yet seen in game) |
 | M2 | UDP lockstep, desync hash, stalls, keep-alive | done (loopback) |
 | M2b | Replica from boot: storage redirect, save-folder transfer, first-frame start, movie sync | done (loopback) |
-| M3 | Shared midpoint camera + leash; per-PC view | camera + leash done; per-PC view built but off (HUD moves) |
+| M3 | Shared midpoint camera + leash; per-PC view | done (HUD held in place, menus unshifted) |
 | M4 | Menu ownership; guest-only menus; verify save-menu behaviour in sessions | todo |
-| M5 | Guest's own inventory, equipment and skills, persisted in the per-slot sidecar `rf4_sNN_mp.sav` (§6); slot-0 assumptions (talk, warp, bed, death) | sidecar v1 done (stats, level/xp, skills, held item); bag/equipment todo |
+| M5 | Guest's own inventory, equipment and skills, persisted in the per-slot sidecar `rf4_sNN_mp.sav` (§6); slot-0 assumptions (talk, warp, bed, death) | own equipment/bag/rune pages + record + sidecar v2 done; guest menus, tool-hit/fishing readers, talk/warp/bed/death todo |
 | M6 | Desync recovery, relay or NAT punch, 3-player support | todo |
 
 ## 9. More than 2 players
@@ -309,6 +342,8 @@ All values were read from the IDB. Offsets are in bytes from the structure start
 | `g_lastFrameTime` | +0xDEF550 | double | frame limiter |
 | `g_playerEquipmentBonus` | +0xE7294C | 100-byte record | the host's saved progression record (save file 0x54); seeds new player bodies |
 | `g_currentCameraSettings` | +0xE6E8E8 | 3D camera object | eye +468/+472/+476 (float), look-at `*(+1024)` +32.., matrices +752 view / +800 inverse / +848 projection |
+| `g_shapeDrawList_tail` | +0xE98CD0 | shape (2D/effect) draw list | node +0 type (2 = sprite), +8 flags (bit 0 hidden), +24 → previous; sprite +80/+84/+88 draw position (float) |
+| `g_fMenuTask` / `g_minimapTask` / `g_bottomHudTask` | +0xE94FD8 / +0xE95C50 / +0xE12870 | `Task_t*` | HUD roots (children's work+8 = sprite) |
 | `g_renderFrameCounter` | +0xE70490 | u32 | logging |
 | `g_coopPlayerTaskArray[3]`, `g_coopPlayerCount` | +0xE12D50, +0xE94F78 | — | dormant, not used |
 
@@ -364,6 +399,7 @@ All values were read from the IDB. Offsets are in bytes from the structure start
 | +0x24 / +0x28 | stick x / y |
 | +1656..+1672 | inventory, backpack and rune pointers (shared with the host; the serializer reads `g_itemDatabase` directly) |
 | +1855 | watering-can charges (u8) |
+| +0x758 | action flags (0x40108 = input locked: menu, talk, event; 0x40000 set while the bag menu is open) |
 
 ### Title menu work (`TitleMenu_Tick` +0x13D800)
 
@@ -391,4 +427,6 @@ All values were read from the IDB. Offsets are in bytes from the structure start
 | slot load | +0x157FB5 (E8 `rf3BackupLoadJustInit` +0x80AB0), +0x157F35 (E8 `rf3BackupContinueJustInit` +0x81010) | remember the file, read the sidecar |
 | slot save | +0x157A70 (E8 `rf3BackupSaveInit` +0x80630) | write the sidecar |
 | camera focus commit | +0x9D9E7 (E8 `Camera_CommitTargetAndClampToBounds` +0x1AF440) | midpoint focus |
-| view build | +0x24614B (E8 `sub_4CD910` +0x1AD910) | per-PC view (off by default) |
+| view build | +0x24614B (E8 `sub_4CD910` +0x1AD910) | per-PC view: unshifted + shifted matrices |
+| render pass | +0x89732 (E8 +0x3C27A0) | HUD sprites held in place, matrices restored |
+| player record | `Equipment_ApplyBonuses` +0xAE150 at +0x8402A/+0x888DA/+0xADEB7/+0x154C86; `Save_SerializePlayerEquipment` +0xAE750 at +0x7D945/+0x7DA49/+0x7DB3F/+0x9EDEC/+0xA17E0/+0x15B288 (E9)/+0x167D0D | guest record swap |

@@ -51,7 +51,7 @@ static struct {
     int  lobby_secs;   /* host: how long the first frame waits for a guest (0 = until F10) */
     char storage[MAX_PATH];  /* optional: use this folder instead of %APPDATA% (testing on copies) */
     uint64_t guest_id;       /* this PC's player identity in sidecar records (generated once) */
-    int  view_follow;        /* 1: shift each PC's view toward its own player (moves the HUD too - off) */
+    int  view_follow;        /* 1: each PC's view follows its own player (the HUD is held in place) */
 } cfg;
 
 /* RF4MP_<KEY> environment variables override the ini, so two instances can share one folder. */
@@ -85,7 +85,7 @@ static void load_config(void)
     cfg.spawn_guest = cfg_int("spawn_guest_body", 1, ini);
     cfg.lobby_secs  = cfg_int("lobby_seconds", 0, ini);
     cfg_str("storage", "", cfg.storage, sizeof cfg.storage, ini);
-    cfg.view_follow = cfg_int("view_follow", 0, ini);
+    cfg.view_follow = cfg_int("view_follow", 1, ini);
     {
         char id[32];
         cfg_str("guest_id", "", id, sizeof id, ini);
@@ -455,10 +455,15 @@ static int      s_wasArriving;
  * {u32 level, u32 xp} behind actor+0x138, the held item (actor+496, 28 B), outfit (actor+488),
  * gender (actor+568 bit 0x8000000) and watering-can charges (ActorInner+1855). Inventory follows
  * in M5 (the body still shares the host's g_itemDatabase pages). */
-#define GUEST_PAYLOAD_VERSION 1
+#define GUEST_PAYLOAD_VERSION 2
+#define ITEM_REC   28                  /* the 28-byte item record at the start of every 48-byte slot */
+#define SLOT_SIZE  48
+#define EQUIP_SLOTS 11
+#define BAG_SLOTS   60
+#define RUNE_SLOTS  30
 #pragma pack(push, 1)
 typedef struct {
-    uint16_t version, reserved;
+    uint16_t version, bag_slot_count;
     uint8_t  stats_live[28];
     uint8_t  record[100];
     uint8_t  skills[320];
@@ -466,8 +471,106 @@ typedef struct {
     uint16_t outfit;
     uint8_t  is_frey;
     uint8_t  watering_can;
-} GuestPayloadV1;
+    uint8_t  equip[EQUIP_SLOTS][ITEM_REC];   /* 0 carried, 1 weapon/tool, 2 shield, 3 accessory, 4 body, 5 helm, 6 boots, 7..10 spells */
+    uint8_t  bag[BAG_SLOTS][ITEM_REC];
+    uint8_t  rune[RUNE_SLOTS][ITEM_REC];
+} GuestPayloadV1;   /* name kept for the call sites; layout = version 2 */
 #pragma pack(pop)
+
+/* ---- the guest's own item pages (DESIGN.md section 6) ----
+ * Same layout as the host's g_itemDatabase pages (built by ItemDatabase_AllocateAndInit +0x3FBE0):
+ * a 24-byte header (+0 -> slot array, +8 u16 slot count, +11 type, +16 table) and 48-byte slots
+ * (+0 28-byte item record, +28 flags, +32 -> header). The guest's ActorInner +1656/+1664/+1672 point
+ * here, so all actor-based code (stats, attacks, models, spells, pickups) uses the guest's items. */
+#define PAGE_EQUIP_BYTES 0x280
+#define PAGE_BAG_BYTES   0xBB0
+#define PAGE_RUNE_BYTES  0x610
+static __declspec(align(16)) uint8_t s_pgEquip[PAGE_EQUIP_BYTES], s_pgBag[PAGE_BAG_BYTES], s_pgRune[PAGE_RUNE_BYTES];
+static uint8_t s_guestRecord[100];     /* the guest's own copy of the g_playerEquipmentBonus record */
+static int     s_guestRecordValid;
+static int     s_creatingGuest;        /* Player_CreatePlayerActorTask is running for the guest */
+
+/* Copy a host page byte for byte, then re-point everything that pointed into it at the copy. */
+static void clone_page(uint8_t *dst, const uint8_t *src, size_t bytes, int slots)
+{
+    int i;
+    memcpy(dst, src, bytes);
+    if (*(const uint8_t **)src == src + 24) *(uint8_t **)dst = dst + 24;
+    for (i = 0; i < slots; i++) {
+        uint8_t *slot = dst + 24 + SLOT_SIZE * i;
+        if (*(const uint8_t **)(slot + 32) == src) *(uint8_t **)(slot + 32) = dst;
+    }
+}
+
+/* Builds the guest's pages from the host's (layout, flags) and fills the item records from `g`
+ * (or, for a fresh guest, a copy of the host's worn gear and an empty bag). Runs in the lockstep tick
+ * on both PCs, so both build the same pages. */
+static void build_guest_pages(uint8_t *guest, const GuestPayloadV1 *g)
+{
+    uint8_t *hinner = *(uint8_t **)((uint8_t *)party()[0] + ACTOR_INNER), *ginner = *(uint8_t **)(guest + ACTOR_INNER);
+    const uint8_t *hEquip, *hBag, *hRune;
+    int i;
+    if (!hinner || !ginner) return;
+    hEquip = *(uint8_t **)(hinner + INNER_EQUIP_PAGE);
+    hBag = *(uint8_t **)(hinner + INNER_BAG_PAGE);
+    hRune = *(uint8_t **)(hinner + INNER_RUNE_PAGE);
+    if (!hEquip || !hBag || !hRune) { mp_log("guest pages: host pages missing; guest shares the host's items"); return; }
+    clone_page(s_pgEquip, hEquip, PAGE_EQUIP_BYTES, EQUIP_SLOTS);
+    clone_page(s_pgBag, hBag, PAGE_BAG_BYTES, BAG_SLOTS);
+    clone_page(s_pgRune, hRune, PAGE_RUNE_BYTES, RUNE_SLOTS);
+    for (i = 0; i < EQUIP_SLOTS; i++) {
+        uint8_t *rec = s_pgEquip + 24 + SLOT_SIZE * i;
+        if (g) memcpy(rec, g->equip[i], ITEM_REC);
+        else if (i == 0 || i >= 7) memset(rec, 0, ITEM_REC);   /* fresh: keep the worn gear, drop carried/spells */
+    }
+    for (i = 0; i < BAG_SLOTS; i++) {
+        uint8_t *rec = s_pgBag + 24 + SLOT_SIZE * i;
+        if (g) memcpy(rec, g->bag[i], ITEM_REC); else memset(rec, 0, ITEM_REC);
+    }
+    for (i = 0; i < RUNE_SLOTS; i++) {
+        uint8_t *rec = s_pgRune + 24 + SLOT_SIZE * i;
+        if (g) memcpy(rec, g->rune[i], ITEM_REC); else memset(rec, 0, ITEM_REC);
+    }
+    if (g && g->bag_slot_count && g->bag_slot_count <= BAG_SLOTS) *(uint16_t *)(s_pgBag + 8) = g->bag_slot_count;
+    *(uint8_t **)(ginner + INNER_EQUIP_PAGE) = s_pgEquip;
+    *(uint8_t **)(ginner + INNER_BAG_PAGE) = s_pgBag;
+    *(uint8_t **)(ginner + INNER_RUNE_PAGE) = s_pgRune;
+    ((PreTickFn)RF4(RVA_Actor_ReapplyEquipmentAndRecomputeStats))(guest);   /* models, quick-slots, stats */
+}
+
+static int is_guest_actor(void *actor)
+{
+    return actor && actor != party()[0] && (actor == s_guestBody || s_creatingGuest);
+}
+
+/* The 100-byte g_playerEquipmentBonus record (HP, RP, base stats, level, xp, flags) is global and is
+ * copied into an actor's stats+416 by Equipment_ApplyBonuses, and back by Save_SerializePlayerEquipment,
+ * for ANY player-type actor. Without this swap the guest starts with the host's record, and destroying
+ * the guest body writes the guest's record over the host's. */
+typedef uint64_t (__fastcall *ActorFn)(void *actor);
+static uint64_t __fastcall apply_bonuses_hook(void *actor)
+{
+    uint8_t host[100], *glob = (uint8_t *)RF4(RVA_g_playerEquipmentBonus);
+    uint64_t r;
+    if (!is_guest_actor(actor) || !s_guestRecordValid) return ((ActorFn)RF4(RVA_Equipment_ApplyBonuses))(actor);
+    memcpy(host, glob, 100);
+    memcpy(glob, s_guestRecord, 100);
+    r = ((ActorFn)RF4(RVA_Equipment_ApplyBonuses))(actor);
+    memcpy(glob, host, 100);
+    return r;
+}
+static uint64_t __fastcall serialize_equipment_hook(void *actor)
+{
+    uint8_t host[100], *glob = (uint8_t *)RF4(RVA_g_playerEquipmentBonus);
+    uint64_t r;
+    if (!is_guest_actor(actor)) return ((ActorFn)RF4(RVA_Save_SerializePlayerEquipment))(actor);
+    memcpy(host, glob, 100);
+    r = ((ActorFn)RF4(RVA_Save_SerializePlayerEquipment))(actor);
+    memcpy(s_guestRecord, glob, 100);
+    s_guestRecordValid = 1;
+    memcpy(glob, host, 100);
+    return r;
+}
 
 static char s_realStorage[MAX_PATH];     /* <storage base>\Rune Factory 4 Special */
 static char s_effStorage[MAX_PATH];      /* the folder the game really uses (guest: the redirected copy) */
@@ -503,13 +606,20 @@ static void guest_capture(GuestPayloadV1 *g, uint8_t *actor)
     g->outfit = *(uint16_t *)(actor + ACTOR_OUTFIT);
     g->is_frey = (*(uint32_t *)(actor + ACTOR_CONTROL_FLAGS) & 0x8000000) == 0;
     if (inner) g->watering_can = inner[INNER_WATERING_CAN];
+    if (inner && *(uint8_t **)(inner + INNER_EQUIP_PAGE) == s_pgEquip) {
+        int i;
+        for (i = 0; i < EQUIP_SLOTS; i++) memcpy(g->equip[i], s_pgEquip + 24 + SLOT_SIZE * i, ITEM_REC);
+        for (i = 0; i < BAG_SLOTS; i++) memcpy(g->bag[i], s_pgBag + 24 + SLOT_SIZE * i, ITEM_REC);
+        for (i = 0; i < RUNE_SLOTS; i++) memcpy(g->rune[i], s_pgRune + 24 + SLOT_SIZE * i, ITEM_REC);
+        g->bag_slot_count = *(uint16_t *)(s_pgBag + 8);
+    }
 }
 
 static void guest_apply(const GuestPayloadV1 *g, uint8_t *actor)
 {
     uint8_t *stats = *(uint8_t **)(actor + ACTOR_STATS), *skills = *(uint8_t **)(actor + ACTOR_SKILLS);
     uint8_t *inner = *(uint8_t **)(actor + ACTOR_INNER);
-    if (stats) { memcpy(stats, g->stats_live, 28); memcpy(stats + STATS_RECORD, g->record, 100); }
+    if (stats) memcpy(stats, g->stats_live, 28);   /* the record itself goes in through s_guestRecord */
     if (skills) memcpy(skills, g->skills, 320);
     memcpy(actor + ACTOR_HELD_ITEM, g->held, 28);
     *(uint16_t *)(actor + ACTOR_OUTFIT) = g->outfit;
@@ -623,7 +733,12 @@ static void maybe_spawn_guest(void)
         if (!warned++) mp_log("party slots 1 and 2 are both taken; guest body not spawned");
         return;
     }
+    /* the guest's 100-byte record: from its sidecar, or (new guest) the host's */
+    memcpy(s_guestRecord, s_havePendingGuest ? s_pendingGuest.record : (uint8_t *)RF4(RVA_g_playerEquipmentBonus), 100);
+    s_guestRecordValid = 1;
+    s_creatingGuest = 1;
     ((CreatePlayerFn)RF4(RVA_Player_CreatePlayerActorTask))(RF4V(void *, RVA_g_gameMainTask));
+    s_creatingGuest = 0;
     g = (uint8_t *)p[free];
     host = (uint8_t *)p[0];
     if (!g) { mp_log("guest body: create failed (slot %d still empty)", free); return; }
@@ -631,6 +746,7 @@ static void maybe_spawn_guest(void)
     *(int32_t *)(g + ACTOR_Y) = *(int32_t *)(host + ACTOR_Y);
     s_guestBody = g;
     wrap_guest_pretick();
+    build_guest_pages(g, s_havePendingGuest ? &s_pendingGuest : NULL);
     if (s_havePendingGuest) guest_apply(&s_pendingGuest, g);
     mp_log("tick %u: guest body spawned in slot %d%s", s_tick, free, s_havePendingGuest ? " (restored from sidecar)" : "");
 }
@@ -1116,17 +1232,40 @@ static uint64_t __fastcall commit_target_hook(void *state, const int32_t *focus)
     return ((CommitTargetFn)RF4(RVA_Camera_CommitTargetAndClampToBounds))(state, focus);
 }
 
+/* The game stops its clock (calendar work +60 = 0) while a menu or an event is open. The view shift
+ * only holds the field HUD in place, so it eases back to 0 whenever the clock is stopped. */
+static int clock_running(void)
+{
+    uint8_t *cal = RF4V(uint8_t *, RVA_g_calendarTask), *w;
+    if (!cal || !(w = *(uint8_t **)(cal + TASK_WORK_BUFFER))) return 0;
+    return w[CALENDAR_RUNNING] != 0;
+}
+
+/* A menu or dialogue is up: game-state flag 0x800 (set while the field/bag menu is open), or the host
+ * player's action flags carry one of the game's own input-lock bits (0x40108: menus, talk, events). */
+static int overlay_open(void)
+{
+    uint8_t *h = (uint8_t *)party()[0], *hi;
+    if (RF4V(uint32_t, RVA_g_globalGameStateFlags) & GSF_FIELD_MENU) return 1;
+    if (!h || !(hi = *(uint8_t **)(h + ACTOR_INNER))) return 1;
+    return (*(uint32_t *)(hi + INNER_ACTION_FLAGS) & 0x40108) != 0;
+}
+
 /* Per-PC view (render only): just before the top screen's view matrix is built from the 3D camera
  * (g_currentCameraSettings, eye floats at +468/+472, look-at vector *(cam+1024) +32/+36), shift eye
  * and look-at by this PC's player minus the simulation camera, clamped to the map bounds, eased;
  * build the matrix; restore the four floats. Nothing the simulation reads is changed. */
 typedef void (__fastcall *BuildViewFn)(void *cam);
+static uint8_t  s_origView[96];        /* cam+752..+847: view + inverse view, unshifted */
+static uint8_t *s_frameCam;            /* set while this frame renders with a shifted view */
+static float    s_frameShift[2];
 static void __fastcall build_view_hook(void *cam)
 {
     uint8_t *c = (uint8_t *)cam, *look, *me;
     uint8_t *st = (uint8_t *)RF4(RVA_CameraState);
     float want[2] = { 0, 0 }, saved[4];
-    int active = cfg.view_follow && s_state == S_RUNNING && s_guestBody && in_field() && c;
+    int blocked = !clock_running() || overlay_open();
+    int active = cfg.view_follow && s_state == S_RUNNING && s_guestBody && in_field() && c && !blocked;
     me = active ? (s_me ? (uint8_t *)s_guestBody : (uint8_t *)party()[0]) : NULL;
     if (me) {
         int32_t x = *(int32_t *)(me + ACTOR_X), y = *(int32_t *)(me + ACTOR_Y);
@@ -1139,12 +1278,18 @@ static void __fastcall build_view_hook(void *cam)
         want[0] = (float)(x - *(int32_t *)(st + CAM_POS)) / 4096.0f;
         want[1] = (float)(y - *(int32_t *)(st + CAM_POS + 4)) / 4096.0f;
     }
-    s_viewOff[0] += (want[0] - s_viewOff[0]) * 0.25f;
-    s_viewOff[1] += (want[1] - s_viewOff[1]) * 0.25f;
+    if (blocked) { s_viewOff[0] = s_viewOff[1] = 0; }      /* menus / dialogue: never draw them shifted */
+    else {
+        s_viewOff[0] += (want[0] - s_viewOff[0]) * 0.25f;
+        s_viewOff[1] += (want[1] - s_viewOff[1]) * 0.25f;
+    }
     if (!c || (s_viewOff[0] * s_viewOff[0] + s_viewOff[1] * s_viewOff[1]) < 0.01f) {
         ((BuildViewFn)RF4(RVA_Camera_BuildViewMatrices))(cam);
         return;
     }
+    /* unshifted matrices first (kept to restore after the frame), then the shifted ones */
+    ((BuildViewFn)RF4(RVA_Camera_BuildViewMatrices))(cam);
+    memcpy(s_origView, c + CAM3D_VIEW_MATS, sizeof s_origView);
     look = *(uint8_t **)(c + CAM3D_LOOKAT_PTR);
     saved[0] = *(float *)(c + CAM3D_EYE); saved[1] = *(float *)(c + CAM3D_EYE + 4);
     *(float *)(c + CAM3D_EYE) += s_viewOff[0]; *(float *)(c + CAM3D_EYE + 4) += s_viewOff[1];
@@ -1155,6 +1300,80 @@ static void __fastcall build_view_hook(void *cam)
     ((BuildViewFn)RF4(RVA_Camera_BuildViewMatrices))(cam);
     *(float *)(c + CAM3D_EYE) = saved[0]; *(float *)(c + CAM3D_EYE + 4) = saved[1];
     if (look) { *(float *)(look + LOOKAT_POS) = saved[2]; *(float *)(look + LOOKAT_POS + 4) = saved[3]; }
+    s_frameCam = c;
+    s_frameShift[0] = s_viewOff[0];
+    s_frameShift[1] = s_viewOff[1];
+}
+
+/* The HUD (field HUD, minimap, bottom HUD) is drawn through the same camera, so a shifted view would
+ * slide it. Around the render pass (call at +0x89732), every HUD sprite is moved by the same offset
+ * (sprite +80/+84, the position added to its vertices at draw time) and moved back afterwards; then
+ * the original view matrices are restored, so the next tick sees nothing changed.
+ * HUD sprite = work_buffer+8 of a task below a HUD root, accepted only if it is a type-2 node in the
+ * shape draw list (g_shapeDrawList_tail, linked through +24), so nothing else is ever written. */
+#define MAX_SHAPES 2048
+#define MAX_HUD    512
+static void *s_shapeSet[MAX_SHAPES];
+static int    s_shapeCount;
+static uint8_t *s_hudSprites[MAX_HUD];
+static int    s_hudCount;
+
+static int shape_known(void *p)
+{
+    int i;
+    for (i = 0; i < s_shapeCount; i++) if (s_shapeSet[i] == p) return 1;
+    return 0;
+}
+
+static void collect_hud_under(uint8_t *task, int depth)
+{
+    uint8_t *first, *ch;
+    int guard = 0;
+    if (!task || depth > 6) return;
+    first = *(uint8_t **)(task + TASK_FIRST_CHILD);
+    for (ch = first; ch && guard < 256; guard++) {
+        uint8_t *w = *(uint8_t **)(ch + TASK_WORK_BUFFER);
+        if (w && s_hudCount < MAX_HUD) {
+            void *sp = *(void **)(w + 8);
+            if (sp && shape_known(sp)) s_hudSprites[s_hudCount++] = (uint8_t *)sp;
+        }
+        collect_hud_under(ch, depth + 1);
+        ch = *(uint8_t **)(ch + TASK_CHILD_NEXT);
+        if (ch == first) break;
+    }
+}
+
+typedef void (__fastcall *PtrFn)(void *);
+static void __fastcall render_pass_hook(void *obj)
+{
+    int i;
+    if (!s_frameCam) { ((PtrFn)RF4(RVA_RenderPass))(obj); return; }
+    s_hudCount = 0;
+    __try {
+        uint8_t *n;
+        static const uint32_t roots[] = { RVA_g_fMenuTask, RVA_g_minimapTask, RVA_g_bottomHudTask };
+        s_shapeCount = 0;
+        for (n = RF4V(uint8_t *, RVA_g_shapeDrawList_tail); n && s_shapeCount < MAX_SHAPES; n = *(uint8_t **)(n + 24))
+            if (*(uint32_t *)n == 2) s_shapeSet[s_shapeCount++] = n;
+        for (i = 0; i < 3; i++) collect_hud_under(RF4V(uint8_t *, roots[i]), 0);
+        for (i = 0; i < s_hudCount; i++) {
+            *(float *)(s_hudSprites[i] + SPRITE_POS) += s_frameShift[0];
+            *(float *)(s_hudSprites[i] + SPRITE_POS + 4) += s_frameShift[1];
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        s_hudCount = 0;
+    }
+    {
+        static int lastCount = -1;
+        if (s_hudCount != lastCount) { mp_log("view shift: %d HUD sprites held in place (%d shapes)", s_hudCount, s_shapeCount); lastCount = s_hudCount; }
+    }
+    ((PtrFn)RF4(RVA_RenderPass))(obj);
+    for (i = 0; i < s_hudCount; i++) {
+        *(float *)(s_hudSprites[i] + SPRITE_POS) -= s_frameShift[0];
+        *(float *)(s_hudSprites[i] + SPRITE_POS + 4) -= s_frameShift[1];
+    }
+    memcpy(s_frameCam + CAM3D_VIEW_MATS, s_origView, sizeof s_origView);
+    s_frameCam = NULL;
 }
 
 /* ------------------------------------------------------------------ RNG fence around rendering */
@@ -1282,7 +1501,14 @@ static void __fastcall tick_hook(void *block)
         if (getenv("RF4MP_TRACE") && s_guestBody && s_tick % 30 == 0) {
             uint8_t *g = (uint8_t *)s_guestBody, *h = (uint8_t *)party()[0], *st = (uint8_t *)RF4(RVA_CameraState);
             uint8_t *gs = *(uint8_t **)(g + ACTOR_STATS);
-            mp_log("  L%u host %d,%d guest %d,%d cam %d,%d view %.1f,%.1f guest lvl %u hp %d", s_tick,
+            {
+                uint8_t *hi = *(uint8_t **)(h + ACTOR_INNER);
+                mp_log("  F%u gsf %08X ctl %08X act %08X clock %d", s_tick, RF4V(uint32_t, RVA_g_globalGameStateFlags),
+                       *(uint32_t *)(h + ACTOR_CONTROL_FLAGS), hi ? *(uint32_t *)(hi + INNER_ACTION_FLAGS) : 0, clock_running());
+            }
+            mp_log("  L%u hostrec %08X gweapon %u gbag0 %u | host %d,%d guest %d,%d cam %d,%d view %.1f,%.1f guest lvl %u hp %d", s_tick,
+                   (uint32_t)fnv(0, RF4(RVA_g_playerEquipmentBonus), 100),
+                   *(uint32_t *)(s_pgEquip + 24 + SLOT_SIZE * 1) & 0x7FF, *(uint32_t *)(s_pgBag + 24) & 0x7FF,
                    *(int32_t *)(h + ACTOR_X) >> 12, *(int32_t *)(h + ACTOR_Y) >> 12,
                    *(int32_t *)(g + ACTOR_X) >> 12, *(int32_t *)(g + ACTOR_Y) >> 12,
                    *(int32_t *)(st + CAM_POS) >> 12, *(int32_t *)(st + CAM_POS + 4) >> 12,
@@ -1428,8 +1654,17 @@ void mp_init(void)
         || !hook_call(RVA_ContinueJustInitCallSite, RVA_rf3BackupContinueJustInit, (void *)continue_just_init_hook)
         || !hook_call(RVA_SaveInitCallSite, RVA_rf3BackupSaveInit, (void *)save_init_hook))
         mp_log("sidecar hooks failed; guest progress will not be saved");
+    {
+        static const uint32_t applySites[] = { 0x8402A, 0x888DA, 0xADEB7, 0x154C86 };
+        static const uint32_t serSites[] = { 0x7D945, 0x7DA49, 0x7DB3F, 0x9EDEC, 0xA17E0, 0x15B288, 0x167D0D };
+        int i, ok = 0;
+        for (i = 0; i < 4; i++) ok += hook_call(applySites[i], RVA_Equipment_ApplyBonuses, (void *)apply_bonuses_hook);
+        for (i = 0; i < 7; i++) ok += hook_call(serSites[i], RVA_Save_SerializePlayerEquipment, (void *)serialize_equipment_hook);
+        if (ok != 11) mp_log("player-record hooks: only %d/11 (the guest may overwrite the host's HP/RP record)", ok);
+    }
     if (!hook_call(RVA_CommitTargetCallSite, RVA_Camera_CommitTargetAndClampToBounds, (void *)commit_target_hook)
-        || !hook_call(RVA_BuildViewCallSite, RVA_Camera_BuildViewMatrices, (void *)build_view_hook))
+        || !hook_call(RVA_BuildViewCallSite, RVA_Camera_BuildViewMatrices, (void *)build_view_hook)
+        || !hook_call(RVA_RenderPassCallSite, RVA_RenderPass, (void *)render_pass_hook))
         mp_log("camera hooks failed; both screens follow the host");
     if (!hook_call(RVA_VideoLoopInputCallSite, RVA_Input_TickPadStickPointerAndMotion, (void *)video_input_hook))
         mp_log("movie hook failed; a player may wait out the other's movies");

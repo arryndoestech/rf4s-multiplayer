@@ -32,6 +32,7 @@
 #define PAD_BLOCK_SIZE                  0xC8
 
 #define GSF_FADE                        0x8000000u
+#define GSF_FIELD_MENU                  0x800u     /* set while the field (bag/camp) menu is open */
 #define GSF_ARRIVING                    0x800000u  /* set from map load until the arrival is placed */
 
 /* ---- code ---- */
@@ -70,6 +71,12 @@
 #define RVA_SaveInitCallSite            0x157A70  /* E8 rf3BackupSaveInit(task, region 21..40) - slot save, main thread */
 #define RVA_rf3BackupSaveInit           0x80630
 
+/* guest items and record */
+#define RVA_g_playerEquipmentBonus      0xE7294C  /* 100-byte player record (save file 0x54) */
+#define RVA_Equipment_ApplyBonuses      0xAE150   /* (actor): record -> stats+416, derives stats+0.. */
+#define RVA_Save_SerializePlayerEquipment 0xAE750 /* (actor): stats -> record; called on save AND on actor destroy */
+#define RVA_Actor_ReapplyEquipmentAndRecomputeStats 0x16CF80  /* (actor) */
+
 /* camera */
 #define RVA_CameraState                 0xE980C0  /* CameraState_t `state` (368 B) */
 #define CAM_POS                         0x10      /* int32[3] Q12, the drawn centre */
@@ -83,6 +90,14 @@
 #define CAM3D_EYE                       468       /* float x, y, z: camera world translation */
 #define CAM3D_LOOKAT_PTR                1024      /* -> object with the look-at point */
 #define LOOKAT_POS                      32        /* float x, y, z */
+#define CAM3D_VIEW_MATS                 752       /* view 3x4 (48 B) + inverse view (48 B); projection +848 is unaffected */
+#define RVA_RenderPassCallSite          0x89732   /* E8 in Engine_TickFrame_WithPacing: the frame's render pass */
+#define RVA_RenderPass                  0x3C27A0  /* (obj): draws the 3D lists and the shape (2D) list layers */
+#define RVA_g_shapeDrawList_tail        0xE98CD0  /* shape draw list: node +0 type (2 = sprite), +8 flags, +24 -> previous */
+#define SPRITE_POS                      80        /* float x, y, z added to the sprite's vertices at draw time */
+#define RVA_g_fMenuTask                 0xE94FD8  /* Task_t*: field HUD (HP/RP panel, clock bar, buttons) */
+#define RVA_g_minimapTask               0xE95C50  /* Task_t*: minimap */
+#define RVA_g_bottomHudTask             0xE12870  /* Task_t*: bottom HUD */
 #define LEASH_X                         (320 << 12)  /* guest within +-320 x +-160 world units of the host: */
 #define LEASH_Y                         (160 << 12)  /* each player then stays >= 40 units inside the 400x240 view */
 
@@ -90,6 +105,8 @@
 #define TASK_FLAGS          0x20
 #define TASK_HOOK_PRE_TICK  0x30
 #define TASK_WORK_BUFFER    0xB0
+#define TASK_FIRST_CHILD    0x60
+#define TASK_CHILD_NEXT     0x70
 
 #define ACTOR_TASK          0x00
 #define ACTOR_ROOM          0x54
@@ -107,8 +124,13 @@
 
 #define INNER_SLOT_INDEX    0x08
 #define INNER_WATERING_CAN  1855
+#define INNER_ACTION_FLAGS  0x758  /* 0x40108 = input locked (menu, talk, event) */
+#define INNER_EQUIP_PAGE    1656   /* -> equipment page (11 slots) */
+#define INNER_BAG_PAGE      1664   /* -> backpack page (60 slots) */
+#define INNER_RUNE_PAGE     1672   /* -> rune/spell page (30 slots) */
 
 #define CALENDAR_HASH_BYTES 64
+#define CALENDAR_RUNNING    60    /* calendar work byte: 0 while a menu or an event has stopped the clock */
 #define GAMEFLAGS_BYTES     832
 #define GAMEFLAGS_HDR       16    /* header with a heap pointer at +8; flags follow */
 

@@ -10,9 +10,9 @@ port=47774
 input_delay=3
 ; spawn the guest's body in the field (needs party slot 1 free)
 spawn_guest_body=1
-; both players share one camera centred between them (the guest is kept within reach of the host).
-; 1 = also shift each PC's view toward its own player - experimental: the HUD moves with it
-view_follow=0
+; the game's camera follows the midpoint between the players (the guest is kept within reach);
+; 1 = each PC draws its view centred on its own player (HUD stays put; off while menus are open)
+view_follow=1
 
 [fixes]
 ; applied in every mode, also with mode=off
