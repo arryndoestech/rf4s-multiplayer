@@ -1423,7 +1423,6 @@ static void pump_network(void)
             ss_peer_join(i - 1);
             mp_log("player %d joined (id %016llX)", i + 1, (unsigned long long)s_peer[i].guestId);
             hud_toastf("Player %d joined", i + 1);
-            {
             if (ev.len >= (int)sizeof(JoinBlob) && ((JoinBlob *)ev.data)->build != version_id()) {   /* let through by an override */
                 const JoinBlob *jb = (const JoinBlob *)ev.data;
                 char w[160], who[32];
@@ -1432,6 +1431,7 @@ static void pump_network(void)
                 mp_log("player %d: %s", i + 1, w);
                 hud_toast(w);
             }
+            {
                 MsgOptions mo;
                 mo.type = M_OPTIONS; mo.bits = options_session_bits();
                 send_to(i, 1, &mo, sizeof mo);
@@ -1928,10 +1928,10 @@ void mp_init(void)
                  cfg.mode == MODE_HOST ? "host" : cfg.mode == MODE_GUEST ? "guest" : cfg.mode == MODE_LOCAL ? "local" : "solo");
         s_log = fopen(path, "w");
         snprintf(path, sizeof path, "%s\\rf4mp.ini", s_dir);
-        fixes_apply(path);
         version_init(path, NULL);
         mp_log("rf4mp build %s (id %016llX, %s)%s", version_label(), (unsigned long long)version_id(), version_source(),
                version_ignore() ? "; ignore_version on: a different mod build may join" : "");
+        fixes_apply(path);
         options_load(path, cfg.mode == MODE_GUEST);
         hud_init(path, cfg.mode == MODE_GUEST);
         if (cfg.mode == MODE_GUEST) hud_apply_local_name(hud_local_name());
