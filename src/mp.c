@@ -32,6 +32,8 @@
 #include "world.h"
 #include "hud.h"
 #include "events.h"
+#include "upnp.h"
+#include "companions.h"
 
 uint8_t *g_base;
 
@@ -64,6 +66,7 @@ static struct {
     char storage[MAX_PATH];  /* optional: use this folder instead of %APPDATA% (testing on copies) */
     uint64_t guest_id;       /* this PC's player identity in sidecar records (generated once) */
     int  sync_every;         /* ticks between region-delta messages */
+    int  upnp;               /* host: ask the router to forward the port */
 } cfg;
 
 /* RF4MP_<KEY> environment variables override the ini. */
@@ -95,6 +98,7 @@ static void load_config(void)
     cfg.port = cfg_int("port", 47774, ini);
     cfg_str("storage", "", cfg.storage, sizeof cfg.storage, ini);
     cfg.sync_every = cfg_int("sync_every", 6, ini);
+    cfg.upnp = cfg_int("upnp", 1, ini);
     if (cfg.sync_every < 1) cfg.sync_every = 1;
     cfg_str("guest_id", "", id, sizeof id, ini);
     cfg.guest_id = _strtoui64(id, NULL, 16);
@@ -848,7 +852,7 @@ static void apply_options(void)
     applied = options_version();
     if (gold != wasGold) { ss_set_region_enabled(ss_region_index("gold"), gold); resync |= gold && wasGold == 0; }
     if (mat != wasMat) { ss_set_region_enabled(ss_region_index("materials"), mat); resync |= mat && wasMat == 0; }
-    if (show != wasShow && !show) for (i = 1; i <= PUPPET_MAX_PEERS; i++) puppet_forget_peer(i);
+    if (show != wasShow && !show) for (i = 1; i <= PUPPET_MAX_PEERS; i++) { puppet_forget_peer(i); companions_forget_peer(i); }
     wasGold = gold; wasMat = mat; wasShow = show;
     pvp_set_enabled(options_get(OPT_FRIENDLY_FIRE));
     monsters_set_loot_rule(options_get(OPT_KILLER_LOOT));
@@ -1038,6 +1042,19 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             monsters_on_message(from, msg, len);
         }
         break;
+    case M_COMPANIONS:
+        if (len >= COMP_MSG_HDR) {
+            MsgCompanions *m = (MsgCompanions *)msg;
+            int from = cfg.mode == MODE_HOST ? peer : m->from, i;
+            if (from < 0 || from >= MAX_PEERS || from == s_me) break;
+            if (cfg.mode == MODE_HOST) {   /* relay to the other guests */
+                m->from = (uint8_t)peer;
+                for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 0, m, len);
+                if (!s_peer[peer].synced) break;
+            } else if (!s_guestSynced) break;
+            if (options_get(OPT_SHOW_PLAYERS)) companions_on_message(puppet_slot(from), m, len);
+        }
+        break;
     case M_NAME:
         if (len >= (int)sizeof(MsgName)) {
             MsgName *m = (MsgName *)msg;
@@ -1104,6 +1121,7 @@ static void pump_network(void)
             if (cfg.mode == MODE_HOST && i > 0) { ss_peer_leave(i - 1); locks_player_left(i); events_player_left(i); }
             if (i == 0) { locks_reset(); events_reset(); }
             puppet_forget_peer(puppet_slot(i));
+            companions_forget_peer(puppet_slot(i));
             monsters_forget_player(i);
             mp_log("player %d left (reason %d)", i + 1, ev.code);
             if (hud_player_name(i)[0]) hud_toastf("%s left", hud_player_name(i)); else hud_toastf("Player %d left", i + 1);
@@ -1134,7 +1152,7 @@ static void session_frame(void)
     if (ready != wasReady) {
         wasReady = ready;
         if (!ready) {   /* back at the title (or reloading) */
-            puppet_world_unloading(); monsters_world_unloading();
+            puppet_world_unloading(); monsters_world_unloading(); companions_world_unloading();
             locks_reset(); events_reset();
             ss_reset(); world_reset();
             s_guestSynced = 0;
@@ -1163,7 +1181,17 @@ static void session_frame(void)
         if (cfg.mode == MODE_HOST) { for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_to(i, 0, &m, sizeof m); }
         else if (s_guestSynced) send_to(0, 0, &m, sizeof m);
     }
+    if (ready && s_tick % COMP_SEND_EVERY == 0) {   /* my companions and mount */
+        MsgCompanions mc;
+        int n = companions_capture(&mc);
+        if (n > 0) {
+            mc.type = M_COMPANIONS; mc.from = (uint8_t)s_me;
+            if (cfg.mode == MODE_HOST) { for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_to(i, 0, &mc, n); }
+            else if (s_guestSynced) send_to(0, 0, &mc, n);
+        }
+    }
     GUARDED("puppet", puppet_tick());
+    GUARDED("companions", companions_tick());
     GUARDED("pvp", pvp_frame());
     GUARDED("monsters", monsters_tick());
     GUARDED("hud", hud_frame());
@@ -1366,6 +1394,11 @@ int mp_status(char *buf, int n)
     return cfg.mode == MODE_GUEST;
 }
 
+/* F9 panel (host): the address to give the guests, and what to forward by hand if the router refused */
+int mp_join_line(char *buf, int n) { if (cfg.mode != MODE_HOST || !s_netUp) return 0; upnp_join_address(buf, n); return 1; }
+int mp_hint_line(char *buf, int n) { return cfg.mode == MODE_HOST && s_netUp && upnp_hint(buf, n); }
+int mp_forward_line(char *buf, int n) { if (cfg.mode != MODE_HOST || !s_netUp) return 0; upnp_status(buf, n); return 1; }
+
 int mp_player_row(int i, char *buf, int n)
 {
     if (i < 0 || i >= MAX_PEERS || i == s_me || !s_peer[i].connected) return 0;
@@ -1383,7 +1416,7 @@ static void local_frame(void)
 {
     static int wasReady;
     int ready = world_ready();
-    if (ready != wasReady) { wasReady = ready; if (!ready) puppet_world_unloading(); monsters_world_unloading(); ss_reset(); world_reset(); events_reset(); }
+    if (ready != wasReady) { wasReady = ready; if (!ready) { puppet_world_unloading(); monsters_world_unloading(); companions_world_unloading(); } ss_reset(); world_reset(); events_reset(); locks_reset(); }
     if (ready && s_tick % (uint32_t)cfg.sync_every == 0) {
         int n = ss_collect(s_scratch, SCRATCH_BYTES);
         if (n > 0 && getenv("RF4MP_TRACE")) mp_log("frame %u: local world changes: %d bytes", s_tick, n);
@@ -1392,8 +1425,10 @@ static void local_frame(void)
     GUARDED("locks", locks_tick());
     GUARDED("events", events_tick());
     if (ready && options_get(OPT_SHOW_PLAYERS)) puppet_local_echo(30, 32 << 12);
-    else puppet_world_unloading(); monsters_world_unloading();
+    else puppet_world_unloading();   /* not monsters_world_unloading: it ran every frame here and dropped every mirror */
+    companions_local_echo(ready && options_get(OPT_SHOW_PLAYERS), 30, 32 << 12);
     GUARDED("puppet", puppet_tick());
+    GUARDED("companions", companions_tick());
     {   /* friendly fire on the echo: my hits on it come back to me */
         PvpHit h;
         PvpResult r;
@@ -1431,6 +1466,7 @@ static void __fastcall tick_hook(void *block)
             s_netUp = net_host((uint16_t)cfg.port, accept_guest);
             mp_log(s_netUp ? "hosting on UDP %d" : "could not open UDP %d; playing solo", cfg.port);
             if (s_netUp) set_title("Rune Factory 4 Special - hosting");
+            if (s_netUp) upnp_start((uint16_t)cfg.port, cfg.upnp, mp_log);
         }
     }
     track_arrival();
@@ -1448,7 +1484,7 @@ static void __fastcall tick_hook(void *block)
         mp_log("Shift+F10: leaving the session");
         net_shutdown();
         s_netUp = 0;
-        puppet_world_unloading(); monsters_world_unloading();
+        puppet_world_unloading(); monsters_world_unloading(); companions_world_unloading();
         locks_reset(); events_reset();
         {   int j; for (j = 0; j < MAX_PEERS; j++) hud_player_left(j); }
         hud_toast("You left the session");
@@ -1549,12 +1585,14 @@ void mp_init(void)
         monsters_install(M_MONSTER, pvpOk);
     }
     if (!puppet_install()) mp_log("puppets disabled (unexpected code bytes)");
+    if (!companions_install()) mp_log("companion puppets disabled (unexpected code bytes)");
     sleep_install();
     mp_log("hooks installed");
 }
 
 void mp_shutdown(void)
 {
+    upnp_stop();
     if (s_netUp) { upload_self(1); net_shutdown(); }
     if (s_log) { mp_log("unloaded"); fclose(s_log); s_log = NULL; }
 }
