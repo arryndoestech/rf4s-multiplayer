@@ -120,6 +120,7 @@ static int      due(uint32_t at) { return (int32_t)(now() - at) >= 0; }
 static int      others(void) { return mp_session_running() || (s_testBusy && mp_is_host()); }
 static int      active(void) { return mp_is_host() || others(); }   /* the host keeps its table even alone */
 
+int mp_world_ready(void);   /* mp.c */
 static uint8_t *item_db(void) { return RF4V(uint8_t *, RVA_g_itemDatabase); }
 static void    *page_of(int c)
 {
@@ -494,7 +495,7 @@ void locks_tick(void)
     if (!s_installed) return;
 
     /* test knob: a pretend player 3 holds s_testBusy for s_testFrames once a world is loaded */
-    if (s_testBusy && mp_is_host() && item_db()) {
+    if (s_testBusy && mp_is_host() && item_db() && mp_world_ready()) {   /* the item db exists at the title already */
         if (!s_testArmed) {
             s_testArmed = 1; s_testStart = now();
             locks_host_handle(3, s_testBusy, LK_ACQUIRE_ANY, NULL);
