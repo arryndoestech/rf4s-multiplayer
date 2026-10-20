@@ -116,6 +116,7 @@ void npcs_tick(void);
 void npcs_on_message(int from_player, const uint8_t *msg, int len);
 /* Wherever monsters_world_unloading() is called: forget everything, touch nothing. */
 void npcs_world_unloading(void);
+void npcs_presave(void);                 /* before a save: the records hold this PC's own schedule */
 /* A player left the session or went back to the title (host: its party claims end). */
 void npcs_forget_player(int player);
 

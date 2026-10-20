@@ -827,6 +827,7 @@ static void __fastcall save_init_hook(void *task, uint64_t region)
     int n = file_no_for_region((unsigned)(uint16_t)region), i;
     if (guest_plays_host_world()) { if (n >= 0) guest_menu_saved(); return; }
     charmodel_presave();
+    npcs_presave();
     ((SaveInitFn)RF4(RVA_rf3BackupSaveInit))(task, region);
     charmodel_postsave();
     if (n < 0) return;

@@ -189,6 +189,11 @@ typedef struct {
     uint32_t absentSince;         /* s_tick it left the roster (0 = in it) */
     uint32_t spawnAt;
     uint8_t  spawnTries;
+    /* try_spawn rewrote this PC's schedule record (room, x/y) to show the authority's villager here:
+     * the values it had, put back once this PC would drive the villager itself (see unforce) */
+    uint8_t  forced;
+    uint16_t origRoom, forcedRoom;
+    int32_t  origX, origY;
     /* authority */
     NpcState last;
     uint8_t  lastValid;
@@ -987,11 +992,48 @@ static void try_spawn(int c, uint16_t room)
      * record room == this room and spawns the actor at record +192/+196, as a script stream-in does. */
     ch->spawnAt = s_tick;
     ch->spawnTries++;
+    if (!ch->forced) {
+        ch->forced = 1;
+        ch->origRoom = AT(uint16_t, r, R_ROOM);
+        ch->origX = AT(int32_t, r, R_X);
+        ch->origY = AT(int32_t, r, R_Y);
+    }
+    ch->forcedRoom = room;
     mp_log("npcs: villager %d is here on player %d's map but not on mine (record room %u); spawning it (try %u)",
            c, s_src + 1, AT(uint16_t, r, R_ROOM), ch->spawnTries);
     AT(int32_t, r, R_X) = s.x;
     AT(int32_t, r, R_Y) = s.y;
     AT(uint16_t, r, R_ROOM) = room;
+}
+
+/* Undo try_spawn: this PC's schedule gets its own room and spot back, and a villager actor it
+ * spawned for the stream is removed the schedule's own way (NpcSchedule_TickActorSpawnAndPlace
+ * destroys an actor with control 0x40000000 whose record room is not this room and goes back to
+ * NpcSchedule_AI). Run whenever this PC would drive it: not a mirror any more, the room changed, the
+ * authority dropped it, the session ended. Left forced, the local schedule ran another map's route
+ * from a spot on this one (villagers walked through walls, stood in odd places, and were streamed
+ * that way once this PC became the authority, 2026-10-21). A record the schedule moved meanwhile
+ * (its own room change) is its own again and stays. */
+static void unforce(int c, const char *why)
+{
+    Chr *ch = &s_chr[c];
+    uint8_t *r = record(c), *a;
+    if (!ch->forced) return;
+    ch->forced = 0;
+    if (!r) return;
+    if (AT(uint16_t, r, R_ROOM) != ch->forcedRoom) { mp_log("npcs: villager %d: its schedule moved it meanwhile; left as is", c); return; }
+    AT(uint16_t, r, R_ROOM) = ch->origRoom;
+    AT(int32_t, r, R_X) = ch->origX;
+    AT(int32_t, r, R_Y) = ch->origY;
+    a = AT(uint8_t *, r, R_ACTOR);
+    if (a && ch->origRoom != room_id()) AT(uint32_t, a, A_CONTROL) |= 0x40000000u;
+    mp_log("npcs: villager %d back to this PC's schedule (room %u; %s)", c, ch->origRoom, why);
+}
+
+static void unforce_all(const char *why)
+{
+    int c;
+    for (c = 1; c < NPC_CHARS; c++) unforce(c, why);
 }
 
 static void modes_tick(int role, int fok, uint16_t room)
@@ -1028,6 +1070,7 @@ static void modes_tick(int role, int fok, uint16_t room)
                 if (sample(c, &s, &at, &st, &br)) mode = (s.flags & NSF_HIDDEN) ? MODE_HIDE : MODE_FOLLOW;
             } else if (ch->absentSince && s_tick - ch->absentSince >= ABSENT_HIDE && s_tick - s_srcSince >= STREAM_SETTLE) {
                 mode = MODE_HIDE;   /* the authority does not have it on this map */
+                if (ch->forced) { unforce(c, "the authority does not have it here"); continue; }
             }
         }
         {
@@ -1083,6 +1126,7 @@ void npcs_tick(void)
     place = monsters_place_key();
     if (room != s_room || place != s_place) {
         int c;
+        unforce_all("room changed");
         unhook_all("room changed");   /* the transition destroyed the old actors; survivors get their hooks back */
         stream_reset(-1);
         for (c = 0; c < NPC_CHARS; c++) { s_chr[c].spawnTries = 0; s_chr[c].spawnAt = 0; s_chr[c].lastValid = 0; s_chr[c].heldBy = -1; }
@@ -1095,6 +1139,7 @@ void npcs_tick(void)
         int i, any = 0;
         for (i = 0; i < MAX_HOOK; i++) any |= s_hook[i].actor && !s_hook[i].orphan;
         if (any) unhook_all("nobody shares the world");
+        unforce_all("nobody shares the world");
         s_ownersValid = 0;
         stream_reset(-1);
         return;
@@ -1104,6 +1149,7 @@ void npcs_tick(void)
         mp_log("npcs: room %u villager role %s", room, role == 1 ? "authority" : role == 2 ? "mirror" : "off");
         s_role = role;
     }
+    if (role != 2) unforce_all(role == 1 ? "this PC runs the room now" : "no villager role");
     if (role != 2 || streamFrom != s_src) { if (s_src >= 0 || s_haveNewest) stream_reset(role == 2 ? streamFrom : -1); }
     fok = field_ok();
     busy_tick(role, streamFrom);
@@ -1129,6 +1175,8 @@ void npcs_on_message(int from_player, const uint8_t *msg, int len)
     default: break;
     }
 }
+
+void npcs_presave(void) { if (s_ok) unforce_all("saving"); }
 
 void npcs_world_unloading(void)
 {
