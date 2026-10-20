@@ -707,6 +707,21 @@ static int guest_plays_host_world(void)
     return cfg.mode == MODE_GUEST && s_effStorage[0] && strcmp(s_effStorage, s_realStorage) != 0;
 }
 
+/* The guest's game writes its options (volume, keys, display) into the redirected folder's
+ * Settings.plist, which the next join overwrites with the real one. Copy it back to the guest's real
+ * save folder whenever it is newer (every 10 s and when the game closes), so options persist. */
+static void guest_settings_writeback(void)
+{
+    char eff[MAX_PATH], real[MAX_PATH];
+    WIN32_FILE_ATTRIBUTE_DATA a, b;
+    if (!guest_plays_host_world()) return;
+    snprintf(eff, sizeof eff, "%s\\Settings.plist", s_effStorage);
+    snprintf(real, sizeof real, "%s\\Settings.plist", s_realStorage);
+    if (!GetFileAttributesExA(eff, GetFileExInfoStandard, &a)) return;
+    if (GetFileAttributesExA(real, GetFileExInfoStandard, &b) && CompareFileTime(&a.ftLastWriteTime, &b.ftLastWriteTime) <= 0) return;
+    if (CopyFileA(eff, real, FALSE)) mp_log("options: your game settings were saved to your own Settings.plist");
+}
+
 /* Guest: the save menu's data save. The character goes to the host (which keeps it in the slot's
  * sidecar at its next save), the host is told, and the player gets a toast. */
 static void guest_menu_saved(void)
@@ -1539,6 +1554,7 @@ static void session_frame(void)
         }
     }
     if (ready && s_tick % 600 == 0) upload_self(0);
+    if (s_tick % 600 == 0) guest_settings_writeback();
     if (ready && synced && s_tick % 3600 == 1800) log_region_traffic();
 }
 
@@ -1938,6 +1954,7 @@ void mp_init(void)
 void mp_shutdown(void)
 {
     upnp_stop();
+    guest_settings_writeback();
     if (s_netUp) { upload_self(1); net_shutdown(); }
     if (s_log) { mp_log("unloaded"); fclose(s_log); s_log = NULL; }
 }

@@ -624,9 +624,8 @@ static void draw_list(ImDrawList *dl, const GameRect &r)
         names[i] = label_of(i, lbs[i], sizeof lbs[i]);
         if (!s_pl[i].haveVitals || now - s_pl[i].vitalsAt > 5000) snprintf(where[i], sizeof where[i], "...");
         else if (s_pl[i].v.room == 0xFFFF) snprintf(where[i], sizeof where[i], "at the title");
-        else if (s_pl[i].v.room == myRoom) snprintf(where[i], sizeof where[i], "here");
         else if (s_mapNamesOk == 1) snprintf(where[i], sizeof where[i], "%s", map_name(s_pl[i].v.room, fb, sizeof fb));
-        else snprintf(where[i], sizeof where[i], "elsewhere");
+        else snprintf(where[i], sizeof where[i], "%s", s_pl[i].v.room == myRoom ? "here" : "elsewhere");   /* no map names */
         wn = ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, names[i]).x;
         ww = ImGui::GetFont()->CalcTextSizeA(size * 0.85f, FLT_MAX, 0.0f, where[i]).x;
         if (indent + wn + size * 0.5f + ww > wmax) wmax = indent + wn + size * 0.5f + ww;
