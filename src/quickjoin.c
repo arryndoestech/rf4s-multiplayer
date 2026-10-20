@@ -121,17 +121,36 @@ static int start_quick_join(uint8_t *title, int slotFile)
     return 1;
 }
 
+/* Story Mode pressed before the host was ready: the submenu opens as usual, and the join starts on
+ * its own once the host is in a world with a saved slot that this PC has (quickjoin_tick). Leaving the
+ * title screen, or any transition (an entry picked in the submenu), cancels the wait. */
+static uint8_t *s_waitTitle;
+
 static void __fastcall story_pressed(uint8_t *title)
 {
     int slot = -1, st = mp_quickjoin_state(&slot);
-    if (st == QJ_READY && start_quick_join(title, slot)) return;
+    if (st == QJ_READY && start_quick_join(title, slot)) { s_waitTitle = NULL; return; }
     switch (st) {
     case QJ_NOT_CONNECTED:  hud_toast("Not connected to the host"); break;
-    case QJ_HOST_AT_TITLE:  hud_toast("The host is not in a world yet"); break;
-    case QJ_HOST_UNSAVED:   hud_toast("The host has not saved its new game yet"); break;
-    case QJ_FETCHING:       hud_toast("Getting the host's save..."); mp_quickjoin_fetch(); break;
+    case QJ_HOST_AT_TITLE:  hud_toast("Waiting for the host to enter a world - you join automatically"); break;
+    case QJ_HOST_UNSAVED:   hud_toast("Waiting for the host's first save - you join automatically"); break;
+    case QJ_FETCHING:       hud_toast("Getting the host's save - you join automatically"); mp_quickjoin_fetch(); break;
     }
+    s_waitTitle = (st == QJ_HOST_AT_TITLE || st == QJ_HOST_UNSAVED || st == QJ_FETCHING) ? title : NULL;
     *(int64_t *)(title + TITLE_PENDING_SCREEN) = 1;   /* the replaced instruction: open the Story submenu */
+}
+
+void quickjoin_tick(void)
+{
+    int slot = -1, st;
+    if (!s_waitTitle) return;
+    if (!quickjoin_at_title()) { s_waitTitle = NULL; mp_log("quick join: wait cancelled (left the title)"); return; }
+    st = mp_quickjoin_state(&slot);
+    if (st == QJ_FETCHING) { mp_quickjoin_fetch(); return; }   /* rate-limited */
+    if (st != QJ_READY) { if (st == QJ_NOT_CONNECTED || st == QJ_OFF) s_waitTitle = NULL; return; }
+    mp_log("quick join: the host is ready; joining");
+    if (start_quick_join(s_waitTitle, slot)) hud_toast("Joining the host's world");
+    s_waitTitle = NULL;
 }
 
 /* 0x13EE33: mov qword [rbx+0x380], 1 -> call thunk; nop6. thunk: mov rcx,rbx; sub rsp,28h;

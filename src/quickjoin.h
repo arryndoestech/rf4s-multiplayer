@@ -22,3 +22,4 @@ void     mp_quickjoin_fetch(void);              /* ask the host for its save fol
 int  quickjoin_install(void);                   /* patches the title's Story Mode dispatch; 0 = bytes differ */
 int  quickjoin_at_title(void);                  /* title screen up, no transition, load or save running */
 int  quickjoin_reload_system(void);             /* re-read rf4_sys.sav into the system buffer (title only) */
+void quickjoin_tick(void);                      /* every frame: join once a waited-for host becomes ready */

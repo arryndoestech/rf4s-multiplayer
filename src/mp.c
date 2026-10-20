@@ -979,6 +979,7 @@ static void guest_quickjoin_tick(void)
     if (cfg.mode != MODE_GUEST) return;
     guest_apply_pack();
     if (s_haveHostState && s_hostState.in_world && s_hostState.slot_file > 0 && !guest_copy_current()) mp_quickjoin_fetch();
+    quickjoin_tick();   /* a Story Mode press that waits for the host joins once it is ready */
 }
 
 int mp_quickjoin_state(int *slotFile)
