@@ -1,0 +1,722 @@
+/* companions.c: the other players' companions and mounts shown on this PC ("companion puppets").
+ *
+ * Sender: every COMP_SEND_EVERY frames companions_capture() packs g_playerActor[1..2] and, while the
+ * local player rides a monster that is in neither slot, that mount (player +0x108).
+ *
+ * Receiver: each streamed actor becomes an actor made by the game's own Actor_SpawnAtPos
+ * (+0x15A4E0): char ids < 48 go through Npc_BuildCharNpcActorTask (+0x15B340, a bare "char_npc":
+ * no NPC record, no schedule, no AI script), monsters through Actor_SpawnByCharId (+0x15B510, a bare
+ * "char_monster", farm slot -1, no AI script). Neither registers the actor anywhere (party arrays,
+ * NPC record +0x40, kill list, companion gauge): only Companion_FinalizeInPartyAllocStatsAndGauge
+ * (+0x15AB70) does that and it is never called. Then:
+ *   - status +0x10: clear 0x2 (NPC class), 0x4 (wild), 0x200 (party). Without 0x2 and with farm slot
+ *     +486 = -1, Save_SerializePlayerEquipment (+0xAE750, run by Actor_DestroyAndFreeResources and
+ *     Task_MarkForDestruction) writes nothing (it would otherwise copy a villager puppet's record over
+ *     g_saveBuffer_npcsBlock[char]); and Actor_PreTickFrameCleanupAndDecay's trigger-zone code
+ *     ((status & 0x2A) == 0xA) never fires map events for it.
+ *   - control +0x238 |= 0xC0: never culled or destroyed by the camera-range test.
+ *   - task hooks: state tick = empty (no AI, no Npc_FinalizeTeleportAndNotify), post-tick =
+ *     Actor_SyncSceneNodeTransformAndAnim only (no physics, no HitTask registration: no push, no
+ *     damage, no talk/interact), destroy = wrapper (forget the entry, unseat a rider, release clip
+ *     refs, then the original); cb_anim_end = empty.
+ *   - position, facing, model and clip written from the stream every tick (as puppet.c).
+ * No exe code is patched. companions_install() checks the first bytes of every function used. */
+#include <windows.h>
+#include <string.h>
+#include <math.h>
+#include <stdlib.h>
+#include "rf4s.h"
+#include "patch.h"
+#include "puppet.h"
+#include "companions.h"
+
+/* ---------------------------------------------------------------- RF4S.exe RVAs */
+#define CMP_RVA_g_playerActor            0xE15078  /* Actor_t*[3]: 0 player, 1..2 companions (index 2 = g_companion2Actor) */
+#define CMP_RVA_g_gameMainTask           0xE12878
+#define CMP_RVA_g_currentMapTask         0xE15188
+#define CMP_RVA_g_currentScene           0xE98FA8
+#define CMP_RVA_g_globalGameStateFlags   0xE94F6C
+#define CMP_RVA_g_currentRoomId          0x9EC578
+#define CMP_RVA_g_npcRecordTable         0xE9C490  /* g_gameGlobalsSlotTable.entries: -> NpcRecord*[48]; record +0x40 = its Actor_t* (on this map) */
+
+#define CMP_RVA_Actor_SpawnAtPos                    0x15A4E0  /* (parent, char, mode, x_q12, y_q12) -> Task_t* */
+#define CMP_RVA_Npc_BuildCharNpcActorTask           0x15B340  /* called by it for char < 48 (checked, not called) */
+#define CMP_RVA_Actor_SpawnByCharId                 0x15B510  /* called by it for monsters (checked, not called) */
+#define CMP_RVA_Actor_PreTickFrameCleanupAndDecay   0x9FC90   /* default actor pre-tick (stored) */
+#define CMP_RVA_Actor_SyncSceneNodeTransformAndAnim 0xA0F60   /* (actor) */
+#define CMP_RVA_Actor_ApplyAnimArchiveToWidget      0x1B6390  /* (model, archive) */
+#define CMP_RVA_nsFileArchive_Load                  0x241A50  /* (index, 0x40, -, -) */
+#define CMP_RVA_nsFileArchive_Release               0x241B80  /* (index, 0) */
+#define CMP_RVA_Resource_AttachToTask               0x9F100   /* (actor, file index, 1) */
+#define CMP_RVA_Actor_EquipStartingItemByNpcParam   0xD4630   /* (actor, item, 0.0f, NULL, 0.0f) */
+#define CMP_RVA_Actor_DestroyAndFreeResources       0x9EDC0   /* Actor_AllocTask's default task +0x50 */
+
+static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; } s_sig[] = {
+    { CMP_RVA_Actor_SpawnAtPos,                    12, {0x40,0x55,0x57,0x48,0x83,0xEC,0x58,0x48,0x89,0x74,0x24,0x78}, "Actor_SpawnAtPos" },
+    { CMP_RVA_Npc_BuildCharNpcActorTask,           16, {0x48,0x89,0x6C,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x57,0x48,0x83,0xEC,0x30,0x0F}, "Npc_BuildCharNpcActorTask" },
+    { CMP_RVA_Actor_SpawnByCharId,                 16, {0x48,0x89,0x5C,0x24,0x20,0x55,0x56,0x41,0x54,0x41,0x56,0x41,0x57,0x48,0x81,0xEC}, "Actor_SpawnByCharId" },
+    { CMP_RVA_Actor_PreTickFrameCleanupAndDecay,   16, {0x48,0x89,0x5C,0x24,0x18,0x48,0x89,0x74,0x24,0x20,0x57,0x48,0x83,0xEC,0x40,0x48}, "Actor_PreTickFrameCleanupAndDecay" },
+    { CMP_RVA_Actor_SyncSceneNodeTransformAndAnim, 16, {0x40,0x55,0x56,0x57,0x48,0x8D,0x6C,0x24,0xE0,0x48,0x81,0xEC,0x20,0x01,0x00,0x00}, "Actor_SyncSceneNodeTransformAndAnim" },
+    { CMP_RVA_Actor_ApplyAnimArchiveToWidget,      10, {0x48,0x85,0xC9,0x0F,0x84,0x6B,0x03,0x00,0x00,0x55}, "Actor_ApplyAnimArchiveToWidget" },
+    { CMP_RVA_nsFileArchive_Load,                  10, {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C,0x24,0x10}, "nsFileArchive_Load" },
+    { CMP_RVA_nsFileArchive_Release,               10, {0x40,0x53,0x57,0x41,0x56,0x48,0x83,0xEC,0x40,0x48}, "nsFileArchive_Release" },
+    { CMP_RVA_Resource_AttachToTask,               16, {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xEC,0x30,0x41}, "Resource_AttachToTask" },
+    { CMP_RVA_Actor_EquipStartingItemByNpcParam,   16, {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x57}, "Actor_EquipStartingItemByNpcParam" },
+    { CMP_RVA_Actor_DestroyAndFreeResources,       16, {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x57}, "Actor_DestroyAndFreeResources" },
+};
+
+/* ---------------------------------------------------------------- struct offsets */
+#define T_FLAGS        0x20       /* Task_t: 0x100 kill */
+#define T_PRE_TICK     0x30
+#define T_TICK         0x38       /* must stay non-NULL or the scheduler skips pre/post too */
+#define T_POST_TICK    0x40
+#define T_DESTROY      0x50
+#define T_WORK         0xB0
+#define TF_KILL        0x100u
+
+#define A_TASK         0x000
+#define A_CHAR         0x008
+#define A_STATUS       0x010      /* 0x1 player, 0x2 NPC, 0x4 wild monster, 0x200 party, 0x4000 rides, 0x8000 is ridden */
+#define A_NODE         0x018
+#define A_MODEL        0x020
+#define A_CB_ANIM_END  0x048
+#define A_Z            0x050
+#define A_X            0x058
+#define A_Y            0x05C
+#define A_DEPTH        0x060
+#define A_PREV         0x064
+#define A_VEL          0x070
+#define A_SCALE        0x088
+#define A_FACING       0x09C
+#define A_FACING2      0x09E      /* Actor_TickHeldByCarrier copies both from the rider */
+#define A_MODEL_YAW    0x0A2
+#define A_TILE_X       0x0CC
+#define A_TILE_Y       0x0D0
+#define A_HELD         0x108      /* rider: the mount */
+#define A_STATS        0x130
+#define A_ACTION_STATE 0x1CC
+#define A_ANIM_ID      0x1D0
+#define A_MODEL_RES    0x1D8
+#define A_FARM_SLOT    0x1E6      /* i16 +486: farm-monster save slot, -1 = none (Save_SerializePlayerEquipment) */
+#define A_OUTFIT       0x1E8
+#define A_MODEL_BASE   0x220
+#define A_ANIM_BASE    0x222
+#define A_CONTROL      0x238      /* 0x40 skip range cull, 0x80 never culled, 0x40000000 dying */
+#define A_MISC         0x23C      /* 0x4 culled this frame */
+#define A_SIGNAL_SLOT  0x250
+
+#define SF_NPC         0x2u
+#define SF_WILD        0x4u
+#define SF_PARTY       0x200u
+#define SF_RIDING      0x4000u
+
+#define N_FLAGS        0x008
+#define M_RATE         384
+#define M_TIME         392
+#define M_FLAG_LOOP    0x4
+
+#define STATS_WEAPON        180
+#define STATS_SHIELD        182
+#define STATS_ACCESSORY     184
+#define STATS_TASK_PRIMARY  248
+#define STATS_TASK_SECONDARY 256
+#define STATS_TASK_TERTIARY 264
+#define SS_MODEL_SECONDARY  224
+#define SS_MODEL_PRIMARY    232
+#define SS_MODEL_TERTIARY   240
+#define EQW_ABILITY         32
+#define EQW_FORCE_HIDE      0x20000u
+
+#define GSF_FADE_       0x8000000u
+#define GSF_ARRIVING_   0x800000u
+#define GSF_NOT_GAME    0x401000u
+
+#define AT(T, p, off) (*(T *)((uint8_t *)(p) + (off)))
+
+typedef void  (__fastcall *ActorFn)(void *actor);
+typedef void  (__fastcall *DestroyFn)(void *actor, void *arg);
+typedef void *(__fastcall *SpawnAtPosFn)(void *parent, uint16_t chr, char mode, int x, int y);
+typedef void  (__fastcall *ApplyAnimFn)(void *model, void *archive);
+typedef void *(__fastcall *LoadFn)(int index, int flags, int64_t a3, int64_t a4);
+typedef void  (__fastcall *ReleaseFn)(int index, int a2);
+typedef void  (__fastcall *AttachFn)(void *actor, int index, int mode);
+typedef void *(__fastcall *EquipFn)(void *actor, int16_t item, float spawnTime, void *slot, float flourish);
+
+/* ---------------------------------------------------------------- tuning */
+#define RING           16         /* messages kept per peer */
+#define INTERP_DELAY   6          /* render this many sender ticks behind the newest message */
+#define STALE_TICKS    90         /* no message for this long: despawn */
+#define TELEPORT_Q12   (64 << 12)
+#define KEEP_CLIPS     8
+#define MAX_ACT        12         /* live + waiting-for-destroy entries */
+#define SEQ_BASE       (1u << 20)
+
+typedef struct {
+    uint8_t  *actor;              /* NULL = free entry */
+    int       dying;              /* kill flag set, destroy not seen yet */
+    int       peer, slot;         /* owner (puppet slot 1..3, CSLOT_*) */
+    uint8_t   gen;
+    uint16_t  chr;
+    DestroyFn origDestroy;
+    uint16_t  keep[KEEP_CLIPS];
+    int       nkeep;
+    int       animDirty;
+    int       hide;
+    uint16_t  eqId[3];
+    int       eqValid;
+    uint8_t  *eqTask[3];
+} Act;
+
+typedef struct { uint32_t su; uint8_t have, count; CompState e[COMP_MAX]; uint16_t map; } Snap;
+
+typedef struct {
+    Snap     ring[RING];
+    int      any;
+    uint16_t newest;
+    uint32_t newestU;
+    uint32_t rxTick;
+    uint16_t map;                 /* map of the newest message */
+    double   play;
+    int      playValid;
+    int      act[COMP_MAX];       /* index into s_act per slot, -1 = none */
+    uint8_t *mountSet;            /* what we last gave puppet_set_mount */
+    uint32_t spawnFails[COMP_MAX];
+    uint16_t failChar[COMP_MAX];
+} Peer;
+
+static int      s_ok;
+static uint32_t s_tick;
+static Peer     s_peer[PUPPET_MAX_PEERS + 1];
+static Act      s_act[MAX_ACT];
+static int      s_echo;
+/* sender */
+static uint8_t *s_capActor[COMP_MAX];
+static uint8_t  s_capGen[COMP_MAX];
+
+static uint8_t **party(void)  { return (uint8_t **)RF4(CMP_RVA_g_playerActor); }
+static uint32_t gsf(void)     { return RF4V(uint32_t, CMP_RVA_g_globalGameStateFlags); }
+static uint16_t room_id(void) { return RF4V(uint16_t, CMP_RVA_g_currentRoomId); }
+static int scene_on(void)     { return RF4V(void *, CMP_RVA_g_currentScene) != NULL; }
+
+static int world_ok(void)
+{
+    return party()[0] && RF4V(void *, CMP_RVA_g_currentMapTask) && !(gsf() & (GSF_ARRIVING_ | GSF_NOT_GAME));
+}
+static int field_ok(void) { return world_ok() && !(gsf() & GSF_FADE_); }
+
+/* char ids whose Actor_SpawnAtPos path only builds an actor (see companions.h) */
+static int char_supported(uint16_t c)
+{
+    return (c >= 1 && c < 48) || (c >= 48 && c < 200) || (c >= 359 && c < 392);
+}
+
+/* The villager has its own actor on this PC (standing on this map, or this player's companion). */
+static int villager_here(uint16_t c)
+{
+    uint8_t **tbl = RF4V(uint8_t **, CMP_RVA_g_npcRecordTable), *rec;
+    if (!tbl || c >= 48) return 0;
+    rec = tbl[c];
+    return rec && AT(void *, rec, 0x40) != NULL;
+}
+
+static int task_killed(const uint8_t *a)
+{
+    const uint8_t *t = a ? AT(uint8_t *, a, A_TASK) : NULL;
+    return !t || (AT(uint32_t, t, T_FLAGS) & TF_KILL);
+}
+
+static Act *act_of(const void *actor)
+{
+    int i;
+    if (!actor) return NULL;
+    for (i = 0; i < MAX_ACT; i++) if (s_act[i].actor == actor) return &s_act[i];
+    return NULL;
+}
+
+static void keep_clip(Act *e, uint16_t id)
+{
+    int i;
+    for (i = 0; i < e->nkeep; i++) if (e->keep[i] == id) return;
+    if (e->nkeep == KEEP_CLIPS) {
+        ((ReleaseFn)RF4(CMP_RVA_nsFileArchive_Release))(e->keep[0], 0);
+        memmove(e->keep, e->keep + 1, sizeof e->keep[0] * (KEEP_CLIPS - 1));
+        e->nkeep--;
+    }
+    ((LoadFn)RF4(CMP_RVA_nsFileArchive_Load))(id, 0x40, 0, 0);
+    e->keep[e->nkeep++] = id;
+}
+
+/* ---------------------------------------------------------------- task hooks */
+
+static void __fastcall comp_noop(void *actor) { (void)actor; }
+
+static void __fastcall comp_posttick(void *actor)
+{
+    uint8_t *a = (uint8_t *)actor, *node = AT(uint8_t *, a, A_NODE);
+    Act *e;
+    if (AT(uint32_t, a, A_MISC) & 4) return;   /* culled this frame */
+    if (!node) return;
+    ((ActorFn)RF4(CMP_RVA_Actor_SyncSceneNodeTransformAndAnim))(actor);
+    e = act_of(a);
+    if (e && (e->hide || e->dying)) AT(uint32_t, node, N_FLAGS) |= 1;   /* the sync cleared it; drawing runs after the tick */
+}
+
+static void __fastcall comp_destroy(void *actor, void *arg)
+{
+    Act *e = act_of(actor);
+    DestroyFn orig = (e && e->origDestroy) ? e->origDestroy : (DestroyFn)RF4(CMP_RVA_Actor_DestroyAndFreeResources);
+    puppet_mount_gone(actor);   /* a rider's node must not read this actor's signal slot after this */
+    if (e) {
+        int i;
+        Peer *p = (e->peer >= 1 && e->peer <= PUPPET_MAX_PEERS) ? &s_peer[e->peer] : NULL;
+        for (i = 0; i < e->nkeep; i++) ((ReleaseFn)RF4(CMP_RVA_nsFileArchive_Release))(e->keep[i], 0);
+        if (p && e->slot >= 0 && e->slot < COMP_MAX && p->act[e->slot] == (int)(e - s_act)) p->act[e->slot] = -1;
+        if (p && p->mountSet == actor) p->mountSet = NULL;
+        memset(e, 0, sizeof *e);
+    }
+    orig(actor, arg);
+}
+
+/* ---------------------------------------------------------------- spawn / despawn */
+
+static void despawn(Peer *p, int slot, const char *why)
+{
+    Act *e;
+    int idx = p->act[slot];
+    if (idx < 0) return;
+    p->act[slot] = -1;
+    e = &s_act[idx];
+    if (!e->actor || e->dying) return;
+    puppet_mount_gone(e->actor);
+    if (p->mountSet == e->actor) p->mountSet = NULL;
+    e->dying = 1;
+    if (!task_killed(e->actor)) AT(uint32_t, AT(uint8_t *, e->actor, A_TASK), T_FLAGS) |= TF_KILL;
+    mp_log("companions: peer %d slot %d char %u despawned (%s)", e->peer, slot, e->chr, why);
+}
+
+static Act *spawn(int peer, const CompState *s)
+{
+    Act *e = NULL;
+    uint8_t *task, *a;
+    int i;
+    for (i = 0; i < MAX_ACT; i++) if (!s_act[i].actor) { e = &s_act[i]; break; }
+    if (!e)   /* destroys never seen (world teardown): reclaim a dying entry, leaking its clip refs */
+        for (i = 0; i < MAX_ACT; i++) if (s_act[i].dying) { e = &s_act[i]; memset(e, 0, sizeof *e); break; }
+    if (!e) return NULL;
+    task = (uint8_t *)((SpawnAtPosFn)RF4(CMP_RVA_Actor_SpawnAtPos))(RF4V(void *, CMP_RVA_g_gameMainTask), s->char_id, 0, s->x, s->y);
+    a = task ? AT(uint8_t *, task, T_WORK) : NULL;
+    if (!a) { mp_log("companions: spawn of char %u failed", s->char_id); return NULL; }
+    memset(e, 0, sizeof *e);
+    e->actor = a;
+    e->peer = peer;
+    e->slot = s->slot;
+    e->gen = s->gen;
+    e->chr = s->char_id;
+    e->animDirty = 1;
+    /* hooks: no AI / schedule tick, render-sync-only post-tick, our destroy */
+    AT(void *, task, T_PRE_TICK)  = RF4(CMP_RVA_Actor_PreTickFrameCleanupAndDecay);
+    AT(void *, task, T_TICK)      = (void *)comp_noop;
+    AT(void *, task, T_POST_TICK) = (void *)comp_posttick;
+    if (AT(void *, task, T_DESTROY) != (void *)comp_destroy) {
+        e->origDestroy = AT(DestroyFn, task, T_DESTROY);
+        AT(void *, task, T_DESTROY) = (void *)comp_destroy;
+    }
+    AT(void *, a, A_CB_ANIM_END) = (void *)comp_noop;
+    /* no save record (NPC block / farm block), no trigger zones, not wild, never party */
+    AT(uint32_t, a, A_STATUS) &= ~(SF_NPC | SF_WILD | SF_PARTY | SF_RIDING);
+    AT(int16_t, a, A_FARM_SLOT) = -1;
+    AT(uint32_t, a, A_CONTROL) |= 0xC0;
+    memset(a + A_VEL, 0, 12);
+    AT(int32_t, a, A_X) = s->x;
+    AT(int32_t, a, A_Y) = s->y;
+    AT(int32_t, a, A_Z) = s->z;
+    memcpy(a + A_PREV, a + A_X, 12);
+    AT(uint16_t, a, A_FACING) = AT(uint16_t, a, A_FACING2) = s->facing;
+    mp_log("companions: peer %d slot %d char %u spawned (%s, model %u)", peer, s->slot, s->char_id,
+           s->char_id < 48 ? "villager" : "monster", AT(uint32_t, a, A_MODEL_RES));
+    return e;
+}
+
+/* ---------------------------------------------------------------- appearance, animation, held models */
+
+static void apply_appearance(Act *e, uint8_t *a, const CompState *s)
+{
+    if (s->scale) AT(int32_t, a, A_SCALE) = AT(int32_t, a, A_SCALE + 4) = AT(int32_t, a, A_SCALE + 8) = s->scale;
+    if (!s->model_res || s->model_res >= 0x8000 || s->model_res == AT(uint32_t, a, A_MODEL_RES)) return;
+    if (s->model_base) AT(uint16_t, a, A_MODEL_BASE) = s->model_base;
+    if (s->anim_base) AT(uint16_t, a, A_ANIM_BASE) = s->anim_base;
+    AT(uint16_t, a, A_OUTFIT) = s->outfit;
+    ((AttachFn)RF4(CMP_RVA_Resource_AttachToTask))(a, s->model_res, 1);
+    e->animDirty = 1;
+    mp_log("companions: char %u model -> %u", e->chr, s->model_res);
+}
+
+static void apply_anim(Act *e, uint8_t *a, const CompState *s, float t)
+{
+    uint8_t *model = AT(uint8_t *, a, A_MODEL);
+    uint32_t cur = AT(uint32_t, a, A_ANIM_ID);
+    float rate = s->rate_q8 / 256.0f;
+    if (!model) return;
+    if (s->anim && s->anim < 0x8000 && (s->anim != cur || e->animDirty)) {
+        void *arc = ((LoadFn)RF4(CMP_RVA_nsFileArchive_Load))(s->anim, 0x40, 0, 0);
+        if (arc) {
+            AT(uint32_t, a, A_ANIM_ID) = s->anim;
+            ((ApplyAnimFn)RF4(CMP_RVA_Actor_ApplyAnimArchiveToWidget))(model, arc);
+            if (cur) ((ReleaseFn)RF4(CMP_RVA_nsFileArchive_Release))((int)cur, 0);
+            keep_clip(e, s->anim);
+        }
+        e->animDirty = 0;
+    }
+    AT(int32_t, a, A_ACTION_STATE) = s->action_state;
+    if (s->flags & CSF_LOOP) AT(uint32_t, model, N_FLAGS) |= M_FLAG_LOOP;
+    else AT(uint32_t, model, N_FLAGS) &= ~M_FLAG_LOOP;
+    if (rate == 0.0f) rate = 1.0f / 1024;   /* the sync's anim tick adds the rate, so pre-subtract it */
+    AT(float, model, M_RATE) = rate;
+    AT(float, model, M_TIME) = t - rate;
+}
+
+static const int s_taskOff[3] = { STATS_TASK_PRIMARY, STATS_TASK_SECONDARY, STATS_TASK_TERTIARY };
+static const int s_slotOff[3] = { SS_MODEL_PRIMARY, SS_MODEL_SECONDARY, SS_MODEL_TERTIARY };
+static const uint8_t s_hideBit[3] = { PEQ_HIDE_PRIMARY, PEQ_HIDE_SECONDARY, PEQ_HIDE_TERTIARY };
+
+/* villagers only (monsters get their fixed models from Actor_SpawnByCharId): puppet.c's
+ * apply_equipment, i.e. the visual half of Player_OnEquipChanged (which Npc_ReapplyEquipSlots runs
+ * for companions on the sender) */
+static void apply_equipment(Act *e, uint8_t *a, const CompState *s)
+{
+    uint8_t *stats = AT(uint8_t *, a, A_STATS), *slot = AT(uint8_t *, a, A_SIGNAL_SLOT);
+    EquipFn equip = (EquipFn)RF4(CMP_RVA_Actor_EquipStartingItemByNpcParam);
+    uint16_t want[3];
+    int k;
+    if (!stats || !slot || e->chr >= 48) return;
+    want[0] = s->weapon & 0x7FFF; want[1] = s->shield; want[2] = s->accessory & 0x7FFF;
+    if (!e->eqValid || memcmp(want, e->eqId, sizeof want)) {
+        for (k = 0; k < 3; k++) {
+            uint8_t *t = AT(uint8_t *, stats, s_taskOff[k]);
+            if (t) AT(uint32_t, t, T_FLAGS) |= TF_KILL;
+            AT(void *, stats, s_taskOff[k]) = NULL;
+            AT(void *, slot, s_slotOff[k]) = NULL;
+        }
+        AT(uint16_t, stats, STATS_WEAPON) = AT(uint16_t, stats, STATS_SHIELD) = AT(uint16_t, stats, STATS_ACCESSORY) = 0;
+        if (want[0]) equip(a, (int16_t)want[0], 0.0f, NULL, 0.0f);
+        if (want[1] & 0x8000) AT(uint16_t, stats, STATS_SHIELD) = want[1];
+        else if (want[1]) equip(a, (int16_t)want[1], 0.0f, NULL, 0.0f);
+        if (want[2]) equip(a, (int16_t)want[2], 0.0f, NULL, 0.0f);
+        for (k = 0; k < 3; k++) e->eqTask[k] = AT(uint8_t *, stats, s_taskOff[k]);
+        memcpy(e->eqId, want, sizeof want);
+        e->eqValid = 1;
+    }
+    for (k = 0; k < 3; k++) {
+        uint8_t *t = e->eqTask[k], *w;
+        if (!t || AT(uint8_t *, stats, s_taskOff[k]) != t) continue;
+        w = AT(uint8_t *, t, T_WORK);
+        if (!w) continue;
+        if (s->equip_hide & s_hideBit[k]) AT(uint32_t, w, EQW_ABILITY) |= EQW_FORCE_HIDE;
+        else AT(uint32_t, w, EQW_ABILITY) &= ~EQW_FORCE_HIDE;
+    }
+}
+
+/* ---------------------------------------------------------------- stream sampling */
+
+static const CompState *snap_slot(const Snap *n, int slot)
+{
+    int i;
+    for (i = 0; i < n->count && i < COMP_MAX; i++) if (n->e[i].slot == slot) return &n->e[i];
+    return NULL;
+}
+
+static int32_t lerp_i(int32_t a, int32_t b, float t) { return a + (int32_t)((float)(b - a) * t); }
+
+/* Sample slot `slot` at p->play: a = newest message at or before play holding the slot, b = the next
+ * one with the same generation. Position/facing/clip time interpolated, the rest from the nearer. */
+static int sample(const Peer *p, int slot, uint16_t room, CompState *out, float *animTime)
+{
+    const Snap *an = NULL;
+    const CompState *a = NULL, *b = NULL;
+    uint32_t aU = 0, bU = 0;
+    int i;
+    float t;
+    for (i = 0; i < RING; i++) {   /* the newest message at or before play (whatever it holds) */
+        const Snap *n = &p->ring[i];
+        if (n->have && (double)n->su <= p->play && (!an || n->su > an->su)) an = n;
+    }
+    if (!an || an->map != room || !(a = snap_slot(an, slot))) return 0;   /* not (yet / any more) in that slot */
+    aU = an->su;
+    for (i = 0; i < RING; i++) {
+        const Snap *n = &p->ring[i];
+        const CompState *s;
+        if (!n->have || n->su <= aU || n->map != room || !(s = snap_slot(n, slot))) continue;
+        if (s->gen == a->gen && (!b || n->su < bU)) { b = s; bU = n->su; }
+    }
+    *out = *a;
+    *animTime = a->anim_time;
+    if (!b || bU - aU > 12) return 1;
+    t = (float)((p->play - (double)aU) / (double)(bU - aU));
+    if (t < 0) t = 0;
+    if (t > 1) t = 1;
+    if (abs(b->x - a->x) > TELEPORT_Q12 || abs(b->y - a->y) > TELEPORT_Q12) {
+        if (t >= 0.5f) { *out = *b; *animTime = b->anim_time; }
+        return 1;
+    }
+    if (t >= 0.5f) *out = *b;
+    out->x = lerp_i(a->x, b->x, t);
+    out->y = lerp_i(a->y, b->y, t);
+    out->z = lerp_i(a->z, b->z, t);
+    out->depth = lerp_i(a->depth, b->depth, t);
+    out->facing = (uint16_t)(a->facing + (int16_t)((float)(int16_t)(b->facing - a->facing) * t));
+    if (a->anim == b->anim && b->anim_time >= a->anim_time) *animTime = a->anim_time + (b->anim_time - a->anim_time) * t;
+    else *animTime = (t >= 0.5f) ? b->anim_time : a->anim_time;
+    return 1;
+}
+
+static void advance_clock(Peer *p)
+{
+    double target = (double)p->newestU - INTERP_DELAY, err;
+    if (!p->playValid) { p->play = target; p->playValid = 1; return; }
+    p->play += 1.0;
+    err = target - p->play;
+    if (err > 30.0 || err < -30.0) p->play = target;
+    else p->play += err * 0.05;
+    if (p->play > (double)p->newestU) p->play = (double)p->newestU;
+}
+
+static void peer_drop_all(Peer *p, int peer, const char *why)
+{
+    int k;
+    for (k = 0; k < COMP_MAX; k++) despawn(p, k, why);
+    if (p->mountSet) { p->mountSet = NULL; puppet_set_mount(peer, NULL); }
+    p->playValid = 0;
+}
+
+/* ---------------------------------------------------------------- API */
+
+int companions_install(void)
+{
+    int i;
+    s_ok = 0;
+    for (i = 0; i < (int)(sizeof s_sig / sizeof s_sig[0]); i++) {
+        if (memcmp(RF4(s_sig[i].rva), s_sig[i].b, s_sig[i].n)) {
+            mp_log("companions: %s at +%X has unexpected bytes; companion puppets disabled", s_sig[i].name, s_sig[i].rva);
+            return 0;
+        }
+    }
+    memset(s_peer, 0, sizeof s_peer);
+    for (i = 0; i <= PUPPET_MAX_PEERS; i++) { int k; for (k = 0; k < COMP_MAX; k++) s_peer[i].act[k] = -1; }
+    memset(s_act, 0, sizeof s_act);
+    s_ok = 1;
+    mp_log("companions: installed (state %u bytes, message up to %u)", (unsigned)sizeof(CompState), (unsigned)sizeof(MsgCompanions));
+    return 1;
+}
+
+static void capture_one(CompState *o, uint8_t *a, int slot, int isMount)
+{
+    uint8_t *model = AT(uint8_t *, a, A_MODEL), *node = AT(uint8_t *, a, A_NODE), *stats = AT(uint8_t *, a, A_STATS);
+    int32_t tx = AT(int32_t, a, A_TILE_X), ty = AT(int32_t, a, A_TILE_Y);
+    memset(o, 0, sizeof *o);
+    if (s_capActor[slot] != a) { s_capActor[slot] = a; s_capGen[slot]++; }
+    o->slot = (uint8_t)slot;
+    o->gen = s_capGen[slot];
+    o->char_id = (uint16_t)AT(uint32_t, a, A_CHAR);
+    o->x = AT(int32_t, a, A_X);
+    o->y = AT(int32_t, a, A_Y);
+    o->z = AT(int32_t, a, A_Z);
+    o->depth = AT(int32_t, a, A_DEPTH);
+    o->facing = AT(uint16_t, a, A_FACING);
+    o->model_yaw = AT(uint16_t, a, A_MODEL_YAW);
+    o->anim = (uint16_t)AT(uint32_t, a, A_ANIM_ID);
+    o->action_state = (uint16_t)AT(int32_t, a, A_ACTION_STATE);
+    if (model) {
+        float r = AT(float, model, M_RATE) * 256.0f;
+        if (AT(uint32_t, model, N_FLAGS) & M_FLAG_LOOP) o->flags |= CSF_LOOP;
+        o->anim_time = AT(float, model, M_TIME);
+        o->rate_q8 = (int16_t)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
+    }
+    if (node && (AT(uint32_t, node, N_FLAGS) & 1)) o->flags |= CSF_HIDDEN;
+    if (isMount) o->flags |= CSF_MOUNT;
+    if (o->char_id < 48) o->flags |= CSF_VILLAGER;
+    o->scale = (uint16_t)AT(int32_t, a, A_SCALE);
+    o->model_res = (uint16_t)AT(uint32_t, a, A_MODEL_RES);
+    o->model_base = AT(uint16_t, a, A_MODEL_BASE);
+    o->anim_base = AT(uint16_t, a, A_ANIM_BASE);
+    o->outfit = AT(uint16_t, a, A_OUTFIT);
+    o->tile_x = (int8_t)(tx > 127 ? 127 : tx < -128 ? -128 : tx);
+    o->tile_y = (int8_t)(ty > 127 ? 127 : ty < -128 ? -128 : ty);
+    if (stats && o->char_id < 48) {
+        uint8_t *ss = AT(uint8_t *, a, A_SIGNAL_SLOT);
+        int k;
+        o->weapon = AT(uint16_t, stats, STATS_WEAPON);
+        o->shield = AT(uint16_t, stats, STATS_SHIELD);
+        o->accessory = AT(uint16_t, stats, STATS_ACCESSORY);
+        if (ss)
+            for (k = 0; k < 3; k++) {
+                uint8_t *m = AT(uint8_t *, ss, s_slotOff[k]);
+                if (m && (AT(uint32_t, m, N_FLAGS) & 1)) o->equip_hide |= s_hideBit[k];
+            }
+    }
+}
+
+int companions_capture(MsgCompanions *m)
+{
+    uint8_t **pa = party(), *me, *mount = NULL;
+    int k, n = 0;
+    memset(m, 0, sizeof *m);
+    m->version = COMP_VER;
+    m->seq = (uint16_t)mp_tick();
+    if (!s_ok || !world_ok() || !(me = pa[0])) return 0;
+    m->map = room_id();
+    if ((AT(uint32_t, me, A_STATUS) & SF_RIDING) && AT(uint8_t *, me, A_HELD)) mount = AT(uint8_t *, me, A_HELD);
+    for (k = 1; k <= 2; k++) {
+        uint8_t *a = pa[k];
+        if (!a || a == me || task_killed(a)) { s_capActor[k - 1] = NULL; continue; }
+        capture_one(&m->e[n++], a, k - 1, a == mount);
+    }
+    if (mount && mount != pa[1] && mount != pa[2] && !task_killed(mount)) capture_one(&m->e[n++], mount, CSLOT_MOUNT, 1);
+    else s_capActor[CSLOT_MOUNT] = NULL;
+    m->count = (uint8_t)n;
+    return COMP_MSG_HDR + n * (int)sizeof(CompState);
+}
+
+void companions_on_message(int peer, const MsgCompanions *m, int len)
+{
+    Peer *p;
+    Snap *n;
+    uint32_t su;
+    int16_t d = 0;
+    int i;
+    if (!s_ok || peer < 1 || peer > PUPPET_MAX_PEERS || !m || len < COMP_MSG_HDR) return;
+    if (m->version != COMP_VER || m->count > COMP_MAX || len < COMP_MSG_HDR + m->count * (int)sizeof(CompState)) return;
+    p = &s_peer[peer];
+    if (p->any) {
+        d = (int16_t)(m->seq - p->newest);
+        if (d < -600) { for (i = 0; i < RING; i++) p->ring[i].have = 0; p->any = 0; p->playValid = 0; }   /* sender restarted */
+        else if (d <= -(RING * COMP_SEND_EVERY)) return;                                               /* too old */
+        else if (d == 0) return;                                                                       /* duplicate */
+    }
+    su = p->any ? p->newestU + (uint32_t)(int32_t)d : SEQ_BASE + m->seq;
+    n = &p->ring[0];
+    for (i = 0; i < RING; i++) {   /* overwrite a free or the oldest entry */
+        if (!p->ring[i].have) { n = &p->ring[i]; break; }
+        if (p->ring[i].su < n->su) n = &p->ring[i];
+    }
+    n->su = su;
+    n->have = 1;
+    n->count = m->count;
+    n->map = m->map;
+    memcpy(n->e, m->e, m->count * sizeof(CompState));
+    if (!p->any || d > 0) { p->newest = m->seq; p->newestU = su; p->rxTick = s_tick; p->map = m->map; }
+    p->any = 1;
+}
+
+void companions_tick(void)
+{
+    int i, k, fieldNow, scene;
+    uint16_t room;
+    if (!s_ok) return;
+    s_tick++;
+    fieldNow = field_ok();
+    room = room_id();
+    scene = scene_on();
+    for (i = 1; i <= PUPPET_MAX_PEERS; i++) {
+        Peer *p = &s_peer[i];
+        uint8_t *mountNow = NULL;
+        /* companions live with the player puppet: same map, in the field, not stale */
+        int want = fieldNow && p->any && (s_tick - p->rxTick) < STALE_TICKS && p->map == room && puppet_actor(i) != NULL;
+        if (!want) {
+            for (k = 0; k < COMP_MAX; k++) if (p->act[k] >= 0) { peer_drop_all(p, i, !fieldNow ? "field not ready" : "player gone / elsewhere / stale"); break; }
+            p->playValid = 0;
+            if (p->mountSet) { p->mountSet = NULL; puppet_set_mount(i, NULL); }
+            continue;
+        }
+        advance_clock(p);
+        for (k = 0; k < COMP_MAX; k++) {
+            CompState c;
+            float animTime;
+            Act *e = p->act[k] >= 0 ? &s_act[p->act[k]] : NULL;
+            uint8_t *a;
+            int have = sample(p, k, room, &c, &animTime);
+            const char *skip = NULL;
+            if (!have) { if (e) despawn(p, k, "left the party"); continue; }
+            if (!char_supported(c.char_id)) skip = "unsupported char";
+            else if (c.char_id < 48 && scene) skip = "scene";
+            else if (c.char_id < 48 && !s_echo && villager_here(c.char_id)) skip = "villager present here";
+            if (e && (e->gen != c.gen || e->chr != c.char_id || e->dying || !e->actor)) { despawn(p, k, "slot changed"); e = NULL; }
+            if (skip) {
+                if (e) despawn(p, k, skip);
+                continue;
+            }
+            if (!e) {
+                if (p->failChar[k] == c.char_id && p->spawnFails[k] > 3) continue;
+                e = spawn(i, &c);
+                if (!e) { if (p->failChar[k] != c.char_id) { p->failChar[k] = c.char_id; p->spawnFails[k] = 0; } p->spawnFails[k]++; continue; }
+                p->act[k] = (int)(e - s_act);
+            }
+            a = e->actor;
+            apply_appearance(e, a, &c);
+            memcpy(a + A_PREV, a + A_X, 12);
+            AT(int32_t, a, A_X) = c.x;
+            AT(int32_t, a, A_Y) = c.y;
+            AT(int32_t, a, A_Z) = c.z;
+            AT(int32_t, a, A_DEPTH) = c.depth;
+            AT(int32_t, a, A_TILE_X) = c.tile_x;
+            AT(int32_t, a, A_TILE_Y) = c.tile_y;
+            AT(uint16_t, a, A_FACING) = AT(uint16_t, a, A_FACING2) = c.facing;
+            AT(uint16_t, a, A_MODEL_YAW) = c.model_yaw;
+            memset(a + A_VEL, 0, 12);
+            apply_anim(e, a, &c, animTime);
+            apply_equipment(e, a, &c);
+            e->hide = (c.flags & CSF_HIDDEN) || scene;
+            if (c.flags & CSF_MOUNT) mountNow = a;
+        }
+        if (mountNow != p->mountSet) { p->mountSet = mountNow; puppet_set_mount(i, mountNow); }
+    }
+}
+
+void companions_world_unloading(void)
+{
+    int i, k;
+    /* the game tears the task tree down; comp_destroy still runs per actor and frees its entry */
+    for (i = 0; i <= PUPPET_MAX_PEERS; i++) {
+        for (k = 0; k < COMP_MAX; k++) s_peer[i].act[k] = -1;
+        s_peer[i].playValid = 0;
+        s_peer[i].mountSet = NULL;
+    }
+    for (i = 0; i < MAX_ACT; i++) if (s_act[i].actor) s_act[i].dying = 1;
+    memset(s_capActor, 0, sizeof s_capActor);
+}
+
+void companions_forget_peer(int peer)
+{
+    Peer *p;
+    int i;
+    if (!s_ok || peer < 1 || peer > PUPPET_MAX_PEERS) return;
+    p = &s_peer[peer];
+    peer_drop_all(p, peer, "peer left");
+    for (i = 0; i < RING; i++) p->ring[i].have = 0;
+    p->any = 0;
+}
+
+/* ---------------------------------------------------------------- mode=local echo */
+
+void companions_local_echo(int on, int delay, int32_t dx_q12)
+{
+    static MsgCompanions hist[64];
+    static int histLen[64];
+    static uint32_t n;
+    MsgCompanions s;
+    int len, k;
+    if (!on) {
+        if (s_echo) { companions_forget_peer(1); s_echo = 0; n = 0; }
+        return;
+    }
+    s_echo = 1;
+    if (delay < 0) delay = 0;
+    if (delay > 60) delay = 60;
+    histLen[n % 64] = companions_capture(&hist[n % 64]);
+    n++;
+    if (n <= (uint32_t)delay || (n % COMP_SEND_EVERY)) return;
+    s = hist[(n - 1 - delay) % 64];
+    len = histLen[(n - 1 - delay) % 64];
+    if (len <= 0) return;
+    for (k = 0; k < s.count; k++) s.e[k].x += dx_q12;
+    companions_on_message(1, &s, len);
+}
