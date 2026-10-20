@@ -448,7 +448,8 @@ typedef struct { int len; uint8_t b[sizeof(MonMsgHdr) + sizeof(MonHit)]; int rel
 /* spRoom/spPlace: the place this peer last reported MPF_SPAWNED on. Sticky through its goodbye (a
  * presence with flags 0), which used to wipe the bit just before the successor adopted: a room whose
  * monsters were all killed then looked unspawned, and the adopter spawned it again (2026-10-21). */
-typedef struct { uint32_t rx; uint16_t room; uint8_t flags, stream; uint32_t place; uint8_t cell; uint16_t spRoom; uint32_t spPlace; } Peer;
+/* since: s_tick of this peer's first presence on its current room/place (handoffs wait for it) */
+typedef struct { uint32_t rx; uint16_t room; uint8_t flags, stream; uint32_t place; uint8_t cell; uint16_t spRoom; uint32_t spPlace; uint32_t since; } Peer;
 typedef struct { int valid; uint32_t epoch; MonGate g; } GateRec;
 
 static int       s_ok, s_okAdopt, s_okPush, s_okTame;
@@ -473,6 +474,7 @@ static uint32_t  s_pausedTicks, s_unpausedTicks;
 static int       s_away;
 static uint8_t   s_lastPresFlags = 0xFF;
 static Peer      s_peers[MON_PLAYERS];
+#define HANDOFF_SETTLED 180   /* ticks a successor must have been on the place before a pause handoff */
 static uint32_t  s_echoAdoptAt;       /* echo Ctrl+F8: adopt the parked monsters at this tick */
 static int       s_echoKeys;
 
@@ -527,6 +529,7 @@ typedef struct { int have; uint32_t epoch, stamp, since; MonState s; } BossPend;
 static BossPend  s_bossPend[MON_IDS - MON_BOSS_ID0];   /* mirror: streamed bosses with no local actor yet */
 static uint16_t  s_bossKilled[8]; static int s_bossKilledN;   /* mirror: chars the authority killed on this place */
 static uint8_t  *s_bossDefeated[8]; static int s_bossDefeatedN; /* local bosses we already sent into their defeat */
+static int       s_bossDone;          /* a boss was defeated on this place on this visit (MPF_BOSSDONE) */
 /* v4 */
 static int       s_okDefeat;          /* both Boss_BeginDefeatSequence tail jumps wrapped (story / chain defeats routed) */
 static int       s_okGrab;            /* grab ticks verified (grab forwarding, carry hold, dangling-carrier guard) */
@@ -1007,6 +1010,7 @@ static void trk_tick(int id)
         if (k != MON_NOBODY) t->killer = (uint8_t)k;
         send_event(id, t, ME_KILL);
         t->killSent = 1;
+        s_bossDone = 1;
         return;
     }
     t->x = AT(int32_t, t->actor, A_X);
@@ -1056,6 +1060,7 @@ static int64_t __fastcall defeat_hook(uint8_t *a)
         if (tick_of(a) != RF4(MON_RVA_Monster_TickBossDefeatExplosion)) t->evFlags |= MEF_STORY;
         send_event_ex(id, t->gen, t->chr, t->killer, t->x, t->y, ME_KILL, t->evFlags, 1);
         t->killSent = 1;
+        s_bossDone = 1;
     }
     return r;
 }
@@ -1354,6 +1359,7 @@ static uint8_t presence_flags(void)
     if (s_role == ROLE_AUTH) f |= MPF_AUTH;
     if (s_role == ROLE_AUTH && s_spawned) f |= MPF_SPAWNED;
     if (s_role == ROLE_AUTH && s_okBoss && boss_tracked_any()) f |= MPF_BOSS;
+    if (s_role == ROLE_AUTH && s_okBoss && s_bossDone && !boss_tracked_any()) f |= MPF_BOSSDONE;
     return f;
 }
 
@@ -2070,6 +2076,7 @@ static void on_event(const uint8_t *msg, int len)
     if (is_boss_id(e->id)) {
         s_bossPend[e->id - MON_BOSS_ID0].have = 0;
         /* a boss of this char that this PC's event spawns later (or spawned unbound) dies at once */
+        if (e->kind == ME_KILL) s_bossDone = 1;
         if (e->kind == ME_KILL && s_bossKilledN < 8) s_bossKilled[s_bossKilledN++] = e->char_id;
     }
     m = mir_live(e->id);
@@ -3099,7 +3106,10 @@ static void role_tick(void)
         s_yieldTo = -1;
         if (s_away && s_tick - s_roleSince >= HANDOFF_HOLD) {
             int c = successor(me);
-            if (c >= 0 && c != me && !(s_peers[c].flags & MPF_AWAY)) handoff_to(c);
+            /* not to a player who just arrived: its entry scene is deciding right now whether a fight
+             * runs here (events.c), and a handoff made it the authority of a fight it never saw: its
+             * boss intro ran in full and froze it on a boss that went back to being a mirror (2026-10-21) */
+            if (c >= 0 && c != me && !(s_peers[c].flags & MPF_AWAY) && s_tick - s_peers[c].since >= HANDOFF_SETTLED) handoff_to(c);
         }
         break;
     case ROLE_MIRROR:
@@ -3148,6 +3158,7 @@ static void handle(int from, const uint8_t *msg, int len, int echoSide)
             const MonPresence *p = (const MonPresence *)(msg + sizeof *h);
             if (len >= (int)(sizeof *h + sizeof *p) && from >= 0 && from < MON_PLAYERS && from != me) {
                 s_peers[from].rx = s_tick ? s_tick : 1;
+                if (s_peers[from].room != h->room || s_peers[from].place != h->place || !s_peers[from].since) s_peers[from].since = s_tick ? s_tick : 1;
                 s_peers[from].room = h->room;
                 s_peers[from].place = h->place;
                 s_peers[from].flags = p->flags;
@@ -3530,6 +3541,11 @@ int monsters_boss_fight_state(void)
     for (i = 0; i < MON_IDS - MON_BOSS_ID0; i++) if (s_bossPend[i].have) return 1;
     for (p = 0; p < MON_PLAYERS; p++)
         if (p != me_player() && peer_on_room(p) && (s_peers[p].flags & MPF_BOSS)) return 1;
+    /* the authority here already won this room's fight on its visit and stayed: this PC finds the room
+     * cleared as it does. Its intro would spawn the next boss (Yokmir's Dead Tree after Ambrosia) on
+     * this PC only, where nobody else could see or fight it (2026-10-21) */
+    for (p = 0; p < MON_PLAYERS; p++)
+        if (p != me_player() && peer_on_room(p) && (s_peers[p].flags & MPF_AUTH) && (s_peers[p].flags & MPF_BOSSDONE)) return 3;
     if (s_bossKilledN) return 2;
     /* just arrived with other players on this map: their presence (every 15 ticks) is not in yet */
     if (mp_map_others() > 0 && s_settle < SETTLE_TICKS + 2 * PRESENCE_EVERY + 10) return -1;
@@ -3758,7 +3774,7 @@ void monsters_tick(void)
         s_echoAdoptAt = 0;
         s_inTameN = s_tameOkN = 0;
         memset(s_bossPend, 0, sizeof s_bossPend);
-        s_bossKilledN = s_bossDefeatedN = 0;
+        s_bossKilledN = s_bossDefeatedN = 0; s_bossDone = 0;
         s_placeStream = 0;
         set_role_raw(ROLE_OFF, room != s_room ? "room changed" : "maze cell changed");
         if (maze_room(room)) mp_log("monsters: maze place %08X (area %u, floor %u)", place, dung_mode(),
@@ -3860,7 +3876,7 @@ void monsters_world_unloading(void)
     s_mazeHold = 0;
     s_placeStream = 0;
     memset(s_bossPend, 0, sizeof s_bossPend);
-    s_bossKilledN = s_bossDefeatedN = 0;
+    s_bossKilledN = s_bossDefeatedN = 0; s_bossDone = 0;
     s_inHitN = s_inAtkN = s_outN = s_inTameN = s_tameOkN = 0;
 }
 

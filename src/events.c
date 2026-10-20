@@ -10,7 +10,7 @@
 #include "rf4s.h"
 #include "events.h"
 
-/* monsters.c (v4): is another player's boss fight running on this PC's place? (1 / 2 yes, 0 no, -1 unknown yet) */
+/* monsters.c (v4): is another player's boss fight running on this PC's place? (1 / 2 yes, 3 the authority here already won it and stayed, 0 no, -1 unknown yet) */
 int monsters_boss_fight_state(void);
 
 /* hud_toast may not exist yet: without a definition the linker uses the fallback below. */
@@ -642,6 +642,16 @@ static void skip_begin(uint8_t *vm, const EvClass *c, int state)
     if (state != 2) toast("Boss fight in progress: joining it.");
 }
 
+/* state 3: the authority here won this room's fight on its visit: refuse the intro (it would spawn a
+ * boss on this PC alone), as the room is for that player */
+static void boss_room_cleared(const EvClass *c)
+{
+    char k[64];
+    mp_log("events: %s: the boss here was already defeated by the player who stayed; the intro is refused",
+           key_name(c->id, k, sizeof k));
+    toast("The boss here was already defeated.");
+}
+
 /* the bank slot's scene spawns event actors, and it is a map entry scene (type 6 / 15) */
 static int boss_intro(uint8_t *vm, const EvClass *c)
 {
@@ -694,6 +704,7 @@ static int gate(uint8_t *vm, int site)
     /* v4: a boss room's entry scene while another player's fight runs here: no token, no intro */
     if (s_skipOk && (others() || s_skipTest) && boss_intro(vm, &c)) {
         int b = s_skipTest ? 1 : monsters_boss_fight_state();
+        if (b == 3) { boss_room_cleared(&c); return V_DENY; }
         if (b > 0) { skip_begin(vm, &c, b); return V_RUN; }
         if (b < 0) {   /* just arrived: wait (parked) until monsters.c has heard the others' presence */
             s_bhold.on = 1; s_bhold.vm = vm; s_bhold.slot = *(uint8_t **)(vm + VM_BANK);
@@ -784,6 +795,13 @@ static void tick_bhold(void)
     }
     *(uint32_t *)(vm + VM_WAIT) = PARK_WAIT;
     b = monsters_boss_fight_state();
+    if (b == 3) {
+        s_bhold.on = 0;
+        boss_room_cleared(&s_bhold.c);
+        vm[VM_REPLAY] = 1;                               /* the next per-frame step runs END */
+        *(uint32_t *)(vm + VM_WAIT) = 0;
+        return;
+    }
     if (b > 0) {
         s_bhold.on = 0;
         skip_begin(vm, &s_bhold.c, b);

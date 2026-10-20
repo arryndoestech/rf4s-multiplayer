@@ -96,6 +96,8 @@ enum { MK_STATES = 1, MK_EVENT, MK_HIT, MK_ATTACK, MK_RESULT,
                                   release its own spawn request) */
 #define MPF_BOSS        0x10   /* v4: the authority streams a live boss on this place (late joiners skip
                                   the boss room's intro, events.c) */
+#define MPF_BOSSDONE    0x20   /* the authority saw a boss defeated on this place on this visit: a player
+                                  who comes in now finds the room cleared (its boss intro is refused) */
 
 /* MonTame.kind */
 #define MT_ITEM         1      /* give-in-hand (or thrown) food: MonsterTame_RollAttemptWithItem */
