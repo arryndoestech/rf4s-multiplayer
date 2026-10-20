@@ -14,6 +14,7 @@
  * pvp_pair_cb, which keeps Combat_ResolveHit away from the puppet. */
 #include <windows.h>
 #include <string.h>
+#include <stdlib.h>
 #include "rf4s.h"
 #include "patch.h"
 #include "pvp.h"
@@ -504,3 +505,65 @@ void pvp_show_result(int victim_player, const PvpResult *r)
      * player-side defender, +4 crit); (24, 0) as that caller passes */
     ((DmgNumFn)RF4(PVP_RVA_DamageNumber_Spawn))(p, r->damage, AT(int32_t, p, A_X), AT(int32_t, p, A_Y), 0, 24, 0);
 }
+
+/* ------------------------------------------------------------------ local test: the echo hits back */
+
+/* mode=local: the echo puppet replays this player's moves `delay` ticks late, dx to the right. When
+ * this player's attack window arms (attack volume active with a new serial), its AttackInfo is
+ * recorded; `delay` ticks later, when the echo plays that swing, it is delivered to this player
+ * through pvp_apply_incoming as a hit from the echo (puppet 1) if this player stands within reach of
+ * where the echo is. Damage, knockback and i-frames are then the game's, exactly as for a real guest. */
+#define ECHO_RING 64
+static struct { uint32_t t; PvpHit h; } s_echoRec[ECHO_RING];
+static int s_echoN;
+
+void pvp_local_echo_attacks(int on, int delay, int32_t dx_q12)
+{
+    static uint32_t lastSerial;
+    uint8_t *me = local_actor(), *a;
+    uint32_t now = mp_tick();
+    int i;
+    if (!on || !s_ok || !s_on || !me) { s_echoN = 0; return; }
+    a = AT(uint8_t *, me, A_ATTACK_VOL);
+    if (a && GetEnvironmentVariableA("RF4MP_TRACE_ATK", NULL, 0)) {   /* test: log the attack volume as it changes */
+        static uint32_t pf, ps; static int32_t pb;
+        uint32_t f = AT(uint32_t, a, HV_FLAGS), sr = AT(uint32_t, a, HV_SERIAL); int32_t bb = AT(int32_t, a, AI_BASE);
+        if (f != pf || sr != ps || bb != pb) mp_log("atk vol: flags %08X serial %u base %d test %02X", f, sr, bb, AT(uint8_t, a, HV_TESTMASK));
+        pf = f; ps = sr; pb = bb;
+    }
+    if (a && !(AT(uint32_t, a, HV_FLAGS) & 2) && AT(int32_t, a, AI_BASE) > 0 && AT(uint32_t, a, HV_SERIAL) != lastSerial
+        && s_echoN < ECHO_RING) {
+        PvpHit *h = &s_echoRec[s_echoN].h;
+        lastSerial = AT(uint32_t, a, HV_SERIAL);
+        memset(h, 0, sizeof *h);
+        h->victim = 1;
+        h->version = PVP_VER;
+        h->room = RF4V(uint16_t, PVP_RVA_g_currentRoomId);
+        h->att_x = AT(int32_t, me, A_X) + dx_q12;
+        h->att_y = AT(int32_t, me, A_Y);
+        h->atk_flags = AT(uint32_t, a, AI_FLAGS);
+        h->base_atk = AT(int32_t, a, AI_BASE);
+        h->mult_q12 = AT(int32_t, a, AI_MULT);
+        h->kb_x = AT(int32_t, a, AI_KB_X);
+        h->kb_speed = AT(int32_t, a, AI_KB_SPEED);
+        h->launch = AT(int32_t, a, AI_LAUNCH);
+        h->launch_add = AT(int32_t, a, AI_LAUNCH_ADD);
+        h->kb_strength = AT(int16_t, a, AI_KB_STRENGTH);
+        for (i = 0; i < 7; i++) h->proc[i] = AT(uint16_t, a, AI_PROC + 2 * i);
+        h->serial = lastSerial;
+        s_echoRec[s_echoN].t = now;
+        s_echoN++;
+    }
+    while (s_echoN && now - s_echoRec[0].t >= (uint32_t)delay) {
+        PvpHit h = s_echoRec[0].h;
+        int32_t ddx = AT(int32_t, me, A_X) - h.att_x, ddy = AT(int32_t, me, A_Y) - h.att_y;
+        memmove(&s_echoRec[0], &s_echoRec[1], (size_t)(--s_echoN) * sizeof s_echoRec[0]);
+        if (ddx < 0) ddx = -ddx;
+        if (ddy < 0) ddy = -ddy;
+        if (ddx <= (40 << 12) && ddy <= (24 << 12)) {   /* about a sword's reach around the echo */
+            mp_log("pvp: echo swing reaches you (serial %u)", h.serial);
+            pvp_apply_incoming(&h, 1);
+        }
+    }
+}
+

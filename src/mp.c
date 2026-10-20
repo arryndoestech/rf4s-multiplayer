@@ -1581,6 +1581,7 @@ static void local_frame(void)
         pvp_tick();
         while (pvp_take_outgoing(&h)) pvp_apply_incoming(&h, h.victim);
         while (pvp_take_result(&r)) pvp_show_result(1, &r);
+        pvp_local_echo_attacks(ready && options_get(OPT_SHOW_PLAYERS), 30, 32 << 12);   /* and its swings hit me */
     }
     monsters_local_echo(getenv("RF4MP_MON_ECHO") != NULL, 48 << 12);
     GUARDED("monsters", monsters_tick());

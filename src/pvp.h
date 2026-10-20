@@ -72,3 +72,5 @@ int  pvp_take_outgoing(PvpHit *out);        /* hits this PC's player landed on p
 void pvp_apply_incoming(const PvpHit *h, int attacker_player);   /* queue a hit on my slot 0 (applied in pvp_tick) */
 int  pvp_take_result(PvpResult *out);       /* results of applied/dropped incoming hits; send to out->attacker */
 void pvp_show_result(int victim_player, const PvpResult *r);    /* attacker side: damage number over the puppet */
+/* mode=local test: the echo's swings (this player's own, `delay` ticks late, dx right) hit this player */
+void pvp_local_echo_attacks(int on, int delay, int32_t dx_q12);
