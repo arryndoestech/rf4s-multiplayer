@@ -604,39 +604,55 @@ static void draw_tags(ImDrawList *dl, const float V[12], const float P[16], cons
 
 static void draw_list(ImDrawList *dl, const GameRect &r)
 {
+    /* one row per player: name and where they are, then HP with RP stacked under it; the dark box is
+     * as wide as its widest row (sizes follow the font, not the window) */
     float k = r.h / 240.0f, size = ImGui::GetFontSize() * 0.8f;
     float x = r.x + s_listX * (r.w / 400.0f), y = r.y + s_listY * k, lineH = size + 4.0f;
+    float bw = size * 5.0f, bh = (float)(int)(size * 0.18f + 1.0f), indent = size * 0.8f, wmax = 0.0f;
     uint16_t myRoom = RF4V(uint16_t, RVA_g_currentRoomId);
     int i, rows = 0;
     ULONGLONG now = GetTickCount64();
-    for (i = 0; i < 4; i++) if (s_pl[i].known) rows++;
-    if (!rows) return;
-    dl->AddRectFilled(ImVec2(x - 4, y - 3), ImVec2(x + 130.0f * k, y + rows * lineH * 1.6f + 2),
-                      IM_COL32(0, 0, 0, 90), 6.0f);
+    char where[4][96];
+    const char *names[4];
+    char lbs[4][32];
+    float h = 0.0f;
     for (i = 0; i < 4; i++) {
-        char lb[32], where[96], fb[24];
-        const char *name;
+        char fb[24];
+        float wn, ww;
+        names[i] = NULL;
         if (!s_pl[i].known) continue;
-        name = label_of(i, lb, sizeof lb);
+        names[i] = label_of(i, lbs[i], sizeof lbs[i]);
+        if (!s_pl[i].haveVitals || now - s_pl[i].vitalsAt > 5000) snprintf(where[i], sizeof where[i], "...");
+        else if (s_pl[i].v.room == 0xFFFF) snprintf(where[i], sizeof where[i], "at the title");
+        else if (s_pl[i].v.room == myRoom) snprintf(where[i], sizeof where[i], "here");
+        else if (s_mapNamesOk == 1) snprintf(where[i], sizeof where[i], "%s", map_name(s_pl[i].v.room, fb, sizeof fb));
+        else snprintf(where[i], sizeof where[i], "elsewhere");
+        wn = ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, names[i]).x;
+        ww = ImGui::GetFont()->CalcTextSizeA(size * 0.85f, FLT_MAX, 0.0f, where[i]).x;
+        if (indent + wn + size * 0.5f + ww > wmax) wmax = indent + wn + size * 0.5f + ww;
+        if (indent + bw > wmax) wmax = indent + bw;
+        h += lineH;
+        if (s_pl[i].haveVitals && s_pl[i].v.hp_max > 0) h += bh * 2.0f + 6.0f;
+        rows++;
+    }
+    if (!rows) return;
+    dl->AddRectFilled(ImVec2(x - 6, y - 4), ImVec2(x + wmax + 6, y + h + 2), IM_COL32(0, 0, 0, 90), 6.0f);
+    for (i = 0; i < 4; i++) {
+        if (!names[i]) continue;
         dl->AddCircleFilled(ImVec2(x + size * 0.3f, y + size * 0.55f), size * 0.28f, s_color[i]);
-        text_outlined(dl, size, ImVec2(x + size * 0.8f, y), s_color[i], name);
-        if (!s_pl[i].haveVitals || now - s_pl[i].vitalsAt > 5000) snprintf(where, sizeof where, "...");
-        else if (s_pl[i].v.room == 0xFFFF) snprintf(where, sizeof where, "at the title");
-        else if (s_pl[i].v.room == myRoom) snprintf(where, sizeof where, "here");
-        else if (s_mapNamesOk == 1) snprintf(where, sizeof where, "%s", map_name(s_pl[i].v.room, fb, sizeof fb));
-        else snprintf(where, sizeof where, "elsewhere");
+        text_outlined(dl, size, ImVec2(x + indent, y), s_color[i], names[i]);
         {
-            float nx = x + size * 0.8f + ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, name).x + size * 0.5f;
-            text_outlined(dl, size * 0.85f, ImVec2(nx, y + size * 0.1f), IM_COL32(230, 230, 230, 230), where);
+            float nx = x + indent + ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, names[i]).x + size * 0.5f;
+            text_outlined(dl, size * 0.85f, ImVec2(nx, y + size * 0.1f), IM_COL32(230, 230, 230, 230), where[i]);
         }
         y += lineH;
         if (s_pl[i].haveVitals && s_pl[i].v.hp_max > 0) {
-            float f = (float)s_pl[i].v.hp / (float)s_pl[i].v.hp_max, bw = 55.0f * k;
-            bar(dl, x + size * 0.8f, y, bw, 4.0f, f, hp_color(f));
+            float f = (float)s_pl[i].v.hp / (float)s_pl[i].v.hp_max;
+            bar(dl, x + indent, y, bw, bh, f, hp_color(f));
             if (s_pl[i].v.rp_max > 0)
-                bar(dl, x + size * 0.8f + bw + 6, y, bw * 0.6f, 4.0f, (float)s_pl[i].v.rp / (float)s_pl[i].v.rp_max,
+                bar(dl, x + indent, y + bh + 2.0f, bw, bh, (float)s_pl[i].v.rp / (float)s_pl[i].v.rp_max,
                     IM_COL32(80, 160, 255, 255));
-            y += lineH * 0.6f;
+            y += bh * 2.0f + 6.0f;
         }
     }
 }
