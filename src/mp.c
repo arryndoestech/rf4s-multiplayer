@@ -1050,7 +1050,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             if (cfg.mode == MODE_HOST) {   /* relay to the other guests on that room */
                 msg[2] = (uint8_t)peer;
                 for (i = 1; i < MAX_PEERS; i++)
-                    if (i != peer && s_peer[i].synced && s_peer[i].room == room) send_to(i, msg[1] != MK_STATES, msg, len);
+                    if (i != peer && s_peer[i].synced && s_peer[i].room == room) send_to(i, msg[1] != MK_STATES && msg[1] != MK_PRESENCE && msg[1] != MK_GATES, msg, len);
             }
             monsters_on_message(from, msg, len);
         }
@@ -1383,8 +1383,11 @@ int mp_map_others(void) { return mp_players_on_my_map(); }
 void mp_monster_send(int reliable, const void *msg, int len)
 {
     int i;
+    uint16_t room = len >= 6 ? *(const uint16_t *)((const uint8_t *)msg + 4) : 0;   /* MonMsgHdr room */
     if (cfg.mode == MODE_GUEST) { send_to(0, reliable, msg, len); return; }
-    for (i = 1; i < MAX_PEERS; i++) if (peer_on_my_map(i)) send_to(i, reliable, msg, len);
+    /* to the guests on the room the message is about (a "bye" for the room just left goes there) */
+    for (i = 1; i < MAX_PEERS; i++)
+        if (s_peer[i].synced && s_peer[i].room == room && GetTickCount() - s_peer[i].lastState < 2000) send_to(i, reliable, msg, len);
 }
 
 int mp_players_on_my_map(void)
