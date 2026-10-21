@@ -143,6 +143,7 @@ static uint8_t  s_busyMask;      /* players noted busy (from notes / the host's 
 /* boss rooms (v4): a late joiner's intro scene runs without its cutscene part */
 static struct { int on; uint8_t *vm; uint32_t id; uint32_t pc, pcAt, kicks; } s_skip;
 static struct { int on; uint8_t *vm; EvClass c; } s_bossRun;   /* a boss intro running in full here */
+static void story_note(int busy);
 static struct { int on; uint8_t *vm; uint8_t *slot; uint32_t pc; EvClass c; uint32_t t; } s_bhold;
 static int      s_skipTest;      /* RF4MP_TEST_INTRO_SKIP=1: every map-entry scene that spawns event actors runs skipped */
 #define BHOLD_MAX 120            /* frames a boss-room intro waits for monsters.c to know whether a fight runs */
@@ -392,6 +393,7 @@ static void host_broadcast_note(int op, int player, uint32_t key, uint32_t id)
     if (player != 0) {   /* the host's own player sees it too */
         if (op == EVN_BUSY) { s_busyMask |= (uint8_t)(1u << player); toast_busy(player); }
         else s_busyMask &= (uint8_t)~(1u << player);
+        if (key == EVK_STORY) story_note(op == EVN_BUSY);
     }
 }
 
@@ -674,12 +676,59 @@ static void defer_scene(const EvClass *c)
     s_def.t = now(); s_def.next = now() + DEFER_RETRY;
 }
 
+/* ------------------------------------------------------------------ story held by another player
+ * NpcAi_CheckSpecialEventCondition (+0x1FEAB0) is the game's "a story event is available now" check.
+ * While another player holds the story, a story scene started here could only be refused; the check
+ * stayed true (the story had not moved on yet), so the game restarted it on every idle frame, each
+ * start parked for the host's answer: a guest stood frozen at a crawl, toasting "Player N is in an
+ * event" 919 times (2026-10-21). While the story is someone else's, the check answers false at the
+ * event-starting call sites, so nothing starts and the player moves freely; it answers normally once
+ * that player's FREE note arrives (or 10 s after a refusal when no note says so). */
+#define RVA_NpcAi_CheckSpecialEventCondition 0x1FEAB0
+int mp_player_index(void);   /* mp.c */
+static const uint32_t k_storySites[] = {
+    0x1EEC01,   /* Map_OnEnter_QueueMapEvents */
+    0x1F2E72,   /* NpcAi_TickEventPriorityCascade */
+    0x1F3080,   /* NpcAi_TickEventMovementOrFinalize */
+    0x1F336F,   /* NpcAi_OnPostCutsceneFade_DispatchFollowupEvent */
+    0x1F3506,   /* NpcAi_EventKind30_ApplyChapterEventMovement */
+    0x1F37A9,   /* NpcAi_ConsumeQueuedMovementIfSpecialConditionMet */
+    0x1F740C,   /* NpcAi_ProbeMovementFromEventKindByPredicate */
+};
+static int      s_storyBusy;          /* another player's BUSY note for the story is in force */
+static uint32_t s_storyBusyAt, s_storyRefusedAt;
+#define STORY_NOTE_MAX   7200         /* a BUSY note older than 2 min no longer blocks (a FREE got lost) */
+#define STORY_REFUSE_GAP 600          /* after a refusal with no note: 10 s */
+static int story_blocked(void)
+{
+    if (!others() || is_held(EVK_STORY)) return 0;
+    if (s_storyBusy && !elapsed(s_storyBusyAt, STORY_NOTE_MAX)) return 1;
+    return s_storyRefusedAt && !elapsed(s_storyRefusedAt, STORY_REFUSE_GAP);
+}
+static void story_note(int busy)
+{
+    s_storyBusy = busy;
+    s_storyBusyAt = now();
+    if (!busy) s_storyRefusedAt = 0;
+}
+typedef char (__fastcall *StoryCheckFn)(void);
+static char __fastcall story_check_hook(void)
+{
+    static uint32_t lastLog;
+    if (story_blocked()) {
+        if (!lastLog || elapsed(lastLog, 600)) { lastLog = now(); mp_log("events: the story is another player's right now; no story event starts here"); }
+        return 0;
+    }
+    return ((StoryCheckFn)RF4(RVA_NpcAi_CheckSpecialEventCondition))();
+}
+
 static void refused(const EvClass *c, int holder)
 {
     char k[64];
     mp_log("events: %s (%s) refused: held by player %d", key_name(c->key, k, sizeof k), c->why, holder + 1);
     toast_busy(holder);
     defer_scene(c);
+    if (c->key == EVK_STORY) s_storyRefusedAt = now() ? now() : 1;
 }
 
 /* A fresh scene on vm (state 4, nothing executed yet). Decides run / park / deny. */
@@ -983,6 +1032,7 @@ int events_on_message(int peer, const uint8_t *msg, int len)
             const MsgEventNote *n = (const MsgEventNote *)msg;
             char k[64];
             if (n->player < 4) {
+                if (n->key == EVK_STORY && n->player != (uint8_t)mp_player_index()) story_note(n->op == EVN_BUSY);
                 if (n->op == EVN_BUSY) {
                     s_busyMask |= (uint8_t)(1u << n->player);
                     mp_log("events: player %d is in %s", n->player + 1, key_name(n->key, k, sizeof k));
@@ -1031,6 +1081,7 @@ void events_player_left(int peer)
 
 void events_reset(void)
 {
+    s_storyBusy = 0; s_storyRefusedAt = 0;
     memset(s_held, 0, sizeof s_held);
     memset(s_run, 0, sizeof s_run);
     memset(&s_req, 0, sizeof s_req);
@@ -1095,6 +1146,9 @@ void events_install(void)
     for (ok = 0, i = 0; i < N_START; i++) ok += hook_call(k_startSites[i], RVA_NpcAi_StartEventScriptAtPc, (void *)start_hook);
     if (ok != N_START) mp_log("events: scene start hooks %d/%d", ok, N_START);
     skip_install();
+    for (ok = 0, i = 0; i < (int)(sizeof k_storySites / sizeof k_storySites[0]); i++)
+        ok += hook_call(k_storySites[i], RVA_NpcAi_CheckSpecialEventCondition, (void *)story_check_hook);
+    if (ok != (int)(sizeof k_storySites / sizeof k_storySites[0])) mp_log("events: story check hooks %d/%d", ok, (int)(sizeof k_storySites / sizeof k_storySites[0]));
     s_installed = 1;
     mp_log("events installed (toast %s)", s_toastOn ? "on" : "off");
 }
