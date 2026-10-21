@@ -116,6 +116,18 @@ extern void pvp_set_monster_hit_cb(MonPairCb cb);
 #define MON_RVA_BoneTable                         0x4BB790  /* u8[14] mesh indices of the 222 parts */
 #define MON_RVA_N3DAnim_RefreshTime               0x3C5F40  /* (anim object +56) */
 #define MON_RVA_InventorySlot_DecCharges          0x46170   /* (u16 *payload, 1): a thrown multi-use item's charge */
+/* v5: status-condition icons on mirrors, thrown items' own effect on the authority */
+#define MON_RVA_Actor_TickStatusConditionIcon     0xA5440   /* Actor_TickStatusConditionDamageAndIcon: its icon part is status_icon() */
+#define MON_RVA_StatusIcon_SpawnArgs              0xA54B5   /* mov [rsp+40h], 8C6h: the icon sheet id 2246 */
+#define MON_RVA_Sprite_SpawnFromItemId            0x2441E0  /* (parent task, u32 args[5], kind) -> widget */
+#define MON_RVA_Widget_SetPosition                0x2448F0  /* (widget, x, y) */
+#define MON_RVA_Game_IsPlayerCameraTickActive     0x9CDD0   /* () -> u16 */
+#define MON_RVA_Actor_IsKnockoutPose              0xA6BB0   /* Actor_IsKnockoutPoseOrAnimId13Or25(actor) -> u16 (tick or +460) */
+#define MON_RVA_g_sinCosTableQ12                  0x4D5950  /* i16 table: the icon's bob */
+#define MON_RVA_Item_UseOnActor                   0xB4150   /* (victim, item actor) -> u16 0 / 1 / 2 (2: no tame roll) */
+#define MON_RVA_Npc_IsBusyOrInaccessible          0xA6AB0   /* (actor) -> u16: hurt, knockdown, airborne, carried, dying ticks */
+#define MON_RVA_MonsterTame_TickReaction          0x15E8A0  /* MonsterTame_TickReactionAndFinalize (a tame reaction running) */
+#define MON_RVA_Actor_TickFallingDeathAnim        0xA9F60
 
 static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sig[] = {
     { MON_RVA_Encounter_TickMonsterSpawnSlots,  {0x40,0x56,0x41,0x56,0x48,0x83,0xEC,0x68,0x33,0xF6}, "Encounter_TickMonsterSpawnSlots" },
@@ -176,6 +188,19 @@ static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigV4[]
     { MON_RVA_PostTick_MotionFlag,              {0x40,0x53,0x48,0x83,0xEC,0x20,0x48,0x8B,0xD9,0xE8}, "Actor_PostTickEnvAndSetSpriteMotionFlagFromVelocityX" },
     { MON_RVA_N3DAnim_RefreshTime,              {0x40,0x53,0x48,0x83,0xEC,0x20,0xF3,0x0F,0x10,0x51}, "N3DAnimationObject_RefreshCurrentTimeFromVtable" },
     { MON_RVA_InventorySlot_DecCharges,         {0x48,0x89,0x5C,0x24,0x08,0x0F,0xB6,0xDA,0x4C,0x8B}, "InventorySlot_ShiftAndDecChargesU5" },
+};
+/* v5: [0..5] status icons (s_okIcon), [6..9] thrown items' effect (s_okItem) */
+static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigV5[] = {
+    { MON_RVA_Actor_TickStatusConditionIcon,    {0x48,0x89,0x5C,0x24,0x20,0x57,0x48,0x83,0xEC,0x60}, "Actor_TickStatusConditionDamageAndIcon" },
+    { MON_RVA_Sprite_SpawnFromItemId,           {0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xEC,0x20}, "Sprite_SpawnFromItemId" },
+    { MON_RVA_Widget_SetPosition,               {0x48,0x85,0xC9,0x74,0x64,0x39,0x51,0x18,0x74,0x2C}, "Widget_SetPosition" },
+    { MON_RVA_Game_IsPlayerCameraTickActive,    {0xF7,0x05,0x92,0x81,0xDF,0x00,0x00,0x10,0x00,0x00}, "Game_IsPlayerCameraTickActive" },
+    { MON_RVA_StatusIcon_SpawnArgs,             {0xC7,0x44,0x24,0x40,0xC6,0x08,0x00,0x00,0xF3,0x0F}, "Actor_TickStatusConditionDamageAndIcon icon id" },
+    { MON_RVA_Actor_IsKnockoutPose,             {0x48,0x8B,0x01,0x48,0x8D,0x15,0xD6,0x30,0x00,0x00}, "Actor_IsKnockoutPoseOrAnimId13Or25" },
+    { MON_RVA_Item_UseOnActor,                  {0x48,0x89,0x5C,0x24,0x18,0x55,0x56,0x57,0x41,0x54}, "Item_UseOnActor" },
+    { MON_RVA_Npc_IsBusyOrInaccessible,         {0x48,0x8B,0x01,0x48,0x8B,0x48,0x38,0x48,0x8D,0x05}, "Npc_IsBusyOrInaccessible" },
+    { MON_RVA_MonsterTame_TickReaction,         {0x40,0x53,0x48,0x83,0xEC,0x20,0x8B,0x91,0x58,0x01}, "MonsterTame_TickReactionAndFinalize" },
+    { MON_RVA_Actor_TickFallingDeathAnim,       {0x40,0x53,0x48,0x83,0xEC,0x20,0x8B,0x91,0x58,0x01}, "Actor_TickFallingDeathAnim" },
 };
 static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigWarp[] = {
     { MON_RVA_Dungeon_BeginArea,                {0x66,0x89,0x0D,0x21,0xAE,0xD1,0x00,0x33,0xC9,0x38}, "Dungeon_BeginArea" },
@@ -248,6 +273,10 @@ static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigWarp
 #define A_SCALE        0x088
 #define A_FACING       0x09C
 #define A_MODEL_YAW    0x0A2
+#define A_HEAD_H       0x0AC      /* u16 head height (the status icon sits above it) */
+#define A_AILMENTS     0x0B4      /* u32 +180: status conditions 0x01 poison .. 0x40 faint (Combat_ApplyDamageAndEffects ORs them in) */
+#define A_ICON_DX      0x0CC      /* i32 x, +0xD0 i32 y: added to the status icon's screen position */
+#define A_ICON_DY      0x0D0
 #define A_BODY_VOL     0x0E8
 #define A_ATTACK_VOL   0x0F0
 #define A_HELD         0x108
@@ -257,14 +286,18 @@ static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigWarp
 #define A_STATS        0x130
 #define A_IFRAMES      0x0A4      /* u16 +164: Combat_ResolveHit rejects while non-zero */
 #define A_CARRIER      0x110      /* +272: the actor carrying this one (Actor_OnGrabbedByMount) */
-#define A_ITEM_REC     0x17C      /* +380: a thrown item actor's item record (u16 id | charges, +4 level) */
+#define A_ITEM_REC     0x17C      /* +380: a thrown item actor's item record (u16 id | charges, +4 level), 28 bytes */
+#define A_ICON         0x150      /* +336 SpriteWidget_t*: the status-condition icon (NULL = none) */
 #define A_ANIM_ORD     0x1CC      /* +460: also the action state (Boss_BeginDefeatSequence 13, grabs 14..18) */
 #define A_ANIM_ID      0x1D0
+#define A_ICON_LIFT    0x20C      /* i32: subtracted from the status icon's screen y */
 #define A_EVENT_SLOT   0x1E6      /* i16 +486: Actor_SpawnByCharId's a3; >= 0 for event-spawned actors (their
                                      defeat is the event's; Combat_ResolveHit then requires a player-side attacker) */
 #define A_CONTROL      0x238      /* 0x20 untouchable, 0x40 skip range cull, 0x800000 running,
                                      0x20000000 outside the camera range, 0x40000000 dying/map changed */
 #define A_MISC         0x23C      /* 0x4 culled this frame, 0x10000 damage boost */
+#define A_ICON_HOLD    0x234      /* bits 8..9: frames the status icon stays hidden (counted down by its tick) */
+#define A_SIGNAL       0x250      /* +0xD8 i32 < 0: the status icon is drawn at depth 35 */
 #define ACTOR_BYTES    600
 /* PlayerStats_t (608 bytes) */
 #define S_HP           0
@@ -295,6 +328,11 @@ static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigWarp
 #define T_FIRST_CHILD  0x60
 #define T_CHILD_NEXT   0x70
 #define T_WORK         0xB0
+/* sprite widget (Sprite_SpawnFromItemId's 104-byte work) */
+#define W_NODE         0x08
+#define W_FRAME        0x14       /* u32 requested frame: the status icon's condition index 0..6 */
+#define W_DEPTH        0x20       /* float */
+#define W_FLAGS        0x44       /* 4 = release (obj_task removes itself) */
 /* model */
 #define N_FLAGS        0x008
 #define M_RATE         384
@@ -356,6 +394,11 @@ typedef void    (__fastcall *DecChargesFn)(uint16_t *payload, uint32_t n);
 typedef void    (__fastcall *AnimRefreshFn)(void *obj);
 typedef void    (__fastcall *VCall1Fn)(void *obj);
 typedef void    (__fastcall *VCall2Fn)(void *obj, void *arg);
+typedef uint8_t*(__fastcall *SpriteSpawnFn)(void *parent, uint32_t *args, uint8_t kind);
+typedef void    (__fastcall *WidgetPosFn)(void *widget, int x, int y);
+typedef uint16_t(__fastcall *U16Fn)(void);
+typedef uint16_t(__fastcall *ActorU16Fn)(void *actor);
+typedef uint16_t(__fastcall *ItemUseFn)(void *victim, void *item);
 
 /* ---------------------------------------------------------------- tuning */
 #define SEND_EVERY     2          /* authority ticks between state messages (30 Hz) */
@@ -447,6 +490,7 @@ typedef struct {
 
 typedef struct { MonHit h; int from; uint32_t t; } InHit;
 typedef struct { MonTame m; int from; uint32_t t; } InTame;
+typedef struct { MonItem m; int from; uint32_t t; } InItem;
 typedef struct { int len; uint8_t b[sizeof(MonMsgHdr) + sizeof(MonHit)]; int reliable; } OutMsg;
 /* spRoom/spPlace: the place this peer last reported MPF_SPAWNED on. Sticky through its goodbye (a
  * presence with flags 0), which used to wipe the bit just before the successor adopted: a room whose
@@ -496,6 +540,7 @@ static OutMsg    s_out[OUT_Q];  static int s_outHead, s_outN;
 static InHit     s_inHit[IN_Q]; static int s_inHitHead, s_inHitN;    /* authority: players' hits */
 static InHit     s_inAtk[IN_Q]; static int s_inAtkHead, s_inAtkN;    /* victim: monster attacks */
 static InTame    s_inTame[IN_Q]; static int s_inTameN;               /* authority: tame attempts */
+static InItem    s_inItem[IN_Q]; static int s_inItemN;               /* authority: thrown items (v5) */
 static MonTameResult s_tameOk[4]; static int s_tameOkN;              /* giver: successful tames to finish */
 
 static uint8_t  *s_pup[PUPPET_MAX_PEERS + 1];      /* puppet bodies seen last tick (by puppet slot) */
@@ -539,6 +584,8 @@ static int       s_okDefeat;          /* both Boss_BeginDefeatSequence tail jump
 static int       s_okGrab;            /* grab ticks verified (grab forwarding, carry hold, dangling-carrier guard) */
 static int       s_okThrow;           /* thrown food reaches mirrors */
 static uint8_t   s_okVisFn[8];        /* per species post-tick (VISF_*) */
+static int       s_okIcon;            /* v5: status-condition icons on mirrors */
+static int       s_okItem;            /* v5: thrown items' own effect applied on the authority */
 enum { VISF_PHASE, VISF_BONES, VISF_TINT, VISF_FLY, VISF_MOTION, VISF_N };
 #define VIS_EVERY      10             /* authority ticks between MK_VIS */
 static int       s_testBossHp = -1;   /* RF4MP_TEST_BOSS_HP */
@@ -1316,8 +1363,9 @@ static void capture_and_send(int reliable)
         if (stats) {
             o->hp = AT(int32_t, stats, S_HP);
             o->hp_max = AT(int32_t, stats, S_HP_MAX);
-            o->status = AT(uint32_t, stats, S_STATUS);
+            o->status = (uint16_t)AT(uint32_t, stats, S_STATUS);
         }
+        o->ailments = (uint8_t)(AT(uint32_t, a, A_AILMENTS) & 0x7F);
     }
     h->count = (uint8_t)n;
     send_msg(buf, (int)(sizeof(MonMsgHdr) + 8 + n * sizeof(MonState)), reliable, 0);
@@ -1758,7 +1806,79 @@ static const MonState *mir_newest(const Mir *m)
 
 static void __fastcall mir_noop(void *actor) { (void)actor; }
 
-/* post-tick: render sync only (no physics, status damage or hit-volume registration) */
+static void icon_release(uint8_t *a)
+{
+    uint8_t *w = AT(uint8_t *, a, A_ICON), *wn;
+    if (!w) return;
+    AT(uint32_t, w, W_FLAGS) |= 4;
+    if ((wn = AT(uint8_t *, w, W_NODE)) != NULL) AT(uint32_t, wn, N_FLAGS) |= 1;
+    AT(uint8_t *, a, A_ICON) = NULL;
+}
+
+/* index of the lowest set bit (the popcount((b & -b) - 1) of the exe) */
+static uint32_t low_bit(uint32_t b) { uint32_t i = 0; if (!b) return 0; while (!(b & 1)) { b >>= 1; i++; } return i; }
+
+/* v5: the status-condition icon over a mirror, as Actor_TickStatusConditionDamageAndIcon (+0xA5440)
+ * draws it from Actor_PostTickEnvironmentalAndStatusDamage (+0xA0530) while actor +0xB4 & 0x7F is set:
+ * icon sheet 2246 (Sprite_SpawnFromItemId, a child of the actor's task, so it dies with it), frame =
+ * the condition, every 64 frames the next one when several are set, bobbing above the head; hidden
+ * while the pool is paused, the actor is dying, the player camera runs or +0x234 bits 8..9 count down.
+ * Only the drawing is copied: the poison HP loss, cold RP drain, sleep knockdown and faint of that
+ * function never run on a mirror (HP comes from the stream). */
+static void status_icon(Mir *m, uint8_t *a)
+{
+    uint8_t *w = AT(uint8_t *, a, A_ICON), *wn, *mt, *gm = RF4V(uint8_t *, MON_RVA_g_gameMainTask);
+    uint32_t ail = AT(uint32_t, a, A_AILMENTS) & 0x3F, frame = 0;   /* the main task's frame counter (work +0) */
+    int32_t camx = 0, camy = 0, x, y, hh;
+    if (gm && AT(uint32_t *, gm, T_WORK)) frame = *AT(uint32_t *, gm, T_WORK);
+    if (tick_of(a) == RF4(MON_RVA_Actor_TickPendingDestroyCountdown) || task_dying(a)) { icon_release(a); return; }
+    if (!ail) { icon_release(a); return; }   /* the post-tick's "no condition" branch */
+    if (!w) {
+        uint32_t args[5] = { 2246, 0, 0, 0, 0x50 };
+        uint8_t *sig = AT(uint8_t *, a, A_SIGNAL);
+        if (AT(uint32_t, a, A_CONTROL) & 0x40000000) return;
+        w = ((SpriteSpawnFn)RF4(MON_RVA_Sprite_SpawnFromItemId))(AT(void *, a, A_TASK), args, 0);
+        if (!w) return;
+        if ((wn = AT(uint8_t *, w, W_NODE)) != NULL) { AT(float, wn, 0x324) = 0.3125f; AT(float, wn, 0x328) = 1.0f / 3.0f; }
+        AT(uint8_t *, a, A_ICON) = w;
+        AT(uint32_t, w, W_FRAME) = low_bit(ail);
+        if (sig && AT(int32_t, sig, 0xD8) < 0 && (wn = AT(uint8_t *, w, W_NODE)) != NULL) { AT(float, w, W_DEPTH) = 35.0f; AT(float, wn, 0x58) = 35.0f; }
+    }
+    wn = AT(uint8_t *, w, W_NODE);
+    if (actor_paused(a) || (AT(uint32_t, a, A_CONTROL) & 0x40000000) || m->hidden
+        || ((U16Fn)RF4(MON_RVA_Game_IsPlayerCameraTickActive))() || (AT(uint32_t, a, A_ICON_HOLD) & 0x300)) {
+        uint32_t h = AT(uint32_t, a, A_ICON_HOLD);
+        if (wn) AT(uint32_t, wn, N_FLAGS) |= 1;
+        if (h & 0x300) AT(uint32_t, a, A_ICON_HOLD) = (h & ~0x300u) | ((((h >> 8) - 1) << 8) & 0x300);
+        return;
+    }
+    if (!(frame & 0x3F)) {
+        if (!(ail & (ail - 1))) AT(uint32_t, w, W_FRAME) = low_bit(ail);
+        else {
+            int n;
+            for (n = 0; n < 7; n++) {
+                uint32_t f = AT(uint32_t, w, W_FRAME) + 1;
+                AT(uint32_t, w, W_FRAME) = f > 6 ? 0 : f;
+                if (ail & (1u << AT(uint32_t, w, W_FRAME))) break;
+            }
+        }
+    }
+    if ((mt = RF4V(uint8_t *, MON_RVA_g_currentMapTask)) != NULL && (mt = AT(uint8_t *, mt, T_WORK)) != NULL) {
+        camx = AT(int32_t, mt, 0x2C);
+        camy = AT(int32_t, mt, 0x30);
+    }
+    x = (AT(int32_t, a, A_X) >> 12) - camx + AT(int32_t, a, A_ICON_DX);
+    y = ((AT(int32_t, a, A_Y) + AT(int32_t, a, A_Z)) >> 12) - AT(int32_t, a, A_ICON_LIFT) - camy - 12
+        + (*(const int16_t *)((const uint8_t *)RF4(MON_RVA_g_sinCosTableQ12) + ((frame & 0x3F) << 8)) >> 11)
+        + AT(int32_t, a, A_ICON_DY);
+    hh = AT(uint16_t, a, A_HEAD_H);
+    y += ((ActorU16Fn)RF4(MON_RVA_Actor_IsKnockoutPose))(a) ? (hh >> 2) - hh : -hh;
+    ((WidgetPosFn)RF4(MON_RVA_Widget_SetPosition))(w, x, y);
+    if (wn) AT(uint32_t, wn, N_FLAGS) &= ~1u;
+}
+
+/* post-tick: render sync only (no physics, status damage or hit-volume registration); v5: the
+ * status-condition icon */
 static void __fastcall mir_posttick(void *actor)
 {
     uint8_t *a = (uint8_t *)actor, *node = AT(uint8_t *, a, A_NODE);
@@ -1768,6 +1888,7 @@ static void __fastcall mir_posttick(void *actor)
     ((ActorFn)RF4(MON_RVA_Actor_SyncSceneNodeTransformAndAnim))(actor);
     m = mir_by_actor(a);
     if (m && m->hidden && !m->released) AT(uint32_t, node, N_FLAGS) |= 1;
+    if (m && s_okIcon) status_icon(m, a);
 }
 
 /* v4: a party actor carried by this mirror (carry grab) must not keep a pointer to it: with +272
@@ -2299,6 +2420,7 @@ static int apply_monster_attack(const InHit *e)
 
 static int  mirror_for_tame(uint8_t *mon, Mir **out);
 static void send_tame(Mir *m, uint8_t kind, uint16_t item, uint8_t ilevel);
+static void send_item(Mir *m, const uint8_t *item);
 
 /* a local volume touched mirror m's body volume (inside HitTask_Tick) */
 static int mirror_hit(uint8_t *a, uint8_t *b, Mir *m)
@@ -2319,16 +2441,23 @@ static int mirror_hit(uint8_t *a, uint8_t *b, Mir *m)
     if (m->untouchable) return 2;
     if (AT(void *, a, HV_CB_ATTACKER) != RF4(MON_RVA_Combat_ResolveHit)) return 2;
     /* v4: an item this player threw (item actor, flag 0x10, thrower at +264): Combat_IsImmuneToHit's
-     * monster branch would use it on the monster and roll the tame. On a mirror the roll goes to the
-     * authority (MK_TAME, as hand-feeding); the item is spent here as that branch spends it, and the
-     * pair counts as a hit, so the item ends its flight as it does on a real monster. */
+     * monster branch would use it on the monster (Item_UseOnActor) and roll the tame. On a mirror both
+     * go to the authority (v5: MK_ITEM with the item record, applied to the real monster there; before
+     * v5 only the roll, as MK_TAME); nothing is applied here (the stream brings HP and conditions back).
+     * The item is spent here as that branch spends it, and the pair counts as a hit, so the item ends
+     * its flight as it does on a real monster. */
     if (src && (AT(uint32_t, src, A_FLAGS) & 0x10) && !(AT(uint32_t, src, A_FLAGS) & 0x100)) {
         uint16_t *rec = (uint16_t *)(src + A_ITEM_REC);
+        uint8_t *ictx = AT(uint8_t *, src, A_AI_CTX);
         Mir *tm;
         if (!s_okThrow || AT(uint8_t *, src, A_HELD) != me) return 2;      /* someone else's item: not here */
         if (!((uint16_t)((rec[0] & 0x7FF) - 1102) & 0xFFFA)) return 2;   /* 1102/1103/1106/1107: the prank path, not food */
+        /* the branch's early outs this PC can see: an asleep monster (+0xB4 bit 0x08, streamed) takes
+         * the item untouched, and an item whose work (+296) +63 is 3 is not used (both: nothing spent) */
+        if (s_okItem && ((AT(uint32_t, m->actor, A_AILMENTS) & 8) || (ictx && AT(uint8_t, ictx, 63) == 3))) return 1;
         ((SfxFn)RF4(MON_RVA_Sfx_PlayAtWorldPos))(0x100224Bu, AT(int32_t, m->actor, A_X), AT(int32_t, m->actor, A_Y), 1.0f);
-        if (mirror_for_tame(m->actor, &tm)) send_tame(tm, MT_ITEM, (uint16_t)(rec[0] & 0x7FF), *((uint8_t *)rec + 4));
+        if (s_okItem) send_item(m, src);
+        else if (mirror_for_tame(m->actor, &tm)) send_tame(tm, MT_ITEM, (uint16_t)(rec[0] & 0x7FF), *((uint8_t *)rec + 4));
         else mp_log("monsters: item %u thrown at mirror id %d (not tameable here)", rec[0] & 0x7FF, m->id);
         if (rec[0] >= 0x800) ((DecChargesFn)RF4(MON_RVA_InventorySlot_DecCharges))(rec, 1);
         return 1;
@@ -2404,7 +2533,7 @@ static void mir_apply(Mir *m, double play)
             c.z = A->s.z + (int32_t)((float)(Bn->s.z - A->s.z) * t);
             c.facing = (uint16_t)(A->s.facing + (int16_t)((float)(int16_t)(Bn->s.facing - A->s.facing) * t));
         }
-        if (t >= 0.5f) { c.anim = Bn->s.anim; c.anim_ord = Bn->s.anim_ord; c.flags = Bn->s.flags; c.hp = Bn->s.hp; c.rate_q8 = Bn->s.rate_q8; }
+        if (t >= 0.5f) { c.anim = Bn->s.anim; c.anim_ord = Bn->s.anim_ord; c.flags = Bn->s.flags; c.hp = Bn->s.hp; c.rate_q8 = Bn->s.rate_q8; c.ailments = Bn->s.ailments; }
         if (A->s.anim == Bn->s.anim && Bn->s.anim_time >= A->s.anim_time)
             animTime = A->s.anim_time + (Bn->s.anim_time - A->s.anim_time) * t;
         else if (t >= 0.5f) animTime = Bn->s.anim_time;
@@ -2424,6 +2553,10 @@ static void mir_apply(Mir *m, double play)
         AT(int32_t, stats, S_HP) = c.hp > 0 ? c.hp : 1;   /* 0 only through mir_kill (cleanup reads it) */
         if (c.hp_max > 0) AT(int32_t, stats, S_HP_MAX) = c.hp_max;
     }
+    /* v5: the authority's status conditions; mir_posttick draws their icon (status_icon). Faint (0x40)
+     * is left out: the game turns it into HP 0 at once. Nothing local reads these bits for damage: the
+     * post-tick that would tick poison / cold / sleep is replaced on a mirror. */
+    if (s_okIcon) AT(uint32_t, a, A_AILMENTS) = (AT(uint32_t, a, A_AILMENTS) & ~0x7Fu) | (c.ailments & 0x3Fu);
     /* animation, as puppet.c: load the new clip before releasing the old, pre-subtract the rate */
     model = AT(uint8_t *, a, A_MODEL);
     if (!model) return;
@@ -2884,6 +3017,23 @@ static void send_tame(Mir *m, uint8_t kind, uint16_t item, uint8_t ilevel)
            m->id, item, ilevel);
 }
 
+/* v5: a thrown item touched mirror m: the item's record goes to the authority (inside HitTask_Tick: queued) */
+static void send_item(Mir *m, const uint8_t *item)
+{
+    uint8_t buf[sizeof(MonMsgHdr) + sizeof(MonItem)];
+    MonItem *t = (MonItem *)(buf + sizeof(MonMsgHdr));
+    uint8_t *st = party(0) ? AT(uint8_t *, party(0), A_STATS) : NULL;
+    fill_hdr((MonMsgHdr *)buf, MK_ITEM, s_echo ? 0 : s_streamFrom, s_echo ? 1 : me_player());
+    memset(t, 0, sizeof *t);
+    t->id = (uint8_t)m->id;
+    t->gen = m->gen;
+    t->giver_level = st ? AT(uint16_t, st, S_LEVEL) : 1;
+    t->innate = AT(uint32_t, item, A_AILMENTS);
+    memcpy(t->rec, item + A_ITEM_REC, sizeof t->rec);
+    send_msg(buf, sizeof buf, 1, 1);
+    mp_log("monsters: item %u thrown at mirror id %d sent to the authority", AT(uint16_t, item, A_ITEM_REC) & 0x7FF, m->id);
+}
+
 static int mirror_for_tame(uint8_t *mon, Mir **out)
 {
     Mir *m;
@@ -2913,6 +3063,24 @@ static char __fastcall tame_pet_hook(uint8_t *actor)
     return ((PetFn)RF4(MON_RVA_MonsterFarm_HandlePet))(actor);
 }
 
+/* authority: MonsterTame_RollAttemptWithItem on monster a with item record rec, the giver's level in
+ * place of this player's (the roll's level gap); the result goes back to the giver. Tamed (> 180):
+ * the giver's PC finishes it on its own copy (barn entry, naming, companion); here the monster goes
+ * silently and every mirror gets DESPAWN. Refused (24..179): the eat / shake-off reaction, streamed. */
+static int16_t tame_roll_on(uint8_t *a, uint8_t *rec, uint16_t giver_level, int from, const MonTame *t)
+{
+    uint8_t *ms = AT(uint8_t *, party(0), A_STATS);
+    uint16_t lv0 = AT(uint16_t, ms, S_LEVEL);
+    int16_t roll;
+    AT(uint16_t, ms, S_LEVEL) = giver_level;
+    roll = ((RollFn)RF4(MON_RVA_MonsterTame_Roll))(a, rec);
+    AT(uint16_t, ms, S_LEVEL) = lv0;
+    send_tame_result(from, t, roll);
+    if (roll > 180) ((ActorFn)RF4(MON_RVA_Task_MarkForDestruction))(a);
+    else if (roll >= 0) ((StashFn)RF4(MON_RVA_MonsterTame_Stash))(a, (uint16_t)roll);
+    return roll;
+}
+
 /* authority: a tame attempt on tracked monster t->id. 1 = finished. */
 static int apply_tame(const InTame *e)
 {
@@ -2932,26 +3100,71 @@ static int apply_tame(const InTame *e)
     }
     {
         uint8_t fake[28];
-        uint16_t lv0;
         int16_t roll;
         memset(fake, 0, sizeof fake);
         AT(uint16_t, fake, 0) = t->item;
         fake[4] = t->item_level;
         ms = AT(uint8_t *, me, A_STATS);
         if (!ms) return 1;
-        lv0 = AT(uint16_t, ms, S_LEVEL);
-        AT(uint16_t, ms, S_LEVEL) = t->giver_level;             /* the roll's level gap is the giver's */
-        roll = ((RollFn)RF4(MON_RVA_MonsterTame_Roll))(a, fake);
-        AT(uint16_t, ms, S_LEVEL) = lv0;
-        send_tame_result(e->from, t, roll);
-        if (roll > 180) {
-            /* tamed: the giver's PC finishes it on its own copy (barn entry, naming, companion); here
-             * the monster goes silently and every mirror gets DESPAWN */
-            ((ActorFn)RF4(MON_RVA_Task_MarkForDestruction))(a);
-        } else if (roll >= 0) {
-            ((StashFn)RF4(MON_RVA_MonsterTame_Stash))(a, (uint16_t)roll);   /* eat, shake off: streamed */
-        }
+        roll = tame_roll_on(a, fake, t->giver_level, e->from, t);
         mp_log("monsters: player %d fed id %d (item %u): roll %d", e->from, t->id, t->item, roll);
+    }
+    return 1;
+}
+
+/* v5, authority: a thrown item from player e->from touched the mirror of tracked monster e->m.id.
+ * Runs what Combat_IsImmuneToHit's monster branch (+0xA40F0) runs on the real monster: the early outs
+ * (asleep +0xB4 bit 0x08, the falling-death tick, flags 0x10000 / 0x80, not a monster, busy:
+ * Npc_IsBusyOrInaccessible), Item_UseOnActor(monster, item actor) (+0xB4150: heal, thrown damage,
+ * stat and status effects, the item's own sound and fx, a death at HP 0) with an item actor rebuilt
+ * from the record (Item_UseOnActor reads only its flags +16, status word +180 and record +380..+407),
+ * the hit sound, and the tame roll under the branch's conditions (ids 0..9 only, as MK_TAME). The
+ * result streams. 1 = finished. */
+static int apply_item(const InItem *e)
+{
+    const MonItem *t = &e->m;
+    Trk *k = t->id < MON_IDS ? &s_trk[t->id] : NULL;
+    uint8_t *a, *me = party(0), fake[ACTOR_BYTES];
+    MonTame r;
+    uint32_t fl;
+    int tameable = t->id < MON_GATE_ID0;
+    uint16_t used;
+    int32_t hp0;
+    memset(&r, 0, sizeof r);
+    r.id = t->id;
+    r.gen = t->gen;
+    r.kind = MT_ITEM;
+    r.item = (uint16_t)(AT(uint16_t, t->rec, 0) & 0x7FF);
+    if (!k || !k->actor || k->killSent || k->gone || k->gen != t->gen || s_role != ROLE_AUTH) {
+        if (tameable) send_tame_result(e->from, &r, -1);
+        return 1;
+    }
+    a = k->actor;
+    if (!field_ok() || actor_paused(a) || !me) return 0;
+    fl = AT(uint32_t, a, A_FLAGS);
+    if (actor_gone(a) || hp_of(a) <= 0 || (AT(uint32_t, a, A_AILMENTS) & 8) || tick_of(a) == RF4(MON_RVA_Actor_TickFallingDeathAnim)
+        || (fl & 0x10080) || !(fl & 4) || ((ActorU16Fn)RF4(MON_RVA_Npc_IsBusyOrInaccessible))(a)) {
+        mp_log("monsters: item %u from player %d on id %d not used (asleep, busy, dying or not a plain monster)", r.item, e->from, t->id);
+        if (tameable) send_tame_result(e->from, &r, -1);
+        return 1;
+    }
+    memset(fake, 0, sizeof fake);
+    AT(uint32_t, fake, A_FLAGS) = 0x10;
+    AT(uint32_t, fake, A_AILMENTS) = t->innate;
+    memcpy(fake + A_ITEM_REC, t->rec, sizeof t->rec);
+    hp0 = hp_of(a);
+    used = ((ItemUseFn)RF4(MON_RVA_Item_UseOnActor))(a, fake);
+    ((SfxFn)RF4(MON_RVA_Sfx_PlayAtWorldPos))(0x100224Bu, AT(int32_t, a, A_X), AT(int32_t, a, A_Y), 1.0f);
+    mp_log("monsters: player %d's item %u used on id %d: result %u, HP %d -> %d", e->from, r.item, t->id, used, hp0, hp_of(a));
+    if (!tameable) return 1;
+    if (tick_of(a) != RF4(MON_RVA_MonsterTame_TickReaction) && !((ActorU16Fn)RF4(MON_RVA_Npc_IsBusyOrInaccessible))(a)
+        && used != 2 && !(gsf() & 0x401000) && !(AT(uint32_t, a, A_FLAGS) & 0x8000) && AT(uint8_t *, me, A_STATS)) {
+        uint8_t rec[28];
+        memcpy(rec, t->rec, sizeof rec);
+        mp_log("monsters: player %d's item %u on id %d: tame roll %d", e->from, r.item, t->id,
+               tame_roll_on(a, rec, t->giver_level, e->from, &r));
+    } else {
+        send_tame_result(e->from, &r, -1);
     }
     return 1;
 }
@@ -2973,6 +3186,29 @@ static void finish_tames(void)
         mp_log("monsters: tamed id %d: finishing it here", s_tameOk[i].id);
     }
     s_tameOkN = 0;
+}
+
+static void run_items(void)
+{
+    int i, n = s_inItemN, nk = 0;
+    InItem keep[IN_Q];
+    for (i = 0; i < n; i++) {
+        InItem *e = &s_inItem[i];
+        if (apply_item(e)) continue;
+        if (s_tick - e->t > IN_TIMEOUT) {
+            if (e->m.id < MON_GATE_ID0) {
+                MonTame r;
+                memset(&r, 0, sizeof r);
+                r.id = e->m.id;
+                r.gen = e->m.gen;
+                send_tame_result(e->from, &r, -1);
+            }
+            continue;
+        }
+        keep[nk++] = *e;
+    }
+    memcpy(s_inItem, keep, nk * sizeof keep[0]);
+    s_inItemN = nk;
 }
 
 static void run_tames(void)
@@ -3307,6 +3543,14 @@ static void handle(int from, const uint8_t *msg, int len, int echoSide)
         if (len >= (int)(sizeof *h + sizeof(MonTame)) && s_inTameN < IN_Q) {
             InTame *e = &s_inTame[s_inTameN++];
             e->m = *(const MonTame *)(msg + sizeof *h);
+            e->from = from;
+            e->t = s_tick;
+        }
+        break;
+    case MK_ITEM:
+        if (len >= (int)(sizeof *h + sizeof(MonItem)) && s_inItemN < IN_Q) {
+            InItem *e = &s_inItem[s_inItemN++];
+            e->m = *(const MonItem *)(msg + sizeof *h);
             e->from = from;
             e->t = s_tick;
         }
@@ -3854,6 +4098,15 @@ int monsters_install(uint8_t msg_type, int pvp_ok)
         s_okVisFn[VISF_FLY] = ok4[6];
         s_okVisFn[VISF_MOTION] = ok4[7];
     }
+    {   /* v5 */
+        int ok5[sizeof s_sigV5 / sizeof s_sigV5[0]];
+        for (i = 0; i < (int)(sizeof s_sigV5 / sizeof s_sigV5[0]); i++) {
+            ok5[i] = !memcmp(RF4(s_sigV5[i].rva), s_sigV5[i].b, sizeof s_sigV5[i].b);
+            if (!ok5[i]) mp_log("monsters: %s at +%X has unexpected bytes; its v5 feature is off", s_sigV5[i].name, s_sigV5[i].rva);
+        }
+        s_okIcon = ok5[0] && ok5[1] && ok5[2] && ok5[3] && ok5[4] && ok5[5];
+        s_okItem = s_okThrow && ok5[6] && ok5[7] && ok5[8] && ok5[9];
+    }
     s_okWarp = 1;
     for (i = 0; i < (int)(sizeof s_sigWarp / sizeof s_sigWarp[0]); i++)
         if (memcmp(RF4(s_sigWarp[i].rva), s_sigWarp[i].b, sizeof s_sigWarp[i].b)) s_okWarp = 0;
@@ -3862,10 +4115,11 @@ int monsters_install(uint8_t msg_type, int pvp_ok)
     memset(s_mir, 0, sizeof s_mir);
     s_ok = 1;
     mp_log("monsters: installed v%d (state %u B, gate %u B; adoption %s, solid mirrors %s, taming %s, maze %s, bosses %s;"
-           " defeat routing %s, grabs %s, thrown food %s, visuals %d%d%d%d%d)", MON_VER,
+           " defeat routing %s, grabs %s, thrown food %s, visuals %d%d%d%d%d; status icons %s, thrown items %s)", MON_VER,
            (unsigned)sizeof(MonState), (unsigned)sizeof(MonGate), s_okAdopt ? "on" : "off", s_okPush ? "on" : "off",
            s_okTame ? "on" : "off", s_okMaze ? "on" : "off", s_okBoss ? "on" : "off", s_okDefeat ? "on" : "off",
-           s_okGrab ? "on" : "off", s_okThrow ? "on" : "off", s_okVisFn[0], s_okVisFn[1], s_okVisFn[2], s_okVisFn[3], s_okVisFn[4]);
+           s_okGrab ? "on" : "off", s_okThrow ? "on" : "off", s_okVisFn[0], s_okVisFn[1], s_okVisFn[2], s_okVisFn[3], s_okVisFn[4],
+           s_okIcon ? "on" : "off", s_okItem ? "on" : "off");
     return 1;
 }
 
@@ -3956,6 +4210,7 @@ void monsters_tick(void)
         trk_near_puppets();
         run_queue(s_inHit, &s_inHitHead, &s_inHitN, apply_player_hit, 1);
         run_tames();
+        run_items();
         if (mp_map_others() > 0 || s_echo) {
             if (s_tick % SEND_EVERY == 0) capture_and_send(0);
             if (s_tick % GATES_EVERY == 0) capture_gates(0);
@@ -3965,6 +4220,7 @@ void monsters_tick(void)
     } else {
         s_inHitN = 0;
         s_inTameN = 0;
+        s_inItemN = 0;
     }
     if (!fok) {
     } else if (s_role == ROLE_MIRROR || s_echo) {
