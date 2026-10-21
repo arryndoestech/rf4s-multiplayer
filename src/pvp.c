@@ -317,8 +317,18 @@ static int item_hit(uint8_t *a, uint8_t *b)
     h.serial = ++s_serial;
     push_out(&h);
     ((SfxFn)RF4(PVP_RVA_Sfx_PlayAtWorldPos))(0x100224Bu, AT(int32_t, puppet, A_X), AT(int32_t, puppet, A_Y), 1.0f);
-    if (rec[0] >= 0x800) ((void (__fastcall *)(uint16_t *, int))RF4(RVA_InventorySlot_DecCharges))(rec, 1);
-    mp_log("pvp: threw item %u at player %d", rec[0] & 0x7FF, victim);
+    /* Combat_IsImmuneToHit's player branch spends the item only when Item_UseOnActor used it, and
+     * Item_UseOnActor uses an item only of category <= 14 (Item_ComputeEffectiveStats +0x422C0: the
+     * rf3UseItemParam consumables) or 57 (its loot-bag branch): item database (*+0xE6EED0) +0x60,
+     * 40 B per id, category at +4. Spent always, a thrown broadsword vanished (2026-10-21); now one
+     * that does nothing to a player stays an item and falls, as it would on that player's PC. */
+    {
+        uint8_t *db = RF4V(uint8_t *, RVA_g_itemDatabase), *meta = db ? AT(uint8_t *, db, 0x60) : NULL;
+        uint8_t cat = meta ? meta[(rec[0] & 0x7FF) * 40 + 4] : 0xFF;
+        int usable = cat <= 14 || cat == 57;
+        if (usable && rec[0] >= 0x800) ((void (__fastcall *)(uint16_t *, int))RF4(RVA_InventorySlot_DecCharges))(rec, 1);
+        mp_log("pvp: threw item %u (category %u%s) at player %d", rec[0] & 0x7FF, cat, usable ? "" : ": not usable on a player, not spent", victim);
+    }
     return 1;
 }
 
