@@ -1686,6 +1686,7 @@ static void release_held(void)
 
 void mp_lock_send(int peer, const void *msg, int len) { send_to(peer, 1, msg, len); }
 void mp_ground_send(int peer, const void *msg, int len) { send_to(peer, 1, msg, len); }
+void mp_ground_send_unreliable(int peer, const void *msg, int len) { send_to(peer, 0, msg, len); }   /* grounditems.c: items in flight (M_FLIGHT 53) */
 /* grounditems.c: does player i share this PC's world right now (host: a synced guest; guest: the host)? */
 int mp_peer_synced(int i)
 {
@@ -1694,6 +1695,21 @@ int mp_peer_synced(int i)
     return cfg.mode == MODE_HOST && s_peer[i].synced;
 }
 void mp_world_send(int peer, const void *msg, int len) { send_to(peer, 1, msg, len); }
+
+/* "The night needs everyone in bed" (OPT_SLEEP_TOGETHER): tell this player when another one goes to bed or
+ * gets up again (its PF_IN_BED in M_PLAYER), not around a night (PF_NIGHT, s_inNight) and not before both
+ * sides are synced (a join's first state). */
+static void bed_notice(int from, uint8_t was, uint8_t now)
+{
+    const char *nm;
+    char who[40];
+    if (!((was ^ now) & PF_IN_BED) || !options_get(OPT_SLEEP_TOGETHER) || s_inNight || ((was | now) & PF_NIGHT)) return;
+    if (cfg.mode == MODE_HOST ? !s_peer[from].synced : !s_guestSynced) return;
+    nm = hud_player_name(from);
+    if (nm[0]) snprintf(who, sizeof who, "%s", nm); else snprintf(who, sizeof who, "Player %d", from + 1);
+    if (now & PF_IN_BED) hud_toastf("%s went to bed: the night starts when everyone is in bed", who);
+    else hud_toastf("%s got up again", who);
+}
 
 static void handle_msg(int peer, uint8_t *msg, int len)
 {
@@ -1710,6 +1726,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             int from = cfg.mode == MODE_HOST ? peer : m->from, i;
             if (from < 0 || from >= MAX_PEERS || from == s_me) break;
             if (cfg.mode == MODE_GUEST) s_peer[from].connected = 1;   /* another guest, relayed: until its M_PEERLEFT (F9 rows) */
+            bed_notice(from, s_peer[from].flags, m->flags);
             s_peer[from].flags = m->flags;
             s_peer[from].room = m->st.map;
             s_peer[from].lastState = GetTickCount();

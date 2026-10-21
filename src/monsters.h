@@ -45,7 +45,7 @@
 #pragma once
 #include <stdint.h>
 
-#define MON_VER        9       /* 3: MonMsgHdr.place, bosses (ids 12..15), maze floors, MonPresence.cell;
+#define MON_VER        10      /* 3: MonMsgHdr.place, bosses (ids 12..15), maze floors, MonPresence.cell;
                                   4: MK_VIS, MonEvent.flags, MHF_GRAB, maze run numbers (MonMazeRun.run, MsgPlace.in_*);
                                   5: MonState.ailments (status conditions), MK_ITEM (thrown items' own effect);
                                   6: MK_NUMBER (damage numbers over shared monsters);
@@ -55,7 +55,9 @@
                                      the slam pulse range, MonHit.aux), MonResult.procs (status-skill XP), MK_ACTION
                                      (op 42 actions), more MK_EFFECT sources (boss scripted actions, 241's spikes);
                                   9: MK_WANT + MHOF_ASKED (the PC of a town-event / quest / story scene simulates
-                                     its fight), MonPresence.busy (the authority's room-clear count for the doors) */
+                                     its fight), MonPresence.busy (the authority's room-clear count for the doors);
+                                  10: MonState.char_id = the form the authority shows (it changes for one id and
+                                     generation when a boss changes form: bossform.h), a mirror changes form with it */
 #define MON_IDS        16      /* 0..9 = kill-list monsters, 10..11 = gates, 12..15 = bosses */
 #define MON_GATE_ID0   10
 #define MON_BOSS_ID0   12
@@ -148,7 +150,7 @@ typedef struct {
  * keeps the old one, so (epoch, id, gen) names one monster across authorities. */
 typedef struct {
     uint8_t  id, gen;    /* id 0..11 (see MON_IDS), generation of that id on the authority */
-    uint16_t char_id;    /* actor +0x08 (rf3NpcParam row) */
+    uint16_t char_id;    /* actor +0x08 (rf3NpcParam row); v10: the shown form (bossform.h bf_shown) */
     uint16_t level;      /* stats +440 */
     uint8_t  flags;      /* MSF_* */
     uint8_t  gate;       /* v2: 0 = none, 1/2 = member of gate id 10/11 (its behaviour work +144 list) */

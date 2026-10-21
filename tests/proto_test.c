@@ -4,6 +4,7 @@
  * below and DESIGN.md. Build + run: cmd //c "C:\abs\path\tests\build_tests.bat" */
 #include <stdio.h>
 #include <string.h>
+#include <stddef.h>
 #include "proto.h"
 #include "locks.h"
 #include "events.h"
@@ -18,6 +19,7 @@
 #include "requests.h"
 #include "net.h"
 #include "state_sync.h"
+#include "flight_logic.h"
 
 #define M_CHESTS 30   /* chests.c keeps its own define */
 
@@ -42,6 +44,7 @@ int main(void)
         { M_ORDER, "M_ORDER" },
         { M_WOBJ, "M_WOBJ" },
         { M_PEERLEFT, "M_PEERLEFT" },
+        { M_FLIGHT, "M_FLIGHT" },
     };
     int n = (int)(sizeof ids / sizeof ids[0]), i, j;
 
@@ -62,6 +65,7 @@ int main(void)
     SIZE(JoinReply, 94);
     SIZE(MsgPlayer, 5 + 64);
     SIZE(PuppetState, 64);
+    CHECK(offsetof(PuppetState, carrier) == 61 && offsetof(PuppetState, lifted) == 62, "PuppetState carrier/lifted moved");
     SIZE(MsgLoaded, 3);
     SIZE(MsgPeerLeft, 3);
     SIZE(MsgFull, 6);
@@ -77,6 +81,8 @@ int main(void)
     SIZE(MsgPlace, 40);
     SIZE(MonMazeRun, 28);
     SIZE(MsgGround, 56);
+    SIZE(MsgFlightHdr, 12);
+    SIZE(FlightRec, 24);
     SIZE(MsgWorldAlloc, 18);
     SIZE(MsgWorldObj, 36);
     SIZE(MsgShareList, 3);

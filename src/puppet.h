@@ -57,7 +57,9 @@ typedef struct {
     uint16_t mount_char;   /* v3: char id (actor +0x08) of the ridden monster (actor +0x108) while PST_RIDING, else 0 */
     uint8_t  carrier;      /* v5: player index + 1 of the player whose puppet carries the sender (glove grab: actor
                               +0x110 is that puppet and the tick is Actor_TickWhileCarriedByMount), 0 = none */
-    uint8_t  reserved[2];  /* zero */
+    uint16_t lifted;       /* char id (actor +0x08) of a non-item actor the sender carries overhead (a glove-grabbed
+                              monster, a battle-seed plant, a companion: stats +178 = 1108, tick
+                              Actor_TickHeldItem_FollowOrThrowOrDrop); 0 = none. Was reserved (zero) before 2026-10-21 */
 } PuppetState;
 #pragma pack(pop)
 
@@ -89,6 +91,11 @@ void puppet_mount_gone(void *mount);
 #define PUPPET_HOLD_ON    1
 #define PUPPET_HOLD_THROW 2
 void puppet_set_hold_pose(int mode);
+
+/* Every tick AFTER monsters_tick / companions_tick applied their streams (grounditems_tick calls it first):
+ * a monster mirror or companion puppet that another player carries overhead (PuppetState.lifted) is
+ * drawn above that player's puppet here, not standing inside it (DESIGN.md section 7, "Lifted actors"). */
+void puppet_lift_tick(void);
 
 /* Blob shadows (DESIGN.md section 7, "Shadows"). puppet_sync_node = Actor_SyncSceneNodeTransformAndAnim for
  * an actor we tick ourselves, keeping at most one entry in the game's shadow list (shadow = 1) or none

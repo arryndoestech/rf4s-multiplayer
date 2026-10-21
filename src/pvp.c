@@ -20,6 +20,7 @@
 #include "pvp.h"
 #include "options.h"
 #include "companions.h"
+#include "grounditems.h"
 
 /* puppet.c accessors (declared in puppet.h; repeated here so pvp.c does not depend on its other contents) */
 extern void *puppet_actor(int peer);          /* live body of peer 1..3, NULL if none or despawning */
@@ -293,6 +294,8 @@ static void __fastcall throw_hook(void *item, void *vel, char status20)
 {
     uint8_t *it = (uint8_t *)item, *me = local_actor();
     ((ThrowFn)RF4(RVA_Item_ApplyThrowVelocity))(item, vel, status20);
+    __try { grounditems_on_throw(item); }   /* its flight is shown to the other players (any option) */
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
     __try {
         if (s_ok && s_throw && it && me && (AT(uint32_t, it, A_FLAGS) & 0x10) && AT(uint8_t *, it, A_THROWER) == me) {
             uint8_t *v = AT(uint8_t *, it, A_ATTACK_VOL), *bv = AT(uint8_t *, it, A_BODY_VOL);

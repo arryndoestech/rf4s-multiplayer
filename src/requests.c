@@ -221,6 +221,44 @@ void requests_tick(void)
     }
 }
 
+/* ---- a request completed twice (2026-10-21 crash) ----
+ * Script op 458, Script_VMOp_SpawnNpcQuestRewardPopup (+0x20E610, slot 458 of g_sceneActionHandlerTable
+ * +0x4DB790), shows the turned-in request's reward. With no reward record in the scene context yet
+ * (+0x88) it takes g_npcQuestRewardTemplates_12u16PerQuest only while the request's "accepted" bit is
+ * set (g_npcQuestFlags +6 bit 2, +0xE9AC6A, inside region `requests`), else NULL, and then reads
+ * [+0x88]+0x0A (+0x20E6C6): a crash. In a session the bit is shared: another player who turned the
+ * request in first cleared it, so this player's own turn-in scene read NULL. The popup is skipped then
+ * (the op is done); Quest_OnComplete (+0x218060) tests the same bit and gives nothing again. */
+#define RVA_SceneActionTable        0x4DB790
+#define OP_QUEST_REWARD_POPUP       458
+#define RVA_Op_QuestRewardPopup     0x20E610
+#define RVA_g_npcQuestFlags_Active  0xE9AC6A   /* g_npcQuestFlags +6: bit 2 = the current request is accepted */
+#define CTX_REWARD_RECORD           0x88
+typedef char (__fastcall *ScriptOpFn)(void *ctx, void *vm);
+static char __fastcall reward_popup_hook(void *ctx, void *vm)
+{
+    __try {
+        if (ctx && !*(void **)((uint8_t *)ctx + CTX_REWARD_RECORD) && !(RF4V(uint8_t, RVA_g_npcQuestFlags_Active) & 2)) {
+            mp_log("requests: reward popup with no accepted request (another player turned it in first); skipped");
+            hud_toast("Another player already completed this request.");
+            return 0;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return ((ScriptOpFn)RF4(RVA_Op_QuestRewardPopup))(ctx, vm);
+}
+
+static int install_reward_guard(void)
+{
+    static const uint8_t kPopup[5] = { 0x48, 0x89, 0x5C, 0x24, 0x10 };   /* mov [rsp+10h], rbx */
+    uint64_t want = (uint64_t)RF4(RVA_Op_QuestRewardPopup), mine = (uint64_t)(void *)reward_popup_hook;
+    uint32_t slot = RVA_SceneActionTable + 8u * OP_QUEST_REWARD_POPUP;
+    if (memcmp(RF4(RVA_Op_QuestRewardPopup), kPopup, sizeof kPopup) || RF4V(uint64_t, slot) != want) {
+        mp_log("requests: op 458 is not Script_VMOp_SpawnNpcQuestRewardPopup; a twice-completed request is not guarded");
+        return 0;
+    }
+    return patch_bytes(slot, (const uint8_t *)&want, (const uint8_t *)&mine, 8, "op 458 (request reward popup guard)");
+}
+
 /* Once at load (mp.c). 0 = something not installed: that part behaves as before. */
 int requests_install(void)
 {
@@ -229,5 +267,6 @@ int requests_install(void)
     s_installed = 1;
     ok = install_kills();
     ok &= install_orders();
+    ok &= install_reward_guard();
     return ok;
 }
