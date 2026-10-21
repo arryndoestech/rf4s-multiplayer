@@ -109,3 +109,10 @@ Send them to the host along with what happened.
 
 This is a test build: back up your save folder before playing
 (%APPDATA%\Rune Factory 4 Special).
+
+REPORTING A BUG
+---------------
+Each game writes rf4mp_host.log / rf4mp_guest.log (guest2, guest3, ...) next to
+RF4S.exe. When a game starts again, the previous log moves to rf4mp\logs\ as
+rf4mp_host-1.log (the run before that is -2, up to 5 are kept). Send the logs of
+every game that was in the session, and say roughly what happened when.

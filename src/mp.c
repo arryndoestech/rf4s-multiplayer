@@ -107,6 +107,25 @@ static int cfg_int(const char *key, int def, const char *ini)
     return atoi(buf);
 }
 
+/* The last LOG_KEEP logs of this role survive a restart in <game>\rf4mp\logs (rf4mp_host-1.log is the
+ * previous run, -2 the one before): a bug report after the game was started again still has its log. */
+#define LOG_KEEP 5
+static void keep_old_logs(const char *path, const char *role)
+{
+    char dir[MAX_PATH], from[MAX_PATH], to[MAX_PATH];
+    int i;
+    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return;
+    snprintf(dir, sizeof dir, "%s\\rf4mp", s_dir);  CreateDirectoryA(dir, NULL);
+    snprintf(dir, sizeof dir, "%s\\rf4mp\\logs", s_dir);  CreateDirectoryA(dir, NULL);
+    for (i = LOG_KEEP - 1; i >= 1; i--) {
+        snprintf(from, sizeof from, "%s\\rf4mp_%s-%d.log", dir, role, i);
+        snprintf(to, sizeof to, "%s\\rf4mp_%s-%d.log", dir, role, i + 1);
+        MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING);
+    }
+    snprintf(to, sizeof to, "%s\\rf4mp_%s-1.log", dir, role);
+    MoveFileExA(path, to, MOVEFILE_REPLACE_EXISTING);
+}
+
 static void load_config(void)
 {
     char ini[MAX_PATH], buf[64], id[32];
@@ -2750,8 +2769,9 @@ void mp_init(void)
     load_config();
     {
         char path[MAX_PATH];
-        snprintf(path, sizeof path, "%s\\rf4mp_%s.log", s_dir,
-                 cfg.mode == MODE_HOST ? "host" : cfg.mode == MODE_GUEST ? s_guestSub : cfg.mode == MODE_LOCAL ? "local" : "solo");
+        const char *role = cfg.mode == MODE_HOST ? "host" : cfg.mode == MODE_GUEST ? s_guestSub : cfg.mode == MODE_LOCAL ? "local" : "solo";
+        snprintf(path, sizeof path, "%s\\rf4mp_%s.log", s_dir, role);
+        keep_old_logs(path, role);
         s_log = fopen(path, "w");
         snprintf(path, sizeof path, "%s\\rf4mp.ini", s_dir);
         version_init(path, NULL);
