@@ -45,10 +45,12 @@
 #pragma once
 #include <stdint.h>
 
-#define MON_VER        6       /* 3: MonMsgHdr.place, bosses (ids 12..15), maze floors, MonPresence.cell;
+#define MON_VER        7       /* 3: MonMsgHdr.place, bosses (ids 12..15), maze floors, MonPresence.cell;
                                   4: MK_VIS, MonEvent.flags, MHF_GRAB, maze run numbers (MonMazeRun.run, MsgPlace.in_*);
                                   5: MonState.ailments (status conditions), MK_ITEM (thrown items' own effect);
-                                  6: MK_NUMBER (damage numbers over shared monsters) */
+                                  6: MK_NUMBER (damage numbers over shared monsters);
+                                  7: MonHit.target / target_char (monster attacks on a remote companion),
+                                     MonItem.flags (MIF_GIVEN: hand-fed items) */
 #define MON_IDS        16      /* 0..9 = kill-list monsters, 10..11 = gates, 12..15 = bosses */
 #define MON_GATE_ID0   10
 #define MON_BOSS_ID0   12
@@ -160,7 +162,9 @@ typedef struct {         /* an AttackInfo, both directions: player -> monster (M
     uint8_t  flags;      /* MHF_* */
     uint16_t crit_q12;   /* attacker stats+72 (0 for projectiles); MK_ATTACK: unused (the mirror's own) */
     int16_t  anchor_x, anchor_y;   /* attack volume +0xB0 / +0xB2 (whole units) */
-    uint16_t reserved1;
+    uint8_t  target;     /* v7, MK_ATTACK: the victim's actor: 0 = its player, 1 / 2 = its companion
+                            g_playerActor[1] / [2] (the authority hit that companion's puppet); MK_HIT: 0 */
+    uint8_t  reserved1;
     int32_t  att_x, att_y;         /* attacker world position Q12 (sanity check only) */
     uint32_t atk_flags;  /* AttackInfo +320 */
     int32_t  base_atk;   /* +324 */
@@ -175,7 +179,8 @@ typedef struct {         /* an AttackInfo, both directions: player -> monster (M
     uint16_t hp_drain;   /* +354 */
     uint32_t acc_bits;   /* attacker accessory bits (MK_HIT only) */
     uint32_t serial;     /* attack volume serial */
-    uint8_t  reserved2[4];
+    uint16_t target_char;/* v7, MK_ATTACK with target 1 / 2: that companion's char id (actor +0x08) */
+    uint8_t  reserved2[2];
 } MonHit;                /* 80 bytes */
 
 typedef struct {
@@ -240,7 +245,8 @@ typedef struct {
     uint32_t reserved;
 } MonTame;               /* 12 bytes */
 
-/* MK_ITEM (v5, to = the authority) = hdr + MonItem, reliable: an item this player threw touched a mirror.
+/* MK_ITEM (v5, to = the authority) = hdr + MonItem, reliable: an item this player threw touched a mirror
+ * (v7: or this player gave it to a mirror in hand, MIF_GIVEN).
  * The authority runs what Combat_IsImmuneToHit's monster branch runs on its real monster (Item_UseOnActor,
  * then the tame roll; a MK_TAME_RESULT goes back for ids 0..9); the thrower's PC spends the item. */
 typedef struct {
@@ -248,8 +254,11 @@ typedef struct {
     uint16_t giver_level;/* the thrower's stats +440 (the tame roll's level-gap term) */
     uint32_t innate;     /* the item actor's +180 status word (Item_UseOnActor ORs it into the victim's) */
     uint8_t  rec[28];    /* the item actor's +380 item record (u16 id | charges, +4 level, ...) */
-    uint32_t reserved;
+    uint8_t  flags;      /* v7: MIF_* */
+    uint8_t  reserved[3];
 } MonItem;               /* 40 bytes */
+#define MIF_GIVEN       0x01   /* v7: hand-fed (Player_TickFieldInteraction's give), not thrown: the give
+                                  path's checks, no hit sound */
 
 /* MK_TAME_RESULT (to = the giver) = hdr + MonTameResult, reliable */
 typedef struct {
