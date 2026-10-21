@@ -990,7 +990,7 @@ static void try_spawn(int c, uint16_t room)
     float at;
     uint32_t st;
     int br;
-    if (!s_spawnOn || !r || AT(uint8_t *, r, R_ACTOR) || remote_party(c) || scene_on()) return;
+    if (!s_spawnOn || !r || AT(uint8_t *, r, R_ACTOR) || remote_party(c) || mp_local_scene(0)) return;
     if (ch->spawnTries >= SPAWN_TRIES || (ch->spawnAt && s_tick - ch->spawnAt < SPAWN_GAP)) return;
     if (AT(uint16_t, r, R_FLAGS20) & 4) return;                     /* being removed */
     if (AT(uint32_t, r, R_FLAGS48) & (4u | 0x20000000u)) return;     /* recruited / hidden by a script here */
@@ -1046,9 +1046,15 @@ static void unforce_all(const char *why)
     for (c = 1; c < NPC_CHARS; c++) unforce(c, why);
 }
 
+/* scene: a scene of this PC's own runs (mp_local_scene(0): g_currentScene, or the scene VM busy with
+ * anything but a plain villager talk). Its villagers are the local game's: a story map scene that
+ * teleports a villager in and walks it to the player (Forte's "Are you going somewhere?" at the castle
+ * gate, bank 212 StoryMapScene, map 44 chapter 40) runs on the VM only; with g_currentScene alone the
+ * mirror hid Forte (the authority's world does not have her on this map) and the scene waited on her
+ * walk until the other player left the map (2026-10-21). */
 static void modes_tick(int role, int fok, uint16_t room)
 {
-    int c, i, scene = scene_on();
+    int c, i, scene = mp_local_scene(0);
     int follow = role == 2 && stream_fresh();
     /* hook every town villager on this map; forget hooks whose actor is no longer one */
     for (i = 0; i < MAX_HOOK; i++) {
