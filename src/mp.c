@@ -587,16 +587,35 @@ static int      s_toTitle;             /* guest: the host left while its world w
 static char     s_joinFailed[96];      /* guest: why joining at startup failed ("" = it did not) */
 static uint8_t  s_myFlags;
 
-/* host: the latest character of every guest seen this run, written into the sidecar on save */
-static struct { uint64_t id; GuestPayload p; int have; } s_known[8];
+/* host: the latest character of every guest seen in this world, written into the sidecar on save.
+ * 32 x ~11.7 KB; the sidecar holds up to 1 MB (~89 records). */
+#define KNOWN_MAX 32
+static struct { uint64_t id; GuestPayload p; int have; DWORD seen; } s_known[KNOWN_MAX];
 
-static GuestPayload *known_payload(uint64_t id, int create)
+static int guest_connected(uint64_t id)
 {
     int i;
-    for (i = 0; i < 8; i++) if (s_known[i].have && s_known[i].id == id) return &s_known[i].p;
+    for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].connected && s_peer[i].guestId == id) return 1;
+    return 0;
+}
+
+/* create: when every entry is taken, the least recently uploaded character of a guest that is not
+ * connected makes room (lost unless the host saved since that upload; logged). */
+static GuestPayload *known_payload(uint64_t id, int create)
+{
+    int i, old = -1;
+    for (i = 0; i < KNOWN_MAX; i++) if (s_known[i].have && s_known[i].id == id) { if (create) s_known[i].seen = GetTickCount(); return &s_known[i].p; }
     if (!create) return NULL;
-    for (i = 0; i < 8; i++) if (!s_known[i].have) { s_known[i].id = id; s_known[i].have = 1; return &s_known[i].p; }
-    return NULL;
+    for (i = 0; i < KNOWN_MAX; i++) {
+        if (!s_known[i].have) { old = i; break; }
+        if (!guest_connected(s_known[i].id) && (old < 0 || GetTickCount() - s_known[i].seen > GetTickCount() - s_known[old].seen)) old = i;
+    }
+    if (old < 0) return NULL;   /* cannot happen: at most 3 guests are connected */
+    if (s_known[old].have)
+        mp_log("guest characters: %d kept; %016llX's (not connected, %u s since its last upload) makes room", KNOWN_MAX,
+               (unsigned long long)s_known[old].id, (unsigned)((GetTickCount() - s_known[old].seen) / 1000));
+    s_known[old].id = id; s_known[old].have = 1; s_known[old].seen = GetTickCount();
+    return &s_known[old].p;
 }
 
 static void send_to(int peer, int reliable, const void *msg, int len)
@@ -658,6 +677,17 @@ static int accept_guest(int peer, const void *blob, int len, void *reply, int *r
         return 0;
     }
     if (peer <= 0 || peer >= MAX_PEERS) { strcpy(r->why, "the session is full"); return 0; }
+    {   /* the same guest again from another address (its game restarted, a new port): the old link is
+         * dead or soon will be. Dropped now, its DISCONNECT is handled ahead of this CONNECT, so the
+         * old player leaves cleanly instead of standing as a ghost until its 30 s timeout. A different
+         * address only: net.c already replaces a reconnect from the same one. */
+        static uint64_t s_linkId[MAX_PEERS];   /* network thread only: the guest id of each accepted link */
+        int j;
+        for (j = 1; j < MAX_PEERS; j++)
+            if (j != peer && s_linkId[j] == b->guestId && net_drop(j, NET_BYE_REPLACED))
+                mp_log("player %d connected again as player %d; the old link was dropped", j + 1, peer + 1);
+        s_linkId[peer] = b->guestId;
+    }
     r->accepted = 1;
     r->you = (uint8_t)peer;
     return 1;   /* the guest id is taken from the CONNECT event's blob on the game thread */
@@ -925,6 +955,31 @@ static void upload_self(int force)
 static int s_guestSynced;              /* (defined below with the shared world) */
 static void upload_and_drain(void);
 
+/* Guest: the character as it was on the last calm frame in the host's world (no fade, no arrival),
+ * sent when the world unloads. upload_self runs every 10 s, and by the time the world is gone the
+ * player can no longer be captured: what the guest did in its last seconds before the title (an
+ * item dropped, a box deposit) stayed in the host's world while its bag came back from the older
+ * copy, i.e. duplicated. */
+static GuestPayload s_lastSelf;
+static int s_haveLastSelf;
+static void cache_self(void)
+{
+    static GuestPayload g;
+    if (cfg.mode != MODE_GUEST || !s_guestSynced || !s_selfApplied) return;
+    if (RF4V(uint32_t, RVA_g_globalGameStateFlags) & (GSF_FADE | GSF_ARRIVING)) return;
+    if (capture_self(&g)) { s_lastSelf = g; s_haveLastSelf = 1; }
+}
+static void upload_last_self(void)
+{
+    static MsgPayload m;
+    if (!s_haveLastSelf) return;
+    s_haveLastSelf = 0;
+    if (cfg.mode != MODE_GUEST || !s_netUp || !s_peer[0].connected) return;
+    m.type = M_PAYLOAD; m.guestId = cfg.guest_id; m.p = s_lastSelf;
+    send_to(0, 1, &m, sizeof m);   /* ahead of M_LOADED(-1): the host still has this guest synced */
+    mp_log("world unloading: your character as of its last frame was sent to the host");
+}
+
 /* A guest whose save folder is the redirected copy of the host's: nothing it writes there survives
  * the next join, so its save menu writes nothing at all. */
 static int guest_plays_host_world(void)
@@ -981,7 +1036,7 @@ static void __fastcall save_init_hook(void *task, uint64_t region)
     if (cfg.mode == MODE_GUEST) return;   /* a guest that never joined: its own save, no sidecar */
     s_curSlotFile = n;
     sidecar_path(path, sizeof path, n);
-    for (i = 0; i < 8; i++)
+    for (i = 0; i < KNOWN_MAX; i++)
         if (s_known[i].have)
             mp_log("saving guest %016llX into slot file %d: %s", (unsigned long long)s_known[i].id, n,
                    sidecar_store(path, s_known[i].id, (const uint8_t *)&s_known[i].p, sizeof s_known[i].p) ? "ok" : "FAILED");
@@ -1023,6 +1078,7 @@ static int s_applyingFull;
 static int clock_write_hook(void *ctx, int region, uint32_t off, void *dst, const void *src, uint32_t len)
 {
     uint32_t cur[5], want[5];
+    int later;
     (void)ctx;
     if (strcmp(g_state_regions[region].name, "clock") || off + len > sizeof want) return 0;
     if (s_applyingFull) return 0;
@@ -1040,14 +1096,19 @@ static int clock_write_hook(void *ctx, int region, uint32_t off, void *dst, cons
         mp_log("clock: a guest's later day reached the host (%u-%u-%u %u:%02u)", want[4], want[3], want[2] + 1, want[1], want[0]);
         return 1;
     }
-    if (want[1] > cur[1]) { want[1] = cur[1]; want[0] = 59; }
+    later = want[1] > cur[1];
+    if (later) { want[1] = cur[1]; want[0] = 59; }
     memcpy((uint8_t *)dst - off, want, sizeof want);
     /* the seconds (work +0, Q12, not synced) start again with the minute taken from the other PC: left
      * running, this PC still rolled its own minute 60 s after its last one, so a minute was added
      * whenever either PC rolled -- with both clocks running the game time went at about double speed
      * (2026-10-21: "clock 68/68" runs out/in per real minute). Restarted, this PC rolls in step behind
-     * the other and the later time wins as before. */
-    *(uint32_t *)((uint8_t *)dst - off - 4) = 0;
+     * the other and the later time wins as before.
+     * Not for a later hour: there the seconds are put just short of the roll (Calendar_NormalizeTimeCarry
+     * +0x19BF60 rolls at 245760 = 60.0), so the hour rolls at the next tick. Restarted at 0, this PC
+     * needed a full minute at :59 while the other PC's next minute (a later hour again: back to :59, 0)
+     * came one minute after the last -- the hour could stay unrolled for as long as that race went on. */
+    *(uint32_t *)((uint8_t *)dst - off - 4) = later ? 245760u - 1 : 0;
     return 1;
 }
 
@@ -1114,6 +1175,17 @@ static void send_full(int peer)
     send_to(peer, 1, s_scratch, (int)sizeof *m + n);
     s_peer[peer].synced = 1;
     mp_log("player %d synced: full snapshot %d bytes (night %u)", peer + 1, n, s_night);
+}
+
+/* Guest, still in the host's world: ask for the full snapshot again (M_LOADED + ML_RESYNC) */
+static void send_resync(void)
+{
+    uint8_t m[sizeof(MsgLoaded) + 1];
+    MsgLoaded *l = (MsgLoaded *)m;
+    l->type = M_LOADED;
+    l->slotFile = (int16_t)s_curSlotFile;
+    m[sizeof(MsgLoaded)] = ML_RESYNC;
+    send_to(0, 1, m, sizeof m);
 }
 
 /* Host: a guest plays the host's world only when it loaded the same slot file. */
@@ -1447,25 +1519,36 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             s_peer[from].room = m->st.map;
             s_peer[from].lastState = GetTickCount();
             if (cfg.mode == MODE_HOST) {   /* relay to the other guests */
+                /* not from an unsynced guest (it just loaded another save or went to the title while
+                 * its state was on the way): the others would show it standing in their world */
+                if (!s_peer[peer].synced) break;
                 m->from = (uint8_t)peer;
                 for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 0, m, len);
-                if (!s_peer[peer].synced) break;
             } else if (!s_guestSynced) break;
             if (options_get(OPT_SHOW_PLAYERS)) puppet_update(puppet_slot(from), &m->st);
         }
         break;
     case M_LOADED:
         if (cfg.mode == MODE_HOST && len >= (int)sizeof(MsgLoaded)) {
-            s_peer[peer].slotFile = ((MsgLoaded *)msg)->slotFile;
+            int16_t slot = ((MsgLoaded *)msg)->slotFile;
+            /* a resync: the guest stays in this world (its box screen may be open, its companions out, its
+             * rooms streamed), so it keeps what it holds here and only the snapshot is redone. Released
+             * like a load, its open box became free to the others while its own PC still held it. */
+            int resync = len > (int)sizeof(MsgLoaded) && (msg[sizeof(MsgLoaded)] & ML_RESYNC)
+                         && s_peer[peer].synced && slot == s_peer[peer].slotFile;
+            s_peer[peer].slotFile = slot;
             s_peer[peer].synced = 0;
-            s_peer[peer].place = 0;
-            locks_player_left(peer); events_player_left(peer);
-            world_player_left(peer); companions_return_monsters(puppet_slot(peer));
-            npcs_forget_player(peer);
-            grounditems_player_left(peer, 0);
+            if (!resync) {
+                s_peer[peer].place = 0;
+                locks_player_left(peer); events_player_left(peer);
+                world_player_left(peer); companions_return_monsters(puppet_slot(peer));
+                npcs_forget_player(peer);
+                monsters_forget_player(peer);   /* a room it streamed is adopted now, not after its states go stale */
+            }
+            grounditems_player_left(peer, 0);   /* a resync too: the guest pauses its sharing and enters again (DESIGN section 5) */
             ss_peer_leave(peer - 1);
             ss_peer_join(peer - 1);
-            mp_log("player %d %s", peer + 1, s_peer[peer].slotFile < 0 ? "is at the title" : "loaded a save");
+            mp_log("player %d %s", peer + 1, resync ? "asks for the world again" : s_peer[peer].slotFile < 0 ? "is at the title" : "loaded a save");
             host_check_sync(peer);
         }
         break;
@@ -1477,7 +1560,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
                 GuestPayload *k;
                 if (!s_peer[peer].synced) { mp_log("player %d sent its character while not in this world; ignored", peer + 1); break; }
                 if ((k = known_payload(s_peer[peer].guestId, 1)) != NULL) *k = m->p;
-                else mp_log("player %d: no room for another guest's character (8 kept); not saved", peer + 1);
+                else mp_log("player %d: no room for its character; not saved", peer + 1);
             } else if (m->guestId == cfg.guest_id) {
                 s_hostPayload = m->p;
                 s_haveHostPayload = 1;
@@ -1521,6 +1604,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
         if (len >= (int)(msg[0] == M_PVP_HIT ? sizeof(MsgPvpHit) : sizeof(MsgPvpResult))) {
             uint8_t from = cfg.mode == MODE_HOST ? (uint8_t)peer : msg[1], to = msg[2];
             if (from >= MAX_PEERS || from == s_me) break;   /* the slot indexes puppet and pvp tables */
+            if (cfg.mode == MODE_HOST && !s_peer[peer].synced) break;   /* a hit from outside this world */
             if (to != s_me) {   /* host: pass it on */
                 if (cfg.mode == MODE_HOST && to < MAX_PEERS && to != peer && s_peer[to].synced) { msg[1] = from; send_to(to, 1, msg, len); }
                 break;
@@ -1535,6 +1619,9 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             uint16_t room = *(uint16_t *)(msg + 4);
             if (from >= MAX_PEERS || from == s_me) break;
             if (cfg.mode == MODE_HOST) {   /* relay to the other guests on that room */
+                /* not from an unsynced guest: the monsters of its own world (a guest streams its rooms
+                 * from the moment it loads, synced or not) would take the room's authority here */
+                if (!s_peer[peer].synced) break;
                 msg[2] = (uint8_t)peer;
                 for (i = 1; i < MAX_PEERS; i++)
                     if (i != peer && s_peer[i].synced && s_peer[i].room == room) send_to(i, s_msgReliable, msg, len);   /* same channel it came on (a handoff's last states are reliable) */
@@ -1548,6 +1635,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             uint16_t room = *(uint16_t *)(msg + 4);
             if (from >= MAX_PEERS || from == s_me) break;
             if (cfg.mode == MODE_HOST) {
+                if (!s_peer[peer].synced) break;   /* another world's chests (see M_MONSTER) */
                 msg[2] = (uint8_t)peer;
                 for (i = 1; i < MAX_PEERS; i++)
                     if (i != peer && s_peer[i].synced && s_peer[i].room == room) send_to(i, s_msgReliable, msg, len);
@@ -1595,6 +1683,8 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             if (from < 0 || from >= MAX_PEERS || from == s_me) break;
             s_peer[from].place = m->place;
             if (cfg.mode == MODE_HOST) {
+                /* an unsynced guest's maze run is its own world's: it must not decide the host's */
+                if (!s_peer[peer].synced) break;
                 m->from = (uint8_t)peer;
                 for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 1, m, len);
             }
@@ -1620,10 +1710,10 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             MsgCompanions *m = (MsgCompanions *)msg;
             int from = cfg.mode == MODE_HOST ? peer : m->from, i;
             if (from < 0 || from >= MAX_PEERS || from == s_me) break;
-            if (cfg.mode == MODE_HOST) {   /* relay to the other guests */
+            if (cfg.mode == MODE_HOST) {   /* relay to the other guests (not an unsynced guest's, see M_PLAYER) */
+                if (!s_peer[peer].synced) break;
                 m->from = (uint8_t)peer;
                 for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 0, m, len);
-                if (!s_peer[peer].synced) break;
             } else if (!s_guestSynced) break;
             if (options_get(OPT_SHOW_PLAYERS)) companions_on_message(puppet_slot(from), m, len);
         }
@@ -1924,6 +2014,7 @@ static void session_frame(void)
     if (ready != wasReady) {
         wasReady = ready;
         if (!ready) {   /* back at the title (or reloading) */
+            upload_last_self();
             puppet_world_unloading(); monsters_world_unloading(); companions_world_unloading(); npcs_world_unloading();
             locks_reset(); events_reset(); grounditems_reset();
             ss_reset(); world_reset();
@@ -1935,6 +2026,7 @@ static void session_frame(void)
             for (i = 0; i < MAX_PEERS; i++) s_peer[i].synced = 0;
         } else {
             s_arrivedAt = s_tick;
+            s_haveLastSelf = 0;   /* a copy of the last world's never goes into this one */
             ss_reset(); world_reset();
         }
         if (cfg.mode == MODE_GUEST) {
@@ -2004,14 +2096,14 @@ static void session_frame(void)
             n = ss_collect(s_scratch + 1, SCRATCH_BYTES - 1);
             if (n > 0) send_to(0, 1, s_scratch, n + 1);
             if (ss_need_full()) {   /* data was dropped or a block moved: ask for the whole world again */
-                MsgLoaded m = { M_LOADED, (int16_t)s_curSlotFile };
                 s_guestSynced = 0;
-                send_to(0, 1, &m, sizeof m);
+                send_resync();
                 mp_log("world out of step; asking the host for a full snapshot");
             }
         }
     }
     if (ready && s_tick % 600 == 0) upload_self(0);
+    if (ready) GUARDED("cache self", cache_self());
     if (s_tick % 600 == 0) guest_settings_writeback();
     if (ready && synced && s_tick % 3600 == 1800) log_region_traffic();
 }
@@ -2100,10 +2192,9 @@ void mp_night_begin(void)
 void mp_night_end(void)
 {
     if (s_loneNight) {
-        MsgLoaded m = { M_LOADED, (int16_t)s_curSlotFile };
         s_loneNight = 0;
         s_guestSynced = 0;
-        send_to(0, 1, &m, sizeof m);
+        send_resync();
         return;
     }
     if (cfg.mode == MODE_HOST && !s_inNight && mp_others_present()) {   /* the host's own story sleep */
