@@ -32,8 +32,10 @@
  *   for a villager, runs Companion_DismissNpcAndRestoreSchedule (+0x228540: schedule restored).
  *   Recruiting (Npc_RecruitAsCompanionAndStateClean +0x2282F0) writes no shared "in a party" field:
  *   record +48 bit 4 is per PC (not a synced region), +26 / date bits are synced but not a claim.
- * Nothing is patched: the villager actor's post-tick and destroy pointers are swapped at runtime, and
- * the schedule task's tick while a remote player talks to the authority's villager. */
+ * The villager actor's post-tick and destroy pointers are swapped at runtime, and the schedule task's
+ * tick while a remote player talks to the authority's villager. Patched (chat_install, every site
+ * byte-checked): the four greeting/chat calls of the schedule AI and the sound/emote calls inside them
+ * (E8 call targets), and six "is X here" script-op slots of g_sceneActionHandlerTable. */
 #include <windows.h>
 #include <string.h>
 #include <stdlib.h>
@@ -71,6 +73,37 @@
 #define NPC_RVA_g_mmixRandomState                 0xE980A8
 #define NPC_RVA_g_itemDiscoveredBitset            0xE94110  /* 160 B, a synced region: Item_SpawnVisualTask sets bits */
 #define NPC_RVA_Actor_ApplyNpcOutfitVariant       0xA49B0   /* (actor, u16 variant) -> 1 applied / 0 refused (charmodel.c may detour its entry) */
+/* greetings and chats of the schedule AI (chat_install) */
+#define NPC_RVA_NpcAi_TickProximityGreeting       0x22C7E0  /* (record): greet the player walking up (voice, gesture, emote) */
+#define NPC_RVA_Npc_TickSocialChatWithNearbyNpc   0x22F030  /* (record) -> 1 chatting: turn to a villager nearby, gesture, emote, voice */
+#define NPC_RVA_NpcAi_TickNpcToNpcGreeting        0x22CA60  /* NpcAi_TickNpcToNpcGreetingAndTimeVoice (record): two villagers meet, time-of-day voice */
+#define NPC_RVA_NpcAi_ScanForNearbyVillager       0x22EE40  /* NpcAi_ScanForNearbyVillagerAndReact (record) -> 1: the same chat at a schedule spot */
+#define NPC_RVA_Sfx_PlayAtWorldPos                0xA4770   /* (id, x, y, volume) */
+#define NPC_RVA_Actor_ShowEmote                   0xA52E0   /* (actor, icon): emote balloon (IDB: Npc_StopAnimAndClearOutfitOverride) */
+#define NPC_SITE_Greet       0x22B7EA   /* NpcSchedule_TickActorBehavior: call NpcAi_TickProximityGreeting (char <= 25) */
+#define NPC_SITE_Chat        0x22B811   /* ... call Npc_TickSocialChatWithNearbyNpc (char < 24, record +228 bit 0 clear; result unused) */
+#define NPC_SITE_NpcGreet    0x22B819   /* ... call NpcAi_TickNpcToNpcGreetingAndTimeVoice */
+#define NPC_SITE_Scan        0x22D9EA   /* NpcSchedule_TickActiveBehavior (record +240, run from NpcSchedule_FinalizeDailyResetAndDispatchNavigation): call NpcAi_ScanForNearbyVillagerAndReact */
+/* inside those four: what the mirrors are sent (cap_*) */
+static const uint32_t k_sfxSites[] = {
+    0x22C8C2, 0x22C98A,   /* NpcAi_TickProximityGreeting: the greeting voice (Npc_PickGreetingVoiceSfx) */
+    0x22CC44,             /* NpcAi_TickNpcToNpcGreetingAndTimeVoice: the time-of-day voice */
+    0x22AC28,             /* Npc_SetActionTimer's tail jump (E9): the chat voice (Actor_GetSfxIdForChar); called by the
+                             chat (+0x22F290) and the scan (+0x22EFEA), and by others outside a capture (passed through) */
+};
+static const uint32_t k_emoteSites[] = {
+    0x22CA4A,             /* NpcAi_TickProximityGreeting: the daily emote by friendship (heart / note / !) */
+    0x22F29C,             /* Npc_TickSocialChatWithNearbyNpc: the chat emote (icon 1..13) */
+    0x22EFF6,             /* NpcAi_ScanForNearbyVillagerAndReact: the same */
+};
+/* script ops that ask "is X here" (g_sceneActionHandlerTable +0x4DB790, 8 B per op; handler (ctx, vm), result vm +64) */
+#define NPC_RVA_SceneActionTable                  0x4DB790
+static const struct { uint16_t op; uint32_t rva; } k_hereOps[] = {
+    { 240, 0x1FE4F0 }, { 241, 0x1FE4F0 },   /* IsNpcGroupPresentNearby (Script_QueryNpcGroupPresentNearby): args 1.. are villagers */
+    { 257, 0x2007E0 }, { 258, 0x2007E0 },   /* IsNpcGroupFreeToComment (NpcAi_AllNpcsEligibleForFlavorComment): args 0.. */
+    { 282, 0x205940 },                      /* IsNpcActorPresent (ScriptVMOp282_QueryNpcActorPresent): arg 0 */
+    { 338, 0x203B50 },                      /* IsNpcOnPlayerMap (Script_VMOp_GetNpcScheduleMatchAndId): arg 0; vm +68 (its map) kept */
+};
 
 static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; } s_sig[] = {
     { NPC_RVA_Actor_PostTickEnvironmental,   16, {0x40,0x57,0x48,0x83,0xEC,0x40,0xF6,0x81,0x3C,0x02,0x00,0x00,0x04,0x48,0x8B,0xF9}, "Actor_PostTickEnvironmentalAndStatusDamage" },
@@ -276,6 +309,20 @@ static uint64_t  s_pmask[4];
 static uint16_t  s_pseq[4];
 static int       s_ownersDirty;
 static uint32_t  s_ownersSentAt;
+/* greetings and chats (chat_install): authority -> mirrors as NK_STATES trailer events */
+#define NEV_SENDS       3         /* each event rides in this many NK_STATES in a row */
+#define NEV_QUEUE       16
+#define NEV_STALE       60        /* ticks: older events are dropped (authority: unsent; mirror: behind the play clock) */
+static int       s_okChat, s_okCap, s_okHere;
+static uint8_t  *s_capRec;            /* authority: the record whose greeting/chat runs now (its sounds and emotes are sent) */
+static struct { NpcEvent e; uint8_t sends; } s_aev[NEV_QUEUE];
+static int       s_naev;
+static uint16_t  s_evSeq;
+static NpcEvent  s_mev[NEV_QUEUE];    /* mirror: waiting for the play clock */
+static int       s_nmev;
+static uint16_t  s_evLast;            /* mirror: newest seq taken from this stream */
+static int       s_evValid;
+static uint32_t  s_evPlayed, s_evSkipped, s_evLogAt, s_chatQuiet;
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -507,7 +554,11 @@ static void held_drop(uint8_t *a)
 /* leaving FOLLOW (or unhooked): an item put in its hands for the stream goes */
 static void held_release(Hook *h)
 {
-    if (h->heldOurs && h->actor && !h->orphan && AT(uint8_t *, h->actor, 0x108) == h->heldOurs) held_drop(h->actor);
+    uint8_t *it = h->heldOurs;
+    if (it && h->actor && !h->orphan && AT(uint8_t *, h->actor, 0x108) == it) held_drop(h->actor);
+    /* local code rewrote the villager's +0x108 meanwhile: our item still lives (its +0x108 = the villager,
+     * ticked by held_follow) and would outlive the villager; it goes too */
+    else if (it && held_live(it) >= 0) held_kill(it);
     h->heldOurs = NULL;
 }
 
@@ -732,6 +783,13 @@ static void __fastcall npc_destroy(void *actor, void *arg)
 {
     Hook *h = hook_of(actor);
     DestroyFn orig = (h && h->origDestroy) ? h->origDestroy : (DestroyFn)RF4(NPC_RVA_Actor_DestroyAndFreeResources);
+    int i;
+    /* every living item of ours carried by this villager lets go first, also one that is no longer
+     * h->heldOurs (the villager's +0x108 was rewritten by local code while it lived) */
+    for (i = 0; i < MAX_HOOK; i++) {
+        uint8_t *it = s_held[i].item;
+        if (it && AT(void *, it, 0x108) == actor) { __try { held_kill(it); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
+    }
     if (h) {
         uint8_t *t = h->task;
         __try { held_kill(h->heldOurs); } __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -855,6 +913,8 @@ static void stream_reset(int src)
     s_playValid = 0;
     s_rosterValid = 0;
     s_roster = 0;
+    s_nmev = 0;
+    s_evValid = 0;
 }
 
 static void advance_clock(void)
@@ -949,6 +1009,240 @@ static void on_states(int from, const uint8_t *msg, int len)
         slot->have = 1;
         slot->s = st[i];
     }
+    /* the authority's greetings and chats: each comes NEV_SENDS times; take the ones newer than the last */
+    if (hd->events && len >= (int)(sizeof *h + sizeof *hd) + h->count * (int)sizeof(NpcState) + hd->events * (int)sizeof(NpcEvent)) {
+        const NpcEvent *ev = (const NpcEvent *)(st + h->count);
+        for (i = 0; i < hd->events && i < NPC_MAX_EVENTS; i++) {
+            if (s_evValid && (int16_t)(ev[i].seq - s_evLast) <= 0) continue;
+            s_evLast = ev[i].seq;
+            s_evValid = 1;
+            if (s_nmev == NEV_QUEUE) { memmove(s_mev, s_mev + 1, sizeof s_mev[0] * (NEV_QUEUE - 1)); s_nmev--; s_evSkipped++; }
+            s_mev[s_nmev++] = ev[i];
+        }
+    }
+}
+
+/* ---------------------------------------------------------------- greetings and chats
+ * The schedule task's tick NpcSchedule_TickActorBehavior (+0x22B580) runs, for a villager standing free,
+ * NpcAi_TickProximityGreeting (+0x22C7E0, call at +0x22B7EA: the player walks up -> greeting voice, a
+ * gesture, the daily emote by friendship, a turn toward the player), Npc_TickSocialChatWithNearbyNpc
+ * (+0x22F030, at +0x22B811: another villager within 0x30 -> turn to it, gesture, emote, voice, record
+ * +2/+3 the partner) and NpcAi_TickNpcToNpcGreetingAndTimeVoice (+0x22CA60, at +0x22B819: a time-of-day
+ * voice); its daily navigation runs NpcSchedule_TickActiveBehavior (record +240, +0x22D960), which at a
+ * schedule spot runs NpcAi_ScanForNearbyVillagerAndReact (+0x22EE40, at +0x22D9EA: the same chat). All
+ * four roll the gameplay RNG and look at this PC's own player and villagers, so every PC started its
+ * own greetings and chats. The streamed clip and facing already carry the authority's gestures and
+ * turns; its voices and emote balloons do not.
+ * Mirror: for a villager in FOLLOW or HIDE the four calls are skipped (the chat ones return 0 with
+ * record +2 = 0: their own "nobody near" path), so nothing starts locally; in PASS (this player talks
+ * with it, a scene here, a stale stream, not a mirror) they run as before.
+ * Authority: while one of the four runs (s_capRec), its Sfx_PlayAtWorldPos calls (k_sfxSites) and
+ * Actor_ShowEmote calls (k_emoteSites) are queued as NpcEvents (voice id, emote icon) and ride in the
+ * next NEV_SENDS NK_STATES; a mirror plays each once, when its play clock reaches the event's tick, on
+ * its villager if that one is in FOLLOW (Sfx_PlayAtWorldPos at its position, Actor_ShowEmote: the same
+ * calls, so the same sound and balloon lifetime). */
+typedef void  (__fastcall *RecFn)(uint8_t *rec);
+typedef char  (__fastcall *RecChFn)(uint8_t *rec);
+typedef void *(__fastcall *SfxFn)(uint32_t id, int x, int y, float vol);
+typedef void  (__fastcall *EmoteFn)(void *actor, int icon);
+
+/* mirror: this villager's local greetings and chats stay off (it follows the authority, or is hidden here) */
+static int chat_quiet(const uint8_t *rec)
+{
+    Hook *h;
+    if (!s_ok || !rec) return 0;
+    h = hook_of(AT(uint8_t *, rec, R_ACTOR));
+    if (!h || h->orphan || (h->mode != MODE_FOLLOW && h->mode != MODE_HIDE)) return 0;
+    s_chatQuiet++;
+    return 1;
+}
+
+#define CAP_RUN(call) do { uint8_t *prev_ = s_capRec; s_capRec = rec; call; s_capRec = prev_; } while (0)
+
+static void __fastcall greet_hook(uint8_t *rec)
+{
+    if (chat_quiet(rec)) return;
+    CAP_RUN(((RecFn)RF4(NPC_RVA_NpcAi_TickProximityGreeting))(rec));
+}
+static void __fastcall npc_greet_hook(uint8_t *rec)
+{
+    if (chat_quiet(rec)) return;
+    CAP_RUN(((RecFn)RF4(NPC_RVA_NpcAi_TickNpcToNpcGreeting))(rec));
+}
+static char __fastcall chat_hook(uint8_t *rec)
+{
+    char r;
+    if (chat_quiet(rec)) { rec[2] = 0; return 0; }
+    CAP_RUN(r = ((RecChFn)RF4(NPC_RVA_Npc_TickSocialChatWithNearbyNpc))(rec));
+    return r;
+}
+static char __fastcall scan_hook(uint8_t *rec)
+{
+    char r;
+    if (chat_quiet(rec)) { rec[2] = 0; return 0; }
+    CAP_RUN(r = ((RecChFn)RF4(NPC_RVA_NpcAi_ScanForNearbyVillager))(rec));
+    return r;
+}
+
+/* authority: queue one event of the villager whose greeting/chat runs now */
+static void cap_event(uint8_t kind, uint32_t value)
+{
+    uint8_t *rec = s_capRec;
+    int c;
+    if (!rec || s_role != 1 || mp_map_others() <= 0) return;
+    c = rec[0];
+    if (c <= 0 || c >= NPC_CHARS || !town_actor(c) || remote_party(c)) return;
+    if (s_naev == NEV_QUEUE) { memmove(s_aev, s_aev + 1, sizeof s_aev[0] * (NEV_QUEUE - 1)); s_naev--; }
+    memset(&s_aev[s_naev], 0, sizeof s_aev[0]);
+    s_aev[s_naev].e.char_id = (uint8_t)c;
+    s_aev[s_naev].e.kind = kind;
+    s_aev[s_naev].e.seq = ++s_evSeq;
+    s_aev[s_naev].e.value = value;
+    s_aev[s_naev].e.tick = s_tick;
+    s_naev++;
+}
+
+static void *__fastcall cap_sfx(uint32_t id, int x, int y, float vol)
+{
+    if (s_capRec && id) cap_event(NEV_VOICE, id);
+    return ((SfxFn)RF4(NPC_RVA_Sfx_PlayAtWorldPos))(id, x, y, vol);
+}
+
+static void __fastcall cap_emote(void *actor, int icon)
+{
+    if (s_capRec && icon > 0 && actor == AT(void *, s_capRec, R_ACTOR)) cap_event(NEV_EMOTE, (uint32_t)icon);
+    ((EmoteFn)RF4(NPC_RVA_Actor_ShowEmote))(actor, icon);
+}
+
+/* authority (auth_send): the queued events into the message, each NEV_SENDS times; returns the count */
+static int auth_events(NpcEvent *dst)
+{
+    int i, k = 0, n = 0;
+    for (i = 0; i < s_naev; i++) {
+        if (s_tick - s_aev[i].e.tick > NEV_STALE) continue;   /* not sent in time (a fade): dropped */
+        if (k < NPC_MAX_EVENTS) { dst[k++] = s_aev[i].e; s_aev[i].sends++; }
+        if (s_aev[i].sends < NEV_SENDS) s_aev[n++] = s_aev[i];
+    }
+    s_naev = n;
+    return k;
+}
+
+/* mirror: play the authority's events whose tick the play clock has reached */
+static void events_tick(int fok)
+{
+    int i, n = 0;
+    for (i = 0; i < s_nmev; i++) {
+        const NpcEvent *e = &s_mev[i];
+        uint8_t *a;
+        Hook *h;
+        if (!s_playValid || (double)e->tick > s_play) { s_mev[n++] = *e; continue; }   /* not yet */
+        a = (fok && s_play - (double)e->tick <= NEV_STALE) ? town_actor(e->char_id) : NULL;
+        h = a ? hook_of(a) : NULL;
+        if (!h || h->orphan || h->mode != MODE_FOLLOW) { s_evSkipped++; continue; }
+        __try {
+            if (e->kind == NEV_VOICE) ((SfxFn)RF4(NPC_RVA_Sfx_PlayAtWorldPos))(e->value, AT(int32_t, a, A_X), AT(int32_t, a, A_Y), 1.0f);
+            else if (e->kind == NEV_EMOTE && e->value < 64) ((EmoteFn)RF4(NPC_RVA_Actor_ShowEmote))(a, (int)e->value);
+            s_evPlayed++;
+        } __except (EXCEPTION_EXECUTE_HANDLER) { s_evSkipped++; }
+    }
+    s_nmev = n;
+    if (s_tick - s_evLogAt >= 1800 && (s_evPlayed || s_evSkipped || s_chatQuiet)) {
+        mp_log("npcs: greetings/chats: %u of the authority's played here, %u dropped, %u local starts skipped (last 30 s)",
+               s_evPlayed, s_evSkipped, s_chatQuiet);
+        s_evPlayed = s_evSkipped = s_chatQuiet = 0;
+        s_evLogAt = s_tick;
+    }
+}
+
+/* ---------------------------------------------------------------- "is X here" script checks
+ * Villager talks ask whether other villagers are around before a joint line: IsNpcGroupPresentNearby
+ * (ops 240/241, 2604 uses in the shipped talk banks), IsNpcGroupFreeToComment (257/258, 2807),
+ * IsNpcOnPlayerMap (338, 1093), IsNpcActorPresent (282). They test the record's actor (+64) or its room
+ * (Npc_GetCurrentScheduleId +0x227230: actor +84, else record +188), so a town copy hidden here (MODE_HIDE:
+ * the authority does not have it on this map, or another player has it) still counted, and the talk
+ * addressed an invisible villager. The handlers are wrapped in g_sceneActionHandlerTable: after the
+ * original, a result of 1 becomes 0 when a villager it asked about is hidden here. Only while no scene of
+ * this PC's own runs (mp_local_scene(0): a plain villager talk, primary banks < 48 or > 224): a scene here
+ * puts every villager into PASS (shown), so there they count as before. Only 1 -> 0, never the reverse;
+ * id 0 (the spouse, GF_REG_WIFE_ID) is not looked at; the map-id queries (226-228, 339) are unchanged. */
+typedef char (__fastcall *OpFn)(void *ctx, uint8_t *vm);
+static OpFn s_hereOrig[sizeof k_hereOps / sizeof k_hereOps[0]];
+static uint32_t s_hereLogAt;
+
+/* script argument k as the handlers read it: n = vm +52, args = vm +40, count = args[n-1], arg k = args[n-2k-3] */
+static int op_arg(const uint8_t *vm, uint32_t k, uint32_t *out)
+{
+    uint32_t n = AT(uint32_t, vm, 52), cnt;
+    const uint32_t *args = AT(const uint32_t *, vm, 40);
+    if (!n || !args) return 0;
+    cnt = args[n - 1];
+    if (n < 2 * cnt + 1 || k >= cnt) return 0;
+    *out = args[n - 2 * k - 3];
+    return 1;
+}
+
+static char here_call(int i, void *ctx, uint8_t *vm, uint32_t first)
+{
+    char r = s_hereOrig[i](ctx, vm);
+    uint32_t k, c;
+    if (!s_okHere || !vm || AT(uint32_t, vm, 64) != 1 || !mp_others_present() || mp_local_scene(0)) return r;
+    __try {
+        for (k = first; op_arg(vm, k, &c); k++) {
+            if (c == 0 || c >= NPC_CHARS || !npcs_villager_hidden((uint16_t)c)) continue;
+            AT(uint32_t, vm, 64) = 0;
+            if (s_tick - s_hereLogAt >= 60) {
+                s_hereLogAt = s_tick;
+                mp_log("npcs: script op %u: villager %u is hidden here; answered \"not here\"", k_hereOps[i].op, c);
+            }
+            break;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return r;
+}
+static char __fastcall here_240(void *c, uint8_t *v) { return here_call(0, c, v, 1); }
+static char __fastcall here_241(void *c, uint8_t *v) { return here_call(1, c, v, 1); }
+static char __fastcall here_257(void *c, uint8_t *v) { return here_call(2, c, v, 0); }
+static char __fastcall here_258(void *c, uint8_t *v) { return here_call(3, c, v, 0); }
+static char __fastcall here_282(void *c, uint8_t *v) { return here_call(4, c, v, 0); }
+static char __fastcall here_338(void *c, uint8_t *v) { return here_call(5, c, v, 0); }
+
+/* every site is byte-checked (hook_call: the call's target; patch_bytes: the table slot's handler) */
+static void chat_install(void)
+{
+    static const struct { uint32_t site, target; void *fn; } calls[] = {
+        { NPC_SITE_Greet,    NPC_RVA_NpcAi_TickProximityGreeting,     (void *)greet_hook },
+        { NPC_SITE_Chat,     NPC_RVA_Npc_TickSocialChatWithNearbyNpc, (void *)chat_hook },
+        { NPC_SITE_NpcGreet, NPC_RVA_NpcAi_TickNpcToNpcGreeting,      (void *)npc_greet_hook },
+        { NPC_SITE_Scan,     NPC_RVA_NpcAi_ScanForNearbyVillager,     (void *)scan_hook },
+    };
+    static void *const hereFn[] = { (void *)here_240, (void *)here_241, (void *)here_257, (void *)here_258, (void *)here_282, (void *)here_338 };
+    static const uint8_t sigSfx[10]   = { 0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x6C,0x24,0x18 };
+    static const uint8_t sigEmote[10] = { 0x48,0x89,0x5C,0x24,0x10,0x57,0x48,0x81,0xEC,0xB0 };
+    int i, ok = 0, nc = (int)(sizeof calls / sizeof calls[0]);
+    for (i = 0; i < nc; i++) ok += hook_call(calls[i].site, calls[i].target, calls[i].fn);
+    s_okChat = ok == nc;
+    if (ok != nc) mp_log("npcs: greeting/chat hooks %d/%d; villagers' greetings and chats may run on every PC", ok, nc);
+    if (memcmp(RF4(NPC_RVA_Sfx_PlayAtWorldPos), sigSfx, sizeof sigSfx) || memcmp(RF4(NPC_RVA_Actor_ShowEmote), sigEmote, sizeof sigEmote)) {
+        mp_log("npcs: Sfx_PlayAtWorldPos / Actor_ShowEmote have unexpected bytes; the authority's greetings and chats are not sent");
+    } else {
+        int n = 0;
+        for (i = 0; i < (int)(sizeof k_sfxSites / sizeof k_sfxSites[0]); i++) n += hook_call(k_sfxSites[i], NPC_RVA_Sfx_PlayAtWorldPos, (void *)cap_sfx);
+        for (i = 0; i < (int)(sizeof k_emoteSites / sizeof k_emoteSites[0]); i++) n += hook_call(k_emoteSites[i], NPC_RVA_Actor_ShowEmote, (void *)cap_emote);
+        s_okCap = n > 0;
+        if (n != (int)(sizeof k_sfxSites / sizeof k_sfxSites[0] + sizeof k_emoteSites / sizeof k_emoteSites[0]))
+            mp_log("npcs: greeting/chat capture hooks %d/%d", n, (int)(sizeof k_sfxSites / sizeof k_sfxSites[0] + sizeof k_emoteSites / sizeof k_emoteSites[0]));
+    }
+    for (i = 0, ok = 0; i < (int)(sizeof k_hereOps / sizeof k_hereOps[0]); i++) {
+        uint64_t expect = (uint64_t)(uintptr_t)RF4(k_hereOps[i].rva), with = (uint64_t)(uintptr_t)hereFn[i];
+        char what[48];
+        s_hereOrig[i] = (OpFn)RF4(k_hereOps[i].rva);
+        wsprintfA(what, "script op %u handler", k_hereOps[i].op);
+        if (patch_bytes(NPC_RVA_SceneActionTable + 8u * k_hereOps[i].op, (const uint8_t *)&expect, (const uint8_t *)&with, 8, what)) ok++;
+    }
+    s_okHere = ok > 0;
+    if (ok != (int)(sizeof k_hereOps / sizeof k_hereOps[0])) mp_log("npcs: \"is X here\" op hooks %d/%d", ok, (int)(sizeof k_hereOps / sizeof k_hereOps[0]));
+    mp_log("npcs: greetings/chats %s, sent %s, \"is X here\" checks %s", s_okChat ? "local off on mirrors" : "unchanged",
+           s_okCap ? "on" : "off", s_okHere ? "on" : "off");
 }
 
 /* ---------------------------------------------------------------- authority: capture and send */
@@ -1040,7 +1334,8 @@ static void auth_send(void)
     hd->tick = s_tick;
     hd->roster = roster;
     hd->full = (uint8_t)full;
-    send_room(0, buf, (int)(sizeof *h + sizeof *hd) + n * (int)sizeof(NpcState));
+    hd->events = (uint8_t)auth_events((NpcEvent *)(st + n));
+    send_room(0, buf, (int)(sizeof *h + sizeof *hd) + n * (int)sizeof(NpcState) + hd->events * (int)sizeof(NpcEvent));
 }
 
 /* ---------------------------------------------------------------- local talk */
@@ -1417,6 +1712,7 @@ int npcs_install(uint8_t msg_type)
     for (i = 0; i < NPC_CHARS; i++) s_chr[i].heldBy = -1;
     memset(s_owner, NPC_NOBODY, sizeof s_owner);
     s_ok = 1;
+    chat_install();
     mp_log("npcs: installed (state %u bytes, message up to %d; spawning %s)", (unsigned)sizeof(NpcState), NPC_MSG_MAX, s_spawnOn ? "on" : "off");
     return 1;
 }
@@ -1466,6 +1762,8 @@ void npcs_tick(void)
     busy_tick(role, streamFrom);
     if (role == 2) advance_clock();
     modes_tick(role, fok, room);
+    if (role == 2) events_tick(fok);
+    else s_nmev = 0;
     minimap_tick(1);
     if (role == 1 && fok && mp_map_others() > 0 && s_tick % NPC_SEND_EVERY == 0) auth_send();
 }

@@ -12,6 +12,9 @@
  * local game, and the authority is told (NK_BUSY); the authority freezes its villager (schedule task
  * parked, idle pose, turned toward the talker's puppet) until the talk ends, so every PC sees it stop.
  *
+ * Greetings and chats: a mirror's own schedule AI starts none for a villager it follows or hides; the
+ * authority's voices and emote balloons ride in NK_STATES (NpcEvent) and play on the mirrors.
+ *
  * Parties: a villager in a player's party is that player's companion (companions.c shows it to the
  * others). The host keeps one owner per villager (NK_PARTY in, NK_OWNERS out); every PC hides its own
  * town copy of a villager another player owns; a PC that recruited a villager someone else already
@@ -54,7 +57,8 @@ typedef struct {
     uint32_t tick;       /* authority tick (stamp) */
     uint64_t roster;     /* bit c = villager c is on the map on the authority (streamed) */
     uint8_t  full;       /* 1 = every rostered villager is in this message */
-    uint8_t  reserved[3];
+    uint8_t  events;     /* NpcEvents after the states (0 from builds before 2026-10-21, whose receivers ignore them) */
+    uint8_t  reserved[2];
 } NpcStatesHead;         /* 16 bytes */
 
 typedef struct {
@@ -77,6 +81,19 @@ typedef struct {
     uint16_t held_item;  /* item id the villager holds (actor +0x108 an item actor: its record +380 & 0x7FF), 0 none */
 } NpcState;              /* 40 bytes */
 
+/* NK_STATES trailer: hdr.events x NpcEvent after the states. A greeting or chat of the authority's
+ * schedule AI (a voice or an emote balloon over a villager); each goes out in NEV_SENDS messages in a
+ * row (the channel is unreliable), and the mirrors play it once (seq) when their play clock reaches tick. */
+enum { NEV_VOICE = 1,    /* value = sound id: Sfx_PlayAtWorldPos (+0xA4770) at the villager */
+       NEV_EMOTE };      /* value = emote icon: Actor_ShowEmote (+0xA52E0) on the villager */
+typedef struct {
+    uint8_t  char_id;
+    uint8_t  kind;       /* NEV_* */
+    uint16_t seq;        /* per authority, +1 per event */
+    uint32_t value;
+    uint32_t tick;       /* the authority's tick (the NK_STATES stamp clock) */
+} NpcEvent;              /* 12 bytes */
+#define NPC_MAX_EVENTS 8         /* per NK_STATES message */
 /* NK_BUSY (to = the authority) = hdr + NpcBusy: my player talks with villager char_id (on 1), or
  * stopped (on 0). Re-sent every 60 ticks while it lasts. */
 typedef struct {
@@ -105,7 +122,10 @@ typedef char npc_hdr_size_check[(sizeof(NpcMsgHdr) == 12) ? 1 : -1];
 typedef char npc_head_size_check[(sizeof(NpcStatesHead) == 16) ? 1 : -1];
 typedef char npc_state_size_check[(sizeof(NpcState) == 40) ? 1 : -1];
 typedef char npc_owners_size_check[(sizeof(NpcOwners) == 56) ? 1 : -1];
-#define NPC_MSG_MAX (int)(sizeof(NpcMsgHdr) + sizeof(NpcStatesHead) + NPC_MAX_STATES * sizeof(NpcState))   /* 988 */
+typedef char npc_event_size_check[(sizeof(NpcEvent) == 12) ? 1 : -1];
+#define NPC_MSG_MAX (int)(sizeof(NpcMsgHdr) + sizeof(NpcStatesHead) + NPC_MAX_STATES * sizeof(NpcState) \
+                          + NPC_MAX_EVENTS * sizeof(NpcEvent))   /* 1084 */
+typedef char npc_msg_size_check[(NPC_MSG_MAX <= 1188) ? 1 : -1];   /* NET_MAX_UNREL (net.h): NK_STATES is unreliable */
 
 /* ---------------------------------------------------------------- API (mp.c) */
 /* Once, after monsters_install(), puppet_install() and companions_install(). msg_type = M_NPC.
