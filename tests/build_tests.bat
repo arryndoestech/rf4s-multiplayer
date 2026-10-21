@@ -9,6 +9,7 @@ cl /nologo /W4 chat_test.c ..\src\chat.c /I..\src /Fo..\build\ /Fe:..\build\chat
 cl /nologo /W4 proto_test.c /I..\src /Fo..\build\ /Fe:..\build\proto_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 scenefight_test.c /I..\src /Fo..\build\ /Fe:..\build\scenefight_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 requests_test.c /I..\src /Fo..\build\ /Fe:..\build\requests_test.exe || (echo BUILD FAILED & exit /b 1)
+cl /nologo /W4 events_test.c /I..\src /Fo..\build\ /Fe:..\build\events_test.exe user32.lib || (echo BUILD FAILED & exit /b 1)
 echo BUILT
 set "FAILED="
 ..\build\sidecar_test.exe || set "FAILED=1"
@@ -17,5 +18,6 @@ set "FAILED="
 ..\build\proto_test.exe || set "FAILED=1"
 ..\build\scenefight_test.exe || set "FAILED=1"
 ..\build\requests_test.exe || set "FAILED=1"
+..\build\events_test.exe || set "FAILED=1"
 if defined FAILED (echo TESTS FAILED & exit /b 1)
 echo TESTS PASSED

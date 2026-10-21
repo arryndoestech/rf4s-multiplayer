@@ -235,6 +235,11 @@ static void test_own_bits(void)
     static oside_t h, g1, g2;
     int n;
     CHECK(k_gameFlagsOwn[524] == 0x08 && k_gsfOwn[1] == 0x3F, "own patterns as documented (flag 99, difficulty bits)");
+    /* festivals: the presents (bits 1233..1255) and the group talk (1270, 1271) are per PC, REG_FES_STATUS
+     * (1231..1232) stays shared: bit 1231 is byte 153 bit 7, bit 1232 byte 154 bit 0 */
+    CHECK(k_gameFlagsOwn[153] == 0x7F && k_gameFlagsOwn[154] == 0xFE && k_gameFlagsOwn[155] == 0xFF
+          && k_gameFlagsOwn[156] == 0xFF && k_gameFlagsOwn[157] == 0 && k_gameFlagsOwn[158] == 0xC0,
+          "own patterns as documented (festival presents and group talk; festival phase shared)");
     oside_init(&h, 1, 1); oside_init(&g1, 0, 2); oside_init(&g2, 0, 3);
     CHECK(h.c && g1.c && g2.c, "own bits: create");
     if (!h.c || !g1.c || !g2.c) return;

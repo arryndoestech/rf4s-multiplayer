@@ -267,6 +267,8 @@ static int bank_has(const uint8_t *slot, int type, uint32_t pc, int32_t *maxKey)
 #define SC_REWARD   4   /* items to the player: 423/424 GivePlayerItem, 457/459 reward popups,
                            460 AddRewardItem, 462 GiveRewardItems, 675 ConvertMedalsToGold */
 #define SC_SPAWN    8   /* op 153/154/155 SpawnEventActor(Variant/Ex): a boss room's intro spawns its boss */
+#define SC_FESRANK  0x10 /* op 569 RankFestivalContestants: a festival's results (map bank 48: the judged contests'
+                            warp-arrival results, event 3700, and the arena contests' type 25 results) */
 #define SC_DONE     0x80
 #define SCAN_MAX_STMTS 4096
 #define SCAN_STACK     96
@@ -297,6 +299,7 @@ static int scan_scene(const uint8_t *buf, uint32_t size, uint32_t entry)
                 else if (op == 423 || op == 424 || op == 457 || op == 459 || op == 460 || op == 462 || op == 675)
                     flags |= SC_REWARD;
                 else if (op >= 153 && op <= 155) flags |= SC_SPAWN;
+                else if (op == 569) flags |= SC_FESRANK;
                 pc += 2 * (rd16(buf + pc + 2) + 2);
                 continue;
             }
@@ -375,6 +378,18 @@ static int classify(const uint8_t *vm, EvClass *c)
             c->key = EVK_STORY; c->policy = POL_REFUSE; c->why = "special-item reaction";
         }
     } else if (c->kind == 2) {                          /* map bank */
+        /* the judged contests' results (festivals 8..17): Volkanon's fishing talk at 17:00 and his crop / dish /
+         * craft hand-in (bank 3 types 24 and 4) warp the player to map 48 with event 3700; this warp-arrival
+         * scene (tail bank 48 pc 0x040E, the only type 15 scene with op 569) ranks the player's own entry
+         * (REG_FES_WORK*, the staged item, the fish record: per PC) against rivals rolled here, writes this
+         * PC's own placing registers and gives the prize into this PC's bag. Every entrant runs its own, as
+         * each lobby contestant runs its own results. Gated per scene, a second entrant's arrival was
+         * deferred until the first one's ceremony had ended. */
+        if (bank_has(slot, 15, (uint32_t)c->pc, NULL)
+            && (scene_flags(slot, c->id, (uint32_t)c->pc) & (SC_FESRANK | SC_FESTIVAL)) == SC_FESRANK) {
+            c->why = "judged contest results (this player's own)";
+            return 0;
+        }
         if (bank_has(slot, 6, (uint32_t)c->pc, NULL))       { c->key = c->id; c->policy = POL_DEFER;  c->why = "map enter scene"; }
         else if (bank_has(slot, 15, (uint32_t)c->pc, NULL)) { c->key = c->id; c->policy = POL_DEFER;  c->why = "warp arrival scene"; }
         else if (bank_has(slot, 3, (uint32_t)c->pc, NULL))  { c->key = c->id; c->policy = POL_REFUSE; c->why = "walk-in box scene"; c->box = 1; }
@@ -718,6 +733,19 @@ static int boss_intro(uint8_t *vm, const EvClass *c)
                                                  high nibble the phase (1 at state 1, 2 at state 4) */
 #define GF_REG_FESTA               1196       /* 5 bits: today's festival */
 #define GF_REG_FES_STATUS          1231       /* 2 bits: festival phase */
+#define GF_FLG_FES_ENTRY           1201       /* 1 bit: entered today's judged contest (per PC, k_gameFlagsOwn) */
+#define GF_REG_FES_WORK            1202       /* 9 bits: contest work (per PC) */
+#define GF_REG_FES_WORK_U6         1211       /* 6 bits: contest work 2 (per PC) */
+#define GF_REG_FES_1ST             1226       /* 5 bits each: placings, 24 = no one (per PC) */
+#define GF_REG_FES_2ND             1105
+#define GF_REG_FES_3RD             1110
+#define GF_FLG_FES_PRESENT_FIRST   1233       /* FLG_VIZNAR_FES_PRESENT .. FLG_CHILD_W_FES_PRESENT (1255): per PC */
+#define GF_FLG_FES_PRESENT_LAST    1255
+#define FES_JUDGED_END             18         /* Volkanon's results hour is 17; NpcAi_PerFrameTick closes 8..17 at 18:00 */
+#define RVA_GameFlags_WriteField   0x1D7570   /* (bit, width, mode, value); mode 0 = GameFlags_WritePackedBits, MSB first */
+#define RVA_g_calendarTask         0xE96008   /* Task_t*: work +0xB0 = {sec Q12, minute, hour, day 1..30, season, year} */
+#define SITE_FesTalkPhase          0x1F9538   /* Npc_DispatchPendingOrDateGatedEvent (+0x1F94E0): a villager's festival
+                                                 talk on a festival day, type 23 + REG_FES_STATUS */
 #define LOBBY_MAX        (60 * 60)            /* host: the contest starts at the latest this long after the first joiner */
 #define LOBBY_GUEST_MAX  (LOBBY_MAX + 20 * 60) /* a joiner with no start from the host runs anyway (fail open) */
 #define LOBBY_NOTE       60                   /* host: lobby notes this often */
@@ -980,6 +1008,101 @@ static int fes_phase_scene(uint8_t *vm, const EvClass *c)
     return c->kind == 2 && slot && (bank_has(slot, 24, (uint32_t)c->pc, NULL) || bank_has(slot, 25, (uint32_t)c->pc, NULL));
 }
 
+/* ---- festival days beyond the contests (DESIGN.md section 13, "Festival days")
+ *
+ * Judged fishing contests (festivals 8..11): a player registers with Volkanon in the day (FLG_FES_ENTRY, per
+ * PC) and talks to him again at 17:00 for the results (warp 3700, above). The results scene sets the shared
+ * REG_FES_STATUS to 2; that reached the other entrants at once, so their Volkanon answered with his "after"
+ * lines (Npc_DispatchPendingOrDateGatedEvent resolves the talk as type 23 + REG_FES_STATUS) and they never got
+ * their results or prize. For an entrant not judged yet, before 18:00 (when every PC's NpcAi_PerFrameTick
+ * closes the festival itself), the festival talk is resolved with phase 1: the flag reads 1 for that call
+ * only (its dword is put back as it was; the sync never sees it). Pure: tests/events_test.c. */
+static int fes_judged_waiting(int festa, int entry, int status, int hour)
+{
+    return festa >= 8 && festa <= 11 && entry == 1 && status == 2 && hour < FES_JUDGED_END;
+}
+
+/* The game day of a clock reading: a day starts at 6:00 (Day_OnAdvance, Calendar_TimeAdvance call +0x85815). */
+static int32_t fes_day_key(uint32_t day, uint32_t season, uint32_t year, uint32_t hour)
+{
+    int32_t k = ((int32_t)year * 4 + (int32_t)season) * 30 + (int32_t)day - 1;
+    return hour < 6 ? k - 1 : k;
+}
+
+typedef char (__fastcall *WriteFieldFn)(int bit, int width, char mode, int value);
+static void write_flag(int bit, int width, int value)
+{
+    if (RF4V(void *, RVA_g_gameFlagsBuffer)) ((WriteFieldFn)RF4(RVA_GameFlags_WriteField))(bit, width, 0, value);
+}
+static uint32_t *flag_dword(int bit)   /* the u32 of the flag bits holding bit (GameFlags_WritePackedBits' layout) */
+{
+    uint8_t *buf = RF4V(uint8_t *, RVA_g_gameFlagsBuffer), *bits;
+    return buf && (bits = *(uint8_t **)(buf + 8)) ? (uint32_t *)bits + (bit >> 5) : NULL;
+}
+static const uint32_t *clock_work(void)
+{
+    uint8_t *task = RF4V(uint8_t *, RVA_g_calendarTask);
+    return task ? *(const uint32_t **)(task + TASK_WORK_BUFFER) : NULL;
+}
+
+static char __fastcall fes_talk_hook(uint32_t *out, void *base, unsigned int slot, int sub)
+{
+    static uint32_t loggedAt;
+    const uint32_t *w = clock_work();
+    uint32_t *dw = flag_dword(GF_REG_FES_STATUS), save;
+    int festa;
+    char r;
+    if (!others() || !w || !dw || (festa = read_flag(GF_REG_FESTA, 5)) != sub
+        || !fes_judged_waiting(festa, read_flag(GF_FLG_FES_ENTRY, 1), read_flag(GF_REG_FES_STATUS, 2), (int)w[2]))
+        return ((PhaseFn)RF4(RVA_FesResolvePhase))(out, base, slot, sub);
+    save = *dw;
+    write_flag(GF_REG_FES_STATUS, 2, 1);
+    if (read_flag(GF_REG_FES_STATUS, 2) != 1) { *dw = save; return ((PhaseFn)RF4(RVA_FesResolvePhase))(out, base, slot, sub); }
+    r = ((PhaseFn)RF4(RVA_FesResolvePhase))(out, base, slot, sub);
+    *dw = save;
+    if (!loggedAt || elapsed(loggedAt, 600)) {
+        loggedAt = now() | 1;
+        mp_log("events: festival %d: this player's judged results are still due (another player's are over); festival talk uses phase 1", festa);
+    }
+    return r;
+}
+
+/* A guest's own festival registers (k_gameFlagsOwn) never got the game's morning reset: Day_OnAdvance's
+ * event checks (+0x1F0C00: REG_FES_1ST..3RD = 24, FLG_FES_ENTRY = 0) are the host's, and the global morning
+ * scene (type 8, game event 12: FLG_FES_ENTRY, REG_FES_WORK / _U6 and the 23 FLG_*_FES_PRESENT = 0) is queued
+ * only while g_sceneAuxControlFlags (+0xE3CB88) bit 0x10 is clear, which only those event checks clear. A
+ * guest kept yesterday's entry (no new registration, results from an old count) and every villager's
+ * festival present stayed given. A synced guest resets them itself when the game day changes, and when it
+ * joins a world (they came from the host's save). REG_FES_WORK / _U6 are reset every morning (the game
+ * does it on festival mornings; nothing reads them on other days). */
+static struct { int seen; int32_t key; } s_gm;
+
+static void fes_own_morning(const char *why)
+{
+    int b;
+    write_flag(GF_FLG_FES_ENTRY, 1, 0);
+    write_flag(GF_REG_FES_WORK, 9, 0);
+    write_flag(GF_REG_FES_WORK_U6, 6, 0);
+    write_flag(GF_REG_FES_1ST, 5, 24);
+    write_flag(GF_REG_FES_2ND, 5, 24);
+    write_flag(GF_REG_FES_3RD, 5, 24);
+    for (b = GF_FLG_FES_PRESENT_FIRST; b <= GF_FLG_FES_PRESENT_LAST; b++) write_flag(b, 1, 0);
+    mp_log("events: this player's festival registers and festival presents reset (%s)", why);
+}
+
+static void tick_guest_morning(void)
+{
+    const uint32_t *w;
+    int32_t key;
+    if (mp_is_host() || !others() || !RF4V(void *, RVA_g_gameFlagsBuffer) || !(w = clock_work())) return;
+    key = fes_day_key(w[3], w[4], w[5], w[2]);
+    if (!s_gm.seen) { s_gm.seen = 1; s_gm.key = key; fes_own_morning("joined the host's world"); }
+    else if (key != s_gm.key) {
+        if (key > s_gm.key) fes_own_morning("new day");
+        s_gm.key = key;
+    }
+}
+
 static void tick_fes(void)
 {
     if (s_fes.state == FS_WAIT) {
@@ -1013,9 +1136,10 @@ static void fes_install(void)
     s_fesOk = patch_bytes(RVA_SceneActionTable + 8u * FES_OP, (const uint8_t *)&expect, (const uint8_t *)&with, 8,
                           "script op 559 (festival lobby)");
     n = hook_call(SITE_FesResolvePhase, RVA_FesResolvePhase, (void *)fes_phase_hook)
-      + hook_call(SITE_FesReadStatus, RVA_GameFlags_ReadField, (void *)fes_status_hook);
+      + hook_call(SITE_FesReadStatus, RVA_GameFlags_ReadField, (void *)fes_status_hook)
+      + hook_call(SITE_FesTalkPhase, RVA_FesResolvePhase, (void *)fes_talk_hook);
     if (!s_fesOk) mp_log("events: op 559 not hooked; festival contests stay one player at a time");
-    if (n != 2) mp_log("events: festival phase hooks %d/2", n);
+    if (n != 3) mp_log("events: festival phase hooks %d/3", n);
 }
 
 /* ------------------------------------------------------------------ the gate */
@@ -1438,6 +1562,7 @@ void events_tick(void)
     tick_running();
     tick_defer();
     tick_fes();
+    tick_guest_morning();
     if (mp_is_host()) { tick_host(); tick_lobby(); }
 }
 
@@ -1473,6 +1598,7 @@ void events_reset(void)
     memset(s_scanCache, 0, sizeof s_scanCache);   /* banks may have been hot-reloaded */
     memset(&s_fes, 0, sizeof s_fes);   /* a scene still held at op 559 starts its contest at its next step */
     memset(&s_lob, 0, sizeof s_lob);
+    memset(&s_gm, 0, sizeof s_gm);     /* the next world (or the next sync after a host change) resets the own festival bits */
     s_busyMask = 0;
     if (s_testArmed == 1) s_testArmed = 0;   /* re-arm the pretend holder for the next world */
 }
