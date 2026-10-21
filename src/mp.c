@@ -49,6 +49,7 @@
 int  chests_install(void);   /* chests.c */
 void chests_tick(void);
 void chests_on_message(int from, const uint8_t *msg, int len);
+int  requests_install(void);   /* requests.c */
 #include "version.h"
 
 uint8_t *g_base;
@@ -2600,6 +2601,7 @@ void mp_init(void)
     barnsync_install();
     if (!grounditems_install()) mp_log("shared ground items disabled");
     chests_install();
+    requests_install();
     charmodel_install();
     sleep_install();
     mp_log("hooks installed");

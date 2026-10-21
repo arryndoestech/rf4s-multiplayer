@@ -2081,6 +2081,9 @@ static Mir *mir_by_actor(const uint8_t *a)
     for (i = 0; i < MAX_MIR; i++) if (s_mir[i].actor == a) return &s_mir[i];
     return NULL;
 }
+/* requests.c: is this actor one of this PC's mirrors (alive or killed and not destroyed yet)? Its
+ * defeat cleanup is a copy of the authority's kill. */
+int monsters_is_mirror_actor(const void *actor) { return mir_by_actor((const uint8_t *)actor) != NULL; }
 static Mir *mir_free(void)
 {
     int i;
