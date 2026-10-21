@@ -38,7 +38,7 @@
  * AnimEvent_Op43_TriggerEffectKind +0xAC940, its g_animEventOpHandlerTable entry is replaced) is streamed as
  * (kind, level, facings, RNG) and cast again on the puppet with Effect_ApplyByKindAndSpawn (+0xECEC0), as
  * monsters.c replays a monster's projectiles on its mirrors. Visual only: companions_pair_filter, called
- * first by pvp.c's pair handler, rejects every hit volume whose owner chain leads to a companion puppet, and
+ * first by pvp.c's pair handler, rejects every hit volume owned in a companion puppet's task subtree, and
  * the kinds that act on other actors without hit volumes are never replayed (fx_replayable).
  * companions_install() checks the first bytes of every function used. */
 #include <windows.h>
@@ -187,7 +187,6 @@ static const uint8_t s_pvpPairPatch[7] = {0x48,0x8B,0xCB,0x48,0x8B,0xD7,0xE8};  
 #define SF_PARTY       0x200u
 #define SF_RIDING      0x4000u
 #define SF_PLAYER      0x1u
-#define SF_PROJECTILE  0x100u     /* a projectile / effect actor: its owner is its parent task's actor */
 #define SF_RIDDEN      0x8000u    /* Effect_ApplyByKindAndSpawn pays RP / gives XP to a ridden caster's +264 rider */
 #define HV_OWNER       0x90       /* hit volume: owner actor */
 
@@ -785,9 +784,9 @@ static void apply_sfx(Act *e, uint8_t *a, const CompState *s, uint32_t su)
  * hidden. A puppet has no player bit, so no RP is paid and no XP given here. Everything it spawns is a child of
  * the puppet's task (dies with it) and visual only:
  *   - companions_pair_filter (pvp.c's pair handler calls it before anything else) rejects every pair whose
- *     attacker volume's owner chain (projectile parents, as Combat_ResolveHit) leads to a companion puppet:
- *     no damage, heal, knockback, status, push or friendly-fire hit from it, nothing recorded; and every pair
- *     whose target volume is such an effect's (the local player's sword cannot hit a visual projectile).
+ *     attacker volume's owner is a companion puppet or in its task subtree (puppet_depth): no damage, heal,
+ *     knockback, status, push or friendly-fire hit from it, nothing recorded; and every pair whose target
+ *     volume's owner is in that subtree (the local player's sword cannot hit a visual projectile).
  *     Target-side handlers (volume +0xA0, called by Hit_InvokePairHandlersAndRecordRecentHitId after +0x98)
  *     are not filtered: no combat code installs one (a scan of the lea + mov [reg+0A0h] stores finds only menu
  *     widgets; the same scan for +0x98 finds Combat_ResolveHit, the Slot90 / Slot166 hit handlers, ...).
@@ -825,32 +824,34 @@ static int fx_replayable(uint16_t k)
     return 1;
 }
 
-/* the actor a hit volume's owner resolves to through projectile parents (monsters.c's resolve_owner, as
- * Combat_ResolveHit), and how many projectile hops that took */
-static uint8_t *volume_owner(const uint8_t *vol, int *hops)
+/* How many task levels above a hit volume's owner the task of a companion puppet is (0 = the puppet owns
+ * it), -1 = none. Every volume in the pool belongs to an actor (HitTask_RegisterChildTaskInChannels +0x243000
+ * is called for combat volumes only by Actor_PostTickEnvironmentalAndStatusDamage +0xA0530), and everything a
+ * replayed cast makes is in the puppet's task subtree: effect actors (status 0x100, Combat_ResolveHit's
+ * projectile chain), the action tasks between them (not actors, which that chain does not cross) and their
+ * children. So the task-parent walk (+0x58) catches what the projectile chain would miss. */
+static int puppet_depth(const uint8_t *vol)
 {
-    uint8_t *a = NULL;
-    int i = 0;
+    int d = -1, i, k;
     __try {
-        a = AT(uint8_t *, vol, HV_OWNER);
-        for (; i < 4 && a && (AT(uint32_t, a, A_STATUS) & SF_PROJECTILE); i++) {
-            uint8_t *task = AT(uint8_t *, a, A_TASK), *parent = task ? AT(uint8_t *, task, T_PARENT) : NULL;
-            a = parent ? AT(uint8_t *, parent, T_WORK) : NULL;
+        uint8_t *o = AT(uint8_t *, vol, HV_OWNER), *t = o ? AT(uint8_t *, o, A_TASK) : NULL;
+        for (i = 0; t && i < 10 && d < 0; i++) {
+            uint8_t *w = AT(uint8_t *, t, T_WORK);
+            for (k = 0; k < MAX_ACT; k++) if (s_act[k].actor && s_act[k].actor == w) { d = i; break; }
+            t = AT(uint8_t *, t, T_PARENT);
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) { a = NULL; }
-    *hops = i;
-    return a;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { d = -1; }
+    return d;
 }
 
 int companions_pair_filter(void *av, void *bv)
 {
-    uint8_t *o;
-    int hops, i, any = 0;
+    int i, any = 0;
     if (!s_ok || !av || !bv) return 0;
     for (i = 0; i < MAX_ACT && !any; i++) if (s_act[i].actor) any = 1;   /* no companion puppet: nothing to do */
     if (!any) return 0;
-    if ((o = volume_owner((const uint8_t *)av, &hops)) != NULL && act_of(o)) return 1;
-    if ((o = volume_owner((const uint8_t *)bv, &hops)) != NULL && hops > 0 && act_of(o)) return 1;
+    if (puppet_depth((const uint8_t *)av) >= 0) return 1;   /* the attacker is the puppet's or in its subtree */
+    if (puppet_depth((const uint8_t *)bv) > 0) return 1;    /* the target is in its subtree (not monsters.c's hurt volume) */
     return 0;
 }
 

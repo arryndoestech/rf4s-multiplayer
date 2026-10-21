@@ -29,7 +29,7 @@
  * voice functions) are replayed at the puppet.
  * v4: the attack effects of a party-slot companion (attack-timeline op 43, Effect_ApplyByKindAndSpawn) are
  * replayed on its puppet, visual only: companions_pair_filter (called first in pvp.c's pair handler) keeps
- * every hit volume whose owner chain leads to a companion puppet from hitting or healing anything here,
+ * every hit volume owned in a companion puppet's task subtree from hitting or healing anything here,
  * and the kinds that act without hit volumes (broadcasts, summons, ...) are never replayed. */
 #pragma once
 #include <stdint.h>
@@ -139,9 +139,9 @@ void *companions_actor(int peer, int slot);
 void *companions_hp(int peer, int slot, float *frac);
 /* pvp.c's pair handler (Hit_InvokePairHandlersAndRecordRecentHitId's +0x98 call, a = attacker volume, b =
  * target volume), before anything else (v4): 1 = the pair belongs to a companion puppet's replayed effect and
- * must not count (return "handled, not a hit"): a's owner chain (HV_OWNER +0x90, through projectile parents)
- * leads to a companion puppet, or b's does through at least one projectile (monsters.c's ch0 hurt volume of a
- * companion puppet is owned by the puppet itself and still takes the authority's monster hits). 0 = not ours. */
+ * must not count (return "handled, not a hit"): a's owner (HV_OWNER +0x90) is a companion puppet or in its
+ * task subtree, or b's owner is in that subtree below the puppet (monsters.c's ch0 hurt volume of a companion
+ * puppet is owned by the puppet itself and still takes the authority's monster hits). 0 = not ours. */
 int  companions_pair_filter(void *a, void *b);
 /* Wherever puppet_world_unloading() is called: forget everything, touch nothing. */
 void companions_world_unloading(void);
