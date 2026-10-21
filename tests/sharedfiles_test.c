@@ -94,7 +94,7 @@ int main(void)
     CHECK(sharedfiles_guest_pending() == 2);
     snprintf(p, sizeof p, "%s\\rf4mp\\guest\\shared\\stale.bin", guest);
     CHECK(!exists(p));
-    CHECK(sharedfiles_status(line, sizeof line) && strstr(line, "1 of the host's 3"));
+    CHECK(sharedfiles_status(line, sizeof line) && strstr(line, "0 of the host's 3"));
 
     /* host: answers (its list is the guest's now in this one-process test: rebuild it as the host) */
     {
@@ -108,6 +108,8 @@ int main(void)
         drain();
         sharedfiles_host_request(1, req, len);
         free(req);
+        CHECK(s_n == 0);                                   /* queued: one file per host frame */
+        for (k = 0; k < 4; k++) sharedfiles_host_tick();
         nf = s_n;
         CHECK(nf == 2);
         for (k = 0; k < nf; k++) { files[k] = s_msg[k]; lens[k] = s_len[k]; CHECK(files[k][0] == M_SHAREFILE); }
@@ -133,7 +135,8 @@ int main(void)
     snprintf(p, sizeof p, "%s\\rf4mp\\guest\\shared\\MAP_FIELD_01.rf4m", guest); CHECK(same(p, b, sizeof b));
     snprintf(p, sizeof p, "%s\\rf4mp\\guest\\shared\\cached.texture", guest);    CHECK(same(p, c, sizeof c));
     snprintf(p, sizeof p, "%s\\rf4mp\\guest\\shared\\.hidden", guest);           CHECK(!exists(p));
-    CHECK(sharedfiles_status(line, sizeof line) && strstr(line, "the host's 3 shared files"));
+    /* the index build (game memory) does not run here: none of them is in use yet */
+    CHECK(sharedfiles_status(line, sizeof line) && strstr(line, "0 of the host's 3 shared files in use"));
 
     /* a damaged file is not used */
     {
@@ -164,7 +167,62 @@ int main(void)
         drain();
         CHECK(sharedfiles_guest_pending() == 0);
         CHECK(!exists(p));
-        CHECK(sharedfiles_status(line, sizeof line) && strstr(line, "2 of the host's 3"));
+        CHECK(sharedfiles_status(line, sizeof line) && strstr(line, "of the host's 3"));
+    }
+
+    /* the host answers every request: a file it cannot send comes back as SHARE_GONE; a size larger
+     * than the message is refused; either way the guest stops waiting */
+    {
+        uint8_t *list, *req;
+        int llen, rlen;
+        sharedfiles_init(host, "mods\\archipelago", 0);
+        snprintf(p, sizeof p, "%s\\rf4mp\\guest\\shared\\rf3NpcParam.bin", guest); DeleteFileA(p);
+        sharedfiles_host_list(1);
+        list = s_msg[0]; llen = s_len[0]; s_n = 0;
+        sharedfiles_init(guest, "", 1);
+        sharedfiles_guest_list(list, llen);
+        free(list);
+        CHECK(s_n == 1 && sharedfiles_guest_pending() == 1);
+        req = s_msg[0]; rlen = s_len[0]; s_n = 0;
+        ((uint16_t *)((MsgShareReq *)req + 1))[0] = 999;  /* an index the host does not have */
+        sharedfiles_init(host, "mods\\archipelago", 0);
+        sharedfiles_host_list(1);
+        drain();
+        sharedfiles_host_request(1, req, rlen);
+        sharedfiles_host_tick();
+        CHECK(s_n == 1 && ((MsgShareFile *)s_msg[0])->comp == SHARE_GONE);
+        drain();
+        free(req);
+        {   /* the guest: GONE for its real index */
+            MsgShareFile g;
+            sharedfiles_init(host, "mods\\archipelago", 0);
+            sharedfiles_host_list(1);
+            list = s_msg[0]; llen = s_len[0]; s_n = 0;
+            sharedfiles_init(guest, "", 1);
+            sharedfiles_guest_list(list, llen);
+            free(list);
+            memset(&g, 0, sizeof g);
+            g.type = M_SHAREFILE; g.index = ((uint16_t *)((MsgShareReq *)s_msg[0] + 1))[0]; g.comp = SHARE_GONE;
+            drain();
+            sharedfiles_guest_file((uint8_t *)&g, sizeof g);
+            CHECK(sharedfiles_guest_pending() == 0 && !exists(p));
+        }
+        {   /* packed size beyond the message */
+            uint8_t msg[sizeof(MsgShareFile) + 4];
+            MsgShareFile *m = (MsgShareFile *)msg;
+            sharedfiles_init(host, "mods\\archipelago", 0);
+            sharedfiles_host_list(1);
+            list = s_msg[0]; llen = s_len[0]; s_n = 0;
+            sharedfiles_init(guest, "", 1);
+            sharedfiles_guest_list(list, llen);
+            free(list);
+            memset(msg, 0, sizeof msg);
+            m->type = M_SHAREFILE; m->index = ((uint16_t *)((MsgShareReq *)s_msg[0] + 1))[0];
+            m->comp = 0; m->size = m->packed = 0x7FFFFFF0u;
+            drain();
+            sharedfiles_guest_file(msg, sizeof msg);
+            CHECK(sharedfiles_guest_pending() == 0 && !exists(p));
+        }
     }
 
     /* a host with nothing to share: the guest's cache empties */

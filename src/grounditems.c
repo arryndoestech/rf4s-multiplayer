@@ -591,6 +591,10 @@ static void spot_sweep(void)
         for (k = 0; k < 2; k++) {
             uint8_t *a = spot_item(k);
             if (a && !AT(void *, a, A_CARRIER) && spot_taken(map, AT(int32_t, a, A_X), AT(int32_t, a, A_Y))) {
+                /* +568 bit 4 cleared first, as a pickup does: the manager's next tick then clears its slot
+                 * (and sets the map's taken-today bit, shared anyway); killed with the bit set, the slot
+                 * kept pointing at the freed actor */
+                AT(uint32_t, a, 568) &= ~4u;
                 kill_actor(a);
                 mp_log("ground items: search spot on map %u (%d, %d) was picked up by another player; removed here",
                        map, AT(int32_t, a, A_X) >> 12, AT(int32_t, a, A_Y) >> 12);
@@ -913,6 +917,7 @@ static void track_place(void)
 static void end_sharing(int destroyCopies)
 {
     clear_local(destroyCopies);
+    s_spotMng = NULL;   /* the manager is found again at its next spawn */
     memset(s_ent, 0, sizeof s_ent);
     memset(s_pOn, 0, sizeof s_pOn);
     memset(&s_claim, 0, sizeof s_claim);

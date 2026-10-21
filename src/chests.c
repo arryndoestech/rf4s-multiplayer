@@ -455,12 +455,10 @@ static void carry_message(int from, int kind, const MazeChest *c)
     if (!c || (int16_t)c->chr <= 0 || !(a = crate_by_flag((int16_t)c->chr))) return;
     if (kind == 4) {   /* in flight: drawn where the thrower's PC has it (parked: it cannot be picked up here) */
         int i = carry_of(a);
-        if (i < 0) {
-            slot = puppet_slot_of_player(from);
-            if (slot < 1 || !puppet_actor(slot)) return;
-            carry_start(a, slot);
-            if ((i = carry_of(a)) < 0) return;
-        }
+        /* only an existing carry: the pickup (kind 2) is reliable and comes first, and a flight message
+         * (unreliable) that arrives after the landing (kind 3, reliable) must not park the crate again,
+         * frozen in the air for good */
+        if (i < 0) return;
         s_carry[i].fly = 1;
         s_carry[i].fx = (int32_t)c[0].x << 12;
         s_carry[i].fy = (int32_t)c[0].y << 12;

@@ -13,7 +13,9 @@
 typedef struct { uint8_t type; uint16_t count; } MsgShareList;
 typedef struct { char name[SHARE_NAME]; uint32_t size; uint64_t hash; } ShareEntry;   /* bare file name */
 typedef struct { uint8_t type; uint16_t count; } MsgShareReq;
-/* comp 1 = XPRESS Huffman, size = the unpacked size; hash = FNV-64 of the unpacked bytes */
+/* comp 1 = XPRESS Huffman, size = the unpacked size; hash = FNV-64 of the unpacked bytes;
+ * comp SHARE_GONE = the host cannot send it (no data): the guest stops waiting for it */
+#define SHARE_GONE 0xFF
 typedef struct { uint8_t type; uint16_t index; uint8_t comp; uint32_t size, packed; uint64_t hash; } MsgShareFile;
 #pragma pack(pop)
 
@@ -23,7 +25,8 @@ int  sharedfiles_install(void);                                      /* guest: h
 
 /* host */
 void sharedfiles_host_list(int peer);                                /* send M_SHARELIST (on connect) */
-void sharedfiles_host_request(int peer, const uint8_t *msg, int len);   /* answer an M_SHAREREQ */
+void sharedfiles_host_request(int peer, const uint8_t *msg, int len);   /* queue an M_SHAREREQ's files */
+void sharedfiles_host_tick(void);                                    /* send one queued file per frame */
 
 /* guest, inside the join (mp.c guest_join) */
 void sharedfiles_guest_list(const uint8_t *msg, int len);           /* M_SHARELIST: request what is missing */

@@ -692,7 +692,9 @@ static int guest_join(const char *folder)
     for (;;) {   /* the host sends M_OPTIONS, M_SHARELIST, M_SAVES; the files we ask for come after */
         if (net_poll(&ev)) {
             uint8_t t = ev.type == NET_EV_MSG && ev.len > 0 ? ev.data[0] : 0;
-            start = GetTickCount();   /* 5 minutes from the last message: big files take time */
+            /* 5 minutes from the last message of the join itself (the host's vitals and other unreliable
+             * traffic keep coming and must not keep a stuck join alive) */
+            if (t == M_OPTIONS || t == M_SHARELIST || t == M_SHAREFILE || t == M_SAVES) start = GetTickCount();
             if (ev.type == NET_EV_DISCONNECT) {
                 net_free(ev.data);
                 mp_log("the host left while sending its saves");
@@ -708,10 +710,10 @@ static int guest_join(const char *folder)
                 sharedfiles_guest_file(ev.data, ev.len);
             } else if (t == M_SAVES && savesOk < 0) {
                 savesOk = unpack_saves(folder, ev.data, ev.len);
-            } else if (savesOk >= 0) {
+            } else if (savesOk >= 0 && ev.reliable) {
                 mp_defer_event(&ev);   /* the game loop's (M_HOSTSTATE, ...): it keeps the data */
                 ev.data = NULL;
-            }
+            }   /* unreliable ones (vitals, positions) are stale by the time the game loop runs: dropped */
             if (ev.data) net_free(ev.data);
             if (savesOk >= 0) {
                 int left = sharedfiles_guest_pending();
@@ -1893,6 +1895,7 @@ static void session_frame(void)
     GUARDED("npcs", npcs_tick());
     GUARDED("grounditems", grounditems_tick(0));
     GUARDED("chests", chests_tick());
+    if (cfg.mode == MODE_HOST) GUARDED("sharedfiles", sharedfiles_host_tick());
     GUARDED("emotes", emotes_tick());
     {   /* maze places (monsters.c) */
         MsgPlace pm;

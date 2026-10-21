@@ -58,6 +58,15 @@ static char s_cache[MAX_PATH];                /* guest: <game>\rf4mp\guest\share
 static ShareEntry s_ent[SHARE_MAX];
 static char      *s_path[SHARE_MAX];
 static uint8_t    s_have[SHARE_MAX];          /* guest: the cached copy is the host's */
+/* host: requested files, sent one per frame (a first-time guest of an Archipelago seed asks for tens of
+ * megabytes; read and packed in one go the host's game stood still for seconds) */
+#define SENDQ_MAX 1024
+static struct { uint8_t peer; uint16_t index; } s_sendQ[SENDQ_MAX];
+static int s_sendHead, s_sendN;
+/* host: file hashes by path, size and last write (each connect lists every file; unchanged ones are
+ * not read again) */
+static struct { char *path; uint32_t size; uint64_t mtime, hash; } s_hcache[SHARE_MAX];
+static int s_hcacheN;
 static uint8_t    s_asked[SHARE_MAX];         /* guest: requested, not here yet */
 static int        s_n, s_pending, s_listed, s_active;
 
@@ -132,16 +141,29 @@ static void walk(const char *dir)
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { walk(path); continue; }
         if (s_n >= SHARE_MAX || strlen(fd.cFileName) >= SHARE_NAME || listed(fd.cFileName)) continue;
         {
+            uint64_t mt = (uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32 | fd.ftLastWriteTime.dwLowDateTime;
             uint32_t size = 0;
-            uint8_t *data = read_all(path, &size);
-            if (!data) { mp_log("shared files: cannot read %s", path); continue; }
+            uint64_t hash = 0;
+            int c, hit = 0;
+            for (c = 0; c < s_hcacheN; c++)
+                if (!_stricmp(s_hcache[c].path, path) && s_hcache[c].size == fd.nFileSizeLow && s_hcache[c].mtime == mt) {
+                    size = s_hcache[c].size; hash = s_hcache[c].hash; hit = 1; break;
+                }
+            if (!hit) {
+                uint8_t *data = read_all(path, &size);
+                if (!data) { mp_log("shared files: cannot read %s", path); continue; }
+                hash = fnv64(data, size);
+                free(data);
+                for (c = 0; c < s_hcacheN && _stricmp(s_hcache[c].path, path); c++) {}
+                if (c == s_hcacheN && s_hcacheN < SHARE_MAX) s_hcache[s_hcacheN++].path = _strdup(path);
+                if (c < s_hcacheN) { s_hcache[c].size = size; s_hcache[c].mtime = mt; s_hcache[c].hash = hash; }
+            }
             memset(&s_ent[s_n], 0, sizeof s_ent[s_n]);
             strcpy(s_ent[s_n].name, fd.cFileName);
             s_ent[s_n].size = size;
-            s_ent[s_n].hash = fnv64(data, size);
+            s_ent[s_n].hash = hash;
             s_path[s_n] = _strdup(path);
             s_n++;
-            free(data);
         }
     } while (FindNextFileA(h, &fd));
     FindClose(h);
@@ -179,14 +201,29 @@ void sharedfiles_host_request(int peer, const uint8_t *msg, int len)
     int i;
     if (len < (int)sizeof *q || len < (int)sizeof *q + 2 * q->count) return;
     for (i = 0; i < q->count; i++) {
-        int k = idx[i];
+        if (s_sendN >= SENDQ_MAX) { mp_log("shared files: send queue full; player %d's request cut short", peer + 1); break; }
+        s_sendQ[(s_sendHead + s_sendN) % SENDQ_MAX].peer = (uint8_t)peer;
+        s_sendQ[(s_sendHead + s_sendN) % SENDQ_MAX].index = idx[i];
+        s_sendN++;
+    }
+}
+
+/* the answer for one requested file; every request gets one (SHARE_GONE when it cannot be sent), so
+ * the guest never waits for a file that will not come */
+static void send_one(int peer, int k)
+{
+    {
         uint32_t size = 0, psize = 0;
         uint8_t *data, *packed;
         MsgShareFile *r;
         int n;
         if (k >= s_n || !(data = read_all(s_path[k], &size))) {
-            mp_log("shared files: player %d asked for file %d, which is not readable", peer + 1, k);
-            continue;
+            MsgShareFile g;
+            memset(&g, 0, sizeof g);
+            g.type = M_SHAREFILE; g.index = (uint16_t)k; g.comp = SHARE_GONE;
+            mp_send(peer, 1, &g, sizeof g);
+            mp_log("shared files: player %d asked for file %d, which is not readable; told it", peer + 1, k);
+            return;
         }
         packed = xpress_pack(data, size, &psize);
         n = (int)sizeof *r + (int)(packed ? psize : size);
@@ -202,6 +239,14 @@ void sharedfiles_host_request(int peer, const uint8_t *msg, int len)
         free(packed);
         free(data);
     }
+}
+
+void sharedfiles_host_tick(void)
+{
+    if (!s_sendN) return;
+    send_one(s_sendQ[s_sendHead].peer, s_sendQ[s_sendHead].index);
+    s_sendHead = (s_sendHead + 1) % SENDQ_MAX;
+    s_sendN--;
 }
 
 /* ------------------------------------------------------------------ guest */
@@ -269,10 +314,17 @@ void sharedfiles_guest_file(const uint8_t *msg, int len)
     const MsgShareFile *r = (const MsgShareFile *)msg;
     uint8_t *raw = NULL;
     const uint8_t *p;
+    uint32_t avail;
     int k;
-    if (len < (int)sizeof *r || len < (int)sizeof *r + (int)r->packed || (k = r->index) >= s_n || !s_asked[k]) return;
-    s_asked[k] = 0;
+    if (len < (int)sizeof *r || (k = r->index) >= s_n || !s_asked[k]) return;
+    s_asked[k] = 0;   /* answered, whatever it holds: the join stops waiting for it */
     s_pending--;
+    avail = (uint32_t)len - (uint32_t)sizeof *r;
+    if (r->comp == SHARE_GONE) { mp_log("shared files: the host could not send %s; this PC uses its own", s_ent[k].name); return; }
+    if (r->packed > avail || r->size > SHARE_FILE_MAX || (r->comp != 1 && r->size != r->packed)) {
+        mp_log("shared files: %s arrived malformed; this PC uses its own", s_ent[k].name);
+        return;
+    }
     p = r->comp ? (raw = xpress_unpack((const uint8_t *)(r + 1), r->packed, r->size)) : (const uint8_t *)(r + 1);
     if (p && fnv64(p, r->size) == r->hash && s_path[k] && write_all(s_path[k], p, r->size)) {
         s_have[k] = 1;
@@ -330,10 +382,9 @@ int sharedfiles_install(void)
 
 int sharedfiles_status(char *buf, int n)
 {
-    int i, have = 0;
     if (!s_listed || !s_n) return 0;
-    for (i = 0; i < s_n; i++) have += s_have[i];
-    if (have == s_n) snprintf(buf, n, "Files: the host's %d shared file%s", s_n, s_n > 1 ? "s" : "");
-    else snprintf(buf, n, "Files: %d of the host's %d shared files (the rest are this PC's)", have, s_n);
+    /* what is in the game's index, not what was downloaded: an index built before the join uses none */
+    if (s_active == s_n) snprintf(buf, n, "Files: the host's %d shared file%s", s_n, s_n > 1 ? "s" : "");
+    else snprintf(buf, n, "Files: %d of the host's %d shared files in use (the rest are this PC's)", s_active, s_n);
     return 1;
 }
