@@ -551,6 +551,7 @@ static uint8_t *spawn_body(const PuppetState *s)
     AT(int32_t, a, A_Y) = s->y;
     AT(int32_t, a, A_Z) = s->z;
     AT(uint16_t, a, A_FACING) = s->facing;
+    memcpy(a + A_PREV_POS, a + A_X, 12);
 
     memset(b, 0, sizeof *b);
     b->actor = a;
@@ -1238,6 +1239,10 @@ void puppet_tick(void)
         }
         a = s_body[p->body].actor;
         apply_appearance(p, a, &c);
+        /* the previous tick's position, as the game's movement leaves it: a damage number over an actor
+         * (DamageNumber_Spawn's task, tick +0xC5B20) moves by x/y - this each frame; left at the spawn
+         * spot it flew away at once, so no number over a puppet was ever seen (2026-10-21) */
+        memcpy(a + A_PREV_POS, a + A_X, 12);
         AT(int32_t, a, A_X) = c.x;
         AT(int32_t, a, A_Y) = c.y;
         AT(int32_t, a, A_Z) = c.z;

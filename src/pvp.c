@@ -387,7 +387,11 @@ void pvp_show_numbers(int slot, const PvpNumbers *nb)
 {
     uint8_t *p = (uint8_t *)puppet_actor(slot);
     int i;
-    if (!s_ok || !nb || !p || task_dying(p) || !field_ok()) return;
+    if (!s_ok || !nb || !p || task_dying(p) || !field_ok()) {
+        mp_log("pvp: %d number(s) for slot %d not shown (%s)", nb ? nb->count : 0, slot, !p ? "no puppet" : "not now");
+        return;
+    }
+    mp_log("pvp: %d number(s) shown over slot %d (first %d, kind %u)", nb->count, slot, nb->count ? nb->n[0].value : 0, nb->count ? nb->n[0].kind : 0);
     for (i = 0; i < nb->count && i < PVP_NUM_MAX; i++) {
         const PvpNumber *n = &nb->n[i];
         ((DmgNumFn)RF4(PVP_RVA_DamageNumber_Spawn))(p, n->value, AT(int32_t, p, A_X) + n->dx, AT(int32_t, p, A_Y) + n->dy,
