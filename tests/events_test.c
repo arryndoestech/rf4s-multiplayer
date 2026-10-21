@@ -3,13 +3,15 @@
  * the mod functions it calls; nothing here touches a game. */
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 uint8_t *g_base;
 void mp_log(const char *fmt, ...) { (void)fmt; }
 int hook_call(uint32_t a, uint32_t b, void *c) { (void)a; (void)b; (void)c; return 0; }
 int patch_bytes(uint32_t a, const uint8_t *e, const uint8_t *w, int n, const char *what) { (void)a; (void)e; (void)w; (void)n; (void)what; return 0; }
-uint32_t mp_tick(void) { return 0; }
+static uint32_t t_now;   /* the frame clock (0 unless a test moves it) */
+uint32_t mp_tick(void) { return t_now; }
 int mp_is_host(void) { return 1; }
 int mp_session_running(void) { return 0; }
 int mp_player_index(void) { return 0; }
@@ -95,8 +97,58 @@ static void test_day_key(void)
     CHECK(fes_day_key(1, 0, 3, 3) == fes_day_key(30, 3, 2, 6), "day key: the night after Winter 30");
 }
 
+/* a refused one-shot story prompt (game event 18: the apple pie in chapter 9) is kept and queued again */
+static int t_lose;   /* the fake original: its scene start was refused */
+static char __fastcall t_probe(void *ctx, const uint8_t *entry) { (void)ctx; (void)entry; if (t_lose) s_k18Lost = 1; return 1; }
+
+static void test_kind18(void)
+{
+    const uint64_t ev = 0x10012;   /* kind 18, byte 2 = 1 (type 57) */
+    uint64_t q;
+    uint8_t *img = (uint8_t *)calloc(1, 0xF00000);
+    if (!img) { CHECK(0, "kind18: no memory"); return; }
+    g_base = img;
+    RF4V(void *, RVA_g_gameMainTask) = img;   /* a game is running (scene_idle) */
+    s_origK18 = t_probe;
+    t_now = 1000;
+    memcpy(&q, &ev, 8);
+    t_lose = 0;
+    kind18_hook(NULL, (const uint8_t *)&q);
+    CHECK(!s_k18.on, "kind18: a prompt that ran is not kept");
+    t_lose = 1;
+    kind18_hook(NULL, (const uint8_t *)&q);
+    CHECK(s_k18.on && s_k18.ev == ev, "kind18: a refused prompt is kept");
+    CHECK(!s_inK18 && !s_k18Lost, "kind18: the hook's flags are put back");
+    tick_k18();
+    CHECK(RF4V(uint64_t, RVA_g_gameEventQueue) == 0, "kind18: not queued again before K18_GAP");
+    t_now += K18_GAP;
+    tick_k18();
+    CHECK(RF4V(uint64_t, RVA_g_gameEventQueue) == ev && !s_k18.on, "kind18: queued again at the queue head once idle");
+    kind18_hook(NULL, (const uint8_t *)&q);   /* refused again: the first loss's time is kept */
+    CHECK(s_k18.on && s_k18.tries == 1, "kind18: a second loss of the same prompt counts on");
+    t_now += K18_GAP;
+    tick_k18();
+    CHECK(s_k18.on, "kind18: not queued while the queue head is taken");
+    RF4V(uint64_t, RVA_g_gameEventQueue) = 0;
+    tick_k18();
+    CHECK(!s_k18.on && s_k18.tries == 2 && RF4V(uint64_t, RVA_g_gameEventQueue) == ev, "kind18: queued again once the head is free");
+    RF4V(uint64_t, RVA_g_gameEventQueue) = 0;
+    kind18_hook(NULL, (const uint8_t *)&q);
+    t_now += K18_MAX;
+    tick_k18();
+    CHECK(!s_k18.on && RF4V(uint64_t, RVA_g_gameEventQueue) == 0, "kind18: dropped when too old");
+    kind18_hook(NULL, (const uint8_t *)&q);
+    events_reset();
+    CHECK(!s_k18.on, "kind18: a world reset drops it");
+    t_lose = 0;
+    t_now = 0;
+    g_base = NULL;
+    free(img);
+}
+
 int main(void)
 {
+    test_kind18();
     test_scan();
     test_leave_scan();
     test_leave_diff();
