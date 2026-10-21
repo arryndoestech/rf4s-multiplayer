@@ -2,7 +2,7 @@
 
 Branch `state-sync` (committed, not pushed; see `git log`). All agent branches are merged and
 their worktrees removed. Build clean, all offline tests pass (`tests\build_tests.bat`,
-`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-21-4e60181-5a78a814.zip` (NOT installed; the game folder runs 848ed79 = e2e9f38
+`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-21-4e60181-5a78a814.zip` (installed 2026-10-21; before it the game folder ran 848ed79 = e2e9f38
 code). 4e60181 = f7f4e16 + "show the other players" always on (option hidden), barrier rooms kept when the
 authority faints + Water Ruins trap chest shared (barrierkeep), status tags in the player list (statuslist),
 other players' spells replayed (spellvis), furniture break guarded + flagless crates / theatre furniture
