@@ -322,14 +322,18 @@ static int item_hit(uint8_t *a, uint8_t *b)
     return 1;
 }
 
-/* ---------------------------------------------------------------- thrown-item numbers
- * Item_UseOnActor (+0xB4150) shows what an item did (HP/RP healed, damage, ...) with its own
- * DamageNumber_Spawn calls, on the PC whose player it is used on: the thrower and the others saw
- * nothing. While item_incoming applies a thrown item, those calls are recorded (value, kind, the two
- * style bytes, x/y relative to the player) and sent to every player, whose PC spawns the same numbers
- * over this player's puppet. */
-static const uint32_t s_numSites[] = {   /* every E8 call of DamageNumber_Spawn in Item_UseOnActor */
-    0xB469A, 0xB46F0, 0xB4746, 0xB479C, 0xB4901, 0xB49FD, 0xB4AA3, 0xB4B48, 0xB4BDE, 0xB4C80, 0xB4D22,
+/* ---------------------------------------------------------------- numbers for everyone
+ * The game shows what a hit or an item did to the player (damage, HP/RP healed, ...) with
+ * DamageNumber_Spawn calls on the PC whose player it is: the attacker or thrower and the others saw
+ * nothing. While a friendly-fire hit (Combat_ResolveHit, apply_one) or a thrown item (Item_UseOnActor,
+ * item_incoming) is applied to this player, those calls are recorded (value, kind, the two style
+ * bytes, x/y relative to the player) and sent to every player, whose PC spawns the same numbers over
+ * this player's puppet. */
+static const uint32_t s_numSites[] = {   /* E8 calls of DamageNumber_Spawn */
+    0xB469A, 0xB46F0, 0xB4746, 0xB479C, 0xB4901, 0xB49FD, 0xB4AA3, 0xB4B48, 0xB4BDE, 0xB4C80, 0xB4D22,   /* Item_UseOnActor */
+    0xA2E01,    /* Combat_ResolveHit */
+    0xA2314,    /* Combat_ApplyDamageAndEffects */
+    0x1DA2E7,   /* Combat_SpawnImmuneHitFeedback */
 };
 static uint8_t   *s_numActor;            /* recording for this actor (item_incoming) */
 static PvpNumbers s_numRec;              /* being recorded */
@@ -346,6 +350,18 @@ static void __fastcall num_hook(void *actor, int value, int x, int y, char kind,
         n->kind = (uint8_t)kind; n->a6 = (uint8_t)a6; n->a7 = a7; n->pad = 0;
     }
     ((DmgNumFn)RF4(PVP_RVA_DamageNumber_Spawn))(actor, value, x, y, kind, a6, a7);
+}
+
+/* record the numbers spawned over `me` until num_end; num_end queues them for everyone (1 = some) */
+static void num_begin(uint8_t *me) { memset(&s_numRec, 0, sizeof s_numRec); s_numActor = me; }
+static int num_end(void)
+{
+    s_numActor = NULL;
+    if (!s_numRec.count) return 0;
+    if (s_numN == NUM_Q) { s_numHead = (s_numHead + 1) % NUM_Q; s_numN--; }
+    s_numQ[(s_numHead + s_numN) % NUM_Q] = s_numRec;
+    s_numN++;
+    return 1;
 }
 
 int pvp_take_numbers(PvpNumbers *out)
@@ -382,15 +398,9 @@ static int item_incoming(const InHit *e, uint8_t *me, uint8_t *p)
         AT(uint16_t, s_fakeItem, A_ITEM_STATUS) = h->item_status;
         memcpy(s_fakeItem + A_ITEM_REC_PVP, h->item, sizeof h->item);
         AT(uint8_t *, s_fakeItem, A_THROWER) = p;
-        memset(&s_numRec, 0, sizeof s_numRec);
-        s_numActor = me;
+        num_begin(me);
         used = ((int16_t (__fastcall *)(void *, void *))RF4(RVA_Item_UseOnActor))(me, s_fakeItem);
-        s_numActor = NULL;
-        if (s_numRec.count) {
-            if (s_numN == NUM_Q) { s_numHead = (s_numHead + 1) % NUM_Q; s_numN--; }
-            s_numQ[(s_numHead + s_numN) % NUM_Q] = s_numRec;
-            s_numN++;
-        }
+        num_end();
         if (used && !AT(uint32_t, me, 0x08))   /* the player character: its voice, as the game does */
             ((void (__fastcall *)(void *, uint32_t))RF4(RVA_Player_PlayVoiceLine))(me, used == 1 ? 16777563u : 16777671u);
     }
@@ -479,7 +489,7 @@ static int apply_one(const InHit *e)
     void *myLastAttacker;
     int32_t hp0, hp1, dx, dy;
     int64_t rc;
-    int i;
+    int i, shared;
 
     if (!s_on || h->version != PVP_VER) { push_result(e->attacker, PVPR_DROPPED, 0, h->serial); return 1; }
     if (!field_ok() || actor_paused(me)) return 0;                   /* menu/fade/scene here: wait */
@@ -537,13 +547,16 @@ static int apply_one(const InHit *e)
         AT(void *, pstats, S_ACCESSORY) = s_acc;
     }
     hp0 = AT(int32_t, mystats, S_HP);
+    num_begin(me);
     rc = ((ResolveFn)RF4(PVP_RVA_Combat_ResolveHit))(s_atk, body);
+    shared = num_end();
     hp1 = AT(int32_t, mystats, S_HP);
     memcpy(p, snapA, sizeof snapA);
     if (pstats) memcpy(pstats, snapS, sizeof snapS);
     AT(void *, me, A_LAST_ATTACKER) = myLastAttacker;   /* no pointer to a puppet left in slot 0 */
 
-    push_result(e->attacker, (uint8_t)(PVPR_APPLIED | (hp1 <= 0 ? PVPR_KO : 0)), hp0 - hp1, h->serial);
+    /* the numbers went to everyone: no second one from the result on the attacker's PC */
+    push_result(e->attacker, (uint8_t)(PVPR_APPLIED | (hp1 <= 0 ? PVPR_KO : 0)), shared ? 0 : hp0 - hp1, h->serial);
     mp_log("pvp: hit from player %d: %s, HP %d -> %d (base %d, flags %X)",
            e->attacker, rc ? "rejected by Combat_ResolveHit" : "applied", hp0, hp1, h->base_atk, h->atk_flags);
     return 1;
@@ -583,7 +596,7 @@ int pvp_install(void)
         for (n = 0, k = 0; k < (int)(sizeof s_numSites / sizeof s_numSites[0]); k++)
             n += hook_call(s_numSites[k], PVP_RVA_DamageNumber_Spawn, (void *)num_hook);
         if (n != (int)(sizeof s_numSites / sizeof s_numSites[0]))
-            mp_log("pvp: thrown-item numbers %d/%d hooked; some are not shown to the others", n, (int)(sizeof s_numSites / sizeof s_numSites[0]));
+            mp_log("pvp: damage numbers %d/%d hooked; some are not shown to the others", n, (int)(sizeof s_numSites / sizeof s_numSites[0]));
     }
     mp_log("pvp: installed (off until enabled)");
     return 1;
