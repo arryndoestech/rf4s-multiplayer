@@ -100,6 +100,7 @@ static const uint8_t k_gsfOwn[4] = { 0xFF, 0x3F, 0xFF, 0xFF };
  *   catches of an entered player (FLG_FES_ENTRY, global bank type 9). Shared, another player's result,
  *   entry or catch arriving in between picked this player's prize. */
 static const uint8_t k_gameFlagsOwn[832] = {
+    [41]  = 0x40,                                            /* FLG_QUEST_GEN_STOP (bit 334; scenefights) */
     [138] = 0xFE, [139] = 0x07,                              /* REG_FES_2ND, REG_FES_3RD */
     [150] = 0xFE, [151] = 0xFF, [152] = 0xFF, [153] = 0x7F,  /* FLG_FES_ENTRY, REG_FES_WORK, _U6, _U9, REG_FES_1ST */
     [524] = 0x08,                                            /* zone-2 flag 99 */
@@ -116,7 +117,14 @@ static const ss_region_t g_state_regions[] = {
      * the room it is in": every boss and arena entry sets it (SetFlagBit(99, 1)), every leave and
      * defeat scene clears it, and 33 maps' barriers (MOBJ type 48, f13 = 99) stand while it is set.
      * Shared, one player's fight raised the barriers in the other players' rooms and its leave
-     * dropped them under a fight (2026-10-20). */
+     * dropped them under a fight (2026-10-20).
+     * Per PC: FLG_QUEST_GEN_STOP (bit 334, byte 41 0x40), "no gates appear": Encounter_TickMonsterSpawnSlots
+     * (+0x1E6240, read at +0x1E6277) keeps the room's spawn request while it is set; about 40 town-event
+     * and story scenes set it for their scene's fight (Yokmir Forest's first visit: bank 212 type 69
+     * map 271), Map_OnEnter_QueueMapEvents (+0x1EE7F3) clears it on every map entry, op 549 (+0x218AE6)
+     * at a town event's end. Shared, the other player's next map entry cleared it on the scene's PC
+     * (its gate then spawned during the story fight), and one player's scene stopped the gates on
+     * another player's map (2026-10-21). */
     { "game_flags", 0xE9E4B0, 1, SS_BITS, 0, 0, 0, 1, 0, 16, 832, 1, 0, 832, 0, 0, k_gameFlagsOwn },
 
     /* ---- calendar / clock / weather ---- */

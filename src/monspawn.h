@@ -20,3 +20,8 @@ int  monspawn_own_event_monsters(uint8_t **out, int max);
  * under an event key, so that scene's ops may drive it and wait on it (ops 160..169). *turn = the
  * record's turn-pending bit (+10 bit 0x8, op 163; WaitEventActorMoveDone waits for +0x9C == +0x9E). */
 int  monspawn_scene_drives(const uint8_t *actor, int *turn);
+
+/* monsters.c / monspawn.c: a live monster or boss that a town-event, quest or story scene (primary
+ * banks 48..224, run on one PC only, events.c) spawned on this PC. Its PC must simulate the place:
+ * an authority keeps it (no pause handoff), a mirror asks for it (monsters_want_place). */
+int  monspawn_scene_fight(int strict);   /* strict 1: a hostile monster or a boss (not a scripted extra) */

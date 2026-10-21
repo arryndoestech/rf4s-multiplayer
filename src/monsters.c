@@ -30,6 +30,7 @@
 #include "puppet.h"
 #include "monsters.h"
 #include "monspawn.h"
+#include "scenefight.h"
 #include "charmodel.h"
 #include "adaptdelay.h"
 
@@ -547,7 +548,8 @@ typedef struct { int len; uint8_t b[sizeof(MonMsgHdr) + sizeof(MonHit)]; int rel
  * presence with flags 0), which used to wipe the bit just before the successor adopted: a room whose
  * monsters were all killed then looked unspawned, and the adopter spawned it again (2026-10-21). */
 /* since: s_tick of this peer's first presence on its current room/place (handoffs wait for it) */
-typedef struct { uint32_t rx; uint16_t room; uint8_t flags, stream; uint32_t place; uint8_t cell; uint16_t spRoom; uint32_t spPlace; uint32_t since; } Peer;
+/* busy (v9): MonPresence.busy, the room-clear count the peer's doors see (from an authority) */
+typedef struct { uint32_t rx; uint16_t room; uint8_t flags, stream; uint32_t place; uint8_t cell; uint16_t spRoom; uint32_t spPlace; uint32_t since; uint8_t busy; } Peer;
 typedef struct { int valid; uint32_t epoch; MonGate g; } GateRec;
 
 static int       s_ok, s_okAdopt, s_okPush, s_okTame;
@@ -573,6 +575,13 @@ static int       s_away;
 static uint8_t   s_lastPresFlags = 0xFF;
 static Peer      s_peers[MON_PLAYERS];
 #define HANDOFF_SETTLED 180   /* ticks a successor must have been on the place before a pause handoff */
+/* v9: the place stays with the PC of a one-PC scene and its fight (scene_hold, MK_WANT) */
+#define WANT_EVERY     60         /* ticks between a mirror's MK_WANT while its scene's fight lives */
+static int       s_askAdopt;          /* MIRROR: the authority handed the place over on our MK_WANT */
+static uint32_t  s_askEpoch;          /* ... its epoch (MonHandoff.epoch) */
+static uint32_t  s_wantAt;            /* s_tick of the last MK_WANT sent (0 = none on this place) */
+static uint32_t  s_holdLogAt;         /* s_tick of the last "kept: a scene runs here" log line */
+static uint8_t   s_lastBusyNz = 0xFF; /* MonPresence.busy != 0 last sent (presence goes out on a change) */
 static uint32_t  s_echoAdoptAt;       /* echo Ctrl+F8: adopt the parked monsters at this tick */
 static int       s_echoKeys;
 
@@ -1694,6 +1703,62 @@ static void capture_gates(int reliable)
     send_msg(buf, (int)(sizeof(MonMsgHdr) + 4 + n * sizeof(MonGate)), reliable, 0);
 }
 
+/* ---------------------------------------------------------------- seal doors on a mirror (v9)
+ * The seal doors (MonsterGate_TickSealDoorUntilClear +0x14E900 -> MonsterGate_TickSpawnUntilClearedThenSetFlag
+ * +0x14EB20), the room-clear exit (RoomClear_DetectAndTriggerExitSequence +0xCCA00) and three more
+ * readers (ScriptedAction08 +0x8D22D, World_DispatchInteractionEvent +0x1F76F2) take the room as clear
+ * when KillAggregate_CountLiveTargets (+0x1E6130: gate slots 0..gate_mng +96 whose actor +0x238 has no
+ * bit 4) + KillAggregate_CountActiveExclude141_142 (+0x1E60B0: the kill list) + event mng +1284 is 0,
+ * and as 0xFFFF ("not clear") while gate_mng +100 (the countdown) is non-zero. A mirror's gates are not
+ * in the gate slots, so a mirror's door opened once its mirrored monsters were dead while the
+ * authority's gate still stood. The authority now sends its count (MonPresence.busy); a mirror whose
+ * own count is 0 while the authority's is not holds +100 at 2 (as the maze hold does; with the spawn
+ * request withheld the countdown changes nothing else: Encounter_TickMonsterSpawnSlots calls
+ * ProcDungeon_SpawnRoomContentsByCellType either way). */
+#define MON_RVA_KillAggregate_CountLiveTargets      0x1E6130
+#define MON_RVA_KillAggregate_CountActiveExclude    0x1E60B0
+typedef uint8_t (__fastcall *CountFn)(void);
+static const uint8_t k_sigCountLive[10] = { 0x48,0x8B,0x0D,0xB1,0x4A,0xCB,0x00,0x32,0xC0,0x48 };
+static const uint8_t k_sigCountKill[10] = { 0x48,0x83,0xEC,0x28,0x4C,0x8B,0x05,0x2D,0x4B,0xCB };
+static int s_okDoor;
+static int s_doorHold;
+
+/* this PC's room-clear count without the countdown rule (the game's own two counts + mng +1284) */
+static int room_count_raw(void)
+{
+    uint8_t *gm = gate_mng(), *mng = RF4V(uint8_t *, MON_RVA_g_eventActorMng);
+    int n;
+    if (!s_okDoor || !gm || !mng) return 0;
+    n = (int)((CountFn)RF4(MON_RVA_KillAggregate_CountLiveTargets))()
+      + (int)((CountFn)RF4(MON_RVA_KillAggregate_CountActiveExclude))()
+      + (int)AT(uint32_t, mng, 1284);
+    return n > 254 ? 254 : n;
+}
+/* MonPresence.busy: the count as the doors see it (255 while the countdown runs) */
+static uint8_t room_busy(void)
+{
+    uint8_t *gm = gate_mng();
+    if (!s_okDoor || !gm || !mp_world_ready() || !field_ok()) return 0;
+    return sf_busy_byte(AT(uint32_t, gm, GM_DELAY), room_count_raw());
+}
+
+static int peer_on_room(int p);
+/* mirror, every field-ok tick after the stream and the KILLs of this tick were applied */
+static void door_tick(void)
+{
+    uint8_t *gm = gate_mng();
+    int p = s_streamFrom, fresh, want;
+    fresh = p >= 0 && p < MON_PLAYERS && peer_on_room(p) && (s_peers[p].flags & MPF_AUTH);
+    want = s_okDoor && gm && !s_echo && sf_door_hold(s_role == ROLE_MIRROR, fresh, fresh ? s_peers[p].busy : 0,
+                                                     (s_role == ROLE_MIRROR && fresh) ? room_count_raw() : 1);
+    if (want != s_doorHold) {
+        s_doorHold = want;
+        mp_log(want ? "monsters: room %u: nothing left here, but player %d's room is not clear yet (count %u): doors and room clear wait"
+                    : "monsters: room %u: door wait over (player %d's count %u)", room_id(), p, fresh ? s_peers[p].busy : 0);
+    }
+    if (want && AT(uint32_t, gm, GM_DELAY) < 2) AT(uint32_t, gm, GM_DELAY) = 2;
+}
+
 static void send_presence_room(uint16_t room, uint32_t place, uint8_t flags)
 {
     uint8_t buf[sizeof(MonMsgHdr) + sizeof(MonPresence)];
@@ -1705,6 +1770,7 @@ static void send_presence_room(uint16_t room, uint32_t place, uint8_t flags)
     p->flags = flags;
     if (cell) p->cell = (uint8_t)(0x80 | (*cell & 0xF));
     p->stream = (uint8_t)(s_role == ROLE_AUTH ? me_player() : s_role == ROLE_MIRROR && s_streamFrom >= 0 ? s_streamFrom : 0xFF);
+    p->busy = (flags & MPF_AUTH) ? room_busy() : 0;   /* v9: the mirrors' doors wait for it (door_tick) */
     mp_monster_send(0, buf, sizeof buf);
 }
 
@@ -3912,6 +3978,7 @@ static void set_role_raw(int r, const char *why)
     s_role = r;
     s_roleSince = s_tick;
     s_yieldTo = -1;
+    s_askAdopt = 0;
     if (r == ROLE_MIRROR) { s_playValid = 0; s_newest = 0; }   /* stamps are per authority */
     /* per mirror term: a boss state that waited for its own actor (s_newest restarts at 0, so an old one
      * never looks stale and was bound from a former term's state), a tame success that arrived just before
@@ -3991,7 +4058,8 @@ static int any_peer_on_room(void)
     return 0;
 }
 
-static void handoff_to(int c)
+/* asked: on c's MK_WANT (its town-event / quest / story scene has a fight here), not a pause handoff */
+static void handoff_to(int c, int asked)
 {
     uint8_t buf[sizeof(MonMsgHdr) + sizeof(MonHandoff)];
     MonHandoff *hf = (MonHandoff *)(buf + sizeof(MonMsgHdr));
@@ -4000,13 +4068,36 @@ static void handoff_to(int c)
     fill_hdr((MonMsgHdr *)buf, MK_HANDOFF, c, me_player());
     memset(hf, 0, sizeof *hf);
     hf->epoch = s_epoch;
-    hf->flags = (uint8_t)(s_spawned ? MPF_SPAWNED : 0);
+    hf->flags = (uint8_t)((s_spawned ? MPF_SPAWNED : 0) | (asked ? MHOF_ASKED : 0));
     send_msg(buf, sizeof buf, 1, 0);
-    mp_log("monsters: paused for %u ticks: room %u handed to player %d", s_pausedTicks, room_id(), c);
+    if (asked) mp_log("monsters: room %u handed to player %d on its request (its scene's fight runs there)", room_id(), c);
+    else mp_log("monsters: paused for %u ticks: room %u handed to player %d", s_pausedTicks, room_id(), c);
     demote_all(0);
     s_streamFrom = c;
     s_lastRx = s_tick;
-    set_role_raw(ROLE_MIRROR, "handed off while paused");
+    set_role_raw(ROLE_MIRROR, asked ? "handed over on request" : "handed off while paused");
+}
+
+/* v9: a scene runs here (not a plain villager talk: mp_local_scene(0)), or a fight this PC's town-event /
+ * quest / story scene spawned is alive (monspawn_scene_fight): the place stays with this PC. Its scene
+ * drives those actors (walks, waits, KillEventActor, its end conditions) and only this PC runs it. */
+static int scene_hold(void)
+{
+    return mp_local_scene(0) || monspawn_scene_fight(0);
+}
+
+/* v9: a mirror asks for the place (MK_WANT) */
+static void on_want(int from)
+{
+    int hold;
+    if (s_role != ROLE_AUTH || s_echo || !field_ok()) return;
+    hold = scene_hold();
+    if (sf_grant_want(1, peer_on_room(from), hold, s_yieldTo >= 0)) { handoff_to(from, 1); return; }
+    if (s_tick - s_holdLogAt >= 600) {
+        s_holdLogAt = s_tick;
+        mp_log("monsters: player %d asks for room %u (its scene's fight); kept: %s", from, room_id(),
+               hold ? "a scene or a scene's fight runs here too" : "not on the place yet");
+    }
 }
 
 static void role_tick(void)
@@ -4043,14 +4134,33 @@ static void role_tick(void)
         }
         s_yieldTo = -1;
         if (s_away && s_tick - s_roleSince >= HANDOFF_HOLD) {
-            int c = successor(me);
+            int c = successor(me), ok, hold;
             /* not to a player who just arrived: its entry scene is deciding right now whether a fight
              * runs here (events.c), and a handoff made it the authority of a fight it never saw: its
              * boss intro ran in full and froze it on a boss that went back to being a mirror (2026-10-21) */
-            if (c >= 0 && c != me && !(s_peers[c].flags & MPF_AWAY) && s_tick - s_peers[c].since >= HANDOFF_SETTLED) handoff_to(c);
+            ok = c >= 0 && c != me && !(s_peers[c].flags & MPF_AWAY) && s_tick - s_peers[c].since >= HANDOFF_SETTLED;
+            /* v9: not while this PC's scene runs or its town-event / quest / story fight lives: Yokmir
+             * Forest's first visit handed the room over during the story scene, the other PC's Gen gate
+             * spawned an orc at once and the scene then spawned its own (two orcs here, 2026-10-21) */
+            hold = ok && scene_hold();
+            if (sf_pause_handoff(s_away, s_tick - s_roleSince, HANDOFF_HOLD, ok, hold)) handoff_to(c, 0);
+            else if (hold && s_tick - s_holdLogAt >= 600) {
+                s_holdLogAt = s_tick;
+                mp_log("monsters: paused for %u ticks on room %u, kept: a scene or its fight runs here", s_pausedTicks, room_id());
+            }
         }
         break;
     case ROLE_MIRROR:
+        if (s_askAdopt) {                        /* v9: handed to us on our MK_WANT: adopt at once */
+            int from = s_streamFrom;
+            int spawned = from >= 0 && from < MON_PLAYERS
+                       && ((s_peers[from].flags & MPF_SPAWNED)
+                           || (s_peers[from].spRoom == room_id() && s_peers[from].spPlace == place_now()));
+            s_askAdopt = 0;
+            mp_log("monsters: player %d handed room %u to this PC on its request; adopting", from, room_id());
+            adopt_all(s_askEpoch, spawned, 0);
+            return;
+        }
         if (streamer_alive(s_streamFrom)) return;
         if (s_tick - s_roleSince < SUCCESSION_GRACE && s_tick - s_lastRx < SUCCESSION_GRACE) return;
         {
@@ -4105,6 +4215,7 @@ static void handle(int from, const uint8_t *msg, int len, int echoSide)
                     s_peers[from].spRoom = 0, s_peers[from].spPlace = 0;   /* a new term there, not spawned yet */
                 s_peers[from].stream = p->stream;
                 s_peers[from].cell = p->cell;
+                s_peers[from].busy = (p->flags & MPF_AUTH) ? p->busy : 0;
             }
             return;
         }
@@ -4159,8 +4270,14 @@ static void handle(int from, const uint8_t *msg, int len, int echoSide)
             s_peers[from].place = h->place;
             s_peers[from].flags = (uint8_t)((s_peers[from].flags & ~MPF_AUTH) | MPF_AWAY | (hf->flags & MPF_SPAWNED));
             if (s_role == ROLE_MIRROR && from == s_streamFrom) { s_roleSince = s_tick - SUCCESSION_GRACE; s_lastRx = s_tick - SUCCESSION_GRACE; }
-            mp_log("monsters: player %d handed room %u over (epoch %08X)", from, h->room, hf->epoch);
+            /* v9: our MK_WANT was granted: adopt now (role_tick), not after an election among everyone */
+            if (s_role == ROLE_MIRROR && from == s_streamFrom && (hf->flags & MHOF_ASKED)) { s_askAdopt = 1; s_askEpoch = hf->epoch; }
+            mp_log("monsters: player %d handed room %u over (epoch %08X%s)", from, h->room, hf->epoch,
+                   (hf->flags & MHOF_ASKED) ? ", on this PC's request" : "");
         }
+        break;
+    case MK_WANT:
+        if (!echoSide && from >= 0 && from < MON_PLAYERS && from != me) on_want(from);
         break;
     case MK_TAME:
         if (len >= (int)(sizeof *h + sizeof(MonTame)) && s_inTameN < IN_Q) {
@@ -4581,6 +4698,18 @@ void monsters_event_tick(void)
     }
 }
 
+void monsters_want_place(void)
+{
+    uint8_t buf[sizeof(MonMsgHdr)];
+    int to = s_streamFrom;
+    if (!s_ok || s_echo || s_role != ROLE_MIRROR || to < 0 || to >= MON_PLAYERS || !field_ok()) return;
+    if (s_wantAt && s_tick - s_wantAt < WANT_EVERY) return;
+    if (!s_wantAt) mp_log("monsters: this PC's town-event / quest / story scene has a fight on room %u: asking player %d for the room", room_id(), to);
+    s_wantAt = s_tick ? s_tick : 1;
+    fill_hdr((MonMsgHdr *)buf, MK_WANT, to, me_player());
+    send_msg(buf, sizeof buf, 1, 0);
+}
+
 uint32_t monsters_place_key(void)
 {
     return (s_ok && mp_world_ready()) ? place_now() : 0;
@@ -4791,6 +4920,10 @@ int monsters_install(uint8_t msg_type, int pvp_ok)
                s_okEffGrab ? "on" : "off", s_okHold ? "on" : "off", s_okProcXp ? "on" : "off", s_okAct ? "on" : "off",
                n, (int)(sizeof k_fxSites / sizeof k_fxSites[0]));
     }
+    s_okDoor = !memcmp(RF4(MON_RVA_KillAggregate_CountLiveTargets), k_sigCountLive, sizeof k_sigCountLive)
+            && !memcmp(RF4(MON_RVA_KillAggregate_CountActiveExclude), k_sigCountKill, sizeof k_sigCountKill);
+    if (!s_okDoor) mp_log("monsters: the KillAggregate counts (+%X, +%X) have unexpected bytes; a mirror's doors count only its own monsters",
+                          MON_RVA_KillAggregate_CountLiveTargets, MON_RVA_KillAggregate_CountActiveExclude);
     s_okEmote = !memcmp(RF4(MON_RVA_Actor_ShowEmote), k_sigEmote, sizeof k_sigEmote);
     if (!s_okEmote) mp_log("monsters: Actor_ShowEmote at +%X has unexpected bytes; a fed mirror shows no tame reaction", MON_RVA_Actor_ShowEmote);
     s_okWarp = 1;
@@ -4847,6 +4980,8 @@ void monsters_tick(void)
         memset(s_bossPend, 0, sizeof s_bossPend);
         s_bossKilledN = s_bossDefeatedN = 0; s_bossDone = 0;
         s_placeStream = 0;
+        s_wantAt = 0;
+        s_doorHold = 0;
         set_role_raw(ROLE_OFF, room != s_room ? "room changed" : "maze cell changed");
         if (maze_room(room)) mp_log("monsters: maze place %08X (area %u, floor %u)", place, dung_mode(),
                                     dung() ? AT(uint16_t, dung(), DW_FLOOR) : 0);
@@ -4877,8 +5012,13 @@ void monsters_tick(void)
     /* presence: every PRESENCE_EVERY ticks and on a change (also while paused or fading: the others
      * must not take the room from a player whose world is merely stopped) */
     if (!s_echo && (!maze_room(room) || s_okMaze)) {
-        uint8_t f = presence_flags();
-        if (f != s_lastPresFlags || s_tick % PRESENCE_EVERY == 0) { send_presence_room(room, place, f); s_lastPresFlags = f; }
+        uint8_t f = presence_flags(), bz = (uint8_t)((f & MPF_AUTH) && room_busy() != 0);
+        /* v9: also when the room becomes clear or not clear (the mirrors' doors wait for it) */
+        if (f != s_lastPresFlags || bz != s_lastBusyNz || s_tick % PRESENCE_EVERY == 0) {
+            send_presence_room(room, place, f);
+            s_lastPresFlags = f;
+            s_lastBusyNz = bz;
+        }
     }
     if (s_okWarp) test_keys();
 
@@ -4920,7 +5060,9 @@ void monsters_tick(void)
         register_mirror_bodies();
         /* v8: the puppets' ch0 volumes here too (homing replays aim at the same players; auth_puppet_hit) */
         if (s_okFx && !s_echo) register_hurt_volumes();
+        door_tick();
     } else {
+        if (s_doorHold) door_tick();             /* (logs the end of the wait) */
         if (s_hold.on) grab_hold_end(0);
         s_inAtkN = 0;
         for (i = 0; i < MAX_MIR; i++) if (s_mir[i].actor && !s_mir[i].released) mir_remove(&s_mir[i], "not mirroring");
