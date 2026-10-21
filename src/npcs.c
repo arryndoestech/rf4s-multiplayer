@@ -45,6 +45,7 @@
 #include "patch.h"
 #include "puppet.h"
 #include "hud.h"
+#include "charmodel.h"
 #include "npcs.h"
 #include "adaptdelay.h"
 
@@ -588,6 +589,7 @@ static void held_sync(Hook *h, uint8_t *a, uint16_t want)
     uint8_t disc[160];
     uint64_t rng;
     int slot;
+    if (want > 0x7FF) want = 0;                        /* an item id is 11 bits (Item_SpawnVisualTask: rec[0] & 0x7FF) */
     if (e && !is_item(e) && !task_killed(e)) return;   /* carrying something else (not an item): leave it */
     if (held_id(a) == want || s_tick - h->heldAt < HELD_GAP) return;
     h->heldAt = s_tick;
@@ -633,7 +635,9 @@ static void apply_follow(Hook *h, uint8_t *a)
     AT(uint16_t, a, A_FACING) = AT(uint16_t, a, A_FACING_TGT) = s.facing;
     AT(uint16_t, a, A_MODEL_YAW) = s.model_yaw;
     if (!model) return;
-    if (s.anim && s.anim < 0x8000 && s.anim != (uint16_t)AT(uint32_t, a, A_ANIM_ID)) {
+    /* a received file index: nsFileArchive_Load range-checks nothing (an index past the table bumps a
+     * reference count outside it), and a non-clip file is no clip (puppet.c's check) */
+    if (s.anim && s.anim < 0x8000 && s.anim != (uint16_t)AT(uint32_t, a, A_ANIM_ID) && charmodel_is_clip_file(s.anim)) {
         uint32_t cur = AT(uint32_t, a, A_ANIM_ID);
         void *arc = ((LoadFn)RF4(NPC_RVA_nsFileArchive_Load))(s.anim, 0x40, 0, 0);
         if (arc) {   /* +0x1D0 owns one ref: take the new one, give back the old (as the game's reset does) */
@@ -752,15 +756,15 @@ static void __fastcall npc_posttick(void *actor)
         if (node) AT(uint32_t, node, N_FLAGS) |= 1;
         return;
     }
-    case MODE_FOLLOW:
+    case MODE_FOLLOW:   /* the game's task tick: a fault here would end the game */
         memset(a + A_VEL, 0, 12);
         memset(a + A_DRIFT, 0, 12);
-        apply_follow(h, a);
+        __try { apply_follow(h, a); } __except (EXCEPTION_EXECUTE_HANDLER) {}
         break;
     case MODE_HOLD:
         memset(a + A_VEL, 0, 12);
         memset(a + A_DRIFT, 0, 12);
-        apply_hold(h, a);
+        __try { apply_hold(h, a); } __except (EXCEPTION_EXECUTE_HANDLER) {}
         break;
     default:
         break;
@@ -2017,6 +2021,7 @@ static void modes_tick(int role, int fok, uint16_t room)
              * runs and only this villager left its roster (the authority's left this map: unforce, ABSENT_HIDE) */
             if (h->mode == MODE_FOLLOW && mode == MODE_PASS && !follow && !scene && s_busyChar != c)
                 replan(c, role != 2 ? "this PC is no longer a mirror here" : "the stream stopped");
+            if (h->actor != a) continue;   /* the re-plan let the actor go (npc_destroy freed the entry) */
             set_mode(h, mode, holdFor);
             set_near(h, isNear);
             if (mode == MODE_FOLLOW) { __try { outfit_sync(h, a); } __except (EXCEPTION_EXECUTE_HANDLER) { s_okOutfit = 0; mp_log("npcs: fault in the outfit sync; outfits follow the local schedule from now on"); } }
@@ -2092,8 +2097,10 @@ void npcs_tick(void)
     uint32_t place;
     if (!s_ok) return;
     s_tick++;
-    if (!mp_world_ready()) {
+    if (!mp_world_ready()) {   /* the title: the next load rebuilds the records from its save */
+        int c;
         if (s_room) npcs_world_unloading();
+        for (c = 0; c < NPC_CHARS; c++) { s_chr[c].forced = 0; s_chr[c].mmHidden = 0; }   /* nothing of this world to put back */
         return;
     }
     room = room_id();
@@ -2168,6 +2175,19 @@ void npcs_world_unloading(void)
 {
     /* the game tears the task tree down; npc_destroy still runs per actor and frees its entry */
     int i, c;
+    if (s_ok && mp_world_ready()) {
+        /* Shift+F10: the session ends but this world plays on. Orphaned, a villager held for a remote talk
+         * kept its schedule parked for good (the schedule task outlives the map), a hidden one stayed
+         * invisible and records spawned for the stream kept another PC's room: every villager goes back
+         * to this PC as when nobody shares the world */
+        __try {
+            for (i = 0; i < MAX_HOOK; i++)
+                if (s_hook[i].actor && !s_hook[i].orphan && s_hook[i].mode == MODE_FOLLOW && town_actor(s_hook[i].chr) == s_hook[i].actor)
+                    replan(s_hook[i].chr, "the session ended");
+            unhook_all("the session ended");
+            unforce_all("the session ended");
+        } __except (EXCEPTION_EXECUTE_HANDLER) { mp_log("npcs: fault while giving the villagers back at the session end"); }
+    }
     for (i = 0; i < MAX_HOOK; i++) if (s_hook[i].actor) { s_hook[i].orphan = 1; s_hook[i].schedTask = NULL; }
     stream_reset(-1);
     for (c = 0; c < NPC_CHARS; c++) { s_chr[c].heldBy = -1; s_chr[c].lastValid = 0; s_chr[c].spawnTries = 0; s_chr[c].spawnAt = 0; }

@@ -38,6 +38,7 @@
 #include "patch.h"
 #include "monsters.h"
 #include "adaptdelay.h"
+#include "charmodel.h"
 #include "barnsync.h"
 
 int mp_peer_synced(int peer);   /* mp.c (grounditems.h): that player shares this PC's world right now */
@@ -329,8 +330,9 @@ static void apply_follow(Hook *h, uint8_t *a)
     AT(uint16_t, a, A_MODEL_YAW) = s.model_yaw;
     if (!model) return;
     /* the clip, as monsters.c's mirrors: load the new one before releasing the old (+0x1D0 owns one ref).
-     * The action state +0x1CC is not written: the farm roster here reads 14 as "my tool clip ran". */
-    if (s.anim && s.anim < 0x8000 && s.anim != (uint16_t)AT(uint32_t, a, A_ANIM_ID)) {
+     * The action state +0x1CC is not written: the farm roster here reads 14 as "my tool clip ran".
+     * A received file index: nsFileArchive_Load range-checks nothing, and only a clip file is a clip. */
+    if (s.anim && s.anim < 0x8000 && s.anim != (uint16_t)AT(uint32_t, a, A_ANIM_ID) && charmodel_is_clip_file(s.anim)) {
         uint32_t cur = AT(uint32_t, a, A_ANIM_ID);
         void *arc = ((LoadFn)RF4(BS_RVA_nsFileArchive_Load))(s.anim, 0x40, 0, 0);
         if (arc) {
