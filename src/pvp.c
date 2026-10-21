@@ -74,6 +74,7 @@ static const uint8_t s_siteOld[17] = {
 #define HV_CHANNEL     0x8A   /* u8 channel bit */
 #define HV_TESTMASK    0x8B   /* u8 channels tested as attacker */
 #define HV_FLAGS       0x8C   /* u32: 1 collidable, 2 inactive, 0x40000000 done this frame */
+#define HS_SAVED_B     72     /* g_hitTaskScratchState +72: the target volume's +0x8C as the pair dispatcher found it */
 #define HV_OWNER       0x90
 #define HV_CB_ATTACKER 0x98   /* called as (self, other) when self is the attacker */
 #define HV_X           0xB0   /* i16 whole units */
@@ -652,7 +653,20 @@ static void __fastcall pairs_hook(void)
 static int16_t __fastcall pvp_pair_cb(uint8_t *a, uint8_t *b)
 {
     PairFn fn;
-    if (companions_pair_filter(a, b)) return 1;   /* a companion puppet's replayed effect: never a hit here (companions.c) */
+    {   /* a companion puppet's or a player puppet's replayed effect: never a hit here (companions.c) */
+        int cf = companions_pair_filter(a, b);
+        if (cf == 2) {
+            /* a player's replayed spell meets a field monster: counted without the handler, so the game gives the
+             * effect's volume "connected" (0x408, HitTask_IteratePairsAndDispatchCollisionWithDedup +0x243440) and it
+             * bursts or stops as on the caster's PC; the target's +0x8C gets back what it had before the pair
+             * (Hit_InvokePairHandlersAndRecordRecentHitId +0x244010 saved it at scratch +72 and ORed 0x804 in), so
+             * only the recent-hit ring remembers it. The monster's hit is the caster's (monsters.c). */
+            uint8_t *hs = RF4V(uint8_t *, PVP_RVA_g_hitTaskScratchState);
+            if (hs) AT(uint32_t, b, HV_FLAGS) = AT(uint32_t, hs, HS_SAVED_B);
+            return 0;
+        }
+        if (cf) return 1;
+    }
     /* channel 7 is only ever set by register_puppet_volume, so this is a puppet body. Matching on
      * the channel (not on this tick's list) also covers a stale pool entry left from a tick in which
      * HitTask_Tick did not run, even after PvP was switched off: Combat_ResolveHit never sees a puppet. */

@@ -1520,6 +1520,26 @@ void *puppet_actor(int peer)
     return (b->actor && !b->dying) ? b->actor : NULL;
 }
 
+uint16_t puppet_capture_seq(void) { return s_capSeq; }
+
+int puppet_fx_clock(int peer, uint16_t seq, double *past, void **body)
+{
+    const Peer *p;
+    const Body *b;
+    uint32_t su;
+    *past = 0;
+    *body = NULL;
+    if (!s_ok || peer < 1 || peer > PUPPET_MAX_PEERS) return 0;
+    p = &s_peer[peer];
+    if (!p->any || !p->playValid || p->body < 0 || p->hide) return 0;
+    b = &s_body[p->body];
+    if (!b->actor || b->dying) return 0;
+    su = p->newestU + (uint32_t)(int32_t)(int16_t)(seq - p->newest);   /* unwrapped like puppet_update */
+    *past = p->play - (double)su;
+    *body = b->actor;
+    return 1;
+}
+
 int puppet_player_of(void *actor)
 {
     int i;
