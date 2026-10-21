@@ -362,6 +362,292 @@ static void test_hw_units(void)
     for (i = 0; i < 3; i++) ssx_destroy(all[i]->c);
 }
 
+/* ---- scene results (task sceneresults 2026-10-21): a scene's writes must stick. Each case below was a
+ * demonstrated failure of the engine (cutscene research, writes_test.c) and fails without the fix:
+ *   1  story progress written on two PCs in one window merged per bit into 14 (10 and 12 written)
+ *   2  a guest's unsent story write and +500 G were erased by a full snapshot (day change, resync)
+ *   3  the host dropped a guest's deltas during its night; now held and applied before the morning
+ *   5  counters: two increments in one window lost one (6) or merged into a third value (4)
+ *   6  own bits (FLG_QUEST_GEN_STOP 334, REG_SKILL_TALK_*) stay on their PC
+ * The table is the real game_flags row (own bits and fields), the real wallet and prince point rows, a
+ * two-word later-wins clock and a host-wins record. ---- */
+enum { SR_GF, SR_GOLD, SR_PP, SR_CLOCK, SR_REC, SR_N };
+static const ss_region_t TSR[] = {
+    { "game_flags", 0x100, 1, SS_BITS, 0, 0, 0, 1, 0, 16, 832, 1, 0, 832, 0, 0, k_gameFlagsOwn, k_gameFlagsFields, GAME_FLAGS_FIELDS },
+    SSR_DIRECT("gold", 0x200, 4, SS_SUM, 4, SSF_CLAMP0),
+    SSR_DIRECT("prince_points", 0x210, 8, SS_SUM, 4, SSF_CLAMP0),
+    SSR_DIRECT("clock", 0x220, 8, SS_MAX_LEX, 4, 0),
+    SSR_DIRECT("rec", 0x240, 16, SS_HOST_WINS, 0, 0),
+};
+typedef struct { uint8_t img[0x400]; uint8_t gf[16 + 832]; ss_ctx *c; } srside_t;
+static srside_t SH, SG, SG2;
+
+static uint8_t *srbits(srside_t *s) { return s->gf + 16; }
+/* GameFlags_WritePackedBits layout: bit `off` is the field's most significant bit */
+static void wf(srside_t *s, int off, int w, uint32_t v)
+{
+    int i;
+    for (i = 0; i < w; i++) {
+        int n = off + i, b = (int)((v >> (w - 1 - i)) & 1);
+        if (b) srbits(s)[n >> 3] |= (uint8_t)(1 << (n & 7)); else srbits(s)[n >> 3] &= (uint8_t)~(1 << (n & 7));
+    }
+}
+static uint32_t rf(srside_t *s, int off, int w)
+{
+    uint32_t v = 0;
+    int i;
+    for (i = 0; i < w; i++) v = (v << 1) | ((srbits(s)[(off + i) >> 3] >> ((off + i) & 7)) & 1u);
+    return v;
+}
+static int32_t *srgold(srside_t *s) { return (int32_t *)(s->img + 0x200); }
+static uint32_t *srclk(srside_t *s) { return (uint32_t *)(s->img + 0x220); }
+static uint8_t *srrec(srside_t *s) { return s->img + 0x240; }
+
+static void srside_init(srside_t *s, int host)
+{
+    void *p;
+    if (s->c) ssx_destroy(s->c);
+    memset(s, 0, sizeof *s);
+    p = s->gf;
+    memcpy(s->img + 0x100, &p, sizeof p);
+    s->c = ssx_create(host, s->img, TSR, SR_N, NULL, NULL);
+}
+static int sr_g2h(srside_t *g, int peer)
+{
+    int n = ssx_collect_for_peer(g->c, 0, buf, sizeof buf);
+    if (n > 0) CHECK(ssx_apply_from_peer(SH.c, peer, buf, n) == 0, "sr: host apply");
+    return n > 0;
+}
+static int sr_h2g(srside_t *g, int peer)
+{
+    int n = ssx_collect_for_peer(SH.c, peer, buf, sizeof buf);
+    if (n > 0) CHECK(ssx_apply_from_peer(g->c, 0, buf, n) == 0, "sr: guest apply");
+    return n > 0;
+}
+static void sr_pump(void)
+{
+    int r;
+    for (r = 0; r < 20; r++) {
+        int a = sr_g2h(&SG, 0), b = sr_g2h(&SG2, 1), x = sr_h2g(&SG, 0), y = sr_h2g(&SG2, 1);
+        if (!a && !b && !x && !y) return;
+    }
+    CHECK(0, "sr: no quiescence");
+}
+/* the host's full for both guests (after ssx_rebaseline, as mp.c does), applied with (keep 1) or without
+ * (keep 0) the guests' unsent changes */
+static void sr_full(int keep)
+{
+    int k, n;
+    for (k = 0; k < 2; k++) {
+        srside_t *g = k ? &SG2 : &SG;
+        n = ssx_full_snapshot_for_peer(SH.c, k, buf, sizeof buf);
+        CHECK(n > 0, "sr: full");
+        if (n > 0) CHECK((keep ? ssx_apply_full_keep_local(g->c, buf, n) : ssx_apply_from_peer(g->c, 0, buf, n)) == 0, "sr: apply full");
+    }
+}
+static void sr_fresh(void)
+{
+    int n, k;
+    srside_t *g[2];
+    g[0] = &SG; g[1] = &SG2;
+    srside_init(&SH, 1); srside_init(&SG, 0); srside_init(&SG2, 0);
+    *srgold(&SH) = 1000;
+    srclk(&SH)[0] = 10; srclk(&SH)[1] = 3;
+    for (k = 0; k < 2; k++) {
+        ssx_peer_join(SH.c, k);
+        n = ssx_full_snapshot_for_peer(SH.c, k, buf, sizeof buf);
+        CHECK(n > 0 && ssx_apply_from_peer(g[k]->c, 0, buf, n) == 0, "sr: join %d", k);
+    }
+    sr_pump();
+}
+
+enum { MAIN = 0, MAIN_W = 9, BREAD = 204, BREAD_W = 9, SUBEV_NOW = 162, SUBEV_W = 9 };
+
+static void test_scene_results(void)
+{
+    int n, k, ok;
+    uint32_t conf;
+    {   /* the real field table: the story is the one max field, eight counters are sums */
+        int maxes = 0, sums = 0;
+        for (k = 0; k < GAME_FLAGS_FIELDS; k++) {
+            maxes += k_gameFlagsFields[k].rule == SS_FIELD_MAX;
+            sums += k_gameFlagsFields[k].rule == SS_FIELD_SUM;
+        }
+        CHECK(GAME_FLAGS_FIELDS == 339 && maxes == 1 && sums == 8, "field table: %d fields, %d max, %d sum", GAME_FLAGS_FIELDS, maxes, sums);
+        CHECK(k_gameFlagsFields[0].bit == 0 && k_gameFlagsFields[0].width == 9 && k_gameFlagsFields[0].rule == SS_FIELD_MAX,
+              "REG_MAIN_SCENARIO (bits 0..8) is the max field");
+        /* REG_SKILL_TALK_VIZNAR .. _SYELZA, bits 906..989, are own bits */
+        for (ok = 1, k = 906; k < 990; k++) ok &= (k_gameFlagsOwn[k >> 3] >> (k & 7)) & 1;
+        CHECK(ok && !((k_gameFlagsOwn[113] >> 1) & 1) && !((k_gameFlagsOwn[123] >> 6) & 1), "REG_SKILL_TALK_* (906..989) are own bits, 905 / 990 shared");
+    }
+    sr_fresh();
+    CHECK(SH.c && SG.c && SG2.c && *srgold(&SG) == 1000, "sr: setup");
+    if (!SH.c || !SG.c || !SG2.c) return;
+
+    /* 1. story progress, written on two PCs in one window: the larger value, never a third one */
+    wf(&SH, MAIN, MAIN_W, 9); sr_pump();
+    wf(&SH, MAIN, MAIN_W, 10); wf(&SG, MAIN, MAIN_W, 12);
+    sr_g2h(&SG, 0); sr_h2g(&SG, 0); sr_pump();
+    CHECK(rf(&SH, MAIN, MAIN_W) == 12 && rf(&SG, MAIN, MAIN_W) == 12 && rf(&SG2, MAIN, MAIN_W) == 12,
+          "1 story max: %u / %u / %u (want 12; per bit it was 14)", rf(&SH, MAIN, MAIN_W), rf(&SG, MAIN, MAIN_W), rf(&SG2, MAIN, MAIN_W));
+    wf(&SH, MAIN, MAIN_W, 13); wf(&SG, MAIN, MAIN_W, 20);
+    sr_h2g(&SG, 0); sr_g2h(&SG, 0); sr_pump();       /* the other order */
+    CHECK(rf(&SH, MAIN, MAIN_W) == 20 && rf(&SG, MAIN, MAIN_W) == 20 && rf(&SG2, MAIN, MAIN_W) == 20, "1 story max, host first: %u", rf(&SH, MAIN, MAIN_W));
+    wf(&SG2, MAIN, MAIN_W, 15); sr_pump();           /* a stale lower write never lowers it */
+    CHECK(rf(&SH, MAIN, MAIN_W) == 20 && rf(&SG2, MAIN, MAIN_W) == 20, "1 story never lower: %u / %u", rf(&SH, MAIN, MAIN_W), rf(&SG2, MAIN, MAIN_W));
+
+    /* 1b. any other field: one value, taken or refused whole (REG_SUBEV_NOW): host 10 and guest 12 from 9 */
+    wf(&SH, SUBEV_NOW, SUBEV_W, 9); sr_pump();
+    conf = ssx_stats(SH.c)->conflicts;
+    wf(&SH, SUBEV_NOW, SUBEV_W, 10); wf(&SG, SUBEV_NOW, SUBEV_W, 12);
+    sr_g2h(&SG, 0); sr_h2g(&SG, 0); sr_pump();
+    CHECK(rf(&SH, SUBEV_NOW, SUBEV_W) == 10 && rf(&SG, SUBEV_NOW, SUBEV_W) == 10 && rf(&SG2, SUBEV_NOW, SUBEV_W) == 10,
+          "1b value field: the host value 10 everywhere (%u / %u / %u)", rf(&SH, SUBEV_NOW, SUBEV_W), rf(&SG, SUBEV_NOW, SUBEV_W), rf(&SG2, SUBEV_NOW, SUBEV_W));
+    CHECK(ssx_stats(SH.c)->conflicts == conf + 1, "1b one conflict counted");
+    wf(&SG2, SUBEV_NOW, SUBEV_W, 0); sr_pump();      /* nobody else changed it: the guest value is taken */
+    CHECK(rf(&SH, SUBEV_NOW, SUBEV_W) == 0 && rf(&SG, SUBEV_NOW, SUBEV_W) == 0, "1b uncontested guest write taken");
+
+    /* 1c. fields in a message that must be split: no field is ever cut (each arrives whole) */
+    for (k = 1; k < GAME_FLAGS_FIELDS; k++) {
+        const ss_field_t *f = &k_gameFlagsFields[k];
+        wf(&SG, f->bit, f->width, (uint32_t)((uint32_t)k * 2654435761u) & ((1u << f->width) - 1));
+    }
+    for (k = 0; k < 400; k++) {
+        n = ssx_collect_for_peer(SG.c, 0, buf, 40);
+        if (n <= 0) break;
+        CHECK(ssx_apply_from_peer(SH.c, 0, buf, n) == 0, "1c split apply");
+    }
+    sr_pump();
+    for (ok = 1, k = 1; k < GAME_FLAGS_FIELDS; k++) {
+        const ss_field_t *f = &k_gameFlagsFields[k];
+        uint32_t want = (uint32_t)((uint32_t)k * 2654435761u) & ((1u << f->width) - 1);
+        if (f->rule == SS_FIELD_SUM) continue;   /* sums add to the old value */
+        if (rf(&SH, f->bit, f->width) != want || rf(&SG2, f->bit, f->width) != want) {
+            ok = 0;
+            printf("  field %u/%u: host %u want %u\n", f->bit, f->width, rf(&SH, f->bit, f->width), want);
+            break;
+        }
+    }
+    CHECK(ok, "1c every field arrives whole through 40-byte messages");
+
+    /* 2. a guest's unsent writes survive a full snapshot (the host's day change, a resync) */
+    sr_fresh();
+    wf(&SH, MAIN, MAIN_W, 9); sr_pump();
+    wf(&SG, MAIN, MAIN_W, 10);                       /* the guest's type 57 scene: AdvanceStoryProgress(10) */
+    *srgold(&SG) += 500;                             /* ModifyPlayerResource(gold, add, 500) */
+    ssx_rebaseline(SH.c);
+    sr_full(1);                                      /* arrives before the guest's next collect */
+    CHECK(rf(&SG, MAIN, MAIN_W) == 10 && *srgold(&SG) == 1500, "2 kept over the full: story %u gold %d", rf(&SG, MAIN, MAIN_W), *srgold(&SG));
+    sr_pump();
+    CHECK(rf(&SH, MAIN, MAIN_W) == 10 && *srgold(&SH) == 1500 && *srgold(&SG2) == 1500,
+          "2 and sent after it: host story %u gold %d", rf(&SH, MAIN, MAIN_W), *srgold(&SH));
+    /* the plain full (the old path, still used for a shared night) replaces them */
+    wf(&SG, MAIN, MAIN_W, 11); *srgold(&SG) += 1;
+    ssx_rebaseline(SH.c); sr_full(0); sr_pump();
+    CHECK(rf(&SG, MAIN, MAIN_W) == 10 && *srgold(&SG) == 1500, "2 plain full still replaces (night mornings)");
+
+    /* 2a. ... without reverting what the host decided: the host changes in the full win */
+    wf(&SH, SUBEV_NOW, SUBEV_W, 3); srrec(&SH)[0] = 1; srrec(&SH)[1] = 1; srbits(&SH)[70] = 0x0F; sr_pump();
+    wf(&SH, SUBEV_NOW, SUBEV_W, 5);                  /* the host value ... */
+    wf(&SG, SUBEV_NOW, SUBEV_W, 7);                  /* ... and the guest value, unsent */
+    srrec(&SH)[0] = 2; srrec(&SG)[0] = 3;            /* a host-wins byte changed on both */
+    srrec(&SG)[1] = 4;                               /* only the guest changed this one */
+    srbits(&SH)[70] = 0x1C;                         /* bits 560..567 (no field): host clears 0, 1, sets 4 */
+    srbits(&SG)[70] = 0x2E;                         /* guest clears 0, sets 5 */
+    *srgold(&SH) -= 200; *srgold(&SG) -= 100;
+    ssx_rebaseline(SH.c);
+    sr_full(1);
+    sr_pump();
+    CHECK(rf(&SH, SUBEV_NOW, SUBEV_W) == 5 && rf(&SG, SUBEV_NOW, SUBEV_W) == 5, "2a value field: the host 5 stands (%u / %u)",
+          rf(&SH, SUBEV_NOW, SUBEV_W), rf(&SG, SUBEV_NOW, SUBEV_W));
+    CHECK(srrec(&SH)[0] == 2 && srrec(&SG)[0] == 2 && srrec(&SH)[1] == 4 && srrec(&SG2)[1] == 4,
+          "2a host-wins: the host byte stands (%d), the guest change kept (%d)", srrec(&SG)[0], srrec(&SH)[1]);
+    CHECK(srbits(&SH)[70] == 0x3C && srbits(&SG)[70] == 0x3C && srbits(&SG2)[70] == 0x3C,
+          "2a bits: %02X / %02X (want 3C: bit 1 cleared by the host, bit 5 set by the guest)", srbits(&SH)[70], srbits(&SG)[70]);
+    CHECK(*srgold(&SH) == 1200 && *srgold(&SG) == 1200, "2a both spends count: %d / %d", *srgold(&SH), *srgold(&SG));
+
+    /* 2b. a story value the host advanced meanwhile: the larger one stays */
+    wf(&SG, MAIN, MAIN_W, 14); wf(&SH, MAIN, MAIN_W, 12);
+    ssx_rebaseline(SH.c); sr_full(1); sr_pump();
+    CHECK(rf(&SH, MAIN, MAIN_W) == 14 && rf(&SG, MAIN, MAIN_W) == 14, "2b story max over a full: %u / %u", rf(&SH, MAIN, MAIN_W), rf(&SG, MAIN, MAIN_W));
+
+    /* 2c. in flight when the full is built: the crossing echo still restores it, and nothing doubles */
+    wf(&SG, MAIN, MAIN_W, 15); *srgold(&SG) += 50;
+    n = ssx_collect_for_peer(SG.c, 0, buf, sizeof buf);
+    {
+        static uint8_t fly[1 << 16];
+        memcpy(fly, buf, n > 0 ? (size_t)n : 0);
+        ssx_rebaseline(SH.c); sr_full(1);
+        if (n > 0) CHECK(ssx_apply_from_peer(SH.c, 0, fly, n) == 0, "2c crossing apply");
+        sr_pump();
+    }
+    CHECK(rf(&SH, MAIN, MAIN_W) == 15 && rf(&SG, MAIN, MAIN_W) == 15, "2c in-flight story survives: %u / %u", rf(&SH, MAIN, MAIN_W), rf(&SG, MAIN, MAIN_W));
+    CHECK(*srgold(&SH) == 1250, "2c in-flight gold reaches the host once (%d)", *srgold(&SH));
+
+    /* 2d. a lone night: the guest clock is taken as agreed (never sent), the full replaces it, and the
+     * scene writes after the night are kept */
+    srclk(&SG)[1] = 4; srclk(&SG)[0] = 6;            /* the guest slept: the next day */
+    ssx_region_agree(SG.c, SR_CLOCK);
+    srclk(&SG)[0] = 8;                               /* SkipToTime(8, ...) after the night */
+    ssx_region_agree(SG.c, SR_CLOCK);
+    wf(&SG, MAIN, MAIN_W, 16);                       /* the scene AdvanceStoryProgress after it */
+    ssx_rebaseline(SH.c); sr_full(1); sr_pump();
+    CHECK(srclk(&SG)[1] == 3 && srclk(&SH)[1] == 3, "2d lone night: the host day stays (%u / %u)", srclk(&SG)[1], srclk(&SH)[1]);
+    CHECK(rf(&SH, MAIN, MAIN_W) == 16, "2d lone night: the scene story write reaches the host (%u)", rf(&SH, MAIN, MAIN_W));
+
+    /* 3. the host night: a guest delta is held, applied before the morning rebaseline */
+    sr_fresh();
+    wf(&SH, MAIN, MAIN_W, 9); srbits(&SH)[70] = 0x01; sr_pump();
+    wf(&SG, MAIN, MAIN_W, 10); *srgold(&SG) += 300;
+    srbits(&SG)[70] |= 0x02;                        /* a flag the guest scene set */
+    n = ssx_collect_for_peer(SG.c, 0, buf, sizeof buf);
+    CHECK(n > 0 && ssx_defer_from_peer(SH.c, 0, buf, n) == 0 && ssx_deferred_count(SH.c) == 1, "3 held");
+    *srgold(&SH) += 100;                             /* the host night: shipping */
+    srbits(&SH)[70] = 0;                            /* and its daily clears */
+    CHECK(ssx_apply_deferred(SH.c) == 1 && ssx_deferred_count(SH.c) == 0, "3 applied at the morning");
+    ssx_rebaseline(SH.c); sr_full(0);                /* host_morning: the guest own night is replaced */
+    sr_pump();
+    CHECK(rf(&SG, MAIN, MAIN_W) == 10 && rf(&SH, MAIN, MAIN_W) == 10 && *srgold(&SG) == 1400 && *srgold(&SG2) == 1400,
+          "3 host night keeps the guest story %u and gold %d", rf(&SG, MAIN, MAIN_W), *srgold(&SG));
+    CHECK(srbits(&SH)[70] == 0x02 && srbits(&SG)[70] == 0x02, "3 the guest flag set, the host clear kept (%02X)", srbits(&SG)[70]);
+    /* held messages of a guest that resyncs (M_LOADED: leave + join) are dropped, not applied later */
+    wf(&SG, MAIN, MAIN_W, 11);
+    n = ssx_collect_for_peer(SG.c, 0, buf, sizeof buf);
+    ssx_defer_from_peer(SH.c, 0, buf, n);
+    ssx_peer_leave(SH.c, 0); ssx_peer_join(SH.c, 0);
+    CHECK(ssx_deferred_count(SH.c) == 0 && ssx_apply_deferred(SH.c) == 0, "3 a rejoin drops the held messages");
+    CHECK(ssx_defer_from_peer(SH.c, 0, buf, 3) < 0, "3 a short message is not held");
+
+    /* 4. (every-PC scenes paying twice: events.c runs their SUM ops on one PC; nothing in the engine) */
+
+    /* 5. counters (SS_FIELD_SUM, REG_RECIPE_BREAD_NUM): each PC increment counts */
+    sr_fresh();
+    wf(&SH, BREAD, BREAD_W, 5); sr_pump();
+    wf(&SH, BREAD, BREAD_W, 6); wf(&SG, BREAD, BREAD_W, 6);
+    sr_g2h(&SG, 0); sr_h2g(&SG, 0); sr_pump();
+    CHECK(rf(&SH, BREAD, BREAD_W) == 7 && rf(&SG, BREAD, BREAD_W) == 7 && rf(&SG2, BREAD, BREAD_W) == 7,
+          "5a +1 on two PCs in one window: %u (was 6)", rf(&SH, BREAD, BREAD_W));
+    wf(&SH, BREAD, BREAD_W, 3); sr_pump();
+    wf(&SH, BREAD, BREAD_W, 4); wf(&SG, BREAD, BREAD_W, 5);
+    sr_h2g(&SG, 0); sr_g2h(&SG, 0); sr_pump();
+    CHECK(rf(&SH, BREAD, BREAD_W) == 6 && rf(&SG, BREAD, BREAD_W) == 6, "5b +1 and +2 from 3: %u (was 4)", rf(&SH, BREAD, BREAD_W));
+    wf(&SH, BREAD, BREAD_W, 1); sr_pump();
+    wf(&SH, BREAD, BREAD_W, 0); wf(&SG, BREAD, BREAD_W, 0);   /* two loaves sold, one in stock: never below 0 */
+    sr_pump();
+    CHECK(rf(&SH, BREAD, BREAD_W) == 0 && rf(&SG, BREAD, BREAD_W) == 0, "5c counter clamped at 0: %u", rf(&SH, BREAD, BREAD_W));
+
+    /* 6. own bits stay on their PC: FLG_QUEST_GEN_STOP (334) and a skill talk counter (REG_SKILL_TALK_CLORICA 912) */
+    wf(&SG, 334, 1, 1); wf(&SG, 912, 3, 2); wf(&SH, 912, 3, 1); sr_pump();
+    CHECK(rf(&SH, 334, 1) == 0 && rf(&SG, 334, 1) == 1, "6 own bit 334 stays on the guest");
+    CHECK(rf(&SH, 912, 3) == 1 && rf(&SG, 912, 3) == 2 && rf(&SG2, 912, 3) == 0, "6 skill talk counters per PC (%u / %u / %u)",
+          rf(&SH, 912, 3), rf(&SG, 912, 3), rf(&SG2, 912, 3));
+    ssx_rebaseline(SH.c); sr_full(1);
+    CHECK(rf(&SG, 912, 3) == 2 && rf(&SG, 334, 1) == 1, "6 own bits survive a keep-local full");
+
+    ssx_destroy(SH.c); ssx_destroy(SG.c); ssx_destroy(SG2.c);
+    SH.c = SG.c = SG2.c = NULL;
+}
+
 int main(void)
 {
     int n, before;
@@ -730,6 +1016,7 @@ int main(void)
 
     test_own_bits();
     test_hw_units();
+    test_scene_results();
 
     /* global API smoke test */
     {
