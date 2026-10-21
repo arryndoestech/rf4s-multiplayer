@@ -151,6 +151,8 @@ The clock region is minute..year (calendar work +4..+23, `SS_MAX_LEX`: the later
 4. **`mp_night_end`.** Host: the morning is pending. Guest: its night is done; held messages are released.
 5. **`host_morning`.** Once every guest that was in bed reports `PF_NIGHT` (or after 600 frames), the host increments the night counter, clears its flags, `ss_rebaseline()`, and sends every synced guest a full snapshot. A full snapshot is absolute: it replaces whatever the guests' own nights computed, RNG differences included. The guest clears `PF_IN_BED | PF_NIGHT` when it applies it.
 
+**Bed notices.** With `sleep_together` on, every other player gets a toast when someone goes to bed ("X went to bed: the night starts when everyone is in bed") or gets up again: `bed_notice` in the `M_PLAYER` handler compares the sender's `PF_IN_BED` with its last state; nothing around a night (`PF_NIGHT`, `s_inNight`) or before both sides are synced. Not verified in game.
+
 **Lone guest night** (a story sleep only the guest takes): the night runs locally, then the guest drops its sync and sends `M_LOADED` + `ML_RESYNC`; the host's world comes back as a full snapshot.
 
 **Day change during play** (staying up past 6:00, a scripted skip, a guest's later day reaching the host): `world.c` notices the host's `Day_OnAdvance` from the play site and calls `mp_host_day_advanced()` 30 frames later. Unless a night or a morning is pending, the host rebaselines and sends every synced guest a full snapshot.
