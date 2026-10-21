@@ -29,6 +29,7 @@
 #include "patch.h"
 #include "puppet.h"
 #include "monsters.h"
+#include "adaptdelay.h"
 
 /* pvp.c (export, see DESIGN.md section 7): the pair-handler callback. The callback returns
  * 0 = not mine (pvp.c calls the original handler), 1 = handled and counted (return 0 to the game:
@@ -361,7 +362,9 @@ typedef void    (__fastcall *VCall2Fn)(void *obj, void *arg);
 #define GATES_EVERY    30         /* authority ticks between gate records */
 #define PRESENCE_EVERY 15         /* ticks between presence messages */
 #define PEER_FRESH     45         /* a peer's presence / a stream counts this many ticks */
-#define INTERP_DELAY   6          /* mirrors render this many authority ticks behind the newest state */
+#define INTERP_DELAY   6          /* start: mirrors render this many authority ticks behind the newest state (adaptdelay.h) */
+#define DELAY_LO       (SEND_EVERY + 0.5)
+#define DELAY_HI       15.0
 #define RING           8          /* states kept per mirror */
 #define SETTLE_TICKS   20         /* field-ok ticks after arriving before anything is decided */
 #define ARRIVE_WAIT    60         /* after settling: ticks to wait for another player's stream */
@@ -485,6 +488,7 @@ static int       s_streamFrom = -1;   /* player index whose states we mirror */
 static uint32_t  s_newest;            /* newest authority stamp */
 static double    s_play;
 static int       s_playValid;
+static AdaptDelay s_ad;           /* how far behind the authority's newest state the mirrors play */
 static uint32_t  s_lastRx;            /* s_tick of the last state message from s_streamFrom */
 static GateRec   s_gateRec[2];        /* newest gate records (ids 10/11) */
 
@@ -843,7 +847,7 @@ static void tame_reaction_tick(void);
 #define MON_RVA_Effect_ApplyByKindAndSpawn 0xECEC0
 #define MON_SITE_Op43_Effect               0xACC14
 #define MON_RVA_g_mmixRandomState          0xE980A8
-#define FX_DELAY  6
+#define FX_DELAY  ((uint32_t)(s_ad.d + 0.5))   /* the mirrors' playback delay */
 #define FX_Q      16
 typedef void (__fastcall *EffectFn)(void *task, uint16_t kind, int16_t level);
 static struct { MonEffect e; uint32_t at; } s_fxq[FX_Q];
@@ -2516,7 +2520,8 @@ static void mirrors_tick(void)
     double target;
     int i;
     /* playback clock in authority ticks */
-    target = (double)s_newest - INTERP_DELAY;
+    if (s_ad.d <= 0) ad_reset(&s_ad, INTERP_DELAY);
+    target = (double)s_newest - s_ad.d;
     if (!s_playValid) { s_play = target; s_playValid = 1; }
     else {
         double err;
@@ -2524,6 +2529,7 @@ static void mirrors_tick(void)
         err = target - s_play;
         if (err > 60.0 || err < -60.0) s_play = target;
         else s_play += err * 0.05;
+        ad_note(&s_ad, (double)s_newest - s_play, DELAY_LO, DELAY_HI);
         if (s_play > (double)s_newest) s_play = (double)s_newest;
     }
     if (s_okBoss && s_role == ROLE_MIRROR) boss_mirror_tick();

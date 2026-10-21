@@ -19,6 +19,7 @@
 #include "rf4s.h"
 #include "patch.h"
 #include "puppet.h"
+#include "adaptdelay.h"
 #include "charmodel.h"
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs (move to rf4s.h) */
@@ -197,7 +198,9 @@ static int s_shOk;   /* s_shSig matched */
 
 /* ---------------------------------------------------------------- tuning */
 #define RING                32     /* received states kept per peer */
-#define INTERP_DELAY        4      /* render this many sender ticks behind the newest state */
+#define INTERP_DELAY        4      /* start: render this many sender ticks behind the newest state (adaptdelay.h) */
+#define DELAY_LO            1.5    /* one state per sender tick */
+#define DELAY_HI            12.0
 #define STALE_TICKS         90     /* no state for this long: despawn */
 #define SETTLE_TICKS        10     /* field must be ready this long before a spawn */
 #define TELEPORT_Q12        (64 << 12)
@@ -248,6 +251,7 @@ typedef struct {
     uint32_t rxTick;           /* s_tick of the newest state */
     double   play;             /* playback clock in unwrapped seq units */
     int      playValid;
+    AdaptDelay ad;             /* how far behind the newest state it plays (kept across restarts) */
     int      body;             /* index into s_body, -1 = none */
     uint16_t room;             /* room the body was spawned in */
     int      animDirty;        /* reapply the clip (new model) */
@@ -830,18 +834,22 @@ static int sample(const Peer *p, PuppetState *out, float *animTime)
     return 1;
 }
 
-/* One sender tick per local tick, steered toward newest - INTERP_DELAY (60 Hz on both sides, so
- * this only absorbs jitter and clock drift). */
+/* One sender tick per local tick, steered toward newest - the adaptive delay (60 Hz on both sides,
+ * so this only absorbs jitter and clock drift). */
 static void advance_clock(Peer *p)
 {
-    double target = (double)p->newestU - INTERP_DELAY, err;
+    double target, err;
+    if (p->ad.d <= 0) ad_reset(&p->ad, INTERP_DELAY);
+    target = (double)p->newestU - p->ad.d;
     if (!p->playValid) { p->play = target; p->playValid = 1; return; }
     p->play += 1.0;
     err = target - p->play;
     if (err > 30.0 || err < -30.0) p->play = target;   /* resync after a stall */
     else p->play += err * 0.05;                        /* drift toward the target delay */
+    ad_note(&p->ad, (double)p->newestU - p->play, DELAY_LO, DELAY_HI);
     if (p->play > (double)p->newestU) p->play = (double)p->newestU;   /* never extrapolate */
 }
+
 
 /* ---------------------------------------------------------------- minimap markers
  * One icon widget per remote player, a child of the minimap's own widget parent (work +72), so it is

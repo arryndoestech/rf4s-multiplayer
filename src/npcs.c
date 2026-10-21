@@ -41,6 +41,7 @@
 #include "puppet.h"
 #include "hud.h"
 #include "npcs.h"
+#include "adaptdelay.h"
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs */
 #define NPC_RVA_g_playerActor            0xE15078  /* Actor_t*[3] */
@@ -142,9 +143,11 @@ typedef uint16_t (__fastcall *Atan2Fn)(int dx, int dy);
 typedef void     (__fastcall *SyncSceneFn)(uint8_t k);
 
 /* ---------------------------------------------------------------- tuning */
-#define NPC_SEND_EVERY  3         /* authority ticks between NK_STATES (20 Hz) */
+#define NPC_SEND_EVERY  2         /* authority ticks between NK_STATES (30 Hz) */
 #define NPC_FULL_EVERY  30        /* every villager re-sent this often */
-#define INTERP_DELAY    6         /* mirrors play this many authority ticks behind the newest stamp */
+#define INTERP_DELAY    6         /* start: mirrors play this many authority ticks behind the newest stamp (adaptdelay.h) */
+#define DELAY_LO        (NPC_SEND_EVERY + 0.5)
+#define DELAY_HI        15.0
 #define RING            8
 #define STREAM_FRESH    45        /* no NK_STATES for this long: the stream counts as gone */
 #define STREAM_SETTLE   30        /* ticks of a stream before absence hides anything */
@@ -216,6 +219,7 @@ static uint32_t  s_newest;
 static int       s_haveNewest;
 static double    s_play;
 static int       s_playValid;
+static AdaptDelay s_ad;           /* how far behind the authority's newest stamp the mirrors play */
 static uint32_t  s_lastRx;
 static uint64_t  s_roster;
 static int       s_rosterValid;
@@ -631,12 +635,14 @@ static void advance_clock(void)
 {
     double target, err;
     if (!s_haveNewest) return;
-    target = (double)s_newest - INTERP_DELAY;
+    if (s_ad.d <= 0) ad_reset(&s_ad, INTERP_DELAY);
+    target = (double)s_newest - s_ad.d;
     if (!s_playValid) { s_play = target; s_playValid = 1; return; }
     s_play += 1.0;
     err = target - s_play;
     if (err > 30.0 || err < -30.0) s_play = target;
     else s_play += err * 0.05;
+    ad_note(&s_ad, (double)s_newest - s_play, DELAY_LO, DELAY_HI);
     if (s_play > (double)s_newest) s_play = (double)s_newest;
 }
 
