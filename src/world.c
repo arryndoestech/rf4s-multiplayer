@@ -156,7 +156,7 @@ typedef uint64_t (__fastcall *SpecialTriggerFn)(uint16_t type, void *cfg);
 static int s_rgCrop = -1, s_rgObj = -1, s_rgReg = -1, s_rgNpcRec = -1, s_rgMonRec = -1;
 static int s_installed, s_furnOk;
 
-static uint8_t  s_cropDirty[FIELDS][FIELD_TILES];   /* 1 changed, 2 kind or place changed (new sprite) */
+static uint8_t  s_cropDirty[FIELDS][FIELD_TILES];   /* 1 changed, 2 kind or place changed (new sprite), 3 an empty tile filled */
 static int      s_cropPending;
 static uint8_t  s_objDirty[OBJ_RECORDS];
 static int      s_objPending;
@@ -242,7 +242,8 @@ static void note_crop(uint32_t off, const uint8_t *dst, const uint8_t *src, uint
     for (i = 0; i < len; i++) {
         uint32_t b = eo + i;
         if (dst[i] == src[i]) continue;
-        if ((b == 0 && ((dst[i] ^ src[i]) & 0x7F)) || (b >= 9 && b <= 11)) mark = 2;   /* kind, place */
+        if (b == 0 && !(dst[i] & 0x7F) && (src[i] & 0x7F)) mark = 3;                  /* an empty tile filled */
+        else if (((b == 0 && ((dst[i] ^ src[i]) & 0x7F)) || (b >= 9 && b <= 11)) && mark < 2) mark = 2;   /* kind, place */
     }
     if (mark > s_cropDirty[f][t]) s_cropDirty[f][t] = mark;
     s_cropPending = 1;
@@ -271,6 +272,25 @@ int world_write_hook(void *ctx, int region, uint32_t off, void *dst, const void 
 
 /* ------------------------------------------------------------------ 1a. crop / debris tiles */
 
+/* An empty tile the sync filled gets the runtime part Map_PopulateEntitySlot (+0x1876F0) gives a new
+ * tile: +12..+63 zeroed (the synced +0..+11 stay), +47 = field. FarmTile_DestroyAndClear (+0x190BD0)
+ * leaves an emptied tile with the dword +42 = 0x40000000, i.e. +45 = 0x40, and Crop_FinalizeTickResolve
+ * keeps +45 bits 6..7. FarmFieldTask_UpdateHudAndObjectSprites (+0x18F740, the field task's tick)
+ * skips every tile with +45 >= 0x40: no per-frame sprite position (+80/+84 = tile place - map task
+ * work +44/+48, the camera scroll that MapTask_Tick +0x1925F0 hands to
+ * Map_UpdateBackgroundTilePositions), no culling, no hit-link registration. So a sprite that
+ * MapEntity_RecomputeTileLink built for such a tile kept the screen position it got at creation and
+ * moved with the camera (the tilled patch "stuck in the middle of the screen" on the other PC). */
+static int s_cropReinit, s_cropReinitMarked;
+static void reinit_tile(uint8_t *tile, int f)
+{
+    if (tile[45] & 0xC0) s_cropReinitMarked++;
+    s_cropReinit++;
+    ((TileFn)RF4(RVA_FarmTile_QueueSpriteRelease))(tile);   /* nulls +32 / +56 (none on an emptied tile) */
+    memset(tile + TILE_SYNCED, 0, TILE_SIZE - TILE_SYNCED);
+    tile[TILE_FIELD] = (uint8_t)f;
+}
+
 static void refresh_tile(uint8_t *hdr, int f, uint8_t *tile, int mark)
 {
     int shown = (*(uint16_t *)(hdr + MT_FLAGS) & 1) && *(int16_t *)(hdr + MT_FIELD_INDEX) == f;
@@ -278,8 +298,9 @@ static void refresh_tile(uint8_t *hdr, int f, uint8_t *tile, int mark)
         ((TileFn)RF4(RVA_FarmTile_DestroyAndClear))(tile);
         return;
     }
+    if (mark == 3) reinit_tile(tile, f);
     tile[TILE_FIELD] = (uint8_t)f;           /* what the loader sets before its resolve */
-    if (mark == 2 && shown) ((TileFn)RF4(RVA_FarmTile_QueueSpriteRelease))(tile);
+    if (mark >= 2 && shown) ((TileFn)RF4(RVA_FarmTile_QueueSpriteRelease))(tile);
     ((TileResolveFn)RF4(RVA_Crop_FinalizeTickResolve))(tile);
     if (!shown) return;                      /* Scene_RebuildFarmTileDisplay builds it on entry */
     if (!*(void **)(tile + TILE_SPRITE) || !*(void **)(tile + TILE_HITLINK)) {
@@ -309,6 +330,11 @@ static void tick_crops(void)
         if (left) break;
     }
     s_cropPending = left;
+    if (s_cropReinit) {
+        mp_log("world: %d crop tile(s) filled by the sync got new-tile runtime fields (%d had the empty-slot mark +45 0x40)",
+               s_cropReinit, s_cropReinitMarked);
+        s_cropReinit = s_cropReinitMarked = 0;
+    }
 }
 
 /* ------------------------------------------------------------------ 1e. host-arbitrated allocation */
