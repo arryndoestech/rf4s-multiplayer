@@ -45,7 +45,7 @@
 #pragma once
 #include <stdint.h>
 
-#define MON_VER        10      /* 3: MonMsgHdr.place, bosses (ids 12..15), maze floors, MonPresence.cell;
+#define MON_VER        11      /* 3: MonMsgHdr.place, bosses (ids 12..15), maze floors, MonPresence.cell;
                                   4: MK_VIS, MonEvent.flags, MHF_GRAB, maze run numbers (MonMazeRun.run, MsgPlace.in_*);
                                   5: MonState.ailments (status conditions), MK_ITEM (thrown items' own effect);
                                   6: MK_NUMBER (damage numbers over shared monsters);
@@ -57,7 +57,9 @@
                                   9: MK_WANT + MHOF_ASKED (the PC of a town-event / quest / story scene simulates
                                      its fight), MonPresence.busy (the authority's room-clear count for the doors);
                                   10: MonState.char_id = the form the authority shows (it changes for one id and
-                                     generation when a boss changes form: bossform.h), a mirror changes form with it */
+                                     generation when a boss changes form: bossform.h), a mirror changes form with it;
+                                  11: MK_EACTORS (every event actor a scene spawned, shown on the other PCs of the
+                                     place as a visual-only copy: monspawn.c, sceneactors.h) */
 #define MON_IDS        16      /* 0..9 = kill-list monsters, 10..11 = gates, 12..15 = bosses */
 #define MON_GATE_ID0   10
 #define MON_BOSS_ID0   12
@@ -72,8 +74,10 @@ enum { MK_STATES = 1, MK_EVENT, MK_HIT, MK_ATTACK, MK_RESULT,
        MK_NUMBER,                  /* v6: a damage number over a tracked monster on the authority (MonNumber) */
        MK_ACTION,                  /* v8: a tracked monster's attack timeline spawned an action (op 42): MonEffect,
                                       kind = the action id, level 0 */
-       MK_WANT };                  /* v9 (to = the authority, hdr only, reliable): "my town-event / quest / story
+       MK_WANT,                    /* v9 (to = the authority, hdr only, reliable): "my town-event / quest / story
                                       scene spawned a fight on this place: hand it to me" (monsters_want_place) */
+       MK_EACTORS };               /* v11 (to everyone on the place, unreliable, from every PC with event actors):
+                                      hdr + EaHdr + count x EaState (sceneactors.h), monspawn.c */
 
 #pragma pack(push, 1)
 /* MK_EFFECT: Effect_ApplyByKindAndSpawn(monster, kind, level) on the authority, replayed on the mirror */
@@ -408,6 +412,14 @@ void monsters_event_tick(void);
 /* v9, monspawn.c, every tick on a mirror while this PC's town-event / quest / story scene has a live
  * fight here (monspawn_scene_fight): asks the authority for the place (MK_WANT, at most every 60 ticks). */
 void monsters_want_place(void);
+/* v11, monspawn.c (event-actor stream): 1 = monsters.c streams `actor` (tracked on an authority) or shows
+ * it as a mirror (a bound own copy): the scene-fight rules own it, the visual stream leaves it out */
+int  monsters_actor_shared(const void *actor);
+/* v11, monspawn.c: send hdr(MK_EACTORS, to everyone on this place, count) + payload, unreliable (echo mode:
+ * looped back into monspawn_on_actors). 0 = not sent (shared monsters off, no world) */
+int  monsters_send_actors(const void *payload, int len, uint8_t count);
+/* v11: 1 = the mode=local echo runs (*dx = its x shift, Q12) */
+int  monsters_echo(int32_t *dx);
 
 /* ---------------------------------------------------------------- needed from mp.c (existing) */
 int  mp_map_authority(void);    /* 1: no lower player index on this map (v2: only RF4MP_MON_FORCE_MIRROR uses it) */
