@@ -20,6 +20,13 @@
  *     damage, no talk/interact), destroy = wrapper (forget the entry, unseat a rider, release clip
  *     refs, then the original); cb_anim_end = empty.
  *   - position, facing, model and clip written from the stream every tick (as puppet.c).
+ * Knocked out (v2): a companion at HP 0 lies in the game's own KO pose (Actor_BeginFaintOrDeathSequence
+ * +0xA71E0: state 9, clip anim base +8; Actor_TickKnockedIntoAirAndLand +0xA77C0: 10 / +9 and 11 / +10;
+ * a party actor at HP 0 then stays in Actor_TickKnockdownRecover +0xA7BF0 at state 11 until healed, and
+ * gets up with 12 / +11). Those are the streamed clip and action state, so the puppet lies and gets up
+ * with it; CSF_KO only reports it (log).
+ * Emotes (v2): the speech-bubble icon (+320) of the sender's companion is streamed with a show counter
+ * and replayed on the puppet with the game's Actor_ShowEmote (+0xA52E0), as emotes.c does for players.
  * No exe code is patched. companions_install() checks the first bytes of every function used. */
 #include <windows.h>
 #include <string.h>
@@ -52,6 +59,7 @@
 #define CMP_RVA_Resource_AttachToTask               0x9F100   /* (actor, file index, 1) */
 #define CMP_RVA_Actor_EquipStartingItemByNpcParam   0xD4630   /* (actor, item, 0.0f, NULL, 0.0f) */
 #define CMP_RVA_Actor_DestroyAndFreeResources       0x9EDC0   /* Actor_AllocTask's default task +0x50 */
+#define CMP_RVA_Actor_ShowEmote                     0xA52E0   /* (actor, icon): misnamed Npc_StopAnimAndClearOutfitOverride */
 
 static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; } s_sig[] = {
     { CMP_RVA_Actor_SpawnAtPos,                    12, {0x40,0x55,0x57,0x48,0x83,0xEC,0x58,0x48,0x89,0x74,0x24,0x78}, "Actor_SpawnAtPos" },
@@ -66,6 +74,8 @@ static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; 
     { CMP_RVA_Actor_EquipStartingItemByNpcParam,   16, {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x57}, "Actor_EquipStartingItemByNpcParam" },
     { CMP_RVA_Actor_DestroyAndFreeResources,       16, {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x57}, "Actor_DestroyAndFreeResources" },
 };
+/* checked on its own: a mismatch only turns companion emotes off */
+static const uint8_t s_sigEmote[12] = {0x48,0x89,0x5C,0x24,0x10,0x57,0x48,0x81,0xEC,0xB0,0x00,0x00};
 
 /* ---------------------------------------------------------------- struct offsets */
 #define T_FLAGS        0x20       /* Task_t: 0x100 kill */
@@ -95,7 +105,8 @@ static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; 
 #define A_TILE_X       0x0CC
 #define A_TILE_Y       0x0D0
 #define A_HELD         0x108      /* rider: the mount */
-#define A_STATS        0x130
+#define A_STATS        0x130      /* stats +0 = HP (i32) */
+#define A_EMOTE        0x140      /* u32 +320: speech-bubble icon (Actor_ShowEmote); stays set after a one-shot bubble ends */
 #define A_ACTION_STATE 0x1CC
 #define A_ANIM_ID      0x1D0
 #define A_MODEL_RES    0x1D8
@@ -143,6 +154,7 @@ typedef void *(__fastcall *LoadFn)(int index, int flags, int64_t a3, int64_t a4)
 typedef void  (__fastcall *ReleaseFn)(int index, int a2);
 typedef void  (__fastcall *AttachFn)(void *actor, int index, int mode);
 typedef void *(__fastcall *EquipFn)(void *actor, int16_t item, float spawnTime, void *slot, float flourish);
+typedef void  (__fastcall *EmoteFn)(void *actor, int icon);
 
 /* ---------------------------------------------------------------- tuning */
 #define RING           16         /* messages kept per peer */
@@ -166,6 +178,7 @@ typedef void *(__fastcall *EquipFn)(void *actor, int16_t item, float spawnTime, 
                                      actor on this PC, 0x20 set on joining, 0x70 work state, 0x600 grazing area */
 #define MFF_IN_PARTY   0x100u
 #define MFF_SPAWNED    0x80u
+#define EMOTE_MAX      28         /* ActionConstructor_EmotionIcon (+0xC6920) handles icons 1..0x1C */
 
 typedef struct {
     uint8_t  *actor;              /* NULL = free entry */
@@ -181,6 +194,10 @@ typedef struct {
     uint16_t  eqId[3];
     int       eqValid;
     uint8_t  *eqTask[3];
+    int       emoInit;            /* emote state taken over from the stream (first tick after spawn) */
+    uint8_t   emo;                /* CompState.emote last applied */
+    uint32_t  emoSu;              /* stream position of the message it came from */
+    int       ko;                 /* CSF_KO last seen (log only) */
 } Act;
 
 typedef struct { uint32_t su; uint8_t have, count; CompState e[COMP_MAX]; uint16_t map; } Snap;
@@ -219,6 +236,10 @@ static int      s_echo;
 /* sender */
 static uint8_t *s_capActor[COMP_MAX];
 static uint8_t  s_capGen[COMP_MAX];
+static int      s_okEmote;
+static uint8_t *s_emoActor[COMP_MAX];   /* emote watch: actor, its last +320, shows seen */
+static uint32_t s_emoLast[COMP_MAX];
+static uint8_t  s_emoSeq[COMP_MAX];
 static Susp     s_susp[MAX_SUSP];
 
 static uint8_t **party(void)  { return (uint8_t **)RF4(CMP_RVA_g_playerActor); }
@@ -452,6 +473,47 @@ static void apply_equipment(Act *e, uint8_t *a, const CompState *s)
     }
 }
 
+/* ---------------------------------------------------------------- emotes */
+
+static void show_emote(uint8_t *a, int icon)
+{
+    __try { ((EmoteFn)RF4(CMP_RVA_Actor_ShowEmote))(a, icon); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+/* Receiver: replay the sender's bubble on the puppet. A new (icon, counter) from a newer message than
+ * the last applied one shows the icon (Actor_ShowEmote decides, as on the sender, whether an icon >= 16
+ * that is up already restarts) or, for icon 0, clears it (+572 bit 0x20 ends a looping bubble). The
+ * bubble is a child task of the actor (action 143, ActionConstructor_EmotionIcon +0xC6920) and dies with
+ * it. On the first tick only the looping icons 22..25 (that constructor's sprite flag 4: they last until
+ * cleared) are shown; +320 keeps an ended one-shot icon, which must not pop up when the puppet appears. */
+static void apply_emote(Act *e, uint8_t *a, const CompState *s, uint32_t su)
+{
+    int icon = CEMO_ICON(s->emote), prev = CEMO_ICON(e->emo);
+    if (!s_okEmote) return;
+    if (icon > EMOTE_MAX) icon = 0;
+    if (!e->emoInit) {
+        e->emoInit = 1; e->emo = s->emote; e->emoSu = su;
+        if (icon >= 22 && icon <= 25 && !e->hide) show_emote(a, icon);
+        return;
+    }
+    if (su <= e->emoSu) return;   /* the drift correction stepped back to an older message */
+    e->emoSu = su;
+    if (s->emote == e->emo) return;
+    e->emo = s->emote;
+    if (icon) { if (!e->hide) show_emote(a, icon); }
+    else if (prev) show_emote(a, 0);
+}
+
+/* Sender: watch +320 of the actor in each slot (every frame and at capture). A change to a nonzero icon
+ * counts as a show. Limit: the game re-showing the icon that +320 already holds (icons < 16 restart in
+ * Actor_ShowEmote) changes nothing that can be seen here, so that repeat is not sent. */
+static void emote_watch(int slot, uint8_t *a)
+{
+    uint32_t v = a ? AT(uint32_t, a, A_EMOTE) : 0;
+    if (a != s_emoActor[slot]) { s_emoActor[slot] = a; s_emoLast[slot] = v; return; }
+    if (v != s_emoLast[slot]) { s_emoLast[slot] = v; if (v) s_emoSeq[slot]++; }
+}
+
 /* ---------------------------------------------------------------- stream sampling */
 
 static const CompState *snap_slot(const Snap *n, int slot)
@@ -465,7 +527,7 @@ static int32_t lerp_i(int32_t a, int32_t b, float t) { return a + (int32_t)((flo
 
 /* Sample slot `slot` at p->play: a = newest message at or before play holding the slot, b = the next
  * one with the same generation. Position/facing/clip time interpolated, the rest from the nearer. */
-static int sample(const Peer *p, int slot, uint16_t room, CompState *out, float *animTime)
+static int sample(const Peer *p, int slot, uint16_t room, CompState *out, float *animTime, uint32_t *srcU)
 {
     const Snap *an = NULL;
     const CompState *a = NULL, *b = NULL;
@@ -486,15 +548,16 @@ static int sample(const Peer *p, int slot, uint16_t room, CompState *out, float 
     }
     *out = *a;
     *animTime = a->anim_time;
+    *srcU = aU;
     if (!b || bU - aU > 12) return 1;
     t = (float)((p->play - (double)aU) / (double)(bU - aU));
     if (t < 0) t = 0;
     if (t > 1) t = 1;
     if (abs(b->x - a->x) > TELEPORT_Q12 || abs(b->y - a->y) > TELEPORT_Q12) {
-        if (t >= 0.5f) { *out = *b; *animTime = b->anim_time; }
+        if (t >= 0.5f) { *out = *b; *animTime = b->anim_time; *srcU = bU; }
         return 1;
     }
-    if (t >= 0.5f) *out = *b;
+    if (t >= 0.5f) { *out = *b; *srcU = bU; }
     out->x = lerp_i(a->x, b->x, t);
     out->y = lerp_i(a->y, b->y, t);
     out->z = lerp_i(a->z, b->z, t);
@@ -699,9 +762,26 @@ int companions_install(void)
     memset(s_peer, 0, sizeof s_peer);
     for (i = 0; i <= PUPPET_MAX_PEERS; i++) { int k; for (k = 0; k < COMP_MAX; k++) s_peer[i].act[k] = -1; }
     memset(s_act, 0, sizeof s_act);
+    s_okEmote = !memcmp(RF4(CMP_RVA_Actor_ShowEmote), s_sigEmote, sizeof s_sigEmote);
+    if (!s_okEmote) mp_log("companions: Actor_ShowEmote at +%X has unexpected bytes; companion emotes off", CMP_RVA_Actor_ShowEmote);
     s_ok = 1;
     mp_log("companions: installed (state %u bytes, message up to %u)", (unsigned)sizeof(CompState), (unsigned)sizeof(MsgCompanions));
     return 1;
+}
+
+/* This PC's streamed actors per CSLOT_* (NULL = none); *mountOut = the ridden monster. */
+static void own_actors(uint8_t *out[COMP_MAX], uint8_t **mountOut)
+{
+    uint8_t **pa = party(), *me = pa[0], *mount = NULL;
+    int k;
+    memset(out, 0, sizeof(uint8_t *) * COMP_MAX);
+    *mountOut = NULL;
+    if (!me) return;
+    if ((AT(uint32_t, me, A_STATUS) & SF_RIDING) && AT(uint8_t *, me, A_HELD)) mount = AT(uint8_t *, me, A_HELD);
+    for (k = 1; k <= 2; k++)
+        if (pa[k] && pa[k] != me && !task_killed(pa[k])) out[k - 1] = pa[k];
+    if (mount && mount != pa[1] && mount != pa[2] && !task_killed(mount)) out[CSLOT_MOUNT] = mount;
+    *mountOut = mount;
 }
 
 static void capture_one(CompState *o, uint8_t *a, int slot, int isMount)
@@ -730,6 +810,12 @@ static void capture_one(CompState *o, uint8_t *a, int slot, int isMount)
     if (node && (AT(uint32_t, node, N_FLAGS) & 1)) o->flags |= CSF_HIDDEN;
     if (isMount) o->flags |= CSF_MOUNT;
     if (o->char_id < 48) o->flags |= CSF_VILLAGER;
+    if (stats && AT(int32_t, stats, 0) <= 0) o->flags |= CSF_KO;
+    emote_watch(slot, a);
+    {
+        uint32_t ic = s_emoLast[slot];
+        o->emote = (uint8_t)((ic <= EMOTE_MAX ? ic : 0) | ((s_emoSeq[slot] & 7u) << 5));
+    }
     o->scale = (uint16_t)AT(int32_t, a, A_SCALE);
     o->model_res = (uint16_t)AT(uint32_t, a, A_MODEL_RES);
     o->model_base = AT(uint16_t, a, A_MODEL_BASE);
@@ -757,21 +843,18 @@ static void capture_one(CompState *o, uint8_t *a, int slot, int isMount)
 
 int companions_capture(MsgCompanions *m)
 {
-    uint8_t **pa = party(), *me, *mount = NULL;
+    uint8_t *own[COMP_MAX], *mount;
     int k, n = 0;
     memset(m, 0, sizeof *m);
     m->version = COMP_VER;
     m->seq = (uint16_t)mp_tick();
-    if (!s_ok || !world_ok() || !(me = pa[0])) return 0;
+    if (!s_ok || !world_ok() || !party()[0]) return 0;
     m->map = room_id();
-    if ((AT(uint32_t, me, A_STATUS) & SF_RIDING) && AT(uint8_t *, me, A_HELD)) mount = AT(uint8_t *, me, A_HELD);
-    for (k = 1; k <= 2; k++) {
-        uint8_t *a = pa[k];
-        if (!a || a == me || task_killed(a)) { s_capActor[k - 1] = NULL; continue; }
-        capture_one(&m->e[n++], a, k - 1, a == mount);
+    own_actors(own, &mount);
+    for (k = 0; k < COMP_MAX; k++) {
+        if (!own[k]) { s_capActor[k] = NULL; continue; }
+        capture_one(&m->e[n++], own[k], k, own[k] == mount);
     }
-    if (mount && mount != pa[1] && mount != pa[2] && !task_killed(mount)) capture_one(&m->e[n++], mount, CSLOT_MOUNT, 1);
-    else s_capActor[CSLOT_MOUNT] = NULL;
     m->count = (uint8_t)n;
     return COMP_MSG_HDR + n * (int)sizeof(CompState);
 }
@@ -821,6 +904,11 @@ void companions_tick(void)
     fieldNow = field_ok();
     room = room_id();
     scene = scene_on();
+    if (world_ok()) {   /* sender: see every +320 change, not only those at the 30 Hz capture */
+        uint8_t *own[COMP_MAX], *mount;
+        own_actors(own, &mount);
+        for (k = 0; k < COMP_MAX; k++) emote_watch(k, own[k]);
+    }
     for (i = 1; i <= PUPPET_MAX_PEERS; i++) {
         Peer *p = &s_peer[i];
         uint8_t *mountNow = NULL;
@@ -836,9 +924,10 @@ void companions_tick(void)
         for (k = 0; k < COMP_MAX; k++) {
             CompState c;
             float animTime;
+            uint32_t srcU = 0;
             Act *e = p->act[k] >= 0 ? &s_act[p->act[k]] : NULL;
             uint8_t *a;
-            int have = sample(p, k, room, &c, &animTime);
+            int have = sample(p, k, room, &c, &animTime, &srcU);
             const char *skip = NULL;
             if (!have) { if (e) despawn(p, k, "left the party"); continue; }
             if (!char_supported(c.char_id)) skip = "unsupported char";
@@ -872,11 +961,29 @@ void companions_tick(void)
             apply_anim(e, a, &c, animTime);
             apply_equipment(e, a, &c);
             e->hide = (c.flags & CSF_HIDDEN) || scene;
+            apply_emote(e, a, &c, srcU);
+            if (!(c.flags & CSF_KO) != !e->ko) {
+                e->ko = (c.flags & CSF_KO) != 0;
+                mp_log("companions: peer %d slot %d char %u %s (state %u, clip %u)", i, k, c.char_id,
+                       e->ko ? "knocked out" : "back up", c.action_state, c.anim);
+            }
             if (c.flags & CSF_MOUNT) mountNow = a;
         }
         if (mountNow != p->mountSet) { p->mountSet = mountNow; puppet_set_mount(i, mountNow); }
     }
     barn_tick();
+}
+
+void *companions_actor(int peer, int slot)
+{
+    int idx;
+    const Act *e;
+    if (!s_ok || peer < 1 || peer > PUPPET_MAX_PEERS || slot < 0 || slot >= COMP_MAX) return NULL;
+    idx = s_peer[peer].act[slot];
+    if (idx < 0 || idx >= MAX_ACT) return NULL;
+    e = &s_act[idx];
+    if (!e->actor || e->dying || task_killed(e->actor)) return NULL;
+    return e->actor;
 }
 
 void companions_world_unloading(void)
@@ -891,6 +998,7 @@ void companions_world_unloading(void)
     for (i = 0; i < MAX_ACT; i++) if (s_act[i].actor) s_act[i].dying = 1;
     for (i = 0; i < MAX_SUSP; i++) if (s_susp[i].actor) s_susp[i].orphan = 1;   /* susp_destroy still chains */
     memset(s_capActor, 0, sizeof s_capActor);
+    memset(s_emoActor, 0, sizeof s_emoActor);
 }
 
 void companions_forget_peer(int peer)
