@@ -27,6 +27,7 @@ static const OptDesc s_desc[OPT_COUNT] = {
     { "shared_bin",       "Shared shipping bin",                      1, 1 },
     { "show_status",      "Show connection status (lower left)",      0, 1 },
     { "solid_players",    "Players are solid (no walking through each other)", 1, 1 },
+    { "throw_items",      "Thrown items reach other players (food, medicine)", 1, 1 },
 };
 
 static volatile LONG s_val[OPT_COUNT];

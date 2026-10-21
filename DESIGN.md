@@ -1189,6 +1189,8 @@ Not verified in game.
 
 Not handled: the game's own hold state for the attacker (`Player_AttachHeldItem` +0x172170 needs a real held actor at +0x108: it gives the player action state 18 and `Player_TickHoldingItem`, whose throw runs `Item_ApplyThrowVelocity` on the held actor and whose carried side, `Actor_BeginCarryingHeldEntityWithCloth` +0xEBBC0, replaces that actor's hooks; on a puppet that would fight `puppet.c` and `grounditems.c`, which hooks `Player_TickHoldingItem`), so the attacker can still swing while holding (the swing shows the game's clip); an own-rig costume (§9) maps the carry clips like any other human clip; no PvP rules beyond the game's. The attacker's pose and the victim's puppet in the hands are not verified in game.
 
+**Thrown items, a separate option (2026-10-21).** `throw_items` (session option `OPT_THROW_ITEMS`, default on, "Thrown items reach other players (food, medicine)") gates the thrown-item path alone (`pvp_set_throw`): `throw_hook` gives a thrown item ch7, `pool_prepare` keeps a thrown item's ch7 while friendly fire is off, `pvp_pair_cb` runs `item_hit` before the friendly-fire check, and the victim's `pvp_apply_incoming` / `apply_one` accept `PVPF_ITEM` by this option and hits by `friendly_fire`. Puppet volumes are registered while either is on. Before, items reached another player only with friendly fire on. Not verified in game.
+
 ## 12. Container locks (`locks.c`)
 
 A shared box can be open on one PC at a time. The host owns the table `s_owner[page]` (0 host, 1..3 guests, −1 free; its own requests go through it directly). Mask bit = 1 << page index (3 fridge .. 10 shop box).

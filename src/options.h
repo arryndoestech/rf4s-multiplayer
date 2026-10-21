@@ -15,6 +15,7 @@ enum {
     OPT_SHARED_BIN,        /* session: one shipping bin for everyone (off: each player ships their own) */
     OPT_SHOW_STATUS,       /* this PC: the connection status line in the lower left (hud.cpp) */
     OPT_SOLID_PLAYERS,     /* session: the other players' puppets are solid: they push this PC's player (pvp.c) */
+    OPT_THROW_ITEMS,       /* session: items thrown at another player reach it (food, medicine...), friendly fire or not (pvp.c) */
     OPT_COUNT
 };
 

@@ -145,6 +145,7 @@ typedef void   *(__fastcall *SfxFn)(uint32_t id, int x, int y, float vol);
 typedef struct { PvpHit h; int attacker; uint32_t t; } InHit;
 
 static int       s_ok, s_on;
+static int       s_throw;        /* OPT_THROW_ITEMS: thrown items reach the puppets, whatever s_on (friendly fire) says */
 static PvpHit    s_out[OUT_Q];  static int s_outHead, s_outN;
 static InHit     s_in[IN_Q];    static int s_inHead, s_inN;
 static PvpResult s_res[RES_Q];  static int s_resHead, s_resN;
@@ -293,7 +294,7 @@ static void __fastcall throw_hook(void *item, void *vel, char status20)
     uint8_t *it = (uint8_t *)item, *me = local_actor();
     ((ThrowFn)RF4(RVA_Item_ApplyThrowVelocity))(item, vel, status20);
     __try {
-        if (s_ok && s_on && it && me && (AT(uint32_t, it, A_FLAGS) & 0x10) && AT(uint8_t *, it, A_THROWER) == me) {
+        if (s_ok && s_throw && it && me && (AT(uint32_t, it, A_FLAGS) & 0x10) && AT(uint8_t *, it, A_THROWER) == me) {
             uint8_t *v = AT(uint8_t *, it, A_ATTACK_VOL), *bv = AT(uint8_t *, it, A_BODY_VOL);
             if (v) AT(uint8_t, v, HV_TESTMASK) |= CH_PVP;
             if (bv) AT(uint8_t, bv, HV_TESTMASK) |= CH_PVP;
@@ -622,7 +623,8 @@ static void pool_prepare(uint8_t *hs)
     for (i = 0; i < n && i < 256; i++) {
         uint8_t ch;
         if (!(v = pool[i]) || (ch = AT(uint8_t, v, HV_CHANNEL)) == CH_PVP) continue;
-        if (!s_on && (AT(uint8_t, v, HV_TESTMASK) & CH_PVP) && !(v == myBody && s_solid) && !is_solid_other(v))
+        if (!s_on && (AT(uint8_t, v, HV_TESTMASK) & CH_PVP) && !(v == myBody && s_solid) && !is_solid_other(v)
+            && !(s_throw && (o = AT(uint8_t *, v, HV_OWNER)) != NULL && (AT(uint32_t, o, A_FLAGS) & 0x10)))   /* a thrown item */
             AT(uint8_t, v, HV_TESTMASK) &= (uint8_t)~CH_PVP;
         if (!others || v == myBody || (AT(uint8_t, v, HV_TESTMASK) & CH_PVP) || s_nSolid >= SOLID_MAX) continue;
         if (AT(void *, v, HV_CB_ATTACKER) != push || !(o = AT(uint8_t *, v, HV_OWNER)) || AT(uint8_t *, o, A_BODY_VOL) != v) continue;
@@ -656,11 +658,12 @@ static int16_t __fastcall pvp_pair_cb(uint8_t *a, uint8_t *b)
         if (me && a == AT(uint8_t *, me, A_BODY_VOL))   /* slot 0's body: solid players, never a hit */
             return s_solid ? solid_push(a, b) : 1;
         if (is_solid_other(a)) return s_solid ? solid_push(a, b) : 1;   /* a companion's or villager's body */
+        if (s_throw && item_hit(a, b)) return 0;   /* a thrown item: its own option (OPT_THROW_ITEMS) */
         if (!s_on) {    /* a leftover ch7 bit (pairs_hook missed it): never a hit, and not again */
             AT(uint8_t, a, HV_TESTMASK) &= (uint8_t)~CH_PVP;
             return 1;
         }
-        if (!item_hit(a, b)) on_puppet_hit(a, b);
+        on_puppet_hit(a, b);
         return 0;       /* counted: the target's ring records this hit window, the attacker gets 0x408 */
     }
     if (s_monCb) {      /* shared monsters (monsters.c): 0 not a shared-monster pair, 1 counted, 2 rejected */
@@ -729,7 +732,7 @@ static int apply_one(const InHit *e)
     int64_t rc;
     int i, shared;
 
-    if (!s_on || h->version != PVP_VER) { push_result(e->attacker, PVPR_DROPPED, 0, h->serial); return 1; }
+    if (!((h->flags & PVPF_ITEM) ? s_throw : s_on) || h->version != PVP_VER) { push_result(e->attacker, PVPR_DROPPED, 0, h->serial); return 1; }
     if (!field_ok() || actor_paused(me)) return 0;                   /* menu/fade/scene here: wait */
     if (h->room != RF4V(uint16_t, PVP_RVA_g_currentRoomId)) { push_result(e->attacker, PVPR_DROPPED, 0, h->serial); return 1; }
     mystats = AT(uint8_t *, me, A_STATS);
@@ -855,9 +858,18 @@ void pvp_set_enabled(int on)
     if (!s_on) {   /* the spells and thrown items still carrying ch7 lose it in pairs_hook */
         uint8_t *me = local_actor(), *atk = me ? AT(uint8_t *, me, A_ATTACK_VOL) : NULL;
         if (atk) AT(uint8_t, atk, HV_TESTMASK) &= (uint8_t)~CH_PVP;
-        s_inN = 0;
+        if (!s_throw) s_inN = 0;   /* queued items still apply while throws are on (apply_one drops the hits) */
         grab_off();
     }
+}
+
+/* OPT_THROW_ITEMS: items thrown at another player reach it (food heals, medicine cures, a harmful item
+ * hurts) whether friendly fire is on or off; the user asked for them apart (2026-10-21). */
+void pvp_set_throw(int on)
+{
+    on = s_ok && on;
+    if (on != s_throw) mp_log("pvp: thrown items at players %s", on ? "ON" : "off");
+    s_throw = on;
 }
 
 int pvp_enabled(void) { return s_on; }
@@ -906,7 +918,7 @@ void pvp_tick(void)
         }
     }
     if (!s_on && (s_holdSlot || s_holdPose)) grab_off();   /* friendly fire went off without pvp_set_enabled(0) */
-    if (!s_on && !s_solid) return;
+    if (!s_on && !s_solid && !s_throw) return;
     if (field_ok()) {
         /* slot 0's weapon (and every spell cast from now on, which copies these masks) tests ch7 */
         atk = AT(uint8_t *, me, A_ATTACK_VOL);
@@ -920,8 +932,8 @@ void pvp_tick(void)
                 if (p) register_puppet_volume(p);
             }
     }
-    if (!s_on) return;
-    grab_tick(me);
+    if (!s_on && !s_throw) return;
+    if (s_on) grab_tick(me);
     /* incoming hits, oldest first; an entry that cannot be applied yet waits up to IN_TIMEOUT ticks */
     n = s_inN;
     for (i = 0; i < n; i++) {
@@ -983,7 +995,7 @@ void pvp_apply_incoming(const PvpHit *h, int attacker_player)
 {
     InHit *e;
     if (!h) return;
-    if (!s_on) { push_result(attacker_player, PVPR_DROPPED, 0, h->serial); return; }
+    if (!((h->flags & PVPF_ITEM) ? s_throw : s_on)) { push_result(attacker_player, PVPR_DROPPED, 0, h->serial); return; }
     if (s_inN == IN_Q) { s_inHead = (s_inHead + 1) % IN_Q; s_inN--; }
     e = &s_in[(s_inHead + s_inN) % IN_Q];
     e->h = *h;

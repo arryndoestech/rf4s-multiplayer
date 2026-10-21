@@ -79,6 +79,7 @@ void pvp_set_monster_hit_cb(PvpMonsterHitCb cb);
 
 int  pvp_install(void);                     /* verify bytes, patch the pair-handler call; once. 0 = PvP unavailable */
 void pvp_set_enabled(int on);               /* runtime toggle (host decides, mp.c distributes); default off */
+void pvp_set_throw(int on);                 /* thrown items reach other players (OPT_THROW_ITEMS), apart from friendly fire */
 int  pvp_enabled(void);
 void pvp_tick(void);                        /* once per tick, AFTER puppet_tick (mp.c tick hook, before Task_RunTickChain) */
 void pvp_actor_gone(void *actor);           /* puppet.c: a body is destroyed (hit pool entry, a carry of this player) */

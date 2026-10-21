@@ -1563,6 +1563,7 @@ static void apply_options(void)
     if (show != wasShow && !show) for (i = 1; i <= PUPPET_MAX_PEERS; i++) { puppet_forget_peer(i); companions_forget_peer(i); }
     wasGold = gold; wasMat = mat; wasShow = show;
     pvp_set_enabled(options_get(OPT_FRIENDLY_FIRE));
+    pvp_set_throw(options_get(OPT_THROW_ITEMS));
     monsters_set_loot_rule(options_get(OPT_KILLER_LOOT));
     if (cfg.mode == MODE_HOST && options_session_bits() != sentBits) {
         MsgOptions m;
