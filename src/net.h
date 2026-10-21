@@ -74,6 +74,30 @@ void    netc_stop(NetCtx *c);                            /* says BYE, closes; qu
 /* Test hook on outgoing datagrams: drop percent, fixed delay, random extra delay (reorders). */
 void    netc_set_sim(NetCtx *c, int dropPct, int delayMs, int jitterMs);
 
+/* ---- NAT traversal (DESIGN.md section 4, NAT punch-through and relay)
+ * stun / relay: "name[:port]" (stun port 3478, relay port 47775 when none); NULL or "" = off. Set
+ * them before netc_host / netc_connect. The STUN server is asked only by a host (netc_host) and by a
+ * guest joining with a join code (netc_connect with a code as host); the relay is used only when set.
+ * A guest's netc_connect accepts a join code in place of host (the port argument is then ignored). */
+enum { NET_LINK_DIRECT, NET_LINK_PUNCHED, NET_LINK_RELAYED };
+enum { NATSIM_FILTER = 1,       /* tests: drop datagrams from addresses this socket has not sent to (a router) */
+       NATSIM_RELAY_ONLY = 2 }; /* tests: drop every datagram that is not from the relay or the STUN server */
+#define NET_JOINCODE_LEN 24     /* "XXXXX-XXXXX-XXXXX-XXXXX" + NUL */
+#define NET_DEFAULT_STUN "stun.l.google.com:19302"   /* [mp] stun= default; empty turns STUN off */
+void netc_set_nat(NetCtx *c, const char *stun, const char *relay);
+int  netc_is_join_code(const char *s);
+/* Host: the code to give guests (this PC's public address + the session), 1 once known. */
+int  netc_join_code(NetCtx *c, char *buf, int n);
+/* Guest joining with a code: the reply code for the host, 1 once known. */
+int  netc_reply_code(NetCtx *c, char *buf, int n);
+/* Host: a guest's reply code -> send punch packets to it for 2 minutes. msg (may be NULL) says what
+ * happens or why the code was refused. Returns 1 when punching started. */
+int  netc_punch(NetCtx *c, const char *replyCode, char *msg, int n);
+/* One status line about STUN / the relay / punching; 0 = nothing to say (NAT traversal not in use). */
+int  netc_nat_line(NetCtx *c, char *buf, int n);
+int  netc_link(NetCtx *c, int peer);                     /* NET_LINK_* of a connected peer, -1 */
+void netc_set_nat_sim(NetCtx *c, int flags);             /* NATSIM_* (tests) */
+
 /* ---- process-wide context, what the mod uses */
 void net_init(net_log_fn log);
 int  net_host(uint16_t port, net_accept_fn accept);
@@ -90,3 +114,9 @@ int  net_rtt_ms(int peer);
 int  net_stats(int peer, NetStats *out);
 void net_set_timeout(int ms);
 void net_shutdown(void);
+void net_set_nat(const char *stun, const char *relay);
+int  net_join_code(char *buf, int n);
+int  net_reply_code(char *buf, int n);
+int  net_punch(const char *replyCode, char *msg, int n);
+int  net_nat_line(char *buf, int n);
+int  net_link(int peer);

@@ -15,9 +15,20 @@
  *   ACK      body = u32 next expected seq, u8 bits[WIN/8] (bit i: seq next+1+i has arrived)
  *   PING     body = u64 sender clock (us), every 250 ms; PONG echoes it (RTT sample)
  *   BYE      arg = reason; the host also sends it to an unknown address that talks to it
+ *   PUNCH    h->g  token = the host's session; no body. Opens the host's router for a guest's
+ *                  public endpoint (hole punching); the guest only notes that it arrived
  * Reliable channel: one fragment seq space per direction and peer, WIN fragments in flight at most,
  * selective acks, resend after the RTO (RFC 6298 estimate, per-packet backoff) or once three later
  * fragments are acked, AIMD congestion window (slow start, halve once per RTT on loss).
+ *
+ * NAT traversal (natproto.h has the formats): a host asks a STUN server for its public endpoint on
+ * this socket and makes a join code of it; a guest connects to the endpoint in the code, learns its
+ * own the same way, and shows a reply code the host enters (netc_punch) so the host sends PUNCH
+ * packets that open its router for the guest's CONNECTs. With a relay set, both register there by
+ * the code's session: the relay tells the host each guest's endpoint (it punches at once) and, when
+ * no direct link comes up within RELAY_AFTER, the guest's datagrams go through the relay wrapped in
+ * R_DATA. Relayed peers have fake addresses 240.0.x.y:1 (x.y = the relay channel; 240/4 is reserved,
+ * never a real host): wire() wraps what goes to them, nat_intercept() unwraps what comes from them.
  */
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
@@ -29,6 +40,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "net.h"
+#include "natproto.h"
 
 #pragma comment(lib, "ws2_32.lib")
 
@@ -52,10 +64,22 @@
 #define RTO_MIN   40000
 #define RTO_MAX   3000000
 #define SIM_MAX   4096
+#define STUN_RETRY_US   500000      /* a binding request every 0.5 s, STUN_TRIES per round */
+#define STUN_TRIES      6
+#define STUN_REFRESH_US 30000000    /* host: again every 30 s, keeps the router's mapping (and the code) */
+#define STUN_RETRY_FAIL 60000000    /* host: a new round 60 s after one went unanswered */
+#define RELAY_RETRY_US  500000
+#define RELAY_TRIES     10
+#define RELAY_KEEP_US   15000000    /* host: R_HOST every 15 s (the relay forgets after 60 s) */
+#define RELAY_AFTER_US  4000000     /* guest: no direct link this long after R_JOINOK -> use the relay */
+#define PUNCH_EVERY_US  200000
+#define PUNCH_US        120000000   /* a punch target lives 2 minutes (a guest's connect waits 120 s) */
+#define PUNCH_MAX       8
+#define SENT_MAX        32
 
 typedef char check_unrel[NET_MAX_UNREL == DGRAM - HDR ? 1 : -1];
 
-enum { T_CONNECT = 1, T_ACCEPT, T_REJECT, T_UNREL, T_REL, T_ACK, T_PING, T_PONG, T_BYE };
+enum { T_CONNECT = 1, T_ACCEPT, T_REJECT, T_UNREL, T_REL, T_ACK, T_PING, T_PONG, T_BYE, T_PUNCH };
 enum { P_FREE, P_CONNECTING, P_LIVE };
 enum { F_FIRST = 1, F_LAST = 2 };
 
@@ -90,6 +114,7 @@ typedef struct {
     uint8_t *asmBuf;                   /* reliable message being reassembled */
     uint32_t asmLen, asmOff;
     NetStats st;
+    int link;                          /* NET_LINK_* */
     SndSlot snd[WIN];
     RcvSlot rcv[WIN];
 } Peer;
@@ -112,7 +137,25 @@ struct NetCtx {
     int simDrop, simDelay, simJitter;  /* test hook; delayed datagrams wait in sim[] */
     SimPkt *sim;
     int simOrder[SIM_MAX], simFree[SIM_MAX], simCount, simFreeCount;
+    /* NAT traversal (see the top) */
+    char stunName[128], relayName[128];   /* netc_set_nat; "" = off */
+    int natOn, natGen;                    /* hosting, or joining by a code; natGen voids a late resolver */
+    HANDLE resolver;
+    SOCKADDR_IN stunAddr, relayAddr;
+    int stunState, stunTries, relayState, relayTries, relayErr;   /* NS_* */
+    uint64_t stunNext, relayNext, relayOkAt;
+    uint8_t stunTx[12];
+    uint32_t session;                     /* host: random per net_host; guest: from the code */
+    SOCKADDR_IN pub, relayPub, relayPeer; /* our endpoint per STUN, per the relay; guest: the host per the relay */
+    uint16_t relayChan;                   /* guest: its relay channel */
+    int joinByCode, punchSeen, viaRelay;  /* guest */
+    struct { SOCKADDR_IN a; uint64_t until, next; int fromRelay; } punch[PUNCH_MAX];   /* host */
+    char punchNote[96];
+    int natSim, sentN;                    /* NATSIM_* test hook; addresses sent to (NATSIM_FILTER) */
+    SOCKADDR_IN sent[SENT_MAX];
 };
+
+enum { NS_OFF, NS_RESOLVING, NS_ASK, NS_OK, NS_FAIL };
 
 #define LOG(c, ...) do { if ((c)->log) (c)->log(__VA_ARGS__); } while (0)
 
@@ -158,6 +201,46 @@ static void sim_reset(NetCtx *c)
     for (i = 0; i < SIM_MAX; i++) c->simFree[i] = i;
 }
 
+static int same_addr(const SOCKADDR_IN *a, const SOCKADDR_IN *b)
+{
+    return a->sin_addr.s_addr == b->sin_addr.s_addr && a->sin_port == b->sin_port;
+}
+
+/* A relayed peer's address: 240.0.x.y:1, x.y = its relay channel (0 on a guest: the host). */
+static void fake_addr(SOCKADDR_IN *a, uint16_t chan)
+{
+    memset(a, 0, sizeof *a);
+    a->sin_family = AF_INET;
+    a->sin_addr.s_addr = htonl(0xF0000000u | chan);
+    a->sin_port = htons(1);
+}
+
+static int is_fake(const SOCKADDR_IN *a) { return (ntohl(a->sin_addr.s_addr) >> 24) == 240; }
+
+/* NATSIM_FILTER: remember where this socket sent to, as a router's filter does. */
+static void note_sent(NetCtx *c, const SOCKADDR_IN *to)
+{
+    int i;
+    for (i = 0; i < c->sentN; i++) if (same_addr(&c->sent[i], to)) return;
+    if (c->sentN < SENT_MAX) c->sent[c->sentN++] = *to;
+}
+
+/* The wire: datagrams for a relayed peer go to the relay in R_DATA. */
+static void wire(NetCtx *c, const SOCKADDR_IN *to, const void *p, int n)
+{
+    if (is_fake(to)) {
+        uint8_t b[RLY_HDR + DGRAM];
+        uint16_t chan = c->host ? (uint16_t)(ntohl(to->sin_addr.s_addr) & 0xFFFF) : c->relayChan;
+        if (c->relayAddr.sin_family != AF_INET || n > DGRAM) return;
+        rly_put(b, R_DATA, chan, c->session);
+        memcpy(b + RLY_HDR, p, n);
+        sendto(c->sock, (const char *)b, RLY_HDR + n, 0, (const SOCKADDR *)&c->relayAddr, (int)sizeof c->relayAddr);
+        return;
+    }
+    if (c->natSim) note_sent(c, to);
+    sendto(c->sock, (const char *)p, n, 0, (const SOCKADDR *)to, (int)sizeof *to);
+}
+
 /* Every outgoing datagram goes through here; the test hook may drop or delay it. */
 static void raw_send(NetCtx *c, const SOCKADDR_IN *to, const void *p, int n)
 {
@@ -165,7 +248,7 @@ static void raw_send(NetCtx *c, const SOCKADDR_IN *to, const void *p, int n)
     int i;
     if (c->simDrop && (int)(rnd(c) % 100) < c->simDrop) return;
     if (!c->simDelay && !c->simJitter) {
-        sendto(c->sock, (const char *)p, n, 0, (const SOCKADDR *)to, (int)sizeof *to);
+        wire(c, to, p, n);
         return;
     }
     if (!c->sim) {
@@ -190,7 +273,7 @@ static void sim_flush(NetCtx *c, uint64_t now)
         int k = c->simOrder[i];
         SimPkt *s = &c->sim[k];
         if (s->due <= now) {
-            sendto(c->sock, (const char *)s->pkt, s->len, 0, (const SOCKADDR *)&s->to, (int)sizeof s->to);
+            wire(c, &s->to, s->pkt, s->len);
             c->simFree[c->simFreeCount++] = k;
         } else {
             c->simOrder[j++] = k;
@@ -472,6 +555,311 @@ static void send_ack(NetCtx *c, Peer *p)
     p->ackDue = 0;
 }
 
+/* ------------------------------------------------------------------ NAT traversal */
+
+static const char *ep_str(uint32_t ip, uint16_t port, char *buf, int cap)
+{
+    SOCKADDR_IN a;
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = ip;
+    a.sin_port = htons(port);
+    return addr_str(&a, buf, cap);
+}
+
+static void set_ep(SOCKADDR_IN *a, uint32_t ip, uint16_t port)
+{
+    memset(a, 0, sizeof *a);
+    a->sin_family = AF_INET;
+    a->sin_addr.s_addr = ip;
+    a->sin_port = htons(port);
+}
+
+static int resolve_hp(const char *hp, uint16_t defPort, SOCKADDR_IN *out)
+{
+    ADDRINFOA hints, *res = NULL;
+    char name[128], ps[8];
+    uint16_t port;
+    int ok;
+    if (!natp_split(hp, name, sizeof name, &port, defPort)) return 0;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    snprintf(ps, sizeof ps, "%u", port);
+    ok = !getaddrinfo(name, ps, &hints, &res) && res;
+    if (ok) memcpy(out, res->ai_addr, sizeof *out);
+    if (res) freeaddrinfo(res);
+    return ok;
+}
+
+static void stun_round(NetCtx *c)
+{
+    int i;
+    for (i = 0; i < 12; i++) c->stunTx[i] = (uint8_t)rnd(c);
+    c->stunTries = 0;
+    c->stunNext = 0;
+    if (c->stunState != NS_OK) c->stunState = NS_ASK;   /* NS_OK stays shown while it refreshes */
+}
+
+/* Resolves the STUN server's and the relay's names off the game thread (a DNS lookup can take
+ * seconds); natGen voids the result when the context stopped meanwhile. */
+static DWORD WINAPI resolver_thread(LPVOID arg)
+{
+    NetCtx *c = (NetCtx *)arg;
+    SOCKADDR_IN sa, ra;
+    char sn[128], rn[128];
+    int gen, okS = 0, okR = 0;
+    WSADATA w;
+    EnterCriticalSection(&c->cs);
+    gen = c->natGen;
+    memcpy(sn, c->stunName, sizeof sn);
+    memcpy(rn, c->relayName, sizeof rn);
+    LeaveCriticalSection(&c->cs);
+    memset(&sa, 0, sizeof sa);
+    memset(&ra, 0, sizeof ra);
+    if (!WSAStartup(MAKEWORD(2, 2), &w)) {
+        okS = sn[0] && resolve_hp(sn, NAT_STUN_PORT, &sa);
+        okR = rn[0] && resolve_hp(rn, NAT_RELAY_PORT, &ra);
+        WSACleanup();
+    }
+    EnterCriticalSection(&c->cs);
+    if (gen == c->natGen && c->natOn) {
+        if (sn[0]) {
+            if (okS) { c->stunAddr = sa; stun_round(c); }
+            else { c->stunState = NS_FAIL; LOG(c, "net: cannot resolve the STUN server %s", sn); }
+        }
+        if (rn[0]) {
+            if (okR) { c->relayAddr = ra; c->relayState = NS_ASK; c->relayTries = 0; c->relayNext = 0; }
+            else { c->relayState = NS_FAIL; LOG(c, "net: cannot resolve the relay %s", rn); }
+        }
+    }
+    LeaveCriticalSection(&c->cs);
+    SetEvent(c->wakeEv);
+    return 0;
+}
+
+/* After start(): hosting, or joining by a code. The thread is running; takes the lock. */
+static void nat_start(NetCtx *c)
+{
+    if (c->resolver) {   /* one left over from a stop that did not wait it out */
+        WaitForSingleObject(c->resolver, INFINITE);
+        CloseHandle(c->resolver);
+        c->resolver = NULL;
+    }
+    EnterCriticalSection(&c->cs);
+    c->natGen++;
+    c->natOn = 1;
+    c->stunState = c->stunName[0] ? NS_RESOLVING : NS_OFF;
+    c->relayState = c->relayName[0] ? NS_RESOLVING : NS_OFF;
+    LeaveCriticalSection(&c->cs);
+    if (c->stunName[0] || c->relayName[0]) c->resolver = CreateThread(NULL, 0, resolver_thread, c, 0, NULL);
+}
+
+/* Under the lock, from netc_stop. */
+static void nat_reset(NetCtx *c)
+{
+    c->natGen++;
+    c->natOn = 0;
+    c->stunState = c->relayState = NS_OFF;
+    c->stunTries = c->relayTries = c->relayErr = 0;
+    c->stunNext = c->relayNext = c->relayOkAt = 0;
+    memset(&c->stunAddr, 0, sizeof c->stunAddr);
+    memset(&c->relayAddr, 0, sizeof c->relayAddr);
+    memset(&c->pub, 0, sizeof c->pub);
+    memset(&c->relayPub, 0, sizeof c->relayPub);
+    memset(&c->relayPeer, 0, sizeof c->relayPeer);
+    memset(c->punch, 0, sizeof c->punch);
+    c->relayChan = 0;
+    c->joinByCode = c->punchSeen = c->viaRelay = 0;
+    c->punchNote[0] = 0;
+    c->sentN = 0;
+}
+
+static void add_punch(NetCtx *c, const SOCKADDR_IN *a, int fromRelay, uint64_t now)
+{
+    int i, k = 0;
+    for (i = 0; i < PUNCH_MAX; i++) {
+        if (c->punch[i].until && same_addr(&c->punch[i].a, a)) { k = i; break; }
+        if (c->punch[i].until < c->punch[k].until) k = i;   /* a free slot (0), else the oldest */
+    }
+    c->punch[k].a = *a;
+    c->punch[k].until = now + PUNCH_US;
+    c->punch[k].next = 0;
+    c->punch[k].fromRelay = fromRelay;
+}
+
+/* Host: was a a punch target? Clears it (the guest arrived). */
+static int take_punch(NetCtx *c, const SOCKADDR_IN *a)
+{
+    int i;
+    for (i = 0; i < PUNCH_MAX; i++)
+        if (c->punch[i].until && same_addr(&c->punch[i].a, a)) { c->punch[i].until = 0; return 1; }
+    return 0;
+}
+
+static void relay_send(NetCtx *c, int type, uint16_t chan)
+{
+    uint8_t b[RLY_HDR];
+    rly_put(b, type, chan, c->session);
+    sendto(c->sock, (const char *)b, RLY_HDR, 0, (const SOCKADDR *)&c->relayAddr, (int)sizeof c->relayAddr);
+}
+
+/* Timers: STUN rounds, relay registration / join, punch packets, the guest's switch to the relay.
+ * stunTries: requests sent this round; STUN_TRIES + 1 = the round is over. */
+static void nat_service(NetCtx *c, uint64_t now)
+{
+    Peer *p0 = &c->peer[0];
+    char as[64];
+    int i;
+    if (!c->natOn) return;
+    if (c->stunAddr.sin_family == AF_INET && now >= c->stunNext) {
+        if (c->stunTries < STUN_TRIES) {
+            uint8_t b[STUN_HDR];
+            stun_request(b, c->stunTx);
+            sendto(c->sock, (const char *)b, STUN_HDR, 0, (const SOCKADDR *)&c->stunAddr, (int)sizeof c->stunAddr);
+            c->stunTries++;
+            c->stunNext = now + STUN_RETRY_US;
+        } else if (c->stunTries == STUN_TRIES) {   /* the round went unanswered */
+            c->stunTries++;
+            if (c->stunState != NS_OK) {
+                c->stunState = NS_FAIL;
+                LOG(c, "net: the STUN server %s did not answer", c->stunName);
+            }
+            c->stunNext = c->host ? now + (c->stunState == NS_OK ? STUN_REFRESH_US : STUN_RETRY_FAIL) : (uint64_t)-1;
+        } else if (c->host) {
+            stun_round(c);                         /* host: refresh, or try again after a failure */
+        }
+    }
+    if (c->relayAddr.sin_family == AF_INET && now >= c->relayNext) {
+        if (c->host) {
+            relay_send(c, R_HOST, 0);
+            if (c->relayState == NS_ASK && ++c->relayTries >= RELAY_TRIES) {
+                c->relayState = NS_FAIL;
+                LOG(c, "net: the relay %s did not answer", c->relayName);
+            }
+            c->relayNext = now + (c->relayState == NS_ASK ? RELAY_RETRY_US : RELAY_KEEP_US);
+        } else if (p0->state == P_CONNECTING && c->relayState != NS_OK) {
+            relay_send(c, R_JOIN, 0);
+            if (c->relayState == NS_ASK && ++c->relayTries >= RELAY_TRIES) {
+                c->relayState = NS_FAIL;
+                LOG(c, "net: the relay %s did not answer", c->relayName);
+            }
+            c->relayNext = now + (c->relayState == NS_ASK ? RELAY_RETRY_US : 2000000);
+        }
+    }
+    if (!c->host && c->relayState == NS_OK && !c->viaRelay && p0->state == P_CONNECTING
+        && now - c->relayOkAt >= RELAY_AFTER_US) {
+        LOG(c, "net: no direct link to the host %d s after joining at the relay; going through the relay", RELAY_AFTER_US / 1000000);
+        fake_addr(&p0->addr, 0);
+        c->viaRelay = 1;
+        p0->lastPing = 0;                          /* CONNECT through the relay at once */
+    }
+    if (c->host)
+        for (i = 0; i < PUNCH_MAX; i++) {
+            if (!c->punch[i].until) continue;
+            if (now >= c->punch[i].until) {
+                LOG(c, "net: no guest came from %s; stopped punching", addr_str(&c->punch[i].a, as, sizeof as));
+                c->punch[i].until = 0;
+            } else if (now >= c->punch[i].next) {
+                send_to(c, &c->punch[i].a, c->session, T_PUNCH, 0, NULL, 0);
+                c->punch[i].next = now + PUNCH_EVERY_US;
+            }
+        }
+}
+
+/* Looks at a received datagram before the transport does: STUN answers and relay control are
+ * consumed (1), R_DATA is unwrapped in place and *from becomes the relayed peer's fake address (0),
+ * and the NATSIM_* test filters drop what a router would (1). */
+static int nat_intercept(NetCtx *c, SOCKADDR_IN *from, uint8_t *b, int *n, uint64_t now)
+{
+    char as[64], bs[64];
+    int type;
+    uint16_t chan, port, port2;
+    uint32_t session, ip, ip2;
+    if (c->stunAddr.sin_family == AF_INET && same_addr(from, &c->stunAddr) && stun_is(b, *n)) {
+        if (c->stunTries <= STUN_TRIES && stun_parse(b, *n, c->stunTx, &ip, &port)) {
+            int changed = c->stunState == NS_OK && (c->pub.sin_addr.s_addr != ip || c->pub.sin_port != htons(port));
+            if (c->stunState != NS_OK || changed)
+                LOG(c, "net: STUN: this PC's public address is %s%s", ep_str(ip, port, as, sizeof as),
+                    changed ? " (changed: so did the join code)" : "");
+            set_ep(&c->pub, ip, port);
+            c->stunState = NS_OK;
+            c->stunTries = STUN_TRIES + 1;         /* round over */
+            c->stunNext = c->host ? now + STUN_REFRESH_US : (uint64_t)-1;
+        }
+        return 1;
+    }
+    if (c->relayAddr.sin_family == AF_INET && same_addr(from, &c->relayAddr)
+        && rly_get(b, *n, &type, &chan, &session)) {
+        if (session != c->session) return 1;
+        switch (type) {
+        case R_DATA:
+            if (*n <= RLY_HDR) return 1;
+            memmove(b, b + RLY_HDR, *n - RLY_HDR);
+            *n -= RLY_HDR;
+            fake_addr(from, c->host ? chan : 0);
+            return 0;
+        case R_HOSTOK:
+            if (!c->host || *n < RLY_HDR + 6) break;
+            ep_get(b + RLY_HDR, &ip, &port);
+            if (c->relayState != NS_OK)
+                LOG(c, "net: registered at the relay %s (it sees this PC as %s)", c->relayName, ep_str(ip, port, as, sizeof as));
+            set_ep(&c->relayPub, ip, port);
+            c->relayState = NS_OK;
+            c->relayErr = 0;
+            break;
+        case R_PEER:
+            if (!c->host || *n < RLY_HDR + 6) break;
+            {
+                SOCKADDR_IN a;
+                ep_get(b + RLY_HDR, &ip, &port);
+                set_ep(&a, ip, port);
+                if (!find_addr(c, &a)) {
+                    LOG(c, "net: relay: a guest at %s is joining (channel %u); punching to it", ep_str(ip, port, as, sizeof as), chan);
+                    add_punch(c, &a, 1, now);
+                }
+            }
+            break;
+        case R_JOINOK:
+            if (c->host || *n < RLY_HDR + 12 || c->relayState == NS_OK) break;
+            ep_get(b + RLY_HDR, &ip, &port);
+            ep_get(b + RLY_HDR + 6, &ip2, &port2);
+            LOG(c, "net: joined at the relay %s (channel %u; host %s, this PC %s)", c->relayName, chan,
+                ep_str(ip, port, as, sizeof as), ep_str(ip2, port2, bs, sizeof bs));
+            c->relayChan = chan;
+            c->relayState = NS_OK;
+            c->relayErr = 0;
+            c->relayOkAt = now;
+            set_ep(&c->relayPeer, ip, port);
+            set_ep(&c->relayPub, ip2, port2);
+            break;
+        case R_ERR:
+            if (c->relayErr != chan)
+                LOG(c, "net: the relay %s refused: %s", c->relayName, chan == RE_TAKEN ? "another host holds this session"
+                    : chan == RE_NOHOST ? "the host is not registered there" : "its tables are full");
+            c->relayErr = chan;
+            if (c->relayState != NS_OK || c->host) c->relayState = NS_FAIL;
+            break;
+        }
+        return 1;
+    }
+    if (c->natSim & NATSIM_RELAY_ONLY) return 1;
+    if (c->natSim & NATSIM_FILTER) {
+        int i;
+        for (i = 0; i < c->sentN; i++) if (same_addr(&c->sent[i], from)) return 0;
+        return 1;
+    }
+    return 0;
+}
+
+/* The endpoint for a code: STUN's answer, else what the relay saw. */
+static const SOCKADDR_IN *code_ep(NetCtx *c)
+{
+    if (c->stunState == NS_OK) return &c->pub;
+    if (c->relayState == NS_OK && c->relayPub.sin_family == AF_INET) return &c->relayPub;
+    return NULL;
+}
+
 /* ------------------------------------------------------------------ background thread */
 
 static void on_connect(NetCtx *c, const SOCKADDR_IN *from, uint32_t token, const uint8_t *blob, int len, uint64_t now)
@@ -505,11 +893,13 @@ static void on_connect(NetCtx *c, const SOCKADDR_IN *from, uint32_t token, const
     p = &c->peer[id];
     peer_reset(p, from, token, now);
     p->state = P_LIVE;
+    p->link = is_fake(from) ? NET_LINK_RELAYED : take_punch(c, from) ? NET_LINK_PUNCHED : NET_LINK_DIRECT;
     memcpy(p->blob, reply, rlen);
     p->blobLen = rlen;
     send_pkt(c, p, T_ACCEPT, id, reply, rlen);
     push_ev(c, NET_EV_CONNECT, id, 0, 0, dup_bytes(blob, len), len);
-    LOG(c, "net: peer %d connected from %s", id, addr_str(from, as, sizeof as));
+    LOG(c, "net: peer %d connected from %s%s", id, is_fake(from) ? "the relay" : addr_str(from, as, sizeof as),
+        p->link == NET_LINK_PUNCHED ? " (punched)" : "");
 }
 
 static void recv_all(NetCtx *c, uint64_t now)
@@ -526,7 +916,15 @@ static void recv_all(NetCtx *c, uint64_t now)
             if (e == WSAEMSGSIZE || e == WSAECONNRESET) continue;
             break;
         }
-        if (n < HDR || h->magic != MAGIC || h->proto != PROTO || from.sin_family != AF_INET) continue;
+        if (from.sin_family != AF_INET || nat_intercept(c, &from, b, &n, now)) continue;
+        if (n < HDR || h->magic != MAGIC || h->proto != PROTO) continue;
+        if (h->type == T_PUNCH) {                 /* only opens routers; a guest notes the host's */
+            if (!c->host && c->peer[0].state == P_CONNECTING && h->token == c->session && same_addr(&from, &c->peer[0].addr)) {
+                if (!c->punchSeen) LOG(c, "net: the host's punch packets arrive");
+                c->punchSeen = 1;
+            }
+            continue;
+        }
         if (c->host) {
             if (h->type == T_CONNECT) { on_connect(c, &from, h->token, b + HDR, n - HDR, now); continue; }
             p = find_addr(c, &from);
@@ -545,6 +943,7 @@ static void recv_all(NetCtx *c, uint64_t now)
                 c->connReplyLen = rl;
                 if (h->type == T_ACCEPT) {
                     p->state = P_LIVE;
+                    p->link = c->viaRelay ? NET_LINK_RELAYED : c->punchSeen ? NET_LINK_PUNCHED : NET_LINK_DIRECT;
                     p->lastHeard = p->lastPing = now;
                     c->me = h->arg;
                     c->connResult = NET_OK;
@@ -645,6 +1044,7 @@ static DWORD WINAPI net_thread(LPVOID arg)
         EnterCriticalSection(&c->cs);
         now = now_us();
         recv_all(c, now);
+        nat_service(c, now);
         for (i = 0; i < NET_MAX_PEERS; i++) busy |= service(c, &c->peer[i], i, now);
         if (c->simCount) { sim_flush(c, now); busy = 1; }
         LeaveCriticalSection(&c->cs);
@@ -723,16 +1123,21 @@ void netc_stop(NetCtx *c)
         if (p->state == P_LIVE) {                 /* straight to the wire, past the test hook */
             uint8_t b[HDR];
             put_hdr(b, T_BYE, NET_BYE_REMOTE, p->token);
-            sendto(c->sock, (const char *)b, HDR, 0, (const SOCKADDR *)&p->addr, (int)sizeof p->addr);
-            sendto(c->sock, (const char *)b, HDR, 0, (const SOCKADDR *)&p->addr, (int)sizeof p->addr);
+            wire(c, &p->addr, b, HDR);
+            wire(c, &p->addr, b, HDR);
         }
         drop_peer(c, p, NET_BYE_LOCAL);
     }
+    nat_reset(c);
     LeaveCriticalSection(&c->cs);
     c->stop = 1;
     SetEvent(c->wakeEv);
     WaitForSingleObject(c->thread, INFINITE);
     CloseHandle(c->thread);
+    if (c->resolver && WaitForSingleObject(c->resolver, 3000) == WAIT_OBJECT_0) {   /* a slow DNS: nat_start / destroy wait */
+        CloseHandle(c->resolver);
+        c->resolver = NULL;
+    }
     closesocket(c->sock);
     c->sock = INVALID_SOCKET;
     WSACloseEvent(c->sockEv);
@@ -755,6 +1160,7 @@ void netc_destroy(NetCtx *c)
 {
     if (!c) return;
     netc_stop(c);
+    if (c->resolver) { WaitForSingleObject(c->resolver, INFINITE); CloseHandle(c->resolver); }
     free(c->sim);
     DeleteCriticalSection(&c->cs);
     CloseHandle(c->wakeEv);
@@ -769,8 +1175,14 @@ int netc_host(NetCtx *c, uint16_t port, net_accept_fn accept)
     c->host = 1;
     c->me = 0;
     c->accept = accept;
+    do c->session = rnd(c) ^ (uint32_t)now_us(); while (!c->session);
     if (!start(c, port)) { c->host = 0; c->me = -1; return 0; }
     LOG(c, "net: hosting on UDP %u", port);
+    if (c->stunName[0] || c->relayName[0]) {
+        LOG(c, "net: join code: asking %s%s%s (session %08X)", c->stunName[0] ? "the STUN server " : "",
+            c->stunName[0] ? c->stunName : "", c->relayName[0] ? " and the relay" : "", c->session);
+        nat_start(c);
+    }
     return 1;
 }
 
@@ -780,21 +1192,29 @@ int netc_connect(NetCtx *c, const char *host, uint16_t port, const void *blob, i
     ADDRINFOA hints, *res = NULL;
     SOCKADDR_IN a;
     WSADATA w;
-    char ps[8];
+    JoinCode jc;
+    char ps[8], as[64];
     uint32_t token;
-    int r;
+    int r, byCode;
     Peer *p = &c->peer[0];
     if (c->running || len < 0 || len > NET_MAX_BLOB || (len && !blob)) return NET_ERROR;
-    if (WSAStartup(MAKEWORD(2, 2), &w)) return NET_ERROR;
+    if ((byCode = jc_decode(host, &jc) && jc.kind == JC_HOST) != 0) {   /* a join code: no name to resolve */
+        memset(&a, 0, sizeof a);
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = jc.ip;
+        a.sin_port = htons(jc.port);
+    } else if (WSAStartup(MAKEWORD(2, 2), &w)) return NET_ERROR;
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_DGRAM;
     snprintf(ps, sizeof ps, "%u", port);
-    r = getaddrinfo(host, ps, &hints, &res);
-    if (!r && res) memcpy(&a, res->ai_addr, sizeof a);
-    if (res) freeaddrinfo(res);
-    WSACleanup();
-    if (r || !res) { LOG(c, "net: cannot resolve %s", host); return NET_ERROR; }
+    if (!byCode) {
+        r = getaddrinfo(host, ps, &hints, &res);
+        if (!r && res) memcpy(&a, res->ai_addr, sizeof a);
+        if (res) freeaddrinfo(res);
+        WSACleanup();
+        if (r || !res) { LOG(c, "net: cannot resolve %s", host); return NET_ERROR; }
+    }
 
     do token = rnd(c) ^ (uint32_t)now_us(); while (!token);
     c->host = 0;
@@ -807,8 +1227,15 @@ int netc_connect(NetCtx *c, const char *host, uint16_t port, const void *blob, i
     p->lastPing = 0;                              /* first CONNECT goes out at once */
     if (len) memcpy(p->blob, blob, len);
     p->blobLen = len;
-    if (!start(c, 0)) { p->state = P_FREE; return NET_ERROR; }
-    LOG(c, "net: connecting to %s:%u", host, port);
+    c->session = byCode ? jc.session : 0;
+    c->joinByCode = byCode;
+    if (!start(c, 0)) { p->state = P_FREE; c->joinByCode = 0; return NET_ERROR; }
+    if (byCode) {
+        LOG(c, "net: joining by code: the host is at %s (session %08X)", addr_str(&a, as, sizeof as), jc.session);
+        nat_start(c);
+    } else {
+        LOG(c, "net: connecting to %s:%u", host, port);
+    }
 
     WaitForSingleObject(c->connEv, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms);
     EnterCriticalSection(&c->cs);
@@ -820,8 +1247,10 @@ int netc_connect(NetCtx *c, const char *host, uint16_t port, const void *blob, i
         *replyLen = n > 0 ? n : 0;
     }
     LeaveCriticalSection(&c->cs);
-    if (r == NET_OK) LOG(c, "net: connected as peer %d", c->me);
-    else LOG(c, "net: connect failed (%s)", r == NET_TIMEOUT ? "no answer" : r == NET_FULL ? "host full" : "refused");
+    if (r == NET_OK) LOG(c, "net: connected as peer %d (%s)", c->me, p->link == NET_LINK_RELAYED ? "through the relay"
+                         : p->link == NET_LINK_PUNCHED ? "punched through" : "direct");
+    else LOG(c, "net: connect failed (%s)", r == NET_TIMEOUT ? (byCode ? "no answer: the host did not punch through"
+             " (its reply code) and no relay link came up" : "no answer") : r == NET_FULL ? "host full" : "refused");
     if (r != NET_OK) netc_stop(c);
     return r;
 }
@@ -967,6 +1396,134 @@ void netc_set_sim(NetCtx *c, int dropPct, int delayMs, int jitterMs)
     LeaveCriticalSection(&c->cs);
 }
 
+/* ------------------------------------------------------------------ NAT traversal API */
+
+void netc_set_nat(NetCtx *c, const char *stun, const char *relay)
+{
+    EnterCriticalSection(&c->cs);
+    snprintf(c->stunName, sizeof c->stunName, "%s", stun ? stun : "");
+    snprintf(c->relayName, sizeof c->relayName, "%s", relay ? relay : "");
+    LeaveCriticalSection(&c->cs);
+}
+
+int netc_is_join_code(const char *s)
+{
+    JoinCode jc;
+    return jc_decode(s, &jc) && jc.kind == JC_HOST;
+}
+
+static int make_code(NetCtx *c, int kind, char *buf, int n)
+{
+    const SOCKADDR_IN *ep;
+    JoinCode jc;
+    char t[JC_TEXTLEN];
+    int ok = 0;
+    if (n > 0) buf[0] = 0;
+    EnterCriticalSection(&c->cs);
+    if (c->running && c->natOn && (kind == JC_HOST ? c->host : c->joinByCode) && (ep = code_ep(c)) != NULL) {
+        jc.kind = kind;
+        jc.ip = ep->sin_addr.s_addr;
+        jc.port = ntohs(ep->sin_port);
+        jc.session = c->session;
+        jc_encode(&jc, t);
+        snprintf(buf, n, "%s", t);
+        ok = 1;
+    }
+    LeaveCriticalSection(&c->cs);
+    return ok;
+}
+
+int netc_join_code(NetCtx *c, char *buf, int n) { return make_code(c, JC_HOST, buf, n); }
+int netc_reply_code(NetCtx *c, char *buf, int n) { return make_code(c, JC_REPLY, buf, n); }
+
+int netc_punch(NetCtx *c, const char *replyCode, char *msg, int n)
+{
+    JoinCode jc;
+    SOCKADDR_IN a;
+    char as[64], tmp[160];
+    int ok = 0;
+    if (!msg) { msg = tmp; n = sizeof tmp; }
+    EnterCriticalSection(&c->cs);
+    if (!c->running || !c->host)
+        snprintf(msg, n, "Not hosting.");
+    else if (!jc_decode(replyCode, &jc))
+        snprintf(msg, n, "That is not a valid code (a typo?).");
+    else if (jc.kind != JC_REPLY)
+        snprintf(msg, n, "That is a join code: ask the guest for the reply code its join window shows.");
+    else if (jc.session != c->session)
+        snprintf(msg, n, "That reply code answers an older join code of yours: give the guest the current one.");
+    else {
+        set_ep(&a, jc.ip, jc.port);
+        add_punch(c, &a, 0, now_us());
+        snprintf(msg, n, "Opening the way for the guest at %s (2 minutes) ...", addr_str(&a, as, sizeof as));
+        LOG(c, "net: punching to the guest at %s (its reply code)", as);
+        ok = 1;
+    }
+    snprintf(c->punchNote, sizeof c->punchNote, "%s", msg);
+    LeaveCriticalSection(&c->cs);
+    if (ok) SetEvent(c->wakeEv);
+    return ok;
+}
+
+static const char *ns_word(int st, int asking)
+{
+    return st == NS_RESOLVING ? "looking up" : st == NS_ASK || asking ? "asking" : st == NS_OK ? "ok" : st == NS_FAIL ? "no answer" : "off";
+}
+
+int netc_nat_line(NetCtx *c, char *buf, int n)
+{
+    char as[64], rs[96] = "";
+    int ok = 1, i, punching = 0;
+    if (n > 0) buf[0] = 0;
+    EnterCriticalSection(&c->cs);
+    if (c->relayState != NS_OFF)
+        snprintf(rs, sizeof rs, "; relay %s: %s", c->relayName,
+                 c->relayState == NS_FAIL && c->relayErr == RE_TAKEN ? "session taken"
+                 : c->relayState == NS_FAIL && c->relayErr == RE_NOHOST ? "the host is not there"
+                 : c->relayState == NS_OK ? (c->host ? "registered" : c->viaRelay ? "in use" : "joined")
+                 : ns_word(c->relayState, 0));
+    for (i = 0; i < PUNCH_MAX; i++) punching += c->punch[i].until != 0;
+    if (!c->running) ok = 0;
+    else if (c->host) {
+        if (!c->natOn) snprintf(buf, n, "Join codes are off (stun= and relay= are empty in rf4mp.ini)");
+        else if (c->stunState == NS_OK)
+            snprintf(buf, n, "STUN %s: public address %s%s%s", c->stunName, addr_str(&c->pub, as, sizeof as), rs,
+                     punching ? "; punching to a guest" : "");
+        else if (c->stunState != NS_OFF)
+            snprintf(buf, n, "STUN %s: %s%s%s", c->stunName, c->stunState == NS_FAIL ? "no answer, no join code from it" : ns_word(c->stunState, 0),
+                     rs, punching ? "; punching to a guest" : "");
+        else snprintf(buf, n, "STUN off%s", rs);
+    } else if (c->joinByCode) {
+        const Peer *p0 = &c->peer[0];
+        const char *what = p0->state == P_LIVE ? (p0->link == NET_LINK_RELAYED ? "connected through the relay"
+                         : p0->link == NET_LINK_PUNCHED ? "connected (punched through)" : "connected directly")
+                         : c->viaRelay ? "trying through the relay"
+                         : c->punchSeen ? "the host is opening its router"
+                         : "waiting for the host to open its router";
+        snprintf(buf, n, "Joining by code: %s; STUN: %s%s", what,
+                 c->stunState == NS_OK ? addr_str(&c->pub, as, sizeof as) : ns_word(c->stunState, 0), rs);
+    } else ok = 0;
+    LeaveCriticalSection(&c->cs);
+    return ok;
+}
+
+int netc_link(NetCtx *c, int peer)
+{
+    int r = -1;
+    if (peer < 0 || peer >= NET_MAX_PEERS) return -1;
+    EnterCriticalSection(&c->cs);
+    if (c->peer[peer].state == P_LIVE) r = c->peer[peer].link;
+    LeaveCriticalSection(&c->cs);
+    return r;
+}
+
+void netc_set_nat_sim(NetCtx *c, int flags)
+{
+    EnterCriticalSection(&c->cs);
+    c->natSim = flags;
+    LeaveCriticalSection(&c->cs);
+}
+
 /* ------------------------------------------------------------------ process-wide context */
 
 static NetCtx *g_net;
@@ -994,3 +1551,9 @@ int  net_rtt_ms(int peer) { return netc_rtt_ms(gctx(), peer); }
 int  net_stats(int peer, NetStats *out) { return netc_stats(gctx(), peer, out); }
 void net_set_timeout(int ms) { netc_set_timeout(gctx(), ms); }
 void net_shutdown(void) { if (g_net) netc_stop(g_net); }
+void net_set_nat(const char *stun, const char *relay) { netc_set_nat(gctx(), stun, relay); }
+int  net_join_code(char *buf, int n) { return netc_join_code(gctx(), buf, n); }
+int  net_reply_code(char *buf, int n) { return netc_reply_code(gctx(), buf, n); }
+int  net_punch(const char *replyCode, char *msg, int n) { return netc_punch(gctx(), replyCode, msg, n); }
+int  net_nat_line(char *buf, int n) { return netc_nat_line(gctx(), buf, n); }
+int  net_link(int peer) { return netc_link(gctx(), peer); }

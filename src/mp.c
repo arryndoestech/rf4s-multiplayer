@@ -118,6 +118,12 @@ static void load_config(void)
     cfg_str("share_folders", "mods\\archipelago", cfg.share_folders, sizeof cfg.share_folders, ini);
     cfg.sync_every = cfg_int("sync_every", 6, ini);
     cfg.upnp = cfg_int("upnp", 1, ini);
+    {   /* NAT traversal (net.c, DESIGN §4): STUN is asked only by a host and by a guest whose host= is a join code */
+        char stun[128], relay[128];
+        cfg_str("stun", NET_DEFAULT_STUN, stun, sizeof stun, ini);
+        cfg_str("relay", "", relay, sizeof relay, ini);
+        net_set_nat(stun, relay);
+    }
     if (cfg.sync_every < 1) cfg.sync_every = 1;
     cfg_str("guest_id", "", id, sizeof id, ini);
     cfg.guest_id = _strtoui64(id, NULL, 16);

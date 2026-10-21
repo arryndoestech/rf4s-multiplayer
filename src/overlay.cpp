@@ -44,6 +44,7 @@ int  mp_hint_line(char *buf, int n);              /* host: what to forward by ha
 int  mp_quickjoin_line(char *buf, int n);         /* guest at the title: what Story Mode does */
 int  mp_scripts_line(char *buf, int n);           /* guest: whose scripts are running */
 int  mp_files_line(char *buf, int n);             /* guest: whose shared files are in use */
+void natpanel_draw(void);                         /* join code, reply code, link kinds (natpanel.cpp) */
 }
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -440,6 +441,7 @@ static void draw_panel(void)
     if (mp_join_line(line, sizeof line)) ImGui::TextUnformatted(line);
     if (mp_forward_line(line, sizeof line)) ImGui::TextDisabled("%s", line);
     if (mp_hint_line(line, sizeof line)) { ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30); ImGui::TextDisabled("%s", line); ImGui::PopTextWrapPos(); }
+    natpanel_draw();
     if (mp_quickjoin_line(line, sizeof line)) { overlay_note_text(line); ImGui::TextUnformatted(line); }
     if (mp_scripts_line(line, sizeof line)) ImGui::TextDisabled("%s", line);
     if (mp_files_line(line, sizeof line)) ImGui::TextDisabled("%s", line);
