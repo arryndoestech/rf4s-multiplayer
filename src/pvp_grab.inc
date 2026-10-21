@@ -41,6 +41,7 @@ static uint32_t s_holdAt, s_grabSerial;
 static int      s_prevInteract;
 static int      s_holdPose;         /* attacker: the victim confirmed the grab; the carry pose is on */
 static int      s_heldBy;           /* victim: the attacker's puppet slot holding my player (0 none) */
+static uint8_t *s_heldActor;        /* victim: that puppet (compared, and cleared from my +272 when it goes) */
 static uint32_t s_heldAt;
 static int      s_throwing;
 
@@ -100,13 +101,17 @@ static void grab_tick(uint8_t *me)
     /* victim: keep the attacker's puppet in the carry state (its stream would say otherwise) */
     if (s_heldBy) {
         uint8_t *p = (uint8_t *)puppet_actor(s_heldBy), *model;
-        if (!p || task_dying(p)) {
-            if (AT(uint8_t *, me, A_CARRIER_PVP) == p) AT(uint8_t *, me, A_CARRIER_PVP) = NULL;   /* the carried tick lets go */
+        if (!p || p != s_heldActor || task_dying(p)) {
+            /* compared with the puppet that took me, not with p: puppet_actor() is NULL from the despawn on,
+             * and +272 would keep pointing at the dying (then freed) body */
+            if (s_heldActor && AT(uint8_t *, me, A_CARRIER_PVP) == s_heldActor) AT(uint8_t *, me, A_CARRIER_PVP) = NULL;   /* the carried tick lets go */
             mp_log("pvp: the player holding me is gone; released");
             s_heldBy = 0;
+            s_heldActor = NULL;
         } else if (tick_of_pvp(me) != RF4(RVA_Actor_TickWhileCarriedByMount) || AT(uint8_t *, me, A_CARRIER_PVP) != p) {
             mp_log("pvp: %s", s_throwing ? "thrown" : "no longer held");
             s_heldBy = 0;
+            s_heldActor = NULL;
         } else {
             if (!s_throwing && mp_tick() - s_heldAt > HELD_MAX_TICKS) { s_throwing = 1; mp_log("pvp: held too long; thrown"); }
             AT(uint32_t, p, A_ACT_STATE) = s_throwing ? 18 : 17;
@@ -155,12 +160,12 @@ static int grab_incoming(const InHit *e, uint8_t *me, uint8_t *p)
     const PvpHit *h = &e->h;
     if (h->flags & PVPF_GRAB) {
         int ok = 0;
-        if (!s_heldBy && ((ActorPredFn)RF4(RVA_Npc_IsBusyOrInaccessible))(me) && !(AT(uint32_t, me, A_FLAGS) & 0x4000)
+        if (!s_heldBy && s_okBusy && is_busy(me) && !(AT(uint32_t, me, A_FLAGS) & 0x4000)
             && tick_of_pvp(me) != RF4(RVA_Actor_TickWhileCarriedByMount)) {
             AT(uint32_t, p, A_ACT_STATE) = 17;                        /* the carried tick needs 17/18 at once */
             ok = ((GrabFn)RF4(RVA_Actor_OnGrabbedByMount))(me, p) && AT(uint8_t *, me, A_CARRIER_PVP) == p;
         }
-        if (ok) { s_heldBy = e->attacker; s_heldAt = mp_tick(); s_throwing = 0; }
+        if (ok) { s_heldBy = e->attacker; s_heldActor = p; s_heldAt = mp_tick(); s_throwing = 0; }
         push_result(e->attacker, ok ? (PVPR_APPLIED | PVPR_GRABBED) : PVPR_DROPPED, 0, h->serial);
         mp_log("pvp: player %d grabs me: %s", e->attacker, ok ? "held" : "not stunned (refused)");
         return 1;

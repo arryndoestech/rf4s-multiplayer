@@ -110,7 +110,7 @@ typedef struct {
     uint8_t  from;          /* sender's player index (the host rewrites it when relaying) */
     uint16_t seq;           /* sender's tick counter (advances COMP_SEND_EVERY per message) */
     uint16_t map;           /* sender's g_currentRoomId */
-    uint8_t  count;         /* entries that follow (0..COMP_MAX); length = 8 + count * 72 */
+    uint8_t  count;         /* entries that follow (0..COMP_MAX); length = 8 + count * 124 */
     uint8_t  version;       /* COMP_VER */
     CompState e[COMP_MAX];
 } MsgCompanions;            /* 8 + 3 * 124 = 380 bytes max, sent with only `count` entries */

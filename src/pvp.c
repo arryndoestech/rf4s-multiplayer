@@ -282,6 +282,11 @@ typedef void (__fastcall *ThrowFn)(void *item, void *vel, char status20);
 static uint8_t *s_lastItem; static uint32_t s_lastItemSerial;
 static void push_result(int attacker, uint8_t flags, int damage, uint32_t serial);
 static __declspec(align(16)) uint8_t s_fakeItem[608];   /* victim side: the stand-in item actor */
+#define ITEM_IDS         0x454   /* item ids 0..0x453 (the item database; 1108 = "carrying a non-item") */
+static int s_okBusy;             /* Npc_IsBusyOrInaccessible as expected (pvp_install) */
+static const uint8_t s_sigBusy[10] = {0x48,0x8B,0x01,0x48,0x8B,0x48,0x38,0x48,0x8D,0x05};
+/* Npc_IsBusyOrInaccessible(actor); without its expected bytes every actor counts as busy (no grab, no item) */
+static int is_busy(void *a) { return !s_okBusy || ((char (__fastcall *)(void *))RF4(RVA_Npc_IsBusy_pvp))(a) != 0; }
 
 static void __fastcall throw_hook(void *item, void *vel, char status20)
 {
@@ -390,7 +395,7 @@ static int item_hit(uint8_t *a, uint8_t *b)
      * that does nothing to a player stays an item and falls, as it would on that player's PC. */
     {
         uint8_t *db = RF4V(uint8_t *, RVA_g_itemDatabase), *meta = db ? AT(uint8_t *, db, 0x60) : NULL;
-        uint8_t cat = meta ? meta[(rec[0] & 0x7FF) * 40 + 4] : 0xFF;
+        uint8_t cat = meta && (rec[0] & 0x7FF) < ITEM_IDS ? meta[(rec[0] & 0x7FF) * 40 + 4] : 0xFF;
         int usable = cat <= 14 || cat == 57;
         if (usable && rec[0] >= 0x800) ((void (__fastcall *)(uint16_t *, int))RF4(RVA_InventorySlot_DecCharges))(rec, 1);
         mp_log("pvp: threw item %u (category %u%s) at player %d", rec[0] & 0x7FF, cat, usable ? "" : ": not usable on a player, not spent", victim);
@@ -470,7 +475,9 @@ void pvp_show_numbers(int slot, const PvpNumbers *nb)
     mp_log("pvp: %d number(s) shown over slot %d (first %d, kind %u)", nb->count, slot, nb->count ? nb->n[0].value : 0, nb->count ? nb->n[0].kind : 0);
     for (i = 0; i < nb->count && i < PVP_NUM_MAX; i++) {
         const PvpNumber *n = &nb->n[i];
-        ((DmgNumFn)RF4(PVP_RVA_DamageNumber_Spawn))(p, n->value, AT(int32_t, p, A_X) + n->dx, AT(int32_t, p, A_Y) + n->dy,
+        /* DamageNumber_Spawn draws |value| as up to 8 digits (and negates a negative one): keep it in range */
+        int32_t v = n->value > 99999999 ? 99999999 : n->value < -99999999 ? -99999999 : n->value;
+        ((DmgNumFn)RF4(PVP_RVA_DamageNumber_Spawn))(p, v, AT(int32_t, p, A_X) + n->dx, AT(int32_t, p, A_Y) + n->dy,
                                                     (char)n->kind, (char)n->a6, n->a7);
     }
 }
@@ -482,7 +489,13 @@ static int item_incoming(const InHit *e, uint8_t *me, uint8_t *p)
     uint8_t *st = AT(uint8_t *, me, A_STATS);
     int32_t hp0 = st ? AT(int32_t, st, S_HP) : 0, hp1;
     int16_t used = 0;
-    if (!((char (__fastcall *)(void *))RF4(RVA_Npc_IsBusy_pvp))(me)) {
+    uint16_t id = (uint16_t)((h->item[0] | (h->item[1] << 8)) & 0x7FF);
+    if (!id || id >= ITEM_IDS) {   /* Item_UseOnActor indexes the item tables by it: never a garbled id */
+        push_result(e->attacker, PVPR_DROPPED, 0, h->serial);
+        mp_log("pvp: player %d threw item %u at me: not an item id; ignored", e->attacker, id);
+        return 1;
+    }
+    if (!is_busy(me)) {
         memset(s_fakeItem, 0, sizeof s_fakeItem);
         AT(uint32_t, s_fakeItem, A_FLAGS) = 0x10;
         AT(uint16_t, s_fakeItem, A_ITEM_STATUS) = h->item_status;
@@ -497,7 +510,7 @@ static int item_incoming(const InHit *e, uint8_t *me, uint8_t *p)
     hp1 = st ? AT(int32_t, st, S_HP) : 0;
     /* no damage in the result: the item's own numbers reach the thrower with everyone else's */
     push_result(e->attacker, used ? PVPR_APPLIED : PVPR_DROPPED, 0, h->serial);
-    mp_log("pvp: player %d threw item %u at me: %s (HP %d -> %d)", e->attacker, h->item[0] | ((h->item[1] & 7) << 8),
+    mp_log("pvp: player %d threw item %u at me: %s (HP %d -> %d)", e->attacker, id,
            used ? "used" : "nothing (busy or no effect)", hp0, hp1);
     return 1;
 }
@@ -791,7 +804,9 @@ int pvp_install(void)
     memcpy(with + 11, nop6, 6);
     if (!patch_bytes(PVP_RVA_PairCallSite, s_siteOld, with, 17, "pvp pair handler call")) return 0;
     s_ok = 1;
-    s_okPush = !memcmp(RF4(RVA_Actor_CollideAndPushPairApart), s_sigPush, sizeof s_sigPush);
+    s_okBusy = !memcmp(RF4(RVA_Npc_IsBusy_pvp), s_sigBusy, sizeof s_sigBusy);
+    if (!s_okBusy) mp_log("pvp: Npc_IsBusyOrInaccessible at +%X has unexpected bytes; no glove grabs, thrown items do nothing", RVA_Npc_IsBusy_pvp);
+    s_okPush =!memcmp(RF4(RVA_Actor_CollideAndPushPairApart), s_sigPush, sizeof s_sigPush);
     if (!s_okPush) mp_log("pvp: Actor_CollideAndPushPairApart at +%X has unexpected bytes; players are not solid", RVA_Actor_CollideAndPushPairApart);
     spells_install();
     s_okPairs = hook_call(RVA_IteratePairsCallSite, RVA_HitTask_IterateAllChannelPairs, (void *)pairs_hook);
@@ -841,15 +856,20 @@ void pvp_tick(void)
             else AT(uint8_t, body, HV_TESTMASK) &= (uint8_t)~CH_PVP;
         }
     }
+    if (!s_on && (s_holdSlot || s_holdPose)) grab_off();   /* friendly fire went off without pvp_set_enabled(0) */
     if (!s_on && !s_solid) return;
     if (field_ok()) {
         /* slot 0's weapon (and every spell cast from now on, which copies these masks) tests ch7 */
         atk = AT(uint8_t *, me, A_ATTACK_VOL);
         if (atk && s_on) AT(uint8_t, atk, HV_TESTMASK) |= CH_PVP;
-        for (i = 1; i <= 3; i++) {
-            uint8_t *p = (uint8_t *)puppet_actor(i);
-            if (p) register_puppet_volume(p);
-        }
+        /* no puppet volume while the task pool is paused (talk, quick menu): HitTask_Tick may not run then,
+         * so the pool is not emptied and an entry would outlive a body despawned meanwhile (its next
+         * HitTask_Tick writes +140 of every entry; pvp_actor_gone also takes it out on a destroy) */
+        if (!actor_paused(me))
+            for (i = 1; i <= 3; i++) {
+                uint8_t *p = (uint8_t *)puppet_actor(i);
+                if (p) register_puppet_volume(p);
+            }
     }
     if (!s_on) return;
     grab_tick(me);
@@ -864,6 +884,41 @@ void pvp_tick(void)
         s_in[(s_inHead + s_inN) % IN_Q] = e;   /* back of the queue */
         s_inN++;
     }
+}
+
+/* puppet.c, a body's destroy: nothing here may keep pointing at it. Its ch7 volume leaves the hit pool (an
+ * entry from a frame whose HitTask_Tick did not run would be written by the next one: +140 of every entry),
+ * and this player lets go of it when it carried this player (a glove grab: +272 is read by
+ * Actor_TickWhileCarriedByMount every tick). */
+void pvp_actor_gone(void *actor)
+{
+    uint8_t *a = (uint8_t *)actor, *me, *vol, *hs, **pool;
+    int i, j, n;
+    if (!s_ok || !a) return;
+    __try {
+        me = local_actor();
+        if (me && AT(uint8_t *, me, A_CARRIED_BY) == a) {
+            AT(uint8_t *, me, A_CARRIED_BY) = NULL;   /* the carried tick lets go */
+            mp_log("pvp: the body carrying me is destroyed; released");
+        }
+        if (s_heldActor == a) { s_heldBy = 0; s_heldActor = NULL; }
+        vol = AT(uint8_t *, a, A_BODY_VOL);
+        hs = RF4V(uint8_t *, PVP_RVA_g_hitTaskScratchState);
+        for (i = j = 0; i < s_nreg; i++) if (s_reg[i] != vol) s_reg[j++] = s_reg[i];
+        s_nreg = j;
+        if (vol && hs && (pool = AT(uint8_t **, hs, 0)) != NULL) {
+            n = AT(uint16_t, hs, 0x30);
+            if (n > 256) n = 256;
+            for (i = j = 0; i < n; i++) if (pool[i] != vol) pool[j++] = pool[i];
+            if (j != n) {   /* registered in ch7 only (register_puppet_volume): one per entry in channel 7's count */
+                uint8_t c7 = AT(uint8_t, hs, 16 + 7);
+                AT(uint8_t, hs, 16 + 7) = (uint8_t)(c7 > n - j ? c7 - (n - j) : 0);
+                for (i = j; i < n; i++) pool[i] = NULL;
+                AT(uint16_t, hs, 0x30) = (uint16_t)j;
+                mp_log("pvp: %d pool entr%s of a destroyed body removed", n - j, n - j == 1 ? "y" : "ies");
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
 int pvp_take_outgoing(PvpHit *out)
@@ -911,7 +966,7 @@ void pvp_show_result(int victim_slot, const PvpResult *r)
              * a player-side defender, +4 crit); (24, 0) as that caller passes. y as Combat_ResolveHit
              * places it: the actor's y minus its height (u16 +0xAC << 11), above the head */
             int32_t y = AT(int32_t, p, A_Y) - ((int32_t)AT(uint16_t, p, 0xAC) << 11);
-            ((DmgNumFn)RF4(PVP_RVA_DamageNumber_Spawn))(p, r->damage, AT(int32_t, p, A_X), y, 0, 24, 0);
+            ((DmgNumFn)RF4(PVP_RVA_DamageNumber_Spawn))(p, r->damage > 99999999 ? 99999999 : r->damage, AT(int32_t, p, A_X), y, 0, 24, 0);
             shown = 1;
         }
     }

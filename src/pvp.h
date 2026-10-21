@@ -81,7 +81,8 @@ int  pvp_install(void);                     /* verify bytes, patch the pair-hand
 void pvp_set_enabled(int on);               /* runtime toggle (host decides, mp.c distributes); default off */
 int  pvp_enabled(void);
 void pvp_tick(void);                        /* once per tick, AFTER puppet_tick (mp.c tick hook, before Task_RunTickChain) */
-int  pvp_take_outgoing(PvpHit *out);        /* hits this PC's player landed on puppets; 1 = got one */
+void pvp_actor_gone(void *actor);           /* puppet.c: a body is destroyed (hit pool entry, a carry of this player) */
+int  pvp_take_outgoing(PvpHit *out);       /* hits this PC's player landed on puppets; 1 = got one */
 void pvp_apply_incoming(const PvpHit *h, int attacker_player);   /* queue a hit on my slot 0 (applied in pvp_tick) */
 int  pvp_take_result(PvpResult *out);       /* results of applied/dropped incoming hits; send to out->attacker */
 /* the numbers a thrown item (food, medicine, ...) made over my player, for every other player */

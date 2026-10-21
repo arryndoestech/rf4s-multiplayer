@@ -1550,6 +1550,9 @@ void companions_forget_peer(int peer)
     for (i = 0; i < RING; i++) p->ring[i].have = 0;
     p->any = 0;
     memset(p->held, 0, sizeof p->held);   /* its monsters stop counting as out: barn_tick resumes them */
+    /* now, not on the next tick: a session end (mp.c) may run companions_world_unloading right after this,
+     * which would orphan the suspensions and leave those barn monsters hidden until the map unloads */
+    if (world_ok()) __try { barn_tick(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
 /* ---------------------------------------------------------------- mode=local echo */

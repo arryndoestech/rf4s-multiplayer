@@ -21,6 +21,7 @@
 #include "puppet.h"
 #include "adaptdelay.h"
 #include "charmodel.h"
+#include "pvp.h"
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs (move to rf4s.h) */
 #define PUP_RVA_g_playerActor            0xE15078  /* Actor_t*[3] */
@@ -107,6 +108,11 @@ static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; 
     { PUP_RVA_Actor_ShouldDrawShadowThisTick + 0x45, 11, {0x0F,0xB7,0x03,0x48,0x89,0x7C,0xC3,0x20,0x66,0xFF,0x03}, "Actor_ShouldDrawShadowThisTick (append)" },
 };
 static int s_shOk;   /* s_shSig matched */
+
+/* PST_STUNNED (glove grabs): a mismatch only leaves the flag off */
+#define PUP_RVA_Npc_IsBusyOrInaccessible 0xA6AB0   /* (actor) -> char: hurt, knocked about, KO, carried */
+static const uint8_t s_busySig[10] = {0x48,0x8B,0x01,0x48,0x8B,0x48,0x38,0x48,0x8D,0x05};
+static int s_busyOk;
 
 /* ---------------------------------------------------------------- struct offsets */
 #define P_TASK_FLAGS        0x20   /* Task_t: 0x100 kill */
@@ -522,6 +528,7 @@ static void __fastcall puppet_destroy(void *actor, void *arg)
     int i;
     if (b) { drop_item(b); unseat(b); }
     puppet_shadow_forget(actor);   /* a frozen list would draw from the freed actor */
+    pvp_actor_gone(actor);         /* its ch7 volume out of the hit pool; this player let go if it carried it */
     memcpy(pa, party(), sizeof pa);
     memcpy(pi, partyInner(), sizeof pi);
     memcpy(rec, RF4(PUP_RVA_g_playerEquipmentBonus), sizeof rec);
@@ -930,20 +937,54 @@ static int      s_mmFails;
 uint32_t hud_player_color(int player);   /* hud.cpp: ImU32, R in the low byte */
 int      mp_player_index(void);          /* mp.c */
 #define SP_TINT          816    /* float r, g, b */
+static void sp_tint(uint8_t *sp, const float rgb[3])
+{
+    if (AT(float, sp, SP_TINT) == rgb[0] && AT(float, sp, SP_TINT + 4) == rgb[1] && AT(float, sp, SP_TINT + 8) == rgb[2]) return;
+    memcpy(sp + SP_TINT, rgb, 12);
+    AT(uint32_t, sp, SP_DIRTY) |= 0x8000u;
+}
+
+static void hud_rgb(int player, float rgb[3])
+{
+    uint32_t c = hud_player_color(player);
+    rgb[0] = (float)(c & 0xFF) / 255.0f;
+    rgb[1] = (float)((c >> 8) & 0xFF) / 255.0f;
+    rgb[2] = (float)((c >> 16) & 0xFF) / 255.0f;
+}
+
 static void mm_tint(uint8_t *sp, int slot)
 {
     static int logged;
     int me = mp_player_index(), player = (me > 0 && slot == me) ? 0 : slot;
-    uint32_t c = hud_player_color(player);
-    float r = (float)(c & 0xFF) / 255.0f, g = (float)((c >> 8) & 0xFF) / 255.0f, b = (float)((c >> 16) & 0xFF) / 255.0f;
-    if (AT(float, sp, SP_TINT) == r && AT(float, sp, SP_TINT + 4) == g && AT(float, sp, SP_TINT + 8) == b) return;
-    AT(float, sp, SP_TINT) = r;
-    AT(float, sp, SP_TINT + 4) = g;
-    AT(float, sp, SP_TINT + 8) = b;
-    AT(uint32_t, sp, SP_DIRTY) |= 0x8000u;
+    float rgb[3];
+    hud_rgb(player, rgb);
+    sp_tint(sp, rgb);
     if (!logged && (AT(uint32_t, sp, SP_DIRTY) & 0x100000u)) {
         logged = 1;
         mp_log("puppet: minimap marker sprite has +880 bit 0x100000 (drawn white): no player colour");
+    }
+}
+
+/* This player's own icon (work +168: MiniMap_BuildInitialIcons builds it with the minimap, a Lest/Frey
+ * switch retargets the same sprite) in this player's HUD colour too, only while a session runs (another
+ * player synced): written every tick, so a rebuilt or retargeted icon gets it again. The game's tint is
+ * kept from the first write and put back when the session ends; a rebuilt icon has the game's own. */
+static uint8_t *s_ownSp;            /* the own icon's sprite we tinted (compared; written only while it is the live one) */
+static float    s_ownWas[3];        /* its tint before */
+
+static void mm_own_tint(uint8_t *pis)
+{
+    float rgb[3];
+    if (s_ownSp && s_ownSp != pis) s_ownSp = NULL;     /* rebuilt or gone: the new sprite has the game's tint */
+    if (!pis) return;
+    if (mp_session_running()) {
+        if (!s_ownSp) { s_ownSp = pis; memcpy(s_ownWas, pis + SP_TINT, 12); mp_log("puppet: own minimap icon in the player colour"); }
+        hud_rgb(mp_player_index(), rgb);
+        sp_tint(pis, rgb);
+    } else if (s_ownSp) {                              /* the session ended: the game's tint again */
+        sp_tint(pis, s_ownWas);
+        s_ownSp = NULL;
+        mp_log("puppet: own minimap icon back to the game's colour");
     }
 }
 
@@ -951,6 +992,7 @@ static void mm_forget(void)
 {
     memset(s_mark, 0, sizeof s_mark);
     s_mmTask = s_mmWork = NULL;
+    s_ownSp = NULL;
 }
 
 static void mm_hide(uint8_t *w)
@@ -1014,6 +1056,7 @@ static void mm_tick(void)
     pi = AT(uint8_t *, work, MM_W_PLAYER_ICON);
     pis = pi ? AT(uint8_t *, pi, WG_SPRITE) : NULL;
     recs = AT(uint8_t *, work, MM_W_ROOMS);
+    mm_own_tint(pis);
     room = me ? AT(uint16_t, me, A_ROOM) : 0xFFFF;
     hideAll = !me || !pis || !recs || !field_ok() || (AT(uint32_t, pis, SP_FLAGS) & 1)
            || (AT(uint32_t, work, MM_W_FLAGS) & 0x400) || (uint16_t)(room - 442) <= 11   /* maze floors: grid map */
@@ -1109,6 +1152,8 @@ int puppet_install(void)
             s_mmOk = 0;
             break;
         }
+    s_busyOk = !memcmp(RF4(PUP_RVA_Npc_IsBusyOrInaccessible), s_busySig, sizeof s_busySig);
+    if (!s_busyOk) mp_log("puppet: Npc_IsBusyOrInaccessible at +%X has unexpected bytes; stunned state not sent", PUP_RVA_Npc_IsBusyOrInaccessible);
     mm_forget();
     s_ok = 1;
     mp_log("puppet: installed (state %u bytes)", (unsigned)sizeof(PuppetState));
@@ -1283,7 +1328,7 @@ int puppet_capture(PuppetState *o)
     o->outfit_base = (uint16_t)AT(int32_t, a, A_OUTFIT_BASE);
     o->outfit = AT(uint16_t, a, A_OUTFIT);
     o->scale = (uint16_t)AT(int32_t, a, A_SCALE_X);
-    if (((char (__fastcall *)(void *))RF4(0xA6AB0))(a)) o->flags |= PST_STUNNED;   /* Npc_IsBusyOrInaccessible */
+    if (s_busyOk && ((char (__fastcall *)(void *))RF4(PUP_RVA_Npc_IsBusyOrInaccessible))(a)) o->flags |= PST_STUNNED;
     {   /* carried by another player's puppet here (a glove grab): who, so the others draw it in those hands */
         uint8_t *cr = AT(uint8_t *, a, A_CARRIER), *t = AT(uint8_t *, a, A_TASK);
         int k = cr ? puppet_player_of(cr) : 0, me = mp_player_index();
