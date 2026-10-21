@@ -130,7 +130,7 @@ static const ss_region_t g_state_regions[] = {
      * map 271), Map_OnEnter_QueueMapEvents (+0x1EE7F3) clears it on every map entry, op 549 (+0x218AE6)
      * at a town event's end. Shared, the other player's next map entry cleared it on the scene's PC
      * (its gate then spawned during the story fight), and one player's scene stopped the gates on
-     * another player's map (2026-10-21). */
+     * another player's map (2026-10-21).
      * Per PC: zone-2 flags 352, 353 and 356..361 (bytes 556 0xF3, 557 0x03; worldobj 2026-10-21): two areas use them
      * as hold-down switch flags with opposite rest states. The Sechs Territory pillar zones (MOBJ 63 on
      * L43, L45..L49, L51..L54, L59) SET them every frame while nobody stands inside, the Floating Empire
