@@ -14,6 +14,7 @@ cl /nologo /W4 events_test.c /I..\src /Fo..\build\ /Fe:..\build\events_test.exe 
 cl /nologo /W4 relations_test.c /I..\src /Fo..\build\ /Fe:..\build\relations_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 worldobj_test.c /I..\src /Fo..\build\ /Fe:..\build\worldobj_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 flight_test.c /I..\src /Fo..\build\ /Fe:..\build\flight_test.exe || (echo BUILD FAILED & exit /b 1)
+cl /nologo /W4 portrait_test.c /I..\src /Fo..\build\ /Fe:..\build\portrait_test.exe || (echo BUILD FAILED & exit /b 1)
 echo BUILT
 set "FAILED="
 ..\build\sidecar_test.exe || set "FAILED=1"
@@ -27,5 +28,6 @@ set "FAILED="
 ..\build\relations_test.exe || set "FAILED=1"
 ..\build\worldobj_test.exe || set "FAILED=1"
 ..\build\flight_test.exe || set "FAILED=1"
+..\build\portrait_test.exe || set "FAILED=1"
 if defined FAILED (echo TESTS FAILED & exit /b 1)
 echo TESTS PASSED

@@ -23,7 +23,11 @@
  * (Actor_BeginAttackOrSkill: ordinal = anim_offset + 14).
  *
  * The camp menu's Equipment-tab figure is a separate char-0 actor: dressed at its spawn and, for an own
- * rig, given the monster's wait clip each frame (see dress_figure / cm_figure_tick). */
+ * rig, given the monster's wait clip each frame (see dress_figure / cm_figure_tick).
+ *
+ * Portraits: the player's dialogue portrait (speaker slot 0) shows the costume character's portrait when it
+ * has one (cm_portrait_compose, rules in portrait_core.h); the HUD face icon, the minimap's player icon and
+ * the menus' status-window face show its face icons (keep_icons, the status-window thunk). */
 #include <windows.h>
 #include <string.h>
 #include <wchar.h>
@@ -33,6 +37,7 @@
 #include "patch.h"
 #include "options.h"
 #include "charmodel.h"
+#include "portrait_core.h"
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs */
 #define CM_RVA_g_playerActor                0xE15078  /* Actor_t*[3] */
@@ -62,6 +67,16 @@
 #define CM_RVA_FigureTickSite               0x2268B   /* BagMenu_TickSyncEquipIcons: call [fp](work +0xF8 figure task, &pos) every frame */
 #define CM_RVA_fp_SpawnCharByIdAndVariant   0xE6EC38  /* = Actor_SpawnByCharIdWithVariantAndScale (+0x37350), set by NpcInfoApi_Register */
 #define CM_RVA_fp_PreviewSetPosition        0xE6EC40  /* = Character_TickPose3DPreview_Wrapper (+0x376A0) */
+/* portraits and face icons (DESIGN.md section 9, "Portraits") */
+#define CM_RVA_EmotePortrait_ComposeContent 0x1D9D50  /* (slot, face, state, u16 out[2] body/face file, gender, portrait) */
+#define CM_RVA_PortraitComposeSite          0x1D8C53  /* EmotePortrait_Show (+0x1D8730): its story-mode compose call, gender 0 */
+#define CM_RVA_EmotePortrait_ResolveSpriteRow 0x1D9E70 /* (slot, portrait) -> row; slot 0 = 0 Lest / 1 Frey */
+#define CM_RVA_g_portraitRows               0x4DA980  /* 30 x 6 u16: body file, face set of states 0..4 */
+#define CM_RVA_g_fMenuTask                  0xE94FD8  /* the field HUD; work +200 = its face icon widget */
+#define CM_RVA_HudFaceIconRetarget          0xD5AD0   /* IDB "Shop_RetargetCustomerCharacterIcon": (icon) retargets that widget */
+#define CM_RVA_g_minimapTask                0xE95C50  /* work +168 = this player's icon widget */
+#define CM_RVA_Minimap_SetIconSpriteAndScale 0x139C60 /* (unused, icon) */
+#define CM_RVA_StatusFaceIconSite           0x68848   /* StatusWindow_SpawnPlayerFaceIcon (+0x68790): add ecx, 0FC1h; mov [rax+4], ecx */
 
 #define CM_ARC_NPC_PARAM    14812   /* rom:/param/rf3NpcParam.bin: record = data + 308*id + 28 */
 #define CM_ARC_NPC_NAMES    16369   /* rom:/textAndData/text/rf3TxtNpc_split2_1 (.jpn id; the game swaps the locale), entry = char id */
@@ -84,6 +99,11 @@ static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; 
 static const uint8_t s_figSpawnBytes[6] = { 0xFF,0x15,0xC9,0xB6,0xE4,0x00 };   /* -> +0xE6EC38 */
 static const uint8_t s_figTickBytes[6]  = { 0xFF,0x15,0xAF,0xC5,0xE4,0x00 };   /* -> +0xE6EC40 */
 static const uint8_t s_startAnimHead[12] = { 0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x20,0x48,0x8B };
+/* portraits and face icons */
+static const uint8_t s_rowHead[12]     = { 0x48,0x83,0xEC,0x38,0x44,0x8B,0x15,0xF1,0xB0,0xCB,0x00,0x44 };   /* EmotePortrait_ResolveSpriteRow */
+static const uint8_t s_hudIconHead[12] = { 0x40,0x53,0x48,0x83,0xEC,0x20,0x48,0x8B,0x1D,0xFB,0xF4,0xDB };   /* HUD face icon retarget */
+static const uint8_t s_mapIconHead[12] = { 0x40,0x53,0x48,0x83,0xEC,0x20,0x48,0x8B,0x1D,0xE3,0xBF,0xD5 };   /* Minimap_SetIconSpriteAndScale */
+static const uint8_t s_statusIconBytes[9] = { 0x81,0xC1,0xC1,0x0F,0x00,0x00,0x89,0x48,0x04 };            /* add ecx, 0FC1h; mov [rax+4], ecx */
 
 /* ---------------------------------------------------------------- offsets */
 #define A_TASK          0x000
@@ -148,6 +168,7 @@ typedef struct {
     uint16_t clipBase;   /* own rig: first clip; 0 for the human rig */
     uint8_t  nClips;     /* own rig: clips in the set */
     uint8_t  kind;       /* 0 default, 1 human rig, 2 own rig */
+    uint8_t  pslot;      /* dialogue speaker slot whose portrait it shows (0 = none: the save's character's) */
     char     name[48];
 } Entry;
 
@@ -257,11 +278,27 @@ static int count_clips(uint16_t base)
     return k;
 }
 
+/* the portrait slot of a list entry: by char id (pc_slot_of_char), else by name, so another body of the same
+ * person ("Leon (322)") shows that person's portrait; pnames[slot] = the name plate's text of each slot */
+static int portrait_slot(int id, const char *name, char pnames[PC_ROWS][48])
+{
+    int slot = pc_slot_of_char(id), k;
+    if (slot || !name[0] || name[0] == '?') return slot;
+    for (k = 1; k < PC_ROWS; k++)
+        if (pnames[k][0] && !strcmp(pnames[k], name)) return k;
+    return 0;
+}
+
 static void build_list(void)
 {
     const uint8_t *data = (const uint8_t *)((LoadFn)RF4(CM_RVA_nsFileArchive_Load))(CM_ARC_NPC_PARAM, 2, 0, 0);
     int id, i, n = 0;
+    char pnames[PC_ROWS][48];
     if (!data) return;
+    for (i = 0; i < PC_ROWS; i++) {
+        pnames[i][0] = 0;
+        if (pc_char_of_slot(i)) load_name(pc_char_of_slot(i), pnames[i], sizeof pnames[i]);
+    }
     memset(s_list, 0, sizeof s_list);
     s_list[0].kind = 0;
     strcpy_s(s_list[0].name, sizeof s_list[0].name, "Default (your save's character)");
@@ -294,6 +331,7 @@ static void build_list(void)
             e->nClips = (uint8_t)nc;
             e->kind = (uint8_t)kind;
             load_name(id, e->name, sizeof e->name);
+            e->pslot = (uint8_t)portrait_slot(id, e->name, pnames);
             if (!e->name[0] || e->name[0] == '?') snprintf(e->name, sizeof e->name, "%s (%d)", e->name[0] ? e->name : "Character", id);
             else
                 for (i = 1; i < n; i++)
@@ -796,6 +834,140 @@ static void install_figure_hooks(void)
     s_figHooked = 1;
 }
 
+/* ---------------------------------------------------------------- portraits and face icons */
+
+typedef uint32_t (__fastcall *ComposeFn)(uint32_t slot, uint32_t face, uint32_t state, uint16_t *out, uint32_t gender, void *portrait);
+typedef uint32_t (__fastcall *RowFn)(uint32_t slot, void *portrait);
+typedef void     (__fastcall *HudIconFn)(uint32_t icon);
+typedef void     (__fastcall *MapIconFn)(void *unused, uint32_t icon);
+
+static int  s_portraitTried, s_portraitHooked, s_portraitOff, s_portraitLogged, s_statusHooked, s_iconsOk, s_iconsOff;
+static volatile LONG s_statusIcon;   /* the status window's face icon (0 = Lest/Frey); read by its thunk */
+
+/* the player's portrait (slot, face, state) -> the costume character's: its slot; the face with the same
+ * base mood (pc_map_face); states 2..4 (swimsuit, room, wedding) only when the character has that body, else 0; the SP
+ * portraits (state 1 / 5, face ids 255 / 254) -> its normal face */
+static void map_portrait(uint32_t *slot, uint32_t *face, uint32_t *state, void *portrait)
+{
+    const uint16_t *rows = (const uint16_t *)RF4(CM_RVA_g_portraitRows);
+    int sl = s_entry->pslot, rowT = sl + 1, rowMc, st = (uint8_t)*state, f = (uint16_t)*face, g, nTg;
+    const uint16_t *t;
+    uint16_t base;
+    if (rowT >= PC_ROWS) return;
+    t = rows + 6 * rowT;
+    if (!t[0] || !t[1]) return;
+    rowMc = (int)(((RowFn)RF4(CM_RVA_EmotePortrait_ResolveSpriteRow))(0, portrait) & 0xFFFF);
+    if (rowMc > 1) return;
+    if (st == 1 || st >= 5) { st = 0; f = 0; }
+    else if (st && !pc_body_ok(path_of(t[0]), path_of((uint32_t)t[0] + (uint32_t)st), st)) st = 0;
+    base = t[1 + st] ? t[1 + st] : t[1];
+    nTg = pc_face_count(base, rows, path_of);
+    g = pc_map_face(f, rowMc, nTg);
+    if (!s_portraitLogged) {
+        s_portraitLogged = 1;
+        mp_log("charmodel: your dialogue portrait is %s's (slot %d; face %d -> %d, state %u -> %d)",
+               s_entry->name, sl, f, g, (uint8_t)*state, st);
+    }
+    *slot = (uint32_t)sl;
+    *face = (uint32_t)g;
+    *state = (uint32_t)st;
+}
+
+/* EmotePortrait_Show's story-mode compose (call +0x1D8C53; the save menu calls ComposeContent itself with a
+ * gender and is not affected). Slot 0 is this PC's player (dialogue, the player's own shop line); every
+ * other slot (the villager talking) passes through. Newlywed mode's E-mote portraits do not come here. */
+static uint32_t __fastcall cm_portrait_compose(uint32_t slot, uint32_t face, uint32_t state, uint16_t *out, uint32_t gender, void *portrait)
+{
+    uint32_t sl = slot, fc = face, st = state;
+    uint8_t *a;
+    if (!(uint8_t)slot && !(uint16_t)gender && !s_portraitOff && s_ok && s_cur && s_entry && s_entry->pslot
+        && !s_suspended && (a = party()[0]) != NULL && a == s_actor) {
+        __try {
+            map_portrait(&sl, &fc, &st, portrait);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            s_portraitOff = 1;
+            sl = slot; fc = face; st = state;
+            mp_log("charmodel: fault while picking the costume portrait; your own portrait from now on");
+        }
+    }
+    return ((ComposeFn)RF4(CM_RVA_EmotePortrait_ComposeContent))(sl, fc, st, out, gender, portrait);
+}
+
+/* the costume's face icons (0 = Lest/Frey): its own, else those of the person whose portrait it shows */
+static int hud_icon_of(const Entry *e)
+{
+    int i = e ? pc_hud_icon(e->id) : 0;
+    return (!i && e && e->pslot) ? pc_hud_icon(pc_char_of_slot(e->pslot)) : i;
+}
+
+static int map_icon_of(const Entry *e)
+{
+    int i = e ? pc_map_icon(e->id) : 0;
+    return (!i && e && e->pslot) ? pc_map_icon(pc_char_of_slot(e->pslot)) : i;
+}
+
+/* The HUD face icon (g_fMenuTask work +200) and the minimap's player icon (g_minimapTask work +168) while a
+ * costume is on. Player_TransformToCharacterById retargets the HUD icon for chars 1..25 and 309 only and
+ * keeps the minimap's Lest/Frey icon, and both widgets are built again with Lest/Frey (f_menu_BuildWidgets,
+ * MiniMap_BuildInitialIcons). Whenever one shows a Lest/Frey icon (widget +0 = file), the game's own setters
+ * put the costume's there; the revert's transform puts Lest/Frey back. */
+static void keep_icons(void)
+{
+    int hud = hud_icon_of(s_entry), map = map_icon_of(s_entry);
+    uint8_t *task, *w;
+    uint32_t *wid;
+    if (!s_iconsOk || s_iconsOff) return;
+    __try {
+        if (hud && (task = RF4V(uint8_t *, CM_RVA_g_fMenuTask)) != NULL && (w = AT(uint8_t *, task, T_WORK)) != NULL
+            && (wid = AT(uint32_t *, w, 200)) != NULL && (wid[0] == 4032 || wid[0] == 4033))
+            ((HudIconFn)RF4(CM_RVA_HudFaceIconRetarget))((uint32_t)hud);
+        if (map && (task = RF4V(uint8_t *, CM_RVA_g_minimapTask)) != NULL && (w = AT(uint8_t *, task, T_WORK)) != NULL
+            && (wid = AT(uint32_t *, w, 168)) != NULL && AT(void *, wid, 8) && (wid[0] == 4062 || wid[0] == 4063))
+            ((MapIconFn)RF4(CM_RVA_Minimap_SetIconSpriteAndScale))(NULL, (uint32_t)map);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        s_iconsOff = 1;
+        mp_log("charmodel: fault while setting the costume's face icons; Lest/Frey icons from now on");
+    }
+}
+
+/* +0x68848 in StatusWindow_SpawnPlayerFaceIcon (the camp, craft and storage menus' status window):
+ * "add ecx, 0FC1h; mov [rax+4], ecx" (ecx = 0 / -1 by gender -> face_PC01 / face_PC00) becomes a call of
+ * this thunk + 4 nops: the same, with the costume's face icon when s_statusIcon is set. Only rcx/rdx
+ * change; the rest of the function reads neither. */
+static void install_portrait_hooks(void)
+{
+    const uint16_t *rows = (const uint16_t *)RF4(CM_RVA_g_portraitRows);
+    uint8_t *site, *th, call[9];
+    int n = 0;
+    int32_t rel;
+    if (memcmp(RF4(CM_RVA_EmotePortrait_ResolveSpriteRow), s_rowHead, sizeof s_rowHead)
+        || rows[0] != 2371 || rows[1] != 2376 || rows[6] != 2457 || rows[7] != 2462 || !wcsstr(path_of(rows[1]), L"_face_"))
+        mp_log("charmodel: portrait tables not as expected; dialogue shows your own portrait");
+    else if (hook_call(CM_RVA_PortraitComposeSite, CM_RVA_EmotePortrait_ComposeContent, (void *)cm_portrait_compose))
+        s_portraitHooked = 1;
+    s_iconsOk = !memcmp(RF4(CM_RVA_HudFaceIconRetarget), s_hudIconHead, sizeof s_hudIconHead)
+             && !memcmp(RF4(CM_RVA_Minimap_SetIconSpriteAndScale), s_mapIconHead, sizeof s_mapIconHead);
+    if (!s_iconsOk) mp_log("charmodel: HUD / minimap icon setters not as expected; they keep the game's icons");
+    site = (uint8_t *)RF4(CM_RVA_StatusFaceIconSite);
+    if (memcmp(site, s_statusIconBytes, sizeof s_statusIconBytes)) {
+        mp_log("charmodel: status window face icon site not as expected; it shows Lest/Frey");
+        return;
+    }
+    if (!(th = exec_alloc(48))) return;
+    th[n++] = 0x81; th[n++] = 0xC1; *(uint32_t *)(th + n) = 0xFC1; n += 4;                         /* add ecx, 0FC1h */
+    th[n++] = 0x48; th[n++] = 0xBA; *(uint64_t *)(th + n) = (uint64_t)(uintptr_t)&s_statusIcon; n += 8; /* mov rdx, &s_statusIcon */
+    th[n++] = 0x8B; th[n++] = 0x12;                                                                  /* mov edx, [rdx] */
+    th[n++] = 0x85; th[n++] = 0xD2;                                                                  /* test edx, edx */
+    th[n++] = 0x74; th[n++] = 0x02;                                                                  /* jz +2 */
+    th[n++] = 0x89; th[n++] = 0xD1;                                                                  /* mov ecx, edx */
+    th[n++] = 0x89; th[n++] = 0x48; th[n++] = 0x04;                                                  /* mov [rax+4], ecx */
+    th[n++] = 0xC3;                                                                                  /* ret */
+    FlushInstructionCache(GetCurrentProcess(), th, 48);
+    rel = (int32_t)(th - (site + 5));
+    call[0] = 0xE8; memcpy(call + 1, &rel, 4); memset(call + 5, 0x90, 4);
+    if (patch_bytes(CM_RVA_StatusFaceIconSite, s_statusIconBytes, call, 9, "status window face icon (costume)")) s_statusHooked = 1;
+}
+
 static void apply(uint8_t *a, const Entry *e)
 {
     uint16_t of = AT(uint16_t, a, A_OUTFIT);
@@ -813,6 +985,7 @@ static void apply(uint8_t *a, const Entry *e)
     s_cur = e->id;
     s_entry = e;
     s_actor = a;
+    s_portraitLogged = 0;
     keep_outfit_bits(a);
     s_wantRes = costume_file(e, s_realBase, s_realOutfit);   /* attached by the tick once char_change is done */
     s_varFails = 0;
@@ -840,6 +1013,7 @@ static void revert(uint8_t *a)
     s_entry = NULL;
     s_actor = NULL;
     s_wantRes = 0;
+    InterlockedExchange(&s_statusIcon, 0);
 }
 
 /* ---------------------------------------------------------------- API */
@@ -861,6 +1035,7 @@ void charmodel_install(void)
     s_ok = 1;
     if (!s_outfitHooked) install_outfit_hook();
     if (!s_figHooked) install_figure_hooks();
+    if (!s_portraitTried) { s_portraitTried = 1; install_portrait_hooks(); }
     s_want = options_model();
     if (GetEnvironmentVariableA("RF4MP_TEST_MODEL", buf, sizeof buf)) { s_want = atoi(buf); s_test = 1; }
     mp_log("charmodel: installed, chosen char %ld%s", (long)s_want, s_test ? " (RF4MP_TEST_MODEL)" : "");
@@ -942,6 +1117,7 @@ void charmodel_tick(void)
         s_cur = 0; s_entry = NULL; s_actor = NULL; s_wantRes = 0;
     }
     if (!a || !s_listReady) return;
+    InterlockedExchange(&s_statusIcon, (s_cur && s_entry && a == s_actor && !s_suspended) ? hud_icon_of(s_entry) : 0);
     settled = RF4V(void *, CM_RVA_g_currentMapTask) && !(gsf() & GSF_BUSY);
     s_settled = settled;
     if (!settled) {                          /* map change / fade: free the costume clip while its model is alive */
@@ -981,6 +1157,7 @@ void charmodel_tick(void)
         }
         if (AT(uint16_t, a, A_MODEL_BASE) == s_entry->model) AT(int32_t, a, A_OUTFIT_BASE) = OUTFIT_LOCK;
     }
+    if (s_cur && s_entry && a == s_actor && !(s_frame % 30) && !(AT(uint32_t, a, A_CONTROL) & CF_CHAR_CHANGE)) keep_icons();
     if (!s_cur || !s_entry || s_entry->kind != 2) { if (s_wrapTask) unwrap(); return; }
     hide_equipment(a);
     {
