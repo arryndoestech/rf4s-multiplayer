@@ -894,6 +894,7 @@ static void upload_self(int force)
 }
 
 static int s_guestSynced;              /* (defined below with the shared world) */
+static void upload_and_drain(void);
 
 /* A guest whose save folder is the redirected copy of the host's: nothing it writes there survives
  * the next join, so its save menu writes nothing at all. */
@@ -1748,7 +1749,7 @@ static void pump_network(void)
         } else if (ev.type == NET_EV_DISCONNECT) {
             s_peer[i].connected = 0;
             s_peer[i].synced = 0;
-            if (cfg.mode == MODE_HOST && i > 0) { ss_peer_leave(i - 1); locks_player_left(i); events_player_left(i); world_player_left(i); grounditems_player_left(i, 1); }
+            if (cfg.mode == MODE_HOST && i > 0) { ss_peer_leave(i - 1); locks_player_left(i); events_player_left(i); world_player_left(i); grounditems_player_left(i, 1); sharedfiles_peer_left(i); }
             if (i == 0) { locks_reset(); events_reset(); grounditems_session_end(); }
             puppet_forget_peer(puppet_slot(i));
             if (cfg.mode == MODE_HOST && i > 0) companions_return_monsters(puppet_slot(i));
@@ -2291,6 +2292,7 @@ static void __fastcall tick_hook(void *block)
     sleep_tick();
     if (s_netUp && key_down(VK_F10) && key_down(VK_SHIFT)) {
         mp_log("Shift+F10: leaving the session");
+        upload_and_drain();   /* a guest's character up to the moment it leaves */
         net_shutdown();
         s_netUp = 0;
         puppet_world_unloading(); monsters_world_unloading(); companions_world_unloading(); npcs_world_unloading();
@@ -2425,16 +2427,23 @@ void mp_init(void)
  * goodbye did not reach anyone: by then every other thread is gone and Winsock is shutting down, so the
  * others only noticed after 30 s of silence (a guest stayed in the host's world, 2026-10-21). A guest's
  * character goes to the host first, and the reliable queue gets up to 1 s to drain. */
-void mp_on_quit(void)
+/* a guest's character to the host, and up to 1 s for the reliable queue (before net_shutdown) */
+static void upload_and_drain(void)
 {
-    if (!s_netUp) return;
-    mp_log("the game is closing: leaving the session");
     upload_self(1);
     if (cfg.mode == MODE_GUEST && s_peer[0].connected) {
         DWORD start = GetTickCount();
         NetStats st;
         while (GetTickCount() - start < 1000 && net_stats(0, &st) && (st.queuedBytes || st.inFlight)) Sleep(5);
     }
+    sharedfiles_session_end();
+}
+
+void mp_on_quit(void)
+{
+    if (!s_netUp) return;
+    mp_log("the game is closing: leaving the session");
+    upload_and_drain();
     net_shutdown();
     s_netUp = 0;
 }

@@ -500,6 +500,7 @@ static void swap_hook(void *window)
         if (s_chatUp >= 3) InterlockedExchange(&s_chat, 0);
     }
     chat = s_chat == 1 && !panel;
+    if (chat && !init_once()) { InterlockedExchange(&s_chat, 0); chat = 0; }   /* no ImGui: no box (it would hold the keyboard for good) */
     if ((panel || chat || (!s_failed && hud_wants_frame())) && init_once()) {
         if (s_fontFreePending && --s_fontFreePending == 0) {   /* the previous frame uploaded the first atlas */
             free_font_inputs();
@@ -526,20 +527,37 @@ static void swap_hook(void *window)
 /* SDL_Event.type: keyboard 0x300..0x303 (down, up, editing, text), mouse 0x400..0x403.
  * SDL_KeyboardEvent: u8 repeat +13, keysym.scancode +16 (SDL_SCANCODE_T = 23), keysym.mod u16 +24
  * (Ctrl 0xC0, Alt 0x300, GUI 0xC00). */
+/* Keys and mouse buttons the game saw go down. The game keeps held keys from the events themselves
+ * (Sdl_DispatchEvent +0x3F2430 -> Input_OnKeyDown / Input_OnKeyUp +0x322C30 / +0x323870: g_pressedKeysSet,
+ * g_inputButtonMask), so a key-up swallowed while the chat box or the panel had the keyboard left that
+ * key held for good (W held when T opened the chat: the player kept walking after Enter). Their
+ * key-ups go through; every other event stays swallowed. SDL_KeyboardEvent: +12 state, +13 repeat,
+ * +16 scancode; SDL_MouseButtonEvent: +16 button. */
+static uint8_t s_gameKey[512], s_gameButton[8];
+
 static int poll_hook(void *event)
 {
     for (;;) {
         int r = s_origPoll(event);
         uint32_t type;
+        int sc = 0, bt = 0;
         if (!r || !event) return r;
         type = *(uint32_t *)event;
         if (type == 0x100) mp_on_quit();   /* SDL_QUIT: the window is closing; say goodbye while all is alive */
+        if (type == 0x300 || type == 0x301) { sc = *(int32_t *)((uint8_t *)event + 16); if (sc < 0 || sc >= 512) sc = 0; }
+        if (type == 0x401 || type == 0x402) { bt = ((uint8_t *)event)[16]; if (bt >= 8) bt = 0; }
+        if (s_open || s_chat) {
+            if (type == 0x301 && sc && s_gameKey[sc]) { s_gameKey[sc] = 0; return r; }        /* its release: the game's */
+            if (type == 0x402 && s_open && bt && s_gameButton[bt]) { s_gameButton[bt] = 0; return r; }
+        }
         if (s_open) {
             if ((type >= 0x300 && type <= 0x303) || (type >= 0x400 && type <= 0x403)) continue;   /* the panel has them */
             return r;
         }
         if (s_chat) {
             if (type >= 0x300 && type <= 0x303) continue;   /* the chat box has the keyboard (the mouse stays the game's) */
+            if (type == 0x401 && bt) s_gameButton[bt] = 1;
+            if (type == 0x402 && bt) s_gameButton[bt] = 0;
             return r;
         }
         if (type == 0x300 && !s_failed && !((uint8_t *)event)[13] && *(int32_t *)((uint8_t *)event + 16) == 23
@@ -549,6 +567,10 @@ static int poll_hook(void *event)
             InterlockedExchange(&s_chat, 1);   /* T opens the chat box; the game never sees this key-down */
             continue;
         }
+        if (type == 0x300 && sc) s_gameKey[sc] = 1;
+        if (type == 0x301 && sc) s_gameKey[sc] = 0;
+        if (type == 0x401 && bt) s_gameButton[bt] = 1;
+        if (type == 0x402 && bt) s_gameButton[bt] = 0;
         return r;
     }
 }

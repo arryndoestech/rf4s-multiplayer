@@ -977,6 +977,9 @@ static void __fastcall number_cb(void *actor, int value, int x, int y, char kind
     MonNumber *n = (MonNumber *)(buf + sizeof(MonMsgHdr));
     int id;
     if (!s_ok || s_role != ROLE_AUTH || !value || (id = trk_id_of((uint8_t *)actor)) < 0) return;
+    /* the queue (s_out, 32, oldest dropped when full) also carries kills, hits and effects: an area attack
+     * on a pack makes many numbers in one frame, which must never push a kill out */
+    if (!s_echo && s_outN >= OUT_Q * 3 / 4) return;
     fill_hdr((MonMsgHdr *)buf, MK_NUMBER, MON_NOBODY, me_player());
     memset(n, 0, sizeof *n);
     n->id = (uint8_t)id; n->gen = s_trk[id].gen;

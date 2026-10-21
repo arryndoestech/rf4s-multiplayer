@@ -201,12 +201,31 @@ void sharedfiles_host_request(int peer, const uint8_t *msg, int len)
     int i;
     if (len < (int)sizeof *q || len < (int)sizeof *q + 2 * q->count) return;
     for (i = 0; i < q->count; i++) {
-        if (s_sendN >= SENDQ_MAX) { mp_log("shared files: send queue full; player %d's request cut short", peer + 1); break; }
+        if (s_sendN >= SENDQ_MAX) {   /* no room: tell it now, so it does not wait out the join for these */
+            MsgShareFile g;
+            memset(&g, 0, sizeof g);
+            g.type = M_SHAREFILE; g.index = idx[i]; g.comp = SHARE_GONE;
+            mp_send(peer, 1, &g, sizeof g);
+            continue;
+        }
         s_sendQ[(s_sendHead + s_sendN) % SENDQ_MAX].peer = (uint8_t)peer;
         s_sendQ[(s_sendHead + s_sendN) % SENDQ_MAX].index = idx[i];
         s_sendN++;
     }
 }
+
+void sharedfiles_peer_left(int peer)
+{
+    int i, j = 0;
+    for (i = 0; i < s_sendN; i++) {
+        int k = (s_sendHead + i) % SENDQ_MAX;
+        if (s_sendQ[k].peer != peer) s_sendQ[(s_sendHead + j++) % SENDQ_MAX] = s_sendQ[k];
+    }
+    if (j != s_sendN) mp_log("shared files: %d queued file(s) for player %d dropped (it left)", s_sendN - j, peer + 1);
+    s_sendN = j;
+}
+
+void sharedfiles_session_end(void) { s_sendN = 0; }
 
 /* the answer for one requested file; every request gets one (SHARE_GONE when it cannot be sent), so
  * the guest never waits for a file that will not come */
@@ -326,7 +345,10 @@ void sharedfiles_guest_file(const uint8_t *msg, int len)
         return;
     }
     p = r->comp ? (raw = xpress_unpack((const uint8_t *)(r + 1), r->packed, r->size)) : (const uint8_t *)(r + 1);
-    if (p && fnv64(p, r->size) == r->hash && s_path[k] && write_all(s_path[k], p, r->size)) {
+    /* the file this PC was listed, not just any intact file: another guest's connect rebuilds the host's
+     * list, so an index queued earlier can name another file there */
+    if (p && r->size == s_ent[k].size && r->hash == s_ent[k].hash && fnv64(p, r->size) == r->hash
+        && s_path[k] && write_all(s_path[k], p, r->size)) {
         s_have[k] = 1;
         s_ent[k].size = r->size; s_ent[k].hash = r->hash;
     } else mp_log("shared files: %s arrived damaged; this PC uses its own", s_ent[k].name);
