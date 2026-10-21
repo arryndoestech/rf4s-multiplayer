@@ -660,6 +660,11 @@ static void draw_tags(ImDrawList *dl, const float V[12], const float P[16], cons
         y = sh.tagY - 2.0f * k;                            /* a small gap above the hair */
         if (x < r.x - 40 || x > r.x + r.w + 40 || y < r.y - 40 || y > r.y + r.h + 40) continue;
         name = label_of(i, lb, sizeof lb);
+        {   /* scenecast: the player is in a cutscene (PST_BUSY: any scene but a plain talk) */
+            static char busy[4][48];
+            int f = puppet_flags(s_pl[i].slot);
+            if (f >= 0 && (f & PST_BUSY)) { _snprintf(busy[i], sizeof busy[i] - 1, "%s (cutscene)", name); busy[i][sizeof busy[i] - 1] = 0; name = busy[i]; }
+        }
         ts = ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, name);
         if (s_pl[i].haveVitals && s_pl[i].v.hp_max > 0) {
             float bw = 30.0f * k, bh = k > 2.0f ? 1.5f * k : 3.0f;

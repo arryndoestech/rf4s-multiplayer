@@ -49,6 +49,7 @@
 #include "npcs.h"
 #include "relations.h"
 #include "adaptdelay.h"
+#include "castrules.h"
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs */
 #define NPC_RVA_g_playerActor            0xE15078  /* Actor_t*[3] */
@@ -136,6 +137,17 @@ static const uint8_t s_sigOutfitTail[11] = { 0x48,0x89,0x6C,0x24,0x18,0x48,0x89,
 /* the take-over re-plan and the spouse lookup (each turns only its own feature off) */
 static const uint8_t s_sigApplyState[16] = { 0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xEC,0x20,0x48 };
 static const uint8_t s_sigReadField[16]  = { 0x40,0x53,0x48,0x83,0xEC,0x20,0x45,0x8B,0xD1,0x45,0x8B,0xC8,0x48,0x8B,0xD9,0x84 };
+/* scene cast (cast_*): the scene host's action dispatcher, the talk start, the villager unlock gates */
+#define NPC_RVA_SceneAction_Dispatch              0x1F4AC0  /* SceneAction_DispatchTableWithCleanup (int op, ScriptVMContext *vm, void *host+0x68) */
+#define NPC_RVA_Npc_OnInteract_QueueEvent         0x1F4170  /* Npc_OnInteract_QueueEventByStoryGate (actor): ctx +0x20 = actor, game event 4 queued */
+static const uint32_t k_talkSites[] = { 0x166CEA, 0x166F60, 0x167022 };   /* Player_TickFieldInteraction: its three calls (result unused;
+                                                                            each then sets the player's interaction cooldown +0x743 = 8) */
+#define NPC_RVA_Schedule_ApplyStoryGates          0x231A50  /* Schedule_ApplyStoryGatesAndFestivalNpcSubstitution (u16 *id, u8 *state) -> 1 hidden by a gate */
+#define NPC_RVA_NpcSchedule_ResetParsePlan        0x2262C0  /* NpcSchedule_ResetParsePlanAndApplyCalendar (u16 c, u8 state) */
+#define NPC_RVA_g_storyProgressFlag9bit           0xE94F70  /* u32 cache of REG_MAIN_SCENARIO (game flag bit 0, 9 bits) */
+static const uint8_t s_sigDispatch[12]  = { 0x41,0x54,0x41,0x55,0x41,0x56,0x41,0x57,0x48,0x83,0xEC,0x28 };
+static const uint8_t s_sigGates[12]     = { 0x40,0x53,0x55,0x57,0x41,0x54,0x41,0x55,0x48,0x83,0xEC,0x30 };
+static const uint8_t s_sigResetPlan[6]  = { 0x40,0x53,0x48,0x83,0xEC,0x40 };
 
 /* ---------------------------------------------------------------- struct offsets */
 #define T_FLAGS        0x20       /* Task_t: 0x100 kill */
@@ -167,6 +179,8 @@ static const uint8_t s_sigReadField[16]  = { 0x40,0x53,0x48,0x83,0xEC,0x20,0x45,
 #define A_MODEL_RES    0x1D8
 #define A_OUTFIT       0x1E8      /* u16 outfit variant (Actor_ApplyNpcOutfitVariant) */
 #define A_CONTROL      0x238      /* 0x4 hidden (script), 0x40 range-cull exempt, 0x40000000 not on this room */
+#define A_EMOTE        0x140      /* u32 the emote balloon shown (Actor_ShowEmote +0xA52E0 writes it) */
+#define A_CONTROL2     0x23C      /* bit 0x20: the emote was taken down (Actor_ShowEmote(actor, 0)) */
 #define SF_PARTY       0x200u
 #define N_FLAGS        0x008
 #define M_RATE         384
@@ -202,7 +216,11 @@ static const uint8_t s_sigReadField[16]  = { 0x40,0x53,0x48,0x83,0xEC,0x20,0x45,
 
 #define CTX_VM         0x08
 #define CTX_INTERACT   0x20
+#define CTX_STATE      0x74       /* u32 g_currentSceneContext +116: 0x8000 cutscene state entered (warp chains keep it) */
+#define CTX_PLACED     0x160      /* u32 +352: villagers placed by TeleportActor / PlaceActorAndFace (not a hold) */
 #define VM_STATE       0x70
+#define VM_HOST        0x18       /* ScriptVMContext: SceneState_t* host (its +0x58 = the action dispatcher) */
+#define HOST_DISPATCH  0x58
 
 #define GSF_FADE_      0x8000000u
 #define GSF_ARRIVING_  0x800000u
@@ -273,6 +291,7 @@ typedef struct {
     uint8_t   outfitReq;          /* the streamed outfit last acted on */
     uint8_t   outfitOurs;         /* what it wore right after our change (a different value = the local game changed it) */
     uint16_t  outfitLocal;        /* the local game's choice, put back when this PC drives it again */
+    uint32_t  emoteOffAt;         /* mirror: since when its emote balloon is up here but not on the streamed villager */
 } Hook;
 
 typedef struct { uint32_t stamp; uint8_t have; NpcState s; } Ent;
@@ -298,6 +317,18 @@ typedef struct {
     uint8_t  mmHidden;
     /* record +48 R_STORY_LOCK seen (modes_tick: logged on change) */
     uint8_t  storyHeld;
+    /* this PC set record +48 R_MM_NOICON while the game's own bit was already set (minimap_tick: leave it) */
+    uint8_t  mmGame;
+    /* scene cast (cast_*): the owner's stream of this villager (NK_STATES cast = 1, from player cringSrc) */
+    Ent      cring[RING];
+    int8_t   cringSrc;
+    uint32_t cAbsentSince;        /* left the owner's cast roster (0 = in it) */
+    int8_t   castMode;            /* CAST_* (castrules.h) as modes_tick last decided */
+    int8_t   castSrc;             /* FOLLOW reads cring (player index), -1 = the authority's ring */
+    uint8_t  touchedSinceForce;   /* a scene of this PC addressed it after try_spawn forced its record */
+    uint8_t  claimToast;          /* "in Player N's event" said for this claim */
+    NpcState clast;               /* claimant: last state sent in the cast stream */
+    uint8_t  clastValid;
 } Chr;
 
 static int       s_ok, s_okDismiss, s_okOutfit, s_spawnOn = 1;
@@ -358,6 +389,40 @@ static int       s_nmev;
 static uint16_t  s_evLast;            /* mirror: newest seq taken from this stream */
 static int       s_evValid;
 static uint32_t  s_evPlayed, s_evSkipped, s_evLogAt, s_chatQuiet;
+/* scene cast (cast_*, DESIGN.md section 10b) */
+#define CLAIM_RESEND    120       /* NK_CLAIM / NK_CLAIMS re-sent this often */
+#define CLAIM_TIMEOUT   600       /* host: a guest's claims not refreshed this long end */
+#define CAST_GRACE      120       /* a claim lasts this long after the last scene use or hold */
+#define CAST_WEAK_CAP   72000     /* a pin / engaged / delay / cast-hidden hold keeps a claim at most 20 min after the scene */
+#define CHAIN_CAP       36000     /* ctx +116 0x8000 counts as a running chain at most 10 min after the VM last ran */
+#define EMOTE_STALE     90        /* mirror: a balloon up here but not on the streamed villager this long is taken down */
+static int       s_okDispatch, s_okTalkGate, s_okGate, s_okNavGuard;
+static uint64_t  s_runTouched;        /* addressed by the running scene (chain) of this PC */
+static uint64_t  s_gateTouched;       /* addressed by a scene of this PC since the last unlock-gate look */
+static uint64_t  s_myPin, s_myEngage, s_myDelay;   /* holds this PC's own ops wrote (+228 bit 0, +52 0x1000, +212) */
+static uint32_t  s_lastVmAt;
+static CastLocal s_cl[NPC_CHARS];
+static uint64_t  s_claimSent, s_activeSent;
+static uint16_t  s_castSeq, s_claimRoomSent[NPC_CHARS], s_claimMyRoomSent;
+static uint32_t  s_claimSentAt;
+/* the host's table, and every PC's copy of it */
+static CastHost  s_ch;
+static uint16_t  s_chVroom[4][NPC_CHARS], s_chProom[4];
+static uint64_t  s_chActive[4];
+static int       s_chDirty;
+static uint32_t  s_chSentAt;
+static uint8_t   s_cOwner[NPC_CHARS];
+static uint64_t  s_cActive;
+static uint16_t  s_cVroom[NPC_CHARS], s_cProom[4];
+static int       s_cValid;
+/* receivers: one clock per claimant's cast stream */
+typedef struct { uint32_t newest, lastRx, since; int haveNewest, playValid; double play; AdaptDelay ad; uint64_t roster; int rosterValid; } CastClk;
+static CastClk   s_cc[4];
+static uint8_t   s_peerBusy[4];       /* PST_BUSY seen (the "in a cutscene" toast once per scene) */
+static uint32_t  s_talkToastAt;
+/* villager unlocks (gate_tick) */
+static uint8_t   s_gateKey[NPC_CHARS];
+static int       s_gateValid;
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -959,32 +1024,50 @@ static void stream_reset(int src)
     s_evValid = 0;
 }
 
-static void advance_clock(void)
+static void clock_step(double *play, int *playValid, AdaptDelay *ad, uint32_t newest)
 {
     double target, err;
-    if (!s_haveNewest) return;
-    if (s_ad.d <= 0) ad_reset(&s_ad, INTERP_DELAY);
-    target = (double)s_newest - s_ad.d;
-    if (!s_playValid) { s_play = target; s_playValid = 1; return; }
-    s_play += 1.0;
-    err = target - s_play;
-    if (err > 30.0 || err < -30.0) s_play = target;
-    else s_play += err * 0.05;
-    ad_note(&s_ad, (double)s_newest - s_play, DELAY_LO, DELAY_HI);
-    if (s_play > (double)s_newest) s_play = (double)s_newest;
+    if (ad->d <= 0) ad_reset(ad, INTERP_DELAY);
+    target = (double)newest - ad->d;
+    if (!*playValid) { *play = target; *playValid = 1; return; }
+    *play += 1.0;
+    err = target - *play;
+    if (err > 30.0 || err < -30.0) *play = target;
+    else *play += err * 0.05;
+    ad_note(ad, (double)newest - *play, DELAY_LO, DELAY_HI);
+    if (*play > (double)newest) *play = (double)newest;
+}
+
+static void advance_clock(void)
+{
+    if (s_haveNewest) clock_step(&s_play, &s_playValid, &s_ad, s_newest);
 }
 
 /* A = the newest sample at or before the play clock (else the oldest), B = the next one. */
+static int sample_ring(const Ent *ring, double play, int playValid, NpcState *out, float *animTime, uint32_t *stampA, int *bracketed);
+
+/* villager c as the stream this PC follows it from: the scene owner's cast stream (castSrc), else the
+ * place authority's */
 static int sample(int c, NpcState *out, float *animTime, uint32_t *stampA, int *bracketed)
+{
+    int p;
+    if (c <= 0 || c >= NPC_CHARS) return 0;
+    p = s_chr[c].castSrc;
+    if (p >= 0 && p < 4 && s_chr[c].cringSrc == p)
+        return sample_ring(s_chr[c].cring, s_cc[p].play, s_cc[p].playValid, out, animTime, stampA, bracketed);
+    return sample_ring(s_chr[c].ring, s_play, s_playValid, out, animTime, stampA, bracketed);
+}
+
+static int sample_ring(const Ent *ring, double play, int playValid, NpcState *out, float *animTime, uint32_t *stampA, int *bracketed)
 {
     const Ent *A = NULL, *B = NULL;
     int i;
     float t;
-    if (c <= 0 || c >= NPC_CHARS || !s_playValid) return 0;
+    if (!playValid) return 0;
     for (i = 0; i < RING; i++) {
-        const Ent *e = &s_chr[c].ring[i];
+        const Ent *e = &ring[i];
         if (!e->have) continue;
-        if ((double)e->stamp <= s_play) { if (!A || (int32_t)(e->stamp - A->stamp) > 0) A = e; }
+        if ((double)e->stamp <= play) { if (!A || (int32_t)(e->stamp - A->stamp) > 0) A = e; }
         else if (!B || (int32_t)(e->stamp - B->stamp) < 0) B = e;
     }
     *bracketed = 0;
@@ -994,7 +1077,7 @@ static int sample(int c, NpcState *out, float *animTime, uint32_t *stampA, int *
     *animTime = A->s.anim_time;
     *stampA = A->stamp;
     if (!B) return 1;
-    t = (float)((s_play - (double)A->stamp) / (double)(B->stamp - A->stamp));
+    t = (float)((play - (double)A->stamp) / (double)(B->stamp - A->stamp));
     if (t < 0) t = 0;
     if (t > 1) t = 1;
     *bracketed = 1;
@@ -1015,6 +1098,56 @@ static int sample(int c, NpcState *out, float *animTime, uint32_t *stampA, int *
 
 static int stream_fresh(void) { return s_src >= 0 && s_haveNewest && s_tick - s_lastRx < STREAM_FRESH; }
 
+/* ---------------------------------------------------------------- scene cast: a claimant's stream (receiver)
+ * The player whose scene owns villagers on this place sends them (NK_STATES with cast = 1) when it is not
+ * the place authority: its own tick clock, a roster of the villagers it has here. Kept apart from the
+ * authority's (cring, s_cc[from]); modes_tick follows a villager from it while the host names that player
+ * its owner. */
+static int cast_fresh(int p) { return p >= 0 && p < 4 && s_cc[p].haveNewest && s_tick - s_cc[p].lastRx < STREAM_FRESH; }
+
+static void on_cast(int from, const NpcStatesHead *hd, const NpcState *st, int count)
+{
+    CastClk *k;
+    int i, c;
+    if (from < 0 || from >= 4 || from == me()) return;
+    k = &s_cc[from];
+    if (!k->haveNewest || s_tick - k->lastRx >= STREAM_FRESH || (int32_t)(hd->tick - k->newest) < -600) {
+        memset(k, 0, sizeof *k);   /* a new (or restarted) stream */
+        k->since = s_tick;
+        for (c = 1; c < NPC_CHARS; c++) if (s_chr[c].cringSrc == from) { memset(s_chr[c].cring, 0, sizeof s_chr[c].cring); s_chr[c].cAbsentSince = 0; }
+    }
+    if (!k->haveNewest || (int32_t)(hd->tick - k->newest) > 0) { k->newest = hd->tick; k->haveNewest = 1; }
+    k->lastRx = s_tick;
+    k->roster = hd->roster;
+    k->rosterValid = 1;
+    for (c = 1; c < NPC_CHARS; c++) {
+        if (s_chr[c].cringSrc != from) continue;
+        if (k->roster & (1ull << c)) s_chr[c].cAbsentSince = 0;
+        else if (!s_chr[c].cAbsentSince) s_chr[c].cAbsentSince = s_tick ? s_tick : 1;
+    }
+    for (i = 0; i < count; i++) {
+        Ent *slot = NULL, *ring;
+        int j;
+        c = st[i].char_id;
+        if (c <= 0 || c >= NPC_CHARS) continue;
+        if (s_chr[c].cringSrc != from) {   /* another claimant's samples: start over */
+            memset(s_chr[c].cring, 0, sizeof s_chr[c].cring);
+            s_chr[c].cringSrc = (int8_t)from;
+            s_chr[c].cAbsentSince = 0;
+        }
+        ring = s_chr[c].cring;
+        for (j = 0; j < RING; j++) if (ring[j].have && ring[j].stamp == hd->tick) { slot = &ring[j]; break; }
+        for (j = 0; j < RING && !slot; j++) if (!ring[j].have) slot = &ring[j];
+        if (!slot) {
+            slot = &ring[0];
+            for (j = 1; j < RING; j++) if ((int32_t)(ring[j].stamp - slot->stamp) < 0) slot = &ring[j];
+        }
+        slot->stamp = hd->tick;
+        slot->have = 1;
+        slot->s = st[i];
+    }
+}
+
 static void on_states(int from, const uint8_t *msg, int len)
 {
     const NpcMsgHdr *h = (const NpcMsgHdr *)msg;
@@ -1022,6 +1155,7 @@ static void on_states(int from, const uint8_t *msg, int len)
     const NpcState *st = (const NpcState *)(msg + sizeof *h + sizeof *hd);
     int i, c, streamFrom = -1;
     if (len < (int)(sizeof *h + sizeof *hd) || len < (int)(sizeof *h + sizeof *hd) + h->count * (int)sizeof(NpcState)) return;
+    if (hd->cast) { on_cast(from, hd, st, h->count); return; }
     if (monsters_place_role(&streamFrom) != 2 || from != streamFrom) return;   /* only the place's authority */
     if (from != s_src) stream_reset(from);
     if (s_haveNewest && (int32_t)(hd->tick - s_newest) < -600) stream_reset(from);   /* the authority restarted its clock */
@@ -1197,6 +1331,23 @@ static void __fastcall cap_emote(void *actor, int icon)
 {
     if (s_capRec && icon > 0 && actor == AT(void *, s_capRec, R_ACTOR)) cap_event(NEV_EMOTE, (uint32_t)icon);
     ((EmoteFn)RF4(NPC_RVA_Actor_ShowEmote))(actor, icon);
+}
+
+/* Emote balloons (Actor_ShowEmote +0xA52E0): actor +0x140 = the icon, +0x23C bit 0x20 = taken down; each one is
+ * an action task (ActionConstructor_EmotionIcon +0xC6920, action 0x8F) whose sprite tick
+ * (VfxAction_SpawnPrimarySprite_Tick +0xC7240) ends a looping icon only when that bit rises or +0x140 changes,
+ * and draws it at the actor's position whether or not the actor's node is shown. So a balloon put up on a
+ * mirror (the authority's greeting replayed by events_tick, or this PC's own greeting of a followed villager)
+ * stayed when the authority took its own down (that call is not an event: nothing was sent), and one over a
+ * villager the sync then hid floated in the air on its own. emote_up: a balloon is up; emote_down: the game's
+ * own "take it down" (Actor_ShowEmote(actor, 0)). */
+static int emote_up(const uint8_t *a) { return a && AT(uint32_t, a, A_EMOTE) && !(AT(uint32_t, a, A_CONTROL2) & 0x20); }
+static void emote_down(Hook *h, uint8_t *a, const char *why)
+{
+    uint32_t icon = AT(uint32_t, a, A_EMOTE);
+    ((EmoteFn)RF4(NPC_RVA_Actor_ShowEmote))(a, 0);
+    h->emoteOffAt = 0;
+    mp_log("npcs: villager %u: emote balloon %u taken down (%s)", h->chr, icon, why);
 }
 
 /* authority (auth_send): the queued events into the message, each NEV_SENDS times; returns the count */
@@ -1586,6 +1737,7 @@ static void capture(int c, uint8_t *a, NpcState *o, int busyWith)
     if (node && (AT(uint32_t, node, N_FLAGS) & N_LOOP)) o->flags |= NSF_LOOP;
     if ((node && (AT(uint32_t, node, N_FLAGS) & 1)) || (AT(uint32_t, a, A_CONTROL) & 4)) o->flags |= NSF_HIDDEN;
     if (busyWith >= 0) { o->flags |= NSF_BUSY; o->busy_with = (uint8_t)busyWith; }
+    if (emote_up(a)) o->flags |= NSF_EMOTE;
     o->scale = (uint16_t)AT(int32_t, a, A_SCALE);
     o->model_res = (uint16_t)AT(uint32_t, a, A_MODEL_RES);
     o->outfit = (uint8_t)((AT(uint16_t, a, A_OUTFIT) < 0xFF ? AT(uint16_t, a, A_OUTFIT) : 0xFE) + 1);
@@ -1639,7 +1791,9 @@ static void auth_send(void)
         }
         s_chr[c].inRoster = 1;
         roster |= 1ull << c;
-        if (s_chr[c].heldBy >= 0) busyWith = s_chr[c].heldBy;
+        if (s_cl[c].claimed) busyWith = me();                                    /* in this PC's scene */
+        else if (s_chr[c].castMode == CAST_FOLLOW) busyWith = s_cOwner[c];      /* in its owner's scene */
+        else if (s_chr[c].heldBy >= 0) busyWith = s_chr[c].heldBy;
         else if (s_busyChar == c) busyWith = me();
         capture(c, a, &s, busyWith);
         if (!full && s_chr[c].lastValid && !changed(&s, &s_chr[c].last)) continue;
@@ -1848,6 +2002,484 @@ static void party_tick(int session)
     if (s_myParty) dismiss_lost();
 }
 
+/* ---------------------------------------------------------------- scene cast (DESIGN.md section 10b)
+ * A running scene finds its villagers through the record table and drives them through the villager's own
+ * schedule task (scene moves are stepped by NpcSchedule_StepTowardMoveTarget +0x22BC10 inside the schedule
+ * tick): there is no per-scene cast list. What a scene of this PC's own addresses is seen where every action op
+ * passes: the scene host's dispatcher, SceneState_t +0x58 = SceneAction_DispatchTableWithCleanup (+0x1F4AC0,
+ * stored by ScriptTask_FirstTimeInit at +0x1EE16D; called by Script_VMStep at +0x23F6A8 as (vm +0x7C opcode,
+ * vm, host +0x68)), the same heap host whose flag-read callback +0x28 events.c wraps. cast_dispatch reads the
+ * villager argument of every op that places, moves, turns, animates, waits on, holds, schedules, shows or
+ * dresses a villager (k_castOps, from the op table: arg 0 is the actor, ids 1..47 villagers; SetSceneCast
+ * 230/231 lists its cast from arg 1), with the runtime values the handler gets (op_arg), before the handler
+ * runs. Such a villager is this PC's at once (MODE_PASS: the op acts on the local actor, not on a streamed one)
+ * and claimed (castrules.h) while the scene or its warp chain runs (ctx +116 0x8000, cleared by
+ * NpcAi_FinalizeEventAndPostTick +0x1F61F0 after NpcAi_ResetNpcSceneStateAfterEvent +0x2265D0), while a hold
+ * it left lasts (strong: record +48 0x80 LockNpcPose park; weak, written by this PC's ops only: +228 bit 0
+ * scripted pin 266/267, +52 0x1000 engaged 223, +212 action delay 302, +48 0x20000000 cast-hidden) and
+ * CAST_GRACE ticks after. The host keeps one owner per villager (NK_CLAIM / NK_CLAIMS); the owner streams
+ * it to the players on its map even as a mirror (cast_send), they follow that stream (cast_mode). */
+#define VM_OPCODE      0x7C
+static uint8_t s_castOp[(702 + 7) / 8];
+static const uint16_t k_castOps[] = {
+    99, 100, 101, 102, 103, 104, 106, 107, 108, 109, 110, 111, 112, 113, 114,      /* place, turn */
+    115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128,           /* walk / move */
+    129, 130, 131, 132, 133, 134, 137, 138, 139, 140, 141, 174, 191, 192,            /* waits, anims, effects, camera-to-actor */
+    206, 207, 208, 209, 210, 222, 223, 224, 225, 244, 246, 250, 251, 252, 253, 254,  /* held items, hand-overs, park, engage, stream-in, anims */
+    263, 264, 266, 267, 270, 271, 284, 286, 287, 289,                                /* idle, pin, release, mount, shake, outfit, baby */
+    293, 294, 295, 296, 297, 298, 299, 301, 302, 303, 316, 317, 327, 328, 330, 331, 665
+};
+typedef char (__fastcall *DispatchFn)(int op, uint8_t *vm, void *ud);
+
+static int cast_op(uint32_t op) { return op < 702 && (s_castOp[op >> 3] >> (op & 7)) & 1; }
+
+static void cast_mark(int c, uint32_t op)
+{
+    uint64_t bit = 1ull << c;
+    uint8_t *a;
+    Hook *h;
+    if (!(s_runTouched & bit) && !s_cl[c].claimed) mp_log("npcs: villager %d is in this PC's scene (op %u): this PC's game drives it", c, op);
+    s_runTouched |= bit;
+    s_gateTouched |= bit;
+    if (s_chr[c].forced) s_chr[c].touchedSinceForce = 1;
+    if (!s_cl[c].claimed) { s_cl[c].claimed = 1; s_cl[c].since = s_tick; }
+    s_cl[c].lastUse = s_cl[c].lastHold = s_tick;
+    /* the op acts on the local actor right now: a streamed (or hidden, or held) one would be overwritten by
+     * this frame's post-tick, before modes_tick runs again */
+    a = town_actor(c);
+    h = a ? hook_of(a) : NULL;
+    if (h && !h->orphan && h->mode != MODE_PASS) { s_modeWhy = ""; set_mode(h, MODE_PASS, -1); }
+}
+
+static void cast_note(uint32_t op, uint8_t *vm, int after)
+{
+    uint32_t c = 0, k;
+    uint8_t *r;
+    if (!cast_op(op) || !op_arg(vm, 0, &c)) return;
+    if (!after) {
+        if (op == 230 || op == 231) {   /* SetSceneCast(mode, ids...): the cast */
+            for (k = 1; op_arg(vm, k, &c); k++) if (c > 0 && c < NPC_CHARS) cast_mark((int)c, op);
+        } else if (c > 0 && c < NPC_CHARS) cast_mark((int)c, op);
+        return;
+    }
+    if (c == 0 || c >= NPC_CHARS || !(r = record((int)c))) return;
+    /* holds this PC's ops wrote: the fields are synced (npc_220, npc_daily), so the bit alone does not say whose */
+    if (op == 266 || op == 267) { if (r[R_FLAGS228] & 1) s_myPin |= 1ull << c; else s_myPin &= ~(1ull << c); }
+    else if (op == 270 || op == 271) s_myPin &= ~(1ull << c);
+    else if (op == 223 || op == 224) { if (AT(uint32_t, r, R_FLAGS52) & 0x1000) s_myEngage |= 1ull << c; else s_myEngage &= ~(1ull << c); }
+    else if (op == 302 || op == 303) s_myDelay |= 1ull << c;
+}
+
+static char __fastcall cast_dispatch(int op, uint8_t *vm, void *ud)
+{
+    uint8_t *scene = AT(uint8_t *, RF4(NPC_RVA_g_currentSceneContext), CTX_VM);
+    char r;
+    if (vm && vm == scene) __try { cast_note((uint32_t)op, vm, 0); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    r = ((DispatchFn)RF4(NPC_RVA_SceneAction_Dispatch))(op, vm, ud);
+    if (vm && vm == scene) __try { cast_note((uint32_t)op, vm, 1); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return r;
+}
+
+/* every world load's ScriptTask_FirstTimeInit puts the original back into the (new) host: wrap it again */
+static void cast_hook_tick(void)
+{
+    uint8_t *vm = AT(uint8_t *, RF4(NPC_RVA_g_currentSceneContext), CTX_VM), *host;
+    void **slot;
+    if (!s_okDispatch || !vm || !(host = AT(uint8_t *, vm, VM_HOST))) return;
+    slot = (void **)(host + HOST_DISPATCH);
+    if (*slot == RF4(NPC_RVA_SceneAction_Dispatch)) *slot = (void *)cast_dispatch;
+}
+
+/* this PC's claims, one tick (game thread, also without a session: the holds are this PC's own) */
+static void cast_local_tick(void)
+{
+    uint8_t *ctx = (uint8_t *)RF4(NPC_RVA_g_currentSceneContext);
+    int c, run = vm_scene_on() || scene_on();
+    if (run) s_lastVmAt = s_tick;
+    else if ((AT(uint32_t, ctx, CTX_STATE) & 0x8000) && s_tick - s_lastVmAt < CHAIN_CAP) run = 1;   /* a warp chain */
+    if (!run) s_runTouched = 0;
+    for (c = 1; c < NPC_CHARS; c++) {
+        uint8_t *r = record(c);
+        uint64_t bit = 1ull << c;
+        int strong = 0, weak = 0, was = s_cl[c].claimed;
+        if (r) {
+            uint32_t f48 = AT(uint32_t, r, R_FLAGS48);
+            if ((s_myPin & bit) && !(r[R_FLAGS228] & 1)) s_myPin &= ~bit;
+            if ((s_myEngage & bit) && !(AT(uint32_t, r, R_FLAGS52) & 0x1000)) s_myEngage &= ~bit;
+            if ((s_myDelay & bit) && !AT(uint16_t, r, R_MOVE_DELAY)) s_myDelay &= ~bit;
+            strong = (f48 & R_STORY_LOCK) != 0;
+            weak = ((s_myPin | s_myEngage | s_myDelay) & bit) || (f48 & 0x20000000u);
+        } else {
+            s_myPin &= ~bit; s_myEngage &= ~bit; s_myDelay &= ~bit;
+        }
+        if (cast_local_step(&s_cl[c], run && (s_runTouched & bit), strong, weak, s_tick, CAST_GRACE, CAST_WEAK_CAP) != was)
+            mp_log("npcs: villager %d %s", c, was ? "released by this PC's scene (its holds are gone)"
+                                                 : "held by this PC's story (LockNpcPose): this PC's game drives it");
+        if (!s_cl[c].claimed) { s_chr[c].claimToast = 0; s_chr[c].touchedSinceForce = 0; }
+    }
+}
+
+static uint64_t claim_mask(void)
+{
+    uint64_t m = 0;
+    int c;
+    for (c = 1; c < NPC_CHARS; c++) if (s_cl[c].claimed) m |= 1ull << c;
+    return m;
+}
+
+/* villager c's room on this PC (Npc_GetCurrentScheduleId's answer: actor +0x54, the player's room above 871, else record +188) */
+static uint16_t villager_room(int c)
+{
+    uint8_t *r = record(c), *a = r ? AT(uint8_t *, r, R_ACTOR) : NULL;
+    uint32_t v;
+    if (!r) return NPC_ROOM_UNKNOWN;
+    if (a && !task_killed(a)) { v = AT(uint32_t, a, A_ROOM); return (uint16_t)(v >= 872 ? room_id() : v); }
+    return AT(uint16_t, r, R_ROOM);
+}
+
+static void cast_apply_table(uint64_t active, const uint8_t *owner, const uint16_t *vroom, const uint16_t *proom)
+{
+    int c;
+    for (c = 1; c < NPC_CHARS; c++)
+        if (s_cValid && owner[c] != s_cOwner[c])
+            mp_log("npcs: villager %d: %s", c, owner[c] == NPC_NOBODY ? "no longer in a player's scene"
+                   : owner[c] == me() ? "in this PC's scene (the host agrees)" : "in another player's scene");
+    memcpy(s_cOwner, owner, sizeof s_cOwner);
+    memcpy(s_cVroom, vroom, sizeof s_cVroom);
+    memcpy(s_cProom, proom, sizeof s_cProom);
+    s_cActive = active;
+    s_cOwner[0] = NPC_NOBODY;
+    s_cValid = 1;
+}
+
+static void send_claims(void)
+{
+    uint8_t buf[sizeof(NpcMsgHdr) + sizeof(NpcClaims)];
+    NpcClaims *o = (NpcClaims *)(buf + sizeof(NpcMsgHdr));
+    int c;
+    fill_hdr((NpcMsgHdr *)buf, NK_CLAIMS, NPC_NOBODY, 0);
+    memset(o, 0, sizeof *o);
+    memcpy(o->owner, s_ch.owner, sizeof o->owner);
+    for (c = 1; c < NPC_CHARS; c++) {
+        o->vroom[c] = s_ch.owner[c] < 4 ? s_chVroom[s_ch.owner[c]][c] : NPC_ROOM_UNKNOWN;
+        if (s_ch.owner[c] < 4 && (s_chActive[s_ch.owner[c]] & (1ull << c))) o->active |= 1ull << c;
+    }
+    memcpy(o->proom, s_chProom, sizeof o->proom);
+    mp_npc_send_all(buf, sizeof buf);
+    cast_apply_table(o->active, o->owner, o->vroom, o->proom);
+    s_chSentAt = s_tick;
+    s_chDirty = 0;
+}
+
+static void host_claim(int p, uint64_t mask, uint64_t active, const uint16_t *rooms, uint16_t proom)
+{
+    int c;
+    if (p < 0 || p >= 4) return;
+    if ((active & mask) != s_chActive[p]) { s_chActive[p] = active & mask; s_chDirty = 1; }
+    for (c = 1; c < NPC_CHARS; c++) {
+        uint16_t v = (mask & (1ull << c)) ? rooms[c] : NPC_ROOM_UNKNOWN;
+        if (v != s_chVroom[p][c]) { s_chVroom[p][c] = v; s_chDirty = 1; }
+    }
+    if (proom != s_chProom[p]) { s_chProom[p] = proom; s_chDirty = 1; }
+    if (mask != s_ch.mask[p]) s_chDirty = 1;
+    if (cast_host_set(&s_ch, p, mask, s_tick)) s_chDirty = 1;
+}
+
+/* claims to the host, the host's table to everyone */
+static void cast_net_tick(int session)
+{
+    uint64_t mask, active;
+    uint16_t rooms[NPC_CHARS], my = room_id();
+    int c, roomsChanged = 0;
+    if (!session) {
+        if (s_cValid || s_ch.mask[0]) mp_log("npcs: scene cast table cleared (nobody shares the world)");
+        cast_host_init(&s_ch);
+        memset(s_chVroom, 0xFF, sizeof s_chVroom);
+        memset(s_chProom, 0xFF, sizeof s_chProom);
+        memset(s_chActive, 0, sizeof s_chActive);
+        s_cValid = 0;
+        s_cActive = 0;
+        memset(s_cOwner, NPC_NOBODY, sizeof s_cOwner);
+        s_claimSent = 0;
+        return;
+    }
+    mask = claim_mask();
+    active = mask & s_runTouched;
+    for (c = 0; c < NPC_CHARS; c++) {
+        rooms[c] = (mask & (1ull << c)) ? villager_room(c) : NPC_ROOM_UNKNOWN;
+        if (rooms[c] != s_claimRoomSent[c]) roomsChanged = 1;
+    }
+    if (me() == 0) {
+        host_claim(0, mask, active, rooms, my);
+        if (cast_host_expire(&s_ch, s_tick, CLAIM_TIMEOUT)) { s_chDirty = 1; mp_log("npcs: a guest's scene claims timed out"); }
+        if (s_chDirty || s_tick - s_chSentAt >= CLAIM_RESEND) send_claims();
+        return;
+    }
+    if (mask != s_claimSent || active != s_activeSent || (mask && (roomsChanged || my != s_claimMyRoomSent || s_tick - s_claimSentAt >= CLAIM_RESEND))) {
+        uint8_t buf[sizeof(NpcMsgHdr) + sizeof(NpcClaim)];
+        NpcClaim *b = (NpcClaim *)(buf + sizeof(NpcMsgHdr));
+        fill_hdr((NpcMsgHdr *)buf, NK_CLAIM, 0, 0);
+        memset(b, 0, sizeof *b);
+        b->mask = mask;
+        b->active = active;
+        b->seq = ++s_castSeq;
+        memcpy(b->room, rooms, sizeof b->room);
+        mp_npc_send_all(buf, sizeof buf);
+        s_claimSent = mask;
+        s_activeSent = active;
+        memcpy(s_claimRoomSent, rooms, sizeof s_claimRoomSent);
+        s_claimMyRoomSent = my;
+        s_claimSentAt = s_tick;
+    }
+}
+
+/* two scenes want one villager: the host gave it to the first; this PC's scene keeps its own copy (said once) */
+static void cast_second_toast(void)
+{
+    int c;
+    if (!s_cValid) return;
+    for (c = 1; c < NPC_CHARS; c++) {
+        int o = s_cOwner[c];
+        if (!s_cl[c].claimed || o == NPC_NOBODY || o == me() || o >= 4 || s_chr[c].claimToast) continue;
+        s_chr[c].claimToast = 1;
+        mp_log("npcs: villager %d is also in player %d's scene (it had it first); this PC's scene drives its own copy here, the others see player %d's", c, o + 1, o + 1);
+        hud_toastf("This villager is in Player %d's event too", o + 1);
+    }
+}
+
+static void on_claim(int from, const uint8_t *msg, int len)
+{
+    const NpcMsgHdr *h = (const NpcMsgHdr *)msg;
+    const NpcClaim *b = (const NpcClaim *)(msg + sizeof *h);
+    if (len < (int)(sizeof *h + sizeof *b) || me() != 0 || from <= 0 || from >= 4) return;
+    host_claim(from, b->mask, b->active, b->room, h->room);
+}
+
+static void on_claims(int from, const uint8_t *msg, int len)
+{
+    const NpcClaims *o = (const NpcClaims *)(msg + sizeof(NpcMsgHdr));
+    if (len < (int)(sizeof(NpcMsgHdr) + sizeof *o) || from != 0 || me() == 0) return;
+    cast_apply_table(o->active, o->owner, o->vroom, o->proom);
+}
+
+/* villager c's place in the scene cast here (castrules.h cast_mode) */
+static int cast_mode_of(int c, uint16_t room)
+{
+    int o = s_cValid ? s_cOwner[c] : CAST_NOBODY, here = 0;
+    if (o != CAST_NOBODY && o < 4 && o != me()) here = puppet_actor(slot_of_player(o)) != NULL;
+    return cast_mode(s_cl[c].claimed, o, me(), here, (o < 4) ? s_cProom[o] : -1, s_cVroom[c], room);
+}
+
+/* the owner's stream of the villagers its scenes hold, while it is not the place's authority (whose own
+ * NK_STATES carry them) and another player is on this place; 30 Hz, every one every NPC_FULL_EVERY ticks */
+static void cast_send(int role)
+{
+    static uint32_t lastFull;
+    uint8_t buf[NPC_MSG_MAX];
+    NpcMsgHdr *h = (NpcMsgHdr *)buf;
+    NpcStatesHead *hd = (NpcStatesHead *)(buf + sizeof *h);
+    NpcState *st = (NpcState *)(buf + sizeof *h + sizeof *hd);
+    int c, n = 0, full = s_tick - lastFull >= NPC_FULL_EVERY;
+    uint64_t roster = 0;
+    if (role == 1 || mp_map_others() <= 0 || s_tick % NPC_SEND_EVERY) return;
+    for (c = 1; c < NPC_CHARS; c++) {
+        uint8_t *a;
+        NpcState s;
+        if (!(s_cl[c].claimed || (s_cValid && s_cOwner[c] == me())) || !(a = town_actor(c))) { s_chr[c].clastValid = 0; continue; }
+        roster |= 1ull << c;
+        capture(c, a, &s, me());
+        if (!full && s_chr[c].clastValid && !changed(&s, &s_chr[c].clast)) continue;
+        if (n < NPC_MAX_STATES) { st[n++] = s; s_chr[c].clast = s; s_chr[c].clastValid = 1; }
+    }
+    if (!roster) return;
+    if (full) lastFull = s_tick;
+    fill_hdr(h, NK_STATES, NPC_NOBODY, (uint8_t)n);
+    memset(hd, 0, sizeof *hd);
+    hd->tick = s_tick;
+    hd->roster = roster;
+    hd->full = (uint8_t)full;
+    hd->cast = 1;
+    send_room(0, buf, (int)(sizeof *h + sizeof *hd) + n * (int)sizeof(NpcState));
+}
+
+/* "Player N is in a cutscene", once per scene, for a player on this map (PST_BUSY = its mp_local_scene(0)) */
+static void busy_toast_tick(void)
+{
+    int p;
+    for (p = 0; p < 4; p++) {
+        int slot, f, busy = 0;
+        if (p == me()) continue;
+        slot = slot_of_player(p);
+        if (slot >= 1 && slot <= PUPPET_MAX_PEERS && (f = puppet_flags(slot)) >= 0)
+            busy = (f & PST_BUSY) && puppet_actor(slot) != NULL;
+        if (busy && !s_peerBusy[p]) hud_toastf("Player %d is in a cutscene", p + 1);
+        s_peerBusy[p] = (uint8_t)busy;
+    }
+}
+
+/* Talking to a villager another player's scene drives here: Player_TickFieldInteraction (+0x166770) calls
+ * Npc_OnInteract_QueueEventByStoryGate (+0x1F4170) at three sites (k_talkSites) to start a talk (game event 4);
+ * its result is unused and the caller then sets the player's interaction cooldown (+0x743 = 8), as when the
+ * game itself queues nothing (a cutscene object up, the queue full). For such a villager the event is not
+ * queued: the talk would run this PC's dialogue on a villager the owner's stream walks around, and its hold
+ * would reach the owner's scene. Gifts (game event 5, the throw at +0x166CD0) are not refused here. */
+typedef char (__fastcall *InteractFn)(uint8_t *actor);
+static char __fastcall talk_hook(uint8_t *a)
+{
+    int o = -1;
+    uint32_t c = 0;
+    __try {
+        if (a && !task_killed(a)) c = AT(uint32_t, a, A_CHAR);
+        if (c > 0 && c < NPC_CHARS && town_actor((int)c) == a) o = npcs_scene_owner((uint16_t)c);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { o = -1; }
+    if (o >= 0) {
+        if (s_tick - s_talkToastAt >= 60) {
+            s_talkToastAt = s_tick;
+            hud_toastf("This villager is busy with Player %d", o + 1);
+            mp_log("npcs: talk with villager %u refused: it is in player %d's scene", c, o + 1);
+        }
+        return 1;
+    }
+    return ((InteractFn)RF4(NPC_RVA_Npc_OnInteract_QueueEvent))(a);
+}
+
+/* ---------------------------------------------------------------- schedule navigation guard
+ * NpcSchedule_BeginNavigationToCurrentSlice (+0x22D330) builds a villager's path with Nav_BuildPathFromAToB
+ * (+0x231060; packet u16 {start room, x, y, end room, x, y}, script units). That one takes the start and end
+ * nodes from Nav_FindNearestNodeInGroup (+0x2316A0), which answers 0 for a room whose node group is empty, and
+ * then reads node 0 of that room's group unchecked: a room without nodes faults on a null node
+ * (+0x2312BF, reported 2026-10-21 from a guest while the other player ran Volkanon's intro scene by the stump).
+ * The call at +0x22D4E3 has the start room checked by the game; the one at +0x22D6FF (a villager walking on
+ * from mid-slice, record +48 0x400 with a position) has only the end room checked. Both calls go through
+ * nav_guard: a room outside the 161 groups or with an empty group, on either end, means no path is built (the
+ * path buffer stays as it was, as when the game's own checks there fail), and a fault inside is caught. The
+ * group table: record table +0x1C0 = the nav data, +0x1B0 = the group offset, 4 B per room {u8, u8 count, u16 first}. */
+#define NAV_ROOMS 0xA1
+static const uint32_t k_navSites[] = { 0x22D4E3, 0x22D6FF };
+#define NPC_RVA_Nav_BuildPathFromAToB 0x231060
+typedef void *(__fastcall *NavBuildFn)(uint16_t *packet, void *out);
+static uint32_t s_navSkips, s_navLogAt;
+
+static int nav_room_ok(uint32_t room)
+{
+    uint8_t *tbl = RF4V(uint8_t *, NPC_RVA_g_npcRecordTable), *nav;
+    if (!tbl || room >= NAV_ROOMS || !(nav = AT(uint8_t *, tbl, 0x1C0))) return 0;
+    return nav[AT(uint32_t, tbl, 0x1B0) + 4 * room + 1] != 0;
+}
+
+static void *__fastcall nav_guard(uint16_t *pk, void *out)
+{
+    int ok = 0;
+    __try { ok = pk && nav_room_ok(pk[0]) && nav_room_ok(pk[3]); } __except (EXCEPTION_EXECUTE_HANDLER) { ok = 0; }
+    if (ok) {
+        __try { return ((NavBuildFn)RF4(NPC_RVA_Nav_BuildPathFromAToB))(pk, out); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { ok = 0; }
+    }
+    s_navSkips++;
+    if (s_tick - s_navLogAt >= 300) {
+        s_navLogAt = s_tick;
+        __try {
+            mp_log("npcs: villager path from room %u (%d,%d) to room %u (%d,%d) not built: a room without navigation nodes (%u so far)",
+                   pk[0], (int16_t)pk[1], (int16_t)pk[2], pk[3], (int16_t)pk[4], (int16_t)pk[5], s_navSkips);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    return out;
+}
+
+/* ---------------------------------------------------------------- villager unlocks (gate_tick)
+ * Amber, Dylas, Dolce and Leon join the town at story progress 60 / 99 / 139 / 209, Illuminata's day states
+ * open at 60, Doug leaves the hospital with FLG_DAG_IN_HOSPITAL, Ventuswill and the children have their flags:
+ * Schedule_ApplyStoryGatesAndFestivalNpcSubstitution (+0x231A50, called by
+ * NpcSchedule_PrepareDailyOutfitActionsAndPosition +0x2301A0 when a schedule is planned) gives them state 16
+ * (hidden) until then, reading the story from g_storyProgressFlag9bit (+0xE94F70, a per-PC copy of
+ * REG_MAIN_SCENARIO that scene ends, map changes and loads refresh). Their plan is made only at a day start
+ * (Day_RefreshNpcSchedules +0x226B40), a load (Schedule_RefreshKeyNpcs +0x1F1570 re-plans 13, 8, 17, 20 and
+ * the child) or by the unlocking scene's own ops. The scene runs on one PC; the others get the story flag
+ * through the sync but nothing re-plans the villager, so it stayed hidden there (and the authority's roster
+ * lacked it, hiding it from its mirrors too) until a reload or the next morning (2026-10-21). gate_tick asks
+ * the gate for each of these villagers every 15 ticks while no scene of this PC's own runs (with today's state,
+ * record +17, and the story copy refreshed from the flags as the game does at every scene end); when the
+ * answer changes and no scene of this PC addressed the villager meanwhile (the unlocking scene placed it on
+ * its PC), the villager is re-planned the game's way, NpcSchedule_ResetParsePlanAndApplyCalendar (+0x2262C0)
+ * with today's state, as Schedule_RefreshKeyNpcs does. Not for a villager in a party here, parked by this PC's
+ * story, script-hidden, claimed by a scene, or whose record is being removed (+20 bit 4). */
+static const uint8_t k_gated[] = { 8, 13, 14, 15, 17, 20, 21, 22, 23 };
+typedef char (__fastcall *GateFn)(uint16_t *id, uint8_t *state);
+typedef void (__fastcall *ResetPlanFn)(uint16_t c, uint8_t state);
+
+static int gate_key(int c)
+{
+    uint8_t *r = record(c), st;
+    uint16_t id = (uint16_t)c;
+    char hidden;
+    if (!r) return 0;
+    st = r[R_STATE];
+    hidden = ((GateFn)RF4(NPC_RVA_Schedule_ApplyStoryGates))(&id, &st);
+    return (hidden || st != r[R_STATE]) ? st + 1 : 0;
+}
+
+static void gate_replan(int c, int was, int now)
+{
+    uint8_t *r = record(c), *a;
+    const char *skip = NULL;
+    if (!r) return;
+    a = AT(uint8_t *, r, R_ACTOR);
+    if (AT(uint16_t, r, R_FLAGS20) & 4) skip = "its record is being removed";
+    else if ((AT(uint32_t, r, R_FLAGS48) & 4u) || (a && (in_my_party(a) || (AT(uint32_t, a, A_STATUS) & SF_PARTY)))) skip = "in a party here";
+    else if (story_held(r) || s_cl[c].claimed) skip = "held by this PC's scene";
+    else if (AT(uint32_t, r, R_FLAGS48) & 0x20000000u) skip = "hidden by a script here";
+    else if (r[R_STATE] > 17) skip = "no schedule state today";
+    if (skip) { mp_log("npcs: villager %d: schedule gate %d -> %d (another PC's story); not re-planned: %s", c, was, now, skip); return; }
+    __try { ((ResetPlanFn)RF4(NPC_RVA_NpcSchedule_ResetParsePlan))((uint16_t)c, r[R_STATE]); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { s_okGate = 0; mp_log("npcs: fault re-planning villager %d after its unlock; turned off", c); return; }
+    mp_log("npcs: villager %d: schedule gate %d -> %d after another PC's story; re-planned here (state %u, room %u)",
+           c, was, now, r[R_STATE], AT(uint16_t, r, R_ROOM));
+}
+
+static void gate_tick(int session)
+{
+    int i, v = 0;
+    if (!s_okGate || !session) { s_gateValid = 0; return; }
+    if (s_tick % 15 || !field_ok() || mp_local_scene(1) || scene_on() || (gsf() & GSF_MENU_)) return;
+    __try {
+        if (s_okSpouse && ((ReadFieldFn)RF4(NPC_RVA_GameFlags_ReadField))(&v, 0, 0, 9)   /* REG_MAIN_SCENARIO */
+            && RF4V(uint32_t, NPC_RVA_g_storyProgressFlag9bit) != (uint32_t)v) {
+            mp_log("npcs: story progress copy %u -> %u (from the shared flags)", RF4V(uint32_t, NPC_RVA_g_storyProgressFlag9bit), v);
+            RF4V(uint32_t, NPC_RVA_g_storyProgressFlag9bit) = (uint32_t)v;   /* as every scene end does */
+        }
+        for (i = 0; i < (int)sizeof k_gated; i++) {
+            int c = k_gated[i], k = gate_key(c);
+            if (!s_gateValid) { s_gateKey[c] = (uint8_t)k; continue; }
+            if (k == s_gateKey[c]) continue;
+            if (cast_gate_replan(1, (s_gateTouched >> c) & 1)) gate_replan(c, s_gateKey[c], k);
+            else mp_log("npcs: villager %d: schedule gate %d -> %d by this PC's own scene", c, s_gateKey[c], k);
+            s_gateKey[c] = (uint8_t)k;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { s_okGate = 0; mp_log("npcs: fault in the villager unlock check; turned off"); return; }
+    s_gateValid = 1;
+    s_gateTouched = 0;
+}
+
+static void cast_install(void)
+{
+    int i, ok;
+    for (i = 0; i < (int)(sizeof k_castOps / sizeof k_castOps[0]); i++) s_castOp[k_castOps[i] >> 3] |= (uint8_t)(1u << (k_castOps[i] & 7));
+    s_okDispatch = !memcmp(RF4(NPC_RVA_SceneAction_Dispatch), s_sigDispatch, sizeof s_sigDispatch);
+    if (!s_okDispatch) mp_log("npcs: SceneAction_DispatchTableWithCleanup at +%X has unexpected bytes; scenes' villagers are not claimed", NPC_RVA_SceneAction_Dispatch);
+    for (i = 0, ok = 0; i < (int)(sizeof k_talkSites / sizeof k_talkSites[0]); i++) ok += hook_call(k_talkSites[i], NPC_RVA_Npc_OnInteract_QueueEvent, (void *)talk_hook);
+    s_okTalkGate = ok;
+    for (i = 0, ok = 0; i < (int)(sizeof k_navSites / sizeof k_navSites[0]); i++) ok += hook_call(k_navSites[i], NPC_RVA_Nav_BuildPathFromAToB, (void *)nav_guard);
+    s_okNavGuard = ok;
+    s_okGate = !memcmp(RF4(NPC_RVA_Schedule_ApplyStoryGates), s_sigGates, sizeof s_sigGates)
+            && !memcmp(RF4(NPC_RVA_NpcSchedule_ResetParsePlan), s_sigResetPlan, sizeof s_sigResetPlan) && s_okSpouse;
+    cast_host_init(&s_ch);
+    memset(s_chVroom, 0xFF, sizeof s_chVroom);
+    memset(s_chProom, 0xFF, sizeof s_chProom);
+    memset(s_cOwner, NPC_NOBODY, sizeof s_cOwner);
+    mp_log("npcs: scene cast %s, talk refusal %d/3 sites, navigation guard %d/2 sites, villager unlocks %s",
+           s_okDispatch ? "on" : "off", s_okTalkGate, s_okNavGuard, s_okGate ? "re-planned" : "not watched");
+}
+
 /* ---------------------------------------------------------------- per-villager mode */
 
 static void try_spawn(int c, uint16_t room)
@@ -1878,7 +2510,7 @@ static void try_spawn(int c, uint16_t room)
     }
     ch->forcedRoom = room;
     mp_log("npcs: villager %d is here on player %d's map but not on mine (record room %u); spawning it (try %u)",
-           c, s_src + 1, AT(uint16_t, r, R_ROOM), ch->spawnTries);
+           c, (ch->castSrc >= 0 ? ch->castSrc : s_src) + 1, AT(uint16_t, r, R_ROOM), ch->spawnTries);
     AT(int32_t, r, R_X) = s.x;
     AT(int32_t, r, R_Y) = s.y;
     AT(uint16_t, r, R_ROOM) = room;
@@ -1900,6 +2532,9 @@ static void unforce(int c, const char *why)
     ch->forced = 0;
     if (!r) return;
     if (story_held(r)) { mp_log("npcs: villager %d is parked here by this PC's story; its record stays as the story left it (%s)", c, why); return; }
+    /* a scene of this PC's own addressed it after the spawn: the scene placed it (TeleportActor on this same room
+     * passes the room test below) and may still need it; destroyed here, its chain found no actor (2026-10-21) */
+    if (ch->touchedSinceForce) { mp_log("npcs: villager %d: this PC's scene used it since it was spawned for the stream; its record stays (%s)", c, why); return; }
     if (AT(uint16_t, r, R_ROOM) != ch->forcedRoom) { mp_log("npcs: villager %d: its schedule moved it meanwhile; left as is", c); return; }
     AT(uint16_t, r, R_ROOM) = ch->origRoom;
     AT(int32_t, r, R_X) = ch->origX;
@@ -1915,9 +2550,17 @@ static void unforce_all(const char *why)
     for (c = 1; c < NPC_CHARS; c++) unforce(c, why);
 }
 
+/* the same while this PC goes on mirroring the place: not a villager it follows from a scene owner's stream
+ * (spawned for that stream: the owner's scene is not over) */
+static void unforce_idle(const char *why)
+{
+    int c;
+    for (c = 1; c < NPC_CHARS; c++) if (s_chr[c].castMode != CAST_FOLLOW) unforce(c, why);
+}
+
 /* relations.c (a guest's traveller records made to match the host's daily list, chars 24..47): a record
  * held for a talk here stays; a destroyed one takes nothing of ours along (the new record is the game's) */
-int npcs_traveller_busy(int c) { return c > 0 && c < NPC_CHARS && s_chr[c].heldBy >= 0; }
+int npcs_traveller_busy(int c) { return c > 0 && c < NPC_CHARS && (s_chr[c].heldBy >= 0 || s_cl[c].claimed); }   /* held for a talk, or in this PC's scene / chain */
 void npcs_traveller_gone(int c)
 {
     Chr *ch;
@@ -1973,6 +2616,8 @@ static int replan(int c, const char *why)
     void *tick;
     uint8_t st;
     if (!s_okReplan || !r || !a || !field_ok() || mp_local_scene(0) || remote_party(c) || s_busyChar == c) return 0;
+    if (s_cl[c].claimed || s_chr[c].castMode == CAST_FOLLOW || s_chr[c].castMode == CAST_HIDE) return 0;   /* a scene's (this PC's or its owner's) */
+    if (!nav_room_ok(room_id() < 0x40 ? room_id() & ~3u : room_id())) return 0;   /* no navigation here: its walk would have no path */
     if (AT(uint32_t, a, 84) != room_id()) return 0;
     if (AT(uint16_t, r, R_FLAGS20) & 4) return 0;
     if (AT(uint32_t, r, R_FLAGS48) & (4u | 0x20000000u)) return 0;
@@ -2018,15 +2663,29 @@ static void modes_tick(int role, int fok, uint16_t room)
     for (c = 1; c < NPC_CHARS; c++) {
         uint8_t *a = town_actor(c);
         Hook *h;
-        int mode = MODE_PASS, holdFor = -1;
+        int mode = MODE_PASS, holdFor = -1, cm, castFollow = 0, owner = NPC_NOBODY;
+        uint64_t bit = 1ull << c;
         Chr *ch = &s_chr[c];
         s_modeWhy = "";
+        /* scene cast: whose version of this villager is shown here (castrules.h cast_mode). castFollow 1 = its
+         * owner is this place's authority (its NK_STATES carry it), 2 = the owner's own cast stream */
+        cm = cast_mode_of(c, room);
+        ch->castMode = (int8_t)cm;
+        ch->castSrc = -1;
+        if (cm == CAST_FOLLOW) {
+            owner = s_cOwner[c];
+            if (role == 2 && s_src == owner) castFollow = follow ? 1 : 0;
+            else if (cast_fresh(owner)) { castFollow = 2; ch->castSrc = (int8_t)owner; }
+        }
         if (role == 1 && ch->heldBy >= 0) {   /* holds end without refresh, or when the talker is gone */
             int slot = slot_of_player(ch->heldBy);
             if (s_tick - ch->heldRx >= HOLD_TIMEOUT || !puppet_actor(slot)) { mp_log("npcs: hold of villager %d by player %d timed out", c, ch->heldBy + 1); ch->heldBy = -1; }
         } else if (role != 1) ch->heldBy = -1;
         if (!a) {
-            if (follow && fok && s_rosterValid && (s_roster & (1ull << c)) && !scene) try_spawn(c, room);
+            if (fok && !scene) {
+                if (castFollow == 2) { if (s_cc[owner].rosterValid && (s_cc[owner].roster & bit)) try_spawn(c, room); }   /* the owner's scene has it here */
+                else if ((cm == CAST_NONE || castFollow == 1) && follow && s_rosterValid && (s_roster & bit)) try_spawn(c, room);
+            }
             continue;
         }
         if (!fok) continue;   /* fade or arrival: keep whatever mode it has */
@@ -2042,8 +2701,29 @@ static void modes_tick(int role, int fok, uint16_t room)
          * on this spot (a talk, the next scene). Followed, it walked off with the authority's schedule; hidden (not
          * on the authority's map) it could not be talked to: a soft lock (2026-10-21). The authority streams it as
          * usual, so a parked villager of the authority's own story stands still for everyone. */
-        if (ch->storyHeld) mode = MODE_PASS;
+        /* A scene of this PC's own addresses it, or a hold it left lasts (cast PASS: the story park above is one of
+         * those holds): this PC's game drives it, whatever else (a second claimant drives its own copy while its
+         * scene needs it). Another player's scene has it: that player's version (FOLLOW its stream), or nothing
+         * when it is with that player on another map. */
+        if (ch->storyHeld || cm == CAST_PASS) mode = MODE_PASS;
         else if (remote_party(c) && !(s_busyChar == c) && !scene) { mode = MODE_HIDE; s_modeWhy = "in another player's party"; }
+        else if (cm == CAST_HIDE) { mode = MODE_HIDE; s_modeWhy = "with the player whose scene has it, on another map"; }
+        else if (cm == CAST_FOLLOW) {
+            Hook *k = hook_of(a);
+            uint64_t ros = castFollow == 2 ? s_cc[owner].roster : s_roster;
+            uint32_t absent = castFollow == 2 ? ch->cAbsentSince : ch->absentSince;
+            uint32_t since = castFollow == 2 ? s_cc[owner].since : s_srcSince;
+            mode = (k && k->mode != MODE_HOLD) ? k->mode : MODE_PASS;   /* no stream from the owner yet: as it is */
+            if (castFollow && (ros & bit)) {
+                NpcState s; float at; uint32_t st; int br;
+                if (sample(c, &s, &at, &st, &br)) mode = (s.flags & NSF_HIDDEN) ? MODE_HIDE : MODE_FOLLOW;
+                if (mode == MODE_HIDE) s_modeWhy = "hidden in the scene of the player who has it";
+            } else if (castFollow && absent && s_tick - absent >= ABSENT_HIDE && s_tick - since >= STREAM_SETTLE) {
+                mode = MODE_HIDE;
+                s_modeWhy = "not on the map of the player whose scene has it";
+                if (ch->forced) { unforce(c, "the scene's owner does not have it here"); continue; }
+            }
+        }
         else if (s_busyChar == c || scene) mode = MODE_PASS;   /* my talk / my cutscene: the local game drives it */
         /* not while this PC's own scene runs: a story scene that walks the villager (the Clorica
          * tutorial) waited forever on a villager held for another player's talk (2026-10-21) */
@@ -2074,17 +2754,33 @@ static void modes_tick(int role, int fok, uint16_t room)
             set_mode(h, mode, holdFor);
             set_near(h, isNear);
             if (mode == MODE_FOLLOW) { __try { outfit_sync(h, a); } __except (EXCEPTION_EXECUTE_HANDLER) { s_okOutfit = 0; mp_log("npcs: fault in the outfit sync; outfits follow the local schedule from now on"); } }
-            else if (role != 2 && !scene && h->outfitOurs) { __try { outfit_restore(h, a); } __except (EXCEPTION_EXECUTE_HANDLER) { s_okOutfit = 0; h->outfitOurs = 0; } }
+            else if (role != 2 && !scene && h->outfitOurs && !s_cl[c].claimed) { __try { outfit_restore(h, a); } __except (EXCEPTION_EXECUTE_HANDLER) { s_okOutfit = 0; h->outfitOurs = 0; } }
+            /* emote balloons (emote_up): none floats over a villager hidden here; one up here but not on the
+             * streamed villager for EMOTE_STALE ticks is taken down (the authority took its own down) */
+            __try {
+                if (mode == MODE_HIDE && emote_up(a)) emote_down(h, a, "hidden here");
+                else if (mode == MODE_FOLLOW && emote_up(a)) {
+                    NpcState s; float at; uint32_t st; int br;
+                    if (sample(c, &s, &at, &st, &br) && !(s.flags & NSF_EMOTE)) {
+                        if (!h->emoteOffAt) h->emoteOffAt = s_tick ? s_tick : 1;
+                        else if (s_tick - h->emoteOffAt >= EMOTE_STALE) emote_down(h, a, "not up on the streamed villager");
+                    } else h->emoteOffAt = 0;
+                } else h->emoteOffAt = 0;
+            } __except (EXCEPTION_EXECUTE_HANDLER) { h->emoteOffAt = 0; }
         }
     }
 }
 
 /* Minimap_UpdateNpcIcons (+0x13C680, run by MiniMap_Tick) draws each villager record's face icon at its
  * actor (or record) position unless record +52 bit 0x800 (Script_VMOp_SetNpcVisibleFlag, op 248; a synced
- * field, not touched here) or record +48 bit 0x10000000 is set (the test at +0x13CBFF; the exe has no
- * writer of that bit, and record +48 is runtime state: neither saved nor synced). A villager hidden here
- * (MODE_HIDE) gets the +48 bit, so its icon goes the game's own way; it is cleared as soon as the villager
- * is shown again, unhooked, or nobody shares the world. Re-asserted every tick. */
+ * field, not touched here) or record +48 bit 0x10000000 is set (the test at +0x13CBFF; record +48 is runtime
+ * state: neither saved nor synced). A villager hidden here (MODE_HIDE) gets the +48 bit, so its icon goes the
+ * game's own way; it is cleared as soon as the villager is shown again, unhooked, or nobody shares the world.
+ * Re-asserted every tick. The game writes that bit too: Npc_LoadOrPrepareById (+0x229EB0) sets it with the
+ * cast-hidden bit 0x20000000 (SetSceneCast 230/231 for the villagers a scene leaves out) and clears both,
+ * Npc_TeleportToCoords (+0x1FEB50) clears both (mask 0xCFFFFFFF). A bit the game had set before this file set
+ * it (mmGame), or that goes with 0x20000000 now, is the game's and stays when this file lets go (before
+ * 2026-10-21 a scene's cast-hidden villagers came back on the minimap). */
 static void minimap_tick(int allow)
 {
     int c;
@@ -2094,12 +2790,16 @@ static void minimap_tick(int allow)
         int want = h && !h->orphan && h->mode == MODE_HIDE;
         if (!r) { s_chr[c].mmHidden = 0; continue; }
         if (want) {
-            if (!s_chr[c].mmHidden) mp_log("npcs: villager %d off this minimap", c);
+            if (!s_chr[c].mmHidden) {
+                s_chr[c].mmGame = (AT(uint32_t, r, R_FLAGS48) & R_MM_NOICON) != 0;
+                mp_log("npcs: villager %d off this minimap", c);
+            }
             AT(uint32_t, r, R_FLAGS48) |= R_MM_NOICON;
             s_chr[c].mmHidden = 1;
         } else if (s_chr[c].mmHidden) {
-            AT(uint32_t, r, R_FLAGS48) &= ~R_MM_NOICON;
+            if (!s_chr[c].mmGame && !(AT(uint32_t, r, R_FLAGS48) & 0x20000000u)) AT(uint32_t, r, R_FLAGS48) &= ~R_MM_NOICON;
             s_chr[c].mmHidden = 0;
+            s_chr[c].mmGame = 0;
             mp_log("npcs: villager %d back on this minimap", c);
         }
     }
@@ -2132,10 +2832,11 @@ int npcs_install(uint8_t msg_type)
     s_msgType = msg_type;
     memset(s_hook, 0, sizeof s_hook);
     memset(s_chr, 0, sizeof s_chr);
-    for (i = 0; i < NPC_CHARS; i++) s_chr[i].heldBy = -1;
+    for (i = 0; i < NPC_CHARS; i++) { s_chr[i].heldBy = -1; s_chr[i].cringSrc = -1; s_chr[i].castSrc = -1; }
     memset(s_owner, NPC_NOBODY, sizeof s_owner);
     s_ok = 1;
     chat_install();
+    cast_install();
     mp_log("npcs: installed (state %u bytes, message up to %d; spawning %s)", (unsigned)sizeof(NpcState), NPC_MSG_MAX, s_spawnOn ? "on" : "off");
     return 1;
 }
@@ -2153,6 +2854,8 @@ void npcs_tick(void)
         for (c = 0; c < NPC_CHARS; c++) { s_chr[c].forced = 0; s_chr[c].mmHidden = 0; }   /* nothing of this world to put back */
         return;
     }
+    cast_hook_tick();
+    cast_local_tick();
     room = room_id();
     place = monsters_place_key();
     if (room != s_room || place != s_place) {
@@ -2167,6 +2870,9 @@ void npcs_tick(void)
     session = mp_others_present();
     party_tick(session);
     rooms_tick(session);
+    cast_net_tick(session);
+    cast_second_toast();
+    gate_tick(session);
     if (!session) {
         int i, any = 0;
         for (i = 0; i < MAX_HOOK; i++)
@@ -2189,15 +2895,21 @@ void npcs_tick(void)
     fok = field_ok();
     busy_tick(role, streamFrom);
     if (role == 2) advance_clock();
+    {   /* the scene owners' cast streams play on their own clocks */
+        int p;
+        for (p = 0; p < 4; p++) if (cast_fresh(p)) clock_step(&s_cc[p].play, &s_cc[p].playValid, &s_cc[p].ad, s_cc[p].newest);
+    }
+    busy_toast_tick();
     modes_tick(role, fok, room);
     /* after modes_tick: a followed villager spawned here for the stream was re-planned there and is this PC's
      * own now (replan); the rest go back to this PC's schedule (during a fade modes_tick changes nothing:
      * wait for the field, a room change unforces on its own) */
-    if (role != 2 && fok) unforce_all(role == 1 ? "this PC runs the room now" : "no villager role");
+    if (role != 2 && fok) unforce_idle(role == 1 ? "this PC runs the room now" : "no villager role");
     if (role == 2) events_tick(fok);
     else s_nmev = 0;
     minimap_tick(1);
     if (role == 1 && fok && mp_map_others() > 0 && s_tick % NPC_SEND_EVERY == 0) auth_send();
+    if (fok) cast_send(role);
 }
 
 void npcs_on_message(int from_player, const uint8_t *msg, int len)
@@ -2209,6 +2921,8 @@ void npcs_on_message(int from_player, const uint8_t *msg, int len)
     case NK_PARTY:  on_party(from_player, msg, len); return;
     case NK_OWNERS: on_owners(from_player, msg, len); return;
     case NK_ROOMS:  on_rooms(from_player, msg, len); return;
+    case NK_CLAIM:  on_claim(from_player, msg, len); return;
+    case NK_CLAIMS: on_claims(from_player, msg, len); return;
     default: break;
     }
     if (h->room != room_id() || h->place != monsters_place_key()) return;   /* another place */
@@ -2240,7 +2954,17 @@ void npcs_world_unloading(void)
     }
     for (i = 0; i < MAX_HOOK; i++) if (s_hook[i].actor) { s_hook[i].orphan = 1; s_hook[i].schedTask = NULL; }
     stream_reset(-1);
-    for (c = 0; c < NPC_CHARS; c++) { s_chr[c].heldBy = -1; s_chr[c].lastValid = 0; s_chr[c].spawnTries = 0; s_chr[c].spawnAt = 0; }
+    for (c = 0; c < NPC_CHARS; c++) {
+        s_chr[c].heldBy = -1; s_chr[c].lastValid = 0; s_chr[c].spawnTries = 0; s_chr[c].spawnAt = 0;
+        memset(s_chr[c].cring, 0, sizeof s_chr[c].cring); s_chr[c].cringSrc = -1; s_chr[c].castSrc = -1; s_chr[c].castMode = CAST_NONE;
+        s_chr[c].clastValid = 0; s_chr[c].touchedSinceForce = 0;
+    }
+    /* this world's scenes and holds are gone (the next world's records are new): every claim ends; the host
+     * hears it with the next NK_CLAIM (or times it out) */
+    memset(s_cl, 0, sizeof s_cl);
+    memset(s_cc, 0, sizeof s_cc);
+    s_runTouched = s_gateTouched = s_myPin = s_myEngage = s_myDelay = 0;
+    s_gateValid = 0;
     s_room = 0;
     s_place = 0;
     s_role = 0;
@@ -2260,6 +2984,17 @@ void npcs_forget_player(int player)
     if (me() == 0 && player != 0) host_party_update(player, 0, s_pseq[player]);
     if (me() != 0 && player == 0) { s_ownersValid = 0; memset(s_owner, NPC_NOBODY, sizeof s_owner); }
     s_rooms[player].valid = 0;
+    /* scene cast: a player who left releases everything its scenes held */
+    memset(&s_cc[player], 0, sizeof s_cc[player]);
+    for (c = 1; c < NPC_CHARS; c++) if (s_chr[c].cringSrc == player) { memset(s_chr[c].cring, 0, sizeof s_chr[c].cring); s_chr[c].cringSrc = -1; }
+    if (me() == 0 && player != 0) {
+        s_chActive[player] = 0;
+        if (cast_host_forget(&s_ch, player)) mp_log("npcs: player %d left; its scenes' villagers are free", player + 1);
+        memset(s_chVroom[player], 0xFF, sizeof s_chVroom[player]);
+        s_chProom[player] = NPC_ROOM_UNKNOWN;
+        s_chDirty = 1;
+    }
+    if (me() != 0 && player == 0) { s_cValid = 0; memset(s_cOwner, NPC_NOBODY, sizeof s_cOwner); }
 }
 
 int npcs_villager_hidden(uint16_t c)
@@ -2269,4 +3004,10 @@ int npcs_villager_hidden(uint16_t c)
     if (!s_ok || c == 0 || c >= NPC_CHARS || !(r = record(c)) || !(a = AT(uint8_t *, r, R_ACTOR))) return 0;
     h = hook_of(a);
     return h && !h->orphan && h->mode == MODE_HIDE;
+}
+
+int npcs_scene_owner(uint16_t c)
+{
+    if (!s_ok || c == 0 || c >= NPC_CHARS || s_chr[c].castMode != CAST_FOLLOW || !s_cValid || !(s_cActive & (1ull << c))) return -1;
+    return s_cOwner[c] < 4 ? s_cOwner[c] : -1;
 }
