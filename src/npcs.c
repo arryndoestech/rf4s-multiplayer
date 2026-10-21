@@ -23,6 +23,7 @@
  *   state and clip). +0x1CC action state, +0x1D0 clip (one archive ref: Actor_ClearCurrentAnimAndReset
  *   releases it), +0x9C facing, +0x9E target facing (Npc_SetTargetFacingTowardPlayer writes it),
  *   +0x238 control (0x4 hidden by Script_VMOp_SetNpcVisibility, 0x40000000 not on this room: Actor_RecomputePerFrameVisibilityFlags +0x9FA70).
+ *   +0x1E8 u16 outfit variant (Actor_ApplyNpcOutfitVariant +0xA49B0 writes it after attaching the outfit's model).
  *   Scene context +0xE3CB10: +0x08 the scene VM (+0x70 state, 1 idle), +0x20 the actor the player
  *   last interacted with (Npc_OnInteract_QueueEventByStoryGate +0x1F4170 writes it before queueing
  *   game event 4; gifts write it too; cleared only when that actor dies).
@@ -69,6 +70,7 @@
 #define NPC_RVA_g_gameMainTask                    0xE12878
 #define NPC_RVA_g_mmixRandomState                 0xE980A8
 #define NPC_RVA_g_itemDiscoveredBitset            0xE94110  /* 160 B, a synced region: Item_SpawnVisualTask sets bits */
+#define NPC_RVA_Actor_ApplyNpcOutfitVariant       0xA49B0   /* (actor, u16 variant) -> 1 applied / 0 refused (charmodel.c may detour its entry) */
 
 static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; } s_sig[] = {
     { NPC_RVA_Actor_PostTickEnvironmental,   16, {0x40,0x57,0x48,0x83,0xEC,0x40,0xF6,0x81,0x3C,0x02,0x00,0x00,0x04,0x48,0x8B,0xF9}, "Actor_PostTickEnvironmentalAndStatusDamage" },
@@ -84,6 +86,9 @@ static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; 
 };
 static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; } s_sigDismiss =
     { NPC_RVA_Companion_SyncToScene,         9,  {0x40,0x53,0x48,0x83,0xEC,0x20,0x0F,0xB6,0xC1}, "Companion_SyncToScene" };
+/* Actor_ApplyNpcOutfitVariant: bytes 5..15 of its prologue (charmodel.c's entry detour replaces the first
+ * five with E9 rel32 and runs them from its trampoline; it passes every actor but the costumed player through) */
+static const uint8_t s_sigOutfitTail[11] = { 0x48,0x89,0x6C,0x24,0x18,0x48,0x89,0x74,0x24,0x20,0x57 };
 
 /* ---------------------------------------------------------------- struct offsets */
 #define T_FLAGS        0x20       /* Task_t: 0x100 kill */
@@ -113,6 +118,7 @@ static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; 
 #define A_ACTION_STATE 0x1CC
 #define A_ANIM_ID      0x1D0
 #define A_MODEL_RES    0x1D8
+#define A_OUTFIT       0x1E8      /* u16 outfit variant (Actor_ApplyNpcOutfitVariant) */
 #define A_CONTROL      0x238      /* 0x4 hidden (script), 0x40 range-cull exempt, 0x40000000 not on this room */
 #define SF_PARTY       0x200u
 #define N_FLAGS        0x008
@@ -121,7 +127,8 @@ static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; 
 #define N_LOOP         0x4u
 
 #define R_FLAGS20      20         /* u16: 4 remove (spawn-and-place kills g_currentTask), 8 moving, 0x20 on this room */
-#define R_FLAGS48      48         /* u32: 4 recruited, 0x20000000 hidden */
+#define R_FLAGS48      48         /* u32: 4 recruited, 0x20000000 hidden, 0x10000000 no minimap icon (below); runtime, not saved or synced */
+#define R_MM_NOICON    0x10000000u
 #define R_ACTOR        64
 #define R_TASK         176
 #define R_ROOM         188
@@ -147,6 +154,7 @@ typedef void    *(__fastcall *LoadFn)(int index, int flags, int64_t a3, int64_t 
 typedef void     (__fastcall *ReleaseFn)(int index, int a2);
 typedef uint16_t (__fastcall *Atan2Fn)(int dx, int dy);
 typedef void     (__fastcall *SyncSceneFn)(uint8_t k);
+typedef int64_t  (__fastcall *OutfitFn)(void *actor, uint32_t variant);
 
 /* ---------------------------------------------------------------- tuning */
 #define NPC_SEND_EVERY  2         /* authority ticks between NK_STATES (30 Hz) */
@@ -170,6 +178,8 @@ typedef void     (__fastcall *SyncSceneFn)(uint8_t k);
 #define PARTY_RESEND    300
 #define DISMISS_GAP     60
 #define TURN_STEP       0x0C00    /* hold: facing turn per tick */
+#define OUTFIT_GAP      60        /* mirror: at most one outfit change per villager this often */
+#define OUTFIT_SETTLE   10        /* ... and not before it has followed the stream this long (a fresh spawn) */
 
 enum { MODE_PASS = 0, MODE_FOLLOW, MODE_HIDE, MODE_HOLD };
 
@@ -193,6 +203,12 @@ typedef struct {
     /* mirror: the held item put into its hands for the stream (held_sync) */
     uint8_t  *heldOurs;
     uint32_t  heldAt;
+    /* mirror: the authority's outfit (outfit_sync); variants + 1, 0 = none */
+    uint32_t  followAt;           /* s_tick it entered FOLLOW */
+    uint32_t  outfitAt;
+    uint8_t   outfitReq;          /* the streamed outfit last acted on */
+    uint8_t   outfitOurs;         /* what it wore right after our change (a different value = the local game changed it) */
+    uint16_t  outfitLocal;        /* the local game's choice, put back when this PC drives it again */
 } Hook;
 
 typedef struct { uint32_t stamp; uint8_t have; NpcState s; } Ent;
@@ -214,9 +230,11 @@ typedef struct {
     uint8_t  lastValid;
     int8_t   heldBy;              /* player whose talk holds it, -1 none */
     uint32_t heldRx;
+    /* this PC set record +48 R_MM_NOICON (minimap_tick) */
+    uint8_t  mmHidden;
 } Chr;
 
-static int       s_ok, s_okDismiss, s_spawnOn = 1;
+static int       s_ok, s_okDismiss, s_okOutfit, s_spawnOn = 1;
 static uint8_t   s_msgType;
 static uint32_t  s_tick;
 static Hook      s_hook[MAX_HOOK];
@@ -417,7 +435,16 @@ static int sample(int c, NpcState *out, float *animTime, uint32_t *stampA, int *
  * item's tick is then held_follow instead of Actor_TickHeldItem_FollowOrThrowOrDrop, whose slip and
  * throw paths are a player's: it only follows the carrier (as that tick's first lines do) and its node
  * callback draws it in the hands. Item_SpawnVisualTask sets discovered-item bits (a synced region) and
- * the gameplay RNG is saved around it. At most one change per villager every 20 ticks. */
+ * the gameplay RNG is saved around it. At most one change per villager every 20 ticks.
+ * Lifetime: the item is spawned under the villager's own task (*actor), as the game's callers do
+ * (Npc_RollAndAttachContextualHeldItem +0x2235D0, NpcAction_Kind17_EatFood +0x224C00,
+ * NpcSchedule_TickActiveBehavior +0x22D960: Item_SpawnVisualTask(**(record +64), slot)), so it dies with
+ * the villager. Its destroy (task +0x50, j_Actor_DestroyAndFreeResources from Item_SpawnVisualTask) is
+ * wrapped (held_destroy) so this file knows while it lives; when the villager is destroyed (npc_destroy,
+ * orphaned hooks too: a world teardown, a session left with Shift+F10) a still-living item gets
+ * +0x108 = NULL first, so neither held_follow nor its sprite callback CarriedItem_TickSpriteFollowCarrier
+ * (+0xEC520, which reads the carrier through item +0x108) touches the freed villager, and is marked for
+ * destruction. Before 2026-10-21 it was a child of g_gameMainTask and outlived the villager. */
 #define HELD_GAP 20
 typedef void *(__fastcall *SpawnVisualFn)(void *parent, uint16_t *rec);
 typedef void  (__fastcall *CarryFn)(void *item, void *carrier);
@@ -428,6 +455,34 @@ static uint16_t held_id(const uint8_t *a)
 {
     const uint8_t *e = AT(uint8_t *, a, 0x108);
     return is_item(e) ? (uint16_t)(AT(uint16_t, e, 380) & 0x7FF) : 0;
+}
+
+/* our items while they live: their original destroy (held_destroy removes the entry) */
+static struct { uint8_t *item; DestroyFn orig; } s_held[MAX_HOOK];
+
+static int held_live(const void *it)
+{
+    int i;
+    if (!it) return -1;
+    for (i = 0; i < MAX_HOOK; i++) if (s_held[i].item == it) return i;
+    return -1;
+}
+
+static void __fastcall held_destroy(void *actor, void *arg)
+{
+    int i = held_live(actor);
+    DestroyFn orig = (i >= 0 && s_held[i].orig) ? s_held[i].orig : (DestroyFn)RF4(NPC_RVA_Actor_DestroyAndFreeResources);
+    if (i >= 0) { s_held[i].item = NULL; s_held[i].orig = NULL; }
+    for (i = 0; i < MAX_HOOK; i++) if (s_hook[i].heldOurs == actor) s_hook[i].heldOurs = NULL;
+    orig(actor, arg);
+}
+
+/* the carrier goes: a living item of ours lets go of it and is removed */
+static void held_kill(uint8_t *it)
+{
+    if (held_live(it) < 0) return;
+    AT(void *, it, 0x108) = NULL;
+    if (!task_killed(it)) ((ActorFn)RF4(NPC_RVA_Task_MarkForDestruction))(it);
 }
 
 static int16_t __fastcall held_follow(void *actor)
@@ -462,20 +517,27 @@ static void held_sync(Hook *h, uint8_t *a, uint16_t want)
     uint16_t rec[14];
     uint8_t disc[160];
     uint64_t rng;
+    int slot;
     if (e && !is_item(e) && !task_killed(e)) return;   /* carrying something else (not an item): leave it */
     if (held_id(a) == want || s_tick - h->heldAt < HELD_GAP) return;
     h->heldAt = s_tick;
     if (AT(uint8_t *, a, 0x108)) held_drop(a);
     h->heldOurs = NULL;
     if (!want) return;
+    for (slot = 0; slot < MAX_HOOK && s_held[slot].item; slot++) {}
+    if (slot >= MAX_HOOK || !AT(void *, a, A_TASK)) return;   /* no room to track one more */
     memset(rec, 0, sizeof rec);
     rec[0] = (uint16_t)(want | 0x800);
     memcpy(disc, RF4(NPC_RVA_g_itemDiscoveredBitset), sizeof disc);
     rng = RF4V(uint64_t, NPC_RVA_g_mmixRandomState);
-    task = (uint8_t *)((SpawnVisualFn)RF4(NPC_RVA_Item_SpawnVisualTask))(RF4V(void *, NPC_RVA_g_gameMainTask), rec);
+    task = (uint8_t *)((SpawnVisualFn)RF4(NPC_RVA_Item_SpawnVisualTask))(AT(void *, a, A_TASK), rec);   /* a child of the villager */
     RF4V(uint64_t, NPC_RVA_g_mmixRandomState) = rng;
     memcpy(RF4(NPC_RVA_g_itemDiscoveredBitset), disc, sizeof disc);
     if (!task || !(it = AT(uint8_t *, task, T_WORK))) return;
+    s_held[slot].item = it;
+    s_held[slot].orig = AT(DestroyFn, task, T_DESTROY);
+    if (s_held[slot].orig == (DestroyFn)held_destroy) s_held[slot].orig = NULL;
+    AT(void *, task, T_DESTROY) = (void *)held_destroy;
     ((CarryFn)RF4(NPC_RVA_Actor_BeginCarryingHeldEntity))(it, a);
     AT(void *, AT(uint8_t *, it, A_TASK), T_TICK) = (void *)held_follow;
     AT(void *, a, 0x108) = it;
@@ -544,6 +606,68 @@ static void apply_hold(Hook *h, uint8_t *a)
     }
 }
 
+/* ---------------------------------------------------------------- outfits (mirror)
+ * Every PC dresses its villagers itself: the schedule calls Npc_SetOutfitFlagsAndApplyVariant (+0x227090)
+ * at a spawn (NpcSchedule_TickActorSpawnAndPlace +0x22C2A9) and for the night clothes at home
+ * (NpcAction_Kind15_SleepOrExitHome +0x224A7E), scripts call Actor_ApplyNpcOutfitVariant (+0xA49B0)
+ * directly (ScriptVMOp_SetNpcOutfitVariantAndPersistBitsInRecord variant 3, Script_VMOp_SetActorOutfitVariant)
+ * and effects 82/83 put everyone into swimsuits and back (Effects_DispatchById). The persistent choice is
+ * record +52 bits 5..6, a synced field (npc_daily, SS_BITS), so a mirror whose bits the other PC already
+ * set never runs the change itself (Kind15 tests the bits first) and keeps the old clothes on its actor.
+ * The authority sends its actor's variant (+0x1E8); a FOLLOW villager wearing another one gets it through
+ * Actor_ApplyNpcOutfitVariant, the actor-only path the script ops use (the record bits are not written
+ * here): the game's own rules (gate actor +0x10 bit 3, per-character caps, the swimsuit-festival flag),
+ * Resource_AttachToTask with the outfit's model, then the actor's +0x48 callback (Npc_FinalizeTeleportAndNotify
+ * +0x15EB80: idle state and clip, which the stream overwrites on the next post-tick). A held item stays:
+ * its sprite callback (CarriedItem_TickSpriteFollowCarrier +0xEC520) reads the carrier's node +0x18 and
+ * +0x250 every frame. One change per villager every OUTFIT_GAP ticks; a refused variant is not asked for
+ * again until the authority's changes. When this PC drives the villager again (no longer a mirror, or
+ * nobody shares the world) the local choice is put back, unless the local game changed it since; a talk,
+ * a scene here or a stale stream keep the authority's (no change of clothes in front of the player). */
+static void outfit_apply(Hook *h, uint8_t *a, uint16_t v, const char *why)
+{
+    uint16_t was = AT(uint16_t, a, A_OUTFIT);
+    int64_t ok = ((OutfitFn)RF4(NPC_RVA_Actor_ApplyNpcOutfitVariant))(a, v);
+    h->appliedStamp = 0;   /* a new model: the clip time is written again */
+    mp_log("npcs: villager %u outfit %u -> %u (%s)%s", h->chr, was, AT(uint16_t, a, A_OUTFIT), why, ok ? "" : ": refused by the game");
+}
+
+static void outfit_sync(Hook *h, uint8_t *a)
+{
+    NpcState s;
+    float at;
+    uint32_t st;
+    int br;
+    uint16_t cur = AT(uint16_t, a, A_OUTFIT), want;
+    if (!s_okOutfit || !sample(h->chr, &s, &at, &st, &br) || !s.outfit) return;
+    if (h->outfitOurs && cur != h->outfitOurs - 1) {   /* the local game dressed it since: its choice now */
+        h->outfitLocal = cur;
+        h->outfitOurs = 0;
+        h->outfitReq = 0;
+    }
+    want = (uint16_t)(s.outfit - 1);
+    if (cur == want || h->outfitReq == s.outfit) return;
+    if (s_tick - h->followAt < OUTFIT_SETTLE || s_tick - h->outfitAt < OUTFIT_GAP) return;
+    if (AT(uint32_t, a, A_STATUS) & 0x8000) return;    /* being carried (Npc_FinalizeTeleportAndNotify's carry branch) */
+    h->outfitAt = s_tick;
+    h->outfitReq = s.outfit;
+    if (!h->outfitOurs) h->outfitLocal = cur;
+    outfit_apply(h, a, want, "the authority's");
+    h->outfitOurs = (uint8_t)(AT(uint16_t, a, A_OUTFIT) + 1);
+}
+
+/* this PC drives the villager again: the local outfit back (not during a scene of this PC's own) */
+static void outfit_restore(Hook *h, uint8_t *a)
+{
+    uint16_t cur;
+    if (!h->outfitOurs) return;
+    cur = AT(uint16_t, a, A_OUTFIT);
+    if (cur == h->outfitOurs - 1 && cur != h->outfitLocal && s_okOutfit && !(AT(uint32_t, a, A_STATUS) & 0x8000))
+        outfit_apply(h, a, h->outfitLocal, "back to this PC's");
+    h->outfitOurs = 0;
+    h->outfitReq = 0;
+}
+
 static void __fastcall npc_posttick(void *actor)
 {
     uint8_t *a = (uint8_t *)actor;
@@ -583,6 +707,9 @@ static void unhook(Hook *h, const char *why)
     uint8_t *t = h->task;
     hold_end(h, why);
     __try { held_release(h); } __except (EXCEPTION_EXECUTE_HANDLER) { h->heldOurs = NULL; }
+    if (!h->orphan && h->outfitOurs && town_actor(h->chr) == h->actor && !mp_local_scene(0)) {
+        __try { outfit_restore(h, h->actor); } __except (EXCEPTION_EXECUTE_HANDLER) { h->outfitOurs = 0; }
+    }
     if (!h->orphan && h->forcedNear && !h->hadNear && h->actor) AT(uint32_t, h->actor, A_CONTROL) &= ~0x40u;
     h->forcedNear = 0;
     if (!h->orphan && t && !(AT(uint32_t, t, T_FLAGS) & TF_KILL)) {
@@ -607,6 +734,8 @@ static void __fastcall npc_destroy(void *actor, void *arg)
     DestroyFn orig = (h && h->origDestroy) ? h->origDestroy : (DestroyFn)RF4(NPC_RVA_Actor_DestroyAndFreeResources);
     if (h) {
         uint8_t *t = h->task;
+        __try { held_kill(h->heldOurs); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        h->heldOurs = NULL;
         hold_end(h, "destroyed");
         if (t && !h->orphan) {   /* the originals back before the original tears the task down */
             AT(void *, t, T_POST_TICK) = h->origPost;
@@ -670,7 +799,7 @@ static void set_mode(Hook *h, int mode, int holdFor)
         if (node && !(AT(uint32_t, h->actor, A_CONTROL) & 4)) AT(uint32_t, node, N_FLAGS) &= ~1u;
     }
     if (mode == MODE_HOLD) hold_begin(h, holdFor);
-    if (mode == MODE_FOLLOW) h->appliedStamp = 0;
+    if (mode == MODE_FOLLOW) { h->appliedStamp = 0; h->followAt = s_tick; h->outfitReq = 0; }
     if ((h->mode == MODE_HIDE) != (mode == MODE_HIDE))
         mp_log("npcs: villager %u %s%s", h->chr, mode == MODE_HIDE ? "hidden here: " : "shown again", mode == MODE_HIDE ? s_modeWhy : "");
     h->mode = mode;
@@ -848,6 +977,7 @@ static void capture(int c, uint8_t *a, NpcState *o, int busyWith)
     if (busyWith >= 0) { o->flags |= NSF_BUSY; o->busy_with = (uint8_t)busyWith; }
     o->scale = (uint16_t)AT(int32_t, a, A_SCALE);
     o->model_res = (uint16_t)AT(uint32_t, a, A_MODEL_RES);
+    o->outfit = (uint8_t)((AT(uint16_t, a, A_OUTFIT) < 0xFF ? AT(uint16_t, a, A_OUTFIT) : 0xFE) + 1);
     o->held_item = held_id(a);
 }
 
@@ -856,7 +986,7 @@ static int changed(const NpcState *a, const NpcState *b)
     int16_t df = (int16_t)(a->facing - b->facing);
     return abs(a->x - b->x) > 256 || abs(a->y - b->y) > 256 || abs(a->z - b->z) > 1024 || df > 0x80 || df < -0x80
         || a->anim != b->anim || a->action_state != b->action_state || a->flags != b->flags || a->busy_with != b->busy_with
-        || a->rate_q8 != b->rate_q8 || a->model_res != b->model_res || a->held_item != b->held_item;
+        || a->rate_q8 != b->rate_q8 || a->model_res != b->model_res || a->outfit != b->outfit || a->held_item != b->held_item;
 }
 
 /* authority: why villager c is not in the roster (diagnostics for villagers that vanish elsewhere) */
@@ -1228,6 +1358,34 @@ static void modes_tick(int role, int fok, uint16_t room)
             if (!h) continue;
             set_mode(h, mode, holdFor);
             set_near(h, isNear);
+            if (mode == MODE_FOLLOW) { __try { outfit_sync(h, a); } __except (EXCEPTION_EXECUTE_HANDLER) { s_okOutfit = 0; mp_log("npcs: fault in the outfit sync; outfits follow the local schedule from now on"); } }
+            else if (role != 2 && !scene && h->outfitOurs) { __try { outfit_restore(h, a); } __except (EXCEPTION_EXECUTE_HANDLER) { s_okOutfit = 0; h->outfitOurs = 0; } }
+        }
+    }
+}
+
+/* Minimap_UpdateNpcIcons (+0x13C680, run by MiniMap_Tick) draws each villager record's face icon at its
+ * actor (or record) position unless record +52 bit 0x800 (Script_VMOp_SetNpcVisibleFlag, op 248; a synced
+ * field, not touched here) or record +48 bit 0x10000000 is set (the test at +0x13CBFF; the exe has no
+ * writer of that bit, and record +48 is runtime state: neither saved nor synced). A villager hidden here
+ * (MODE_HIDE) gets the +48 bit, so its icon goes the game's own way; it is cleared as soon as the villager
+ * is shown again, unhooked, or nobody shares the world. Re-asserted every tick. */
+static void minimap_tick(int allow)
+{
+    int c;
+    for (c = 1; c < NPC_CHARS; c++) {
+        uint8_t *r = record(c), *a = r ? AT(uint8_t *, r, R_ACTOR) : NULL;
+        Hook *h = allow ? hook_of(a) : NULL;
+        int want = h && !h->orphan && h->mode == MODE_HIDE;
+        if (!r) { s_chr[c].mmHidden = 0; continue; }
+        if (want) {
+            if (!s_chr[c].mmHidden) mp_log("npcs: villager %d off this minimap", c);
+            AT(uint32_t, r, R_FLAGS48) |= R_MM_NOICON;
+            s_chr[c].mmHidden = 1;
+        } else if (s_chr[c].mmHidden) {
+            AT(uint32_t, r, R_FLAGS48) &= ~R_MM_NOICON;
+            s_chr[c].mmHidden = 0;
+            mp_log("npcs: villager %d back on this minimap", c);
         }
     }
 }
@@ -1247,6 +1405,11 @@ int npcs_install(uint8_t msg_type)
     }
     s_okDismiss = !memcmp(RF4(s_sigDismiss.rva), s_sigDismiss.b, s_sigDismiss.n);
     if (!s_okDismiss) mp_log("npcs: %s at +%X has unexpected bytes; a doubly recruited villager stays in both parties", s_sigDismiss.name, s_sigDismiss.rva);
+    {
+        const uint8_t *o = (const uint8_t *)RF4(NPC_RVA_Actor_ApplyNpcOutfitVariant);
+        s_okOutfit = (o[0] == 0x48 || o[0] == 0xE9) && !memcmp(o + 5, s_sigOutfitTail, sizeof s_sigOutfitTail);
+        if (!s_okOutfit) mp_log("npcs: Actor_ApplyNpcOutfitVariant at +%X has unexpected bytes; villagers' outfits follow the local schedule", NPC_RVA_Actor_ApplyNpcOutfitVariant);
+    }
     if (GetEnvironmentVariableA("RF4MP_NPC_NOSPAWN", v, sizeof v) > 0) s_spawnOn = 0;
     s_msgType = msg_type;
     memset(s_hook, 0, sizeof s_hook);
@@ -1287,6 +1450,7 @@ void npcs_tick(void)
         for (i = 0; i < MAX_HOOK; i++) any |= s_hook[i].actor && !s_hook[i].orphan;
         if (any) unhook_all("nobody shares the world");
         unforce_all("nobody shares the world");
+        minimap_tick(0);
         s_ownersValid = 0;
         stream_reset(-1);
         return;
@@ -1302,6 +1466,7 @@ void npcs_tick(void)
     busy_tick(role, streamFrom);
     if (role == 2) advance_clock();
     modes_tick(role, fok, room);
+    minimap_tick(1);
     if (role == 1 && fok && mp_map_others() > 0 && s_tick % NPC_SEND_EVERY == 0) auth_send();
 }
 
