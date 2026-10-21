@@ -49,6 +49,7 @@
 #include "patch.h"
 #include "puppet.h"
 #include "companions.h"
+#include "charmodel.h"
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs */
 #define CMP_RVA_g_playerActor            0xE15078  /* Actor_t*[3]: 0 player, 1..2 companions (index 2 = g_companion2Actor) */
@@ -549,7 +550,7 @@ static void apply_anim(Act *e, uint8_t *a, const CompState *s, float t)
     uint32_t cur = AT(uint32_t, a, A_ANIM_ID);
     float rate = s->rate_q8 / 256.0f;
     if (!model) return;
-    if (s->anim && s->anim < 0x8000 && (s->anim != cur || e->animDirty)) {
+    if (s->anim && s->anim < 0x8000 && charmodel_is_clip_file(s->anim) && (s->anim != cur || e->animDirty)) {   /* nsFileArchive_Load (+0x241A50) checks no range */
         void *arc = ((LoadFn)RF4(CMP_RVA_nsFileArchive_Load))(s->anim, 0x40, 0, 0);
         if (arc) {
             AT(uint32_t, a, A_ANIM_ID) = s->anim;
