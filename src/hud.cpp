@@ -188,8 +188,10 @@ static int world_visible(void)
     if (!in_field() || (RF4V(uint32_t, RVA_g_globalGameStateFlags) & GSF_FIELD_MENU)) return 0;
     if (!RF4V(void *, HUD_RVA_g_currentCameraSettings)) return 0;
     me = RF4V(uint8_t *, RVA_g_playerActor);
-    in = me ? *(uint8_t **)(me + ACTOR_INNER) : NULL;
-    if (in && (*(uint32_t *)(in + HUD_INNER_ACTION_FLAGS) & HUD_INPUT_LOCK)) return 0;
+    __try {   /* the swap hook runs outside the tick hook's guards */
+        in = me ? *(uint8_t **)(me + ACTOR_INNER) : NULL;
+        if (in && (*(uint32_t *)(in + HUD_INNER_ACTION_FLAGS) & HUD_INPUT_LOCK)) return 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
     return 1;
 }
 
@@ -326,11 +328,14 @@ extern "C" int hud_capture_vitals(HudVitals *out)
     uint8_t *me = player0(), *st;
     memset(out, 0, sizeof *out);
     out->room = 0xFFFF;
-    if (!me || !(st = *(uint8_t **)(me + ACTOR_STATS))) return 0;
-    out->hp     = *(int32_t *)(st + HUD_STATS_HP);
-    out->hp_max = *(int32_t *)(st + HUD_STATS_HP_MAX);
-    out->rp     = *(int32_t *)(st + HUD_STATS_RP_Q12) >> 12;
-    out->rp_max = *(int32_t *)(st + HUD_STATS_RP_MAX);
+    if (!me) return 0;
+    __try {   /* also called from mp.c's local_frame, outside a GUARDED block */
+        if (!(st = *(uint8_t **)(me + ACTOR_STATS))) return 0;
+        out->hp     = *(int32_t *)(st + HUD_STATS_HP);
+        out->hp_max = *(int32_t *)(st + HUD_STATS_HP_MAX);
+        out->rp     = *(int32_t *)(st + HUD_STATS_RP_Q12) >> 12;
+        out->rp_max = *(int32_t *)(st + HUD_STATS_RP_MAX);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { memset(out, 0, sizeof *out); out->room = 0xFFFF; return 0; }
     out->room   = RF4V(uint16_t, RVA_g_currentRoomId);
     out->in_field = (uint8_t)in_field();
     return 1;
@@ -852,8 +857,11 @@ static void draw_debug(ImDrawList *dl, const float V[12], const float P[16], con
         lastLog = GetTickCount64();
         if (me) {
             float k = r.h / 240.0f;
+            int32_t ax = 0, ay = 0, ah = 0;
+            __try { ax = *(int32_t *)(me + ACTOR_X); ay = *(int32_t *)(me + ACTOR_Y); ah = *(int32_t *)(me + 0x50); }
+            __except (EXCEPTION_EXECUTE_HANDLER) {}
             mp_log("hud debug: actor x %.2f y %.2f h %.2f | node %s %.2f %.2f %.2f -> win %.1f %.1f | rect %.0f,%.0f %.0fx%.0f aspect %.4f (%s)",
-                   *(int32_t *)(me + ACTOR_X) / 4096.0, *(int32_t *)(me + ACTOR_Y) / 4096.0, *(int32_t *)(me + 0x50) / 4096.0,
+                   ax / 4096.0, ay / 4096.0, ah / 4096.0,
                    ok ? "" : "(none)", ok ? p[0] : 0, ok ? p[1] : 0, ok ? p[2] : 0, x, y, r.x, r.y, r.w, r.h, r.aspect,
                    s_stretch ? "stretch" : "fit");
             if (shaped)

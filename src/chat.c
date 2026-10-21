@@ -100,7 +100,8 @@ void chat_send(const char *utf8)
 {
     char t[CHAT_TEXT_BYTES];
     int n = utf8 ? clean(t, utf8, (int)strlen(utf8)) : 0;
-    if (!n || !chat_active()) return;
+    if (!n) return;
+    if (!chat_active()) { hud_toast("Not sent: nobody else is in the session"); return; }   /* left while typing */
     add_line(mp_player_index(), hud_local_name(), t);
     mp_chat_send(t, n);
 }
