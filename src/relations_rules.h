@@ -156,3 +156,94 @@ static int rel_is_invite_menu(const uint8_t *buf, uint32_t size, uint32_t typeSl
     if (retPc != (uint32_t)e + 4) return 0;
     return rel_next_choice(buf, size, pc) == (0x10000 | REL_INVITE_ROWS);
 }
+
+/* ---- the daily travellers (Town_BuildDailyGuestNpcRoster +0x23ACD0) ----
+ * The roster object (g_currentEventParticipantNpcList_8u16 +0xE9E3B0, 244 B, region guest_roster):
+ *   +1  u8  count of ids
+ *   +2  u16 flags: 1 = make the records from the list (load, boot), 2 = built today, 4 = a new day
+ *           (Day_OnAdvance +0x85A99; the next map entry clears 2 and 4 and the build rolls a new list)
+ *   +4  u16 ids[8]: today's travellers (chars 24..47) and the companions among them
+ *   +0x34 g_guestNpcStateTable (+0xE9E3E4): 8 B per char 24..47, +1 kind and +2 spot (rolled with the
+ *         list, read when the record is made), +4 friendship
+ * The build destroys the traveller records it does not keep (record +20 |= 4, table entry NULL; kept:
+ * a companion, actor +16 bit 0x200, and the forced Barrett / Raven / Trupin 24..26, which it also lists)
+ * and queues the listed ids in g_NpcChildIdLookup (+0xE9C480, u16[8]); the schedule manager's tick
+ * (Children_TickSpawnPendingChildNpcsIfAny +0x230E30, every frame) makes a record for each queued id
+ * whose table entry is NULL. A guest keeps the host's list and makes its records match it. */
+#define REL_ROSTER_SIZE    244
+#define REL_ROSTER_COUNT   1
+#define REL_ROSTER_FLAGS   2
+#define REL_ROSTER_IDS     4
+#define REL_ROSTER_STATE   0x34
+#define REL_TRAV_FIRST     24
+#define REL_TRAV_N         24
+#define REL_TRAV_FORCED_LAST 26
+typedef struct { uint8_t count; uint16_t ids[8]; uint8_t kind[REL_TRAV_N], spot[REL_TRAV_N]; } RelRosterSig;
+
+static int rel_sig_listed(const RelRosterSig *s, int c)
+{
+    int i;
+    for (i = 0; i < s->count; i++) if (s->ids[i] == c) return 1;
+    return 0;
+}
+/* what the records of the travellers are made from: the ids and, for each listed traveller, its rolled
+ * kind and spot */
+static void rel_roster_sig(const uint8_t *ro, RelRosterSig *s)
+{
+    RelRosterSig zero = { 0 };
+    int i, n = ro[REL_ROSTER_COUNT] > 8 ? 8 : ro[REL_ROSTER_COUNT];
+    *s = zero;
+    s->count = (uint8_t)n;
+    for (i = 0; i < n; i++) s->ids[i] = (uint16_t)rel_rd16(ro + REL_ROSTER_IDS + 2 * i);
+    for (i = 0; i < REL_TRAV_N; i++)
+        if (rel_sig_listed(s, REL_TRAV_FIRST + i)) {
+            s->kind[i] = ro[REL_ROSTER_STATE + 8 * i + 1];
+            s->spot[i] = ro[REL_ROSTER_STATE + 8 * i + 2];
+        }
+}
+static int rel_sig_same(const RelRosterSig *a, const RelRosterSig *b)
+{
+    int i;
+    if (a->count != b->count) return 0;
+    for (i = 0; i < a->count; i++) if (a->ids[i] != b->ids[i]) return 0;
+    for (i = 0; i < REL_TRAV_N; i++) if (a->kind[i] != b->kind[i] || a->spot[i] != b->spot[i]) return 0;
+    return 1;
+}
+/* The traveller records (have[i] = char 24 + i has one; keep[i] = it must stay: a companion, or held
+ * for a talk) against the list cur; built = the list they were last made from (NULL: unknown). 1 when
+ * they must be remade: a listed traveller without a record, a record nobody listed, or a new list. Then
+ * drop[i] = destroy that record (the game's build rule: everything but the kept ones and a listed 24..26;
+ * the listed ones are made again from the list). */
+static int rel_roster_plan(const RelRosterSig *cur, const RelRosterSig *built, const uint8_t *have,
+                           const uint8_t *keep, uint8_t *drop)
+{
+    int i, need = built && !rel_sig_same(cur, built);
+    for (i = 0; i < REL_TRAV_N; i++) {
+        int listed = rel_sig_listed(cur, REL_TRAV_FIRST + i);
+        drop[i] = 0;
+        if (listed && !have[i]) need = 1;
+        if (have[i] && !keep[i] && !listed) need = 1;
+    }
+    if (!need) return 0;
+    for (i = 0; i < REL_TRAV_N; i++)
+        drop[i] = (uint8_t)(have[i] && !keep[i]
+                            && !(rel_sig_listed(cur, REL_TRAV_FIRST + i) && REL_TRAV_FIRST + i <= REL_TRAV_FORCED_LAST));
+    return 1;
+}
+
+/* ---- per-player and host-only villager talks ----
+ * FLG_DATE_DISABLE (bit 1039): "no date now" (dungeon map scenes set it, global bank 1120 clears it).
+ * Every villager bank reads it only inside its "can we date today" helper (the dating partner or spouse,
+ * no appointment, date state 0), which gates the festival-eve invite (type 26), the invite menu's date
+ * rows (types 45 / 46) and the date answer; a guest reads it as set in the villager banks.
+ * FLG_PLAYER_BIRTH_TALK_START + char (bits 566..589): set on the player's birthday by
+ * Day_OnAdvance_EventChecks (+0x1F0C00, at +0x1F0E38, from REG_PLAYER_BIRTH_SEASON / _DAY: the host's player), consumed
+ * by the query EMQ_CURRENT_BIRTH_TALK_IS_ENABLE (EV_PLAYER_BIRTH 69: the birthday talk and present) and
+ * read by the greeting voice; a guest reads them as clear. */
+#define REL_GF_DATE_DISABLE      1039
+#define REL_GF_BIRTH_TALK_FIRST  566
+#define REL_GF_BIRTH_TALK_LAST   589
+static int rel_birth_talk_bit(uint32_t bit, int width)
+{
+    return width == 1 && bit >= REL_GF_BIRTH_TALK_FIRST && bit <= REL_GF_BIRTH_TALK_LAST;
+}
