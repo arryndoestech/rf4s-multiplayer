@@ -27,7 +27,7 @@ int  sharedfiles_install(void);                                      /* guest: h
 void sharedfiles_host_list(int peer);                                /* send M_SHARELIST (on connect) */
 void sharedfiles_host_request(int peer, const uint8_t *msg, int len);   /* queue an M_SHAREREQ's files */
 void sharedfiles_host_tick(void);                                    /* send one queued file per frame */
-void sharedfiles_peer_left(int peer);                                /* drop its queued files */
+void sharedfiles_peer_left(int peer);                                /* drop its queued files and its list */
 void sharedfiles_session_end(void);                                  /* drop every queued file */
 
 /* guest, inside the join (mp.c guest_join) */

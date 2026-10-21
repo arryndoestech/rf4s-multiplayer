@@ -156,8 +156,8 @@ static struct {
     int      state;
     uint8_t *armVm; int armBank;          /* a Volkanon scene started here (gate): its op 559 joins the lobby */
     uint8_t *vm; int bank;                /* FS_WAIT: the scene held at op 559 */
-    uint32_t t, toastAt, overSince;
-    int      go, refused, holder, seen;
+    uint32_t t, toastAt, overSince, aloneSince;   /* aloneSince: FS_WAIT without a synced session since */
+    int      go, refused, holder, seen, lost;
     uint8_t  joined, need, secs; uint16_t room; int first; uint32_t noteAt;   /* the last FES_LOBBY note */
 } s_fes;
 static int  s_fesOk;                      /* op 559's slot is ours: the lobby is on */
@@ -721,6 +721,7 @@ static int boss_intro(uint8_t *vm, const EvClass *c)
 #define LOBBY_MAX        (60 * 60)            /* host: the contest starts at the latest this long after the first joiner */
 #define LOBBY_GUEST_MAX  (LOBBY_MAX + 20 * 60) /* a joiner with no start from the host runs anyway (fail open) */
 #define LOBBY_NOTE       60                   /* host: lobby notes this often */
+#define LOBBY_ALONE      300                  /* a waiting player unsynced this long runs its contest alone */
 #define FES_RUN_MAX      (20 * 60 * 60)       /* host: a contest nobody reported done is forgotten */
 #define FES_NOSCENE      600                  /* the contest task never came up: over */
 #define FES_TOAST        240
@@ -903,7 +904,17 @@ static char __fastcall fes_op559(void *ctx, uint8_t *vm)
             fes_toast(b);
             return 0;   /* skipped: the talk ends with its RET */
         }
-        if (s_fes.go || !others() || elapsed(s_fes.t, LOBBY_GUEST_MAX)) {
+        /* A guest's resync (M_LOADED) takes it out of the host's lobby and leaves it unsynced for a moment:
+         * it joins again once synced, and runs alone only when the session stays away (before, the first
+         * unsynced frame started its contest at once, and a resync left it waiting the full 80 s) */
+        if (others()) {
+            s_fes.aloneSince = 0;
+            if (s_fes.lost) { s_fes.lost = 0; mp_log("events: festival lobby: synced again; joining again"); fes_send(EV_FES_JOIN); }
+        } else {
+            if (!s_fes.aloneSince) s_fes.aloneSince = now() | 1;
+            s_fes.lost = 1;
+        }
+        if (s_fes.go || (!others() && elapsed(s_fes.aloneSince, LOBBY_ALONE)) || elapsed(s_fes.t, LOBBY_GUEST_MAX)) {
             if (s_fes.go) fes_toast(bitcount(s_fes.joined) > 1 ? "The contest starts for everyone!" : "The contest starts!");
             else mp_log("events: festival lobby: %s; the contest starts here", others() ? "no start from the host" : "the session ended");
             fes_begin_run();
@@ -918,6 +929,7 @@ static char __fastcall fes_op559(void *ctx, uint8_t *vm)
         if (slot && *(const int32_t *)(slot + SLOT_KIND) == 1 && *(const int32_t *)(slot + SLOT_INDEX) == s_fes.armBank) {
             s_fes.state = FS_WAIT; s_fes.vm = vm; s_fes.bank = s_fes.armBank; s_fes.t = now();
             s_fes.go = 0; s_fes.refused = 0; s_fes.holder = -1; s_fes.toastAt = 0; s_fes.noteAt = 0;
+            s_fes.aloneSince = 0; s_fes.lost = 0;
             mp_log("events: festival contest: joining the lobby (room %u)", RF4V(uint16_t, RVA_g_currentRoomId));
             fes_send(EV_FES_JOIN);
             fes_wait_toast(1);
@@ -975,7 +987,7 @@ static void tick_fes(void)
         if (!vm || vm_state(vm) != 3 || !slot || *(int32_t *)(slot + SLOT_INDEX) != s_fes.bank || *(int32_t *)(slot + SLOT_KIND) != 1) {
             mp_log("events: festival lobby: the waiting scene went away");
             s_fes.state = FS_IDLE;
-            if (others()) fes_send(EV_FES_LEAVE);
+            if (others() || mp_is_host()) fes_send(EV_FES_LEAVE);   /* the host's own lobby too, even alone */
         }
     } else if (s_fes.state == FS_RUN) {
         uint8_t *vm = *(uint8_t **)(ctx_block() + CTX_VM);
@@ -986,7 +998,9 @@ static void tick_fes(void)
             if (!elapsed(s_fes.overSince, RELEASE_DELAY)) return;
             mp_log("events: festival contest over here");
             s_fes.state = FS_IDLE;
-            if (others()) fes_send(EV_FES_DONE);
+            /* the host tells its own lobby even when the guests have gone meanwhile: it stayed LB_RUN for
+             * 20 min and refused every later contest ("already started, Player 1") */
+            if (others() || mp_is_host()) fes_send(EV_FES_DONE);
         } else s_fes.overSince = 0;
     }
 }
@@ -1452,6 +1466,7 @@ void events_reset(void)
     memset(&s_def, 0, sizeof s_def);
     memset(&s_skip, 0, sizeof s_skip);
     memset(&s_bhold, 0, sizeof s_bhold);
+    memset(&s_bossRun, 0, sizeof s_bossRun);   /* its vm may not outlive the world: tick_skip would write into it */
     memset(s_tok, 0, sizeof s_tok);
     memset(s_replies, 0, sizeof s_replies);
     memset(&s_selfReply, 0, sizeof s_selfReply);
