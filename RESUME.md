@@ -2,8 +2,7 @@
 
 Branch `state-sync` (committed, not pushed; see `git log`). All agent branches are merged and
 their worktrees removed. Build clean, all offline tests pass (`tests\build_tests.bat`,
-`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-21-ec95f8c-11e4c47b.zip` (NOT installed; the game folder runs
-`f355476`). Since f355476 it adds: the open box kept through a resync; the brainstorm round (5 agents,
+`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-21-ec95f8c-11e4c47b.zip` (installed into the game folder 2026-10-21). Since f355476 it adds: the open box kept through a resync; the brainstorm round (5 agents,
 merged): story / town-event / request scene fights shared from the scene's PC and no room handoff mid-scene
 (the Yokmir orc bug, `MON_VER` 9, `MK_WANT`), seal doors wait for the authority; romance, marriage and
 children host-only for guests (`relations.c`, §10c), friendship as one host-wins unit; shared shop random
