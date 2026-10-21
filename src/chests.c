@@ -32,11 +32,11 @@
  *
  * Liftable map objects (DESIGN.md section 5 "Liftable map objects"): every object with the carriable
  * status bit 0x2000000 that a map spawns: crates (type 53, MapEntity_SpawnTreasure; f9 = 1 adds status
- * 0x1000000, the metal ones, 30 of them, none with a flag) and the theatre tables and chairs (types
+ * 0x1000000, the "f9 crates", 30 of them, none with a flag) and the theatre tables and chairs (types
  * 64..66, MapEntity_InitFlagGatedTreasure +0x1512B0, chars 1064..1066, 17 in MAP_DUNG_C02, no flag).
  * WorldObject_OnBreakDropLoot lifts them (E8 Player_PickUpOrCarry at +0x1663FB); a thrown or dropped
  * one always breaks where it lands (Projectile_TickPhysicsAndLanding: impact puff, Actor_OnLanded:
- * Actor_TickKnockdownRecover -> Actor_OnDefeatedCleanup, a metal crate Actor_TickWaterFloatingState).
+ * Actor_TickKnockdownRecover -> Actor_OnDefeatedCleanup; an f9 crate Actor_TickWaterFloatingState, no loot).
  * Each is known on every PC by room, place and key {char, spawn x, spawn y} (the same map record):
  * - the lift goes through the host (lift_hook on +0x1663FB): first claim wins (lift_logic.h), a guest's
  *   press only sends kind 5, the host answers kind 6, and the guest lifts from its tick under the
@@ -95,7 +95,7 @@ void mp_monster_send(int reliable, const void *msg, int len);
 #define T_DESTROY   0x50
 #define CHAR_TREASURE 143
 #define SF_CARRY    0x2000000  /* a crate (carry / throw object) */
-#define SF_METAL    0x1000000  /* a metal crate (MOBJ f9): lifting it plays SFX_CHEST and sets +568 0x80000 */
+#define SF_F9CRATE  0x1000000  /* a crate with MOBJ f9 = 1: lifting it plays SFX_CHEST and sets +568 0x80000 */
 #define SF_AIRBORNE 0x4000     /* player status: in the air (no lift) */
 #define A_FLAGS568  568
 #define A_INNER     0x1A8
@@ -703,7 +703,7 @@ static void claim_tick(void)
     }
     if (ok) {
         s_claim.active = 0;
-        if (AT(uint32_t, a, A_STATUS) & SF_METAL) {   /* what the game does first for a metal crate */
+        if (AT(uint32_t, a, A_STATUS) & SF_F9CRATE) {   /* what the game does first for an f9 crate */
             ((void (__fastcall *)(uint32_t, int32_t, int32_t, float))RF4(RVA_Sfx_PlayAtWorldPos))(SFX_CHEST,
                 AT(int32_t, a, 0x58), AT(int32_t, a, 0x5C), 1.0f);
             AT(uint32_t, a, A_FLAGS568) |= 0x80000;

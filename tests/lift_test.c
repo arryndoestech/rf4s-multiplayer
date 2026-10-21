@@ -10,7 +10,7 @@ int main(void)
 {
     LiftHold t[LF_HOLDS];
     LiftGone g;
-    LiftKey crate = { 143, 210, 122 }, metal = { 143, 242, 122 }, chair = { 1066, 344, 336 };
+    LiftKey crate = { 143, 210, 122 }, f9crate = { 143, 242, 122 }, chair = { 1066, 344, 336 };
     uint32_t now = 1000;
     int i;
 
@@ -27,7 +27,7 @@ int main(void)
     /* the same key in another room or place is another object */
     CHECK(lf_claim(t, 301, 0, &crate, 2, now) == 1);
     CHECK(lf_claim(t, 300, 7, &crate, 2, now) == 1);
-    CHECK(lf_claim(t, 300, 0, &metal, 2, now) == 1);
+    CHECK(lf_claim(t, 300, 0, &f9crate, 2, now) == 1);
 
     /* only the holder releases */
     CHECK(!lf_release(t, 300, 0, &crate, 2));
@@ -54,13 +54,13 @@ int main(void)
     CHECK(!lf_refresh(t, 300, 0, &crate, 2, now + 5));
     CHECK(lf_holder(t, 300, 0, &crate, now + 5) == 0);
     /* a lift the host did not decide (refresh of a free object) takes it */
-    CHECK(lf_refresh(t, 300, 0, &metal, 2, now + 5));
-    CHECK(lf_holder(t, 300, 0, &metal, now + 5) == 2);
+    CHECK(lf_refresh(t, 300, 0, &f9crate, 2, now + 5));
+    CHECK(lf_holder(t, 300, 0, &f9crate, now + 5) == 2);
 
     /* a player who leaves frees everything it held */
     CHECK(lf_claim(t, 301, 0, &chair, 2, now + 6) == 1);
     CHECK(lf_drop_player(t, 2) == 2);
-    CHECK(lf_holder(t, 300, 0, &metal, now + 7) == -1 && lf_holder(t, 301, 0, &chair, now + 7) == -1);
+    CHECK(lf_holder(t, 300, 0, &f9crate, now + 7) == -1 && lf_holder(t, 301, 0, &chair, now + 7) == -1);
     CHECK(lf_holder(t, 300, 0, &crate, now + 7) == 0);
 
     /* a full table refuses (nothing is lifted twice) */
@@ -73,8 +73,8 @@ int main(void)
     lf_gone_place(&g, 300, 0);
     CHECK(lf_gone_add(&g, 300, 0, &crate));
     CHECK(!lf_gone_add(&g, 300, 0, &crate));
-    CHECK(!lf_gone_add(&g, 301, 0, &metal));          /* another place: not this PC's */
-    CHECK(lf_gone_has(&g, 300, 0, &crate) && !lf_gone_has(&g, 300, 0, &metal) && !lf_gone_has(&g, 301, 0, &crate));
+    CHECK(!lf_gone_add(&g, 301, 0, &f9crate));          /* another place: not this PC's */
+    CHECK(lf_gone_has(&g, 300, 0, &crate) && !lf_gone_has(&g, 300, 0, &f9crate) && !lf_gone_has(&g, 301, 0, &crate));
     lf_gone_place(&g, 300, 0);                         /* same place: kept */
     CHECK(lf_gone_has(&g, 300, 0, &crate));
     lf_gone_place(&g, 301, 0);
