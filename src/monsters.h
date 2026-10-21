@@ -45,8 +45,9 @@
 #pragma once
 #include <stdint.h>
 
-#define MON_VER        4       /* 3: MonMsgHdr.place, bosses (ids 12..15), maze floors, MonPresence.cell;
-                                  4: MK_VIS, MonEvent.flags, MHF_GRAB, maze run numbers (MonMazeRun.run, MsgPlace.in_*) */
+#define MON_VER        5       /* 3: MonMsgHdr.place, bosses (ids 12..15), maze floors, MonPresence.cell;
+                                  4: MK_VIS, MonEvent.flags, MHF_GRAB, maze run numbers (MonMazeRun.run, MsgPlace.in_*);
+                                  5: MonState.ailments (status conditions), MK_ITEM (thrown items' own effect) */
 #define MON_IDS        16      /* 0..9 = kill-list monsters, 10..11 = gates, 12..15 = bosses */
 #define MON_GATE_ID0   10
 #define MON_BOSS_ID0   12
@@ -56,7 +57,8 @@
 enum { MK_STATES = 1, MK_EVENT, MK_HIT, MK_ATTACK, MK_RESULT,
        MK_PRESENCE, MK_GATES, MK_HANDOFF, MK_TAME, MK_TAME_RESULT,
        MK_VIS,                     /* v4: species visual state of tracked monsters (MonVis) */
-       MK_EFFECT };                /* a tracked monster cast an effect (MonEffect): projectiles on mirrors */
+       MK_EFFECT,                  /* a tracked monster cast an effect (MonEffect): projectiles on mirrors */
+       MK_ITEM };                  /* v5: this player's thrown item hit a mirror (MonItem): used on the real monster */
 
 #pragma pack(push, 1)
 /* MK_EFFECT: Effect_ApplyByKindAndSpawn(monster, kind, level) on the authority, replayed on the mirror */
@@ -142,7 +144,10 @@ typedef struct {
     int16_t  rate_q8;    /* model +384, Q8 */
     uint16_t scale;      /* actor +0x88 scale_x, Q12 */
     int32_t  hp, hp_max; /* stats +0 / +8 */
-    uint32_t status;     /* stats +172 status_flags (informational) */
+    uint16_t status;     /* stats +172 status_flags, low 16 bits (informational) */
+    uint8_t  ailments;   /* v5: actor +0xB4 & 0x7F, the status conditions: 0x01 poison, 0x02 seal, 0x04 paralysis,
+                            0x08 sleep, 0x10 fatigue, 0x20 cold, 0x40 faint (the mirror shows 0x3F: the icon) */
+    uint8_t  reserved;
 } MonState;              /* 48 bytes */
 
 typedef struct {         /* an AttackInfo, both directions: player -> monster (MK_HIT), monster -> player (MK_ATTACK) */
@@ -231,6 +236,17 @@ typedef struct {
     uint32_t reserved;
 } MonTame;               /* 12 bytes */
 
+/* MK_ITEM (v5, to = the authority) = hdr + MonItem, reliable: an item this player threw touched a mirror.
+ * The authority runs what Combat_IsImmuneToHit's monster branch runs on its real monster (Item_UseOnActor,
+ * then the tame roll; a MK_TAME_RESULT goes back for ids 0..9); the thrower's PC spends the item. */
+typedef struct {
+    uint8_t  id, gen;
+    uint16_t giver_level;/* the thrower's stats +440 (the tame roll's level-gap term) */
+    uint32_t innate;     /* the item actor's +180 status word (Item_UseOnActor ORs it into the victim's) */
+    uint8_t  rec[28];    /* the item actor's +380 item record (u16 id | charges, +4 level, ...) */
+    uint32_t reserved;
+} MonItem;               /* 40 bytes */
+
 /* MK_TAME_RESULT (to = the giver) = hdr + MonTameResult, reliable */
 typedef struct {
     uint8_t  id, gen;
@@ -296,6 +312,7 @@ typedef char mon_gate_size_check[(sizeof(MonGate) == 120) ? 1 : -1];
 typedef char mon_place_size_check[(sizeof(MsgPlace) == 40) ? 1 : -1];
 typedef char mon_vis_size_check[(sizeof(MonVis) == 20) ? 1 : -1];
 typedef char mon_event_size_check[(sizeof(MonEvent) == 16) ? 1 : -1];
+typedef char mon_item_size_check[(sizeof(MonItem) == 40) ? 1 : -1];
 
 /* ---------------------------------------------------------------- API (mp.c) */
 /* Once, after pvp_install() and puppet_install(). msg_type = the proto enum value M_MONSTER that
