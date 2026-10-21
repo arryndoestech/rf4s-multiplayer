@@ -35,8 +35,8 @@
  * The villager actor's post-tick and destroy pointers are swapped at runtime, and the schedule task's
  * tick while a remote player talks to the authority's villager. Patched (chat_install, every site
  * byte-checked): the four greeting/chat calls of the schedule AI and the sound/emote calls inside them
- * (E8 call targets), the greeting's gesture call (a mirror's own greeting), and six "is X here" script-op
- * slots of g_sceneActionHandlerTable. When this PC starts to drive a followed villager, its schedule is
+ * (E8 call targets), the greeting's gesture call (a mirror's own greeting), six "is X here" and four
+ * "where is X" script-op slots of g_sceneActionHandlerTable (226-228, 339; 338 is one of the six). When this PC starts to drive a followed villager, its schedule is
  * re-planned from where it stands (replan: Npc_ApplyScheduleState, the game's own re-plan). */
 #include <windows.h>
 #include <string.h>
@@ -1227,8 +1227,8 @@ static void events_tick(int fok)
  * this PC's own runs (mp_local_scene(0): a plain villager talk, primary banks < 48 or > 224): a scene here
  * puts every villager into PASS (shown), so there they count as before. Only 1 -> 0, never the reverse;
  * id 0 is the spouse in 257/258/338 (resolved as they do, spouse_id) and no villager in 240/241/282. The
- * map-id answers (op 338's vm +68, ops 226-228 and 339) are unchanged: the right answer for a villager
- * hidden here is the authority's room for it, which is not streamed. */
+ * map-id answers (op 338's vm +68, ops 226-228 and 339) come from another PC's view for a villager hidden
+ * here (rooms_swap, below). */
 typedef char (__fastcall *OpFn)(void *ctx, uint8_t *vm);
 static OpFn s_hereOrig[sizeof k_hereOps / sizeof k_hereOps[0]];
 static uint32_t s_hereLogAt;
@@ -1256,11 +1256,209 @@ static uint32_t spouse_id(void)
     return (uint32_t)v;
 }
 
+/* ---------------------------------------------------------------- "where is X" script checks (NK_ROOMS)
+ * GetActorMapId (op 226, Script_VMOp_QueryNpcScheduleId +0x1FD930: rooms below 0x40 rounded down to a
+ * multiple of 4), IsActorInMap (227/228, ScriptVM_Op_QueryNpcCurrentScheduleIsOneOf +0x1FD9F0: compared
+ * against a list; id 22 = the child), op 338's vm +68 and GetNpcCurrentMap (339,
+ * Script_VMOp_GetNpcCurrentScheduleId +0x203C70: the season added below 0x40 except in winter) all read
+ * Npc_GetCurrentScheduleId (+0x227230): record +64 actor's room +0x54 (>= 872: the player's room), else
+ * record room +188. A villager hidden here (MODE_HIDE) has an actor here, so they answered "this map"
+ * although the players here do not see it. Each PC sends its own view (NK_ROOMS: the getter's value per
+ * villager, which ones it shows on its map and which are in its party); the host relays the guests'. For a
+ * villager hidden here the answer is taken, in this order, from: a PC that has it in its party (it is with
+ * that player), a PC that shows it on its map (the players there see it), the schedule view of this map's
+ * authority (whose absence this PC mirrors), the host's schedule view (the world's). Each PC's schedule
+ * runs from the shared clock, so these mostly agree; the first two are what some player actually sees.
+ * Applied by writing that room into the hidden villager's actor +0x54 around the original handler and
+ * putting the old value back right after (rooms_swap / rooms_unswap, game thread), so the game's own code
+ * does the rounding, the season, the child and spouse ids and the list compare. Only with a table not
+ * older than ROOMS_STALE, only while no scene of this PC's own runs (mp_local_scene(0); a scene here shows
+ * every villager, PASS, so none is hidden), only the getter's actor branch (byte-checked); otherwise the
+ * answer is the game's own. */
+#define NPC_RVA_Npc_GetCurrentScheduleId          0x227230
+#define A_ROOM         0x054      /* u32 the actor's room (Npc_GetCurrentScheduleId: >= 872 means the player's room) */
+#define ROOMS_EVERY    60         /* ticks between NK_ROOMS sends */
+#define ROOMS_GAP      20         /* on change, at most this often */
+#define ROOMS_STALE    180        /* a table not refreshed this long is not used */
+/* Npc_GetCurrentScheduleId +0x22724E: mov rax,[rcx+40h]; test rax,rax; jz; mov eax,[rax+54h]; cmp eax,368h; jl */
+static const uint8_t s_sigSchedId[18] = { 0x48,0x8B,0x41,0x40,0x48,0x85,0xC0,0x74,0x50,0x8B,0x40,0x54,0x3D,0x68,0x03,0x00,0x00,0x7C };
+static const struct { uint16_t op; uint32_t rva; } k_mapOps[] = {
+    { 226, 0x1FD930 },                      /* GetActorMapId (Script_VMOp_QueryNpcScheduleId) */
+    { 227, 0x1FD9F0 }, { 228, 0x1FD9F0 },   /* IsActorInMap (ScriptVM_Op_QueryNpcCurrentScheduleIsOneOf) */
+    { 339, 0x203C70 },                      /* GetNpcCurrentMap (Script_VMOp_GetNpcCurrentScheduleId) */
+};
+static struct { NpcRooms r; uint32_t rx; uint8_t valid; } s_rooms[4];   /* per player: its newest table */
+static NpcRooms  s_roomsMine;
+static uint32_t  s_roomsSentAt;
+static uint16_t  s_roomsSeq;
+static int       s_okRooms;           /* the getter reads actor +0x54 as expected: answers may be swapped */
+static uint32_t  s_roomsLogAt;
+static uint64_t my_party_mask(void);
+
+static int rooms_fresh(int p)
+{
+    return p >= 0 && p < 4 && p != me() && s_rooms[p].valid && s_tick - s_rooms[p].rx < ROOMS_STALE;
+}
+
+/* this PC's view of every villager (what Npc_GetCurrentScheduleId answers here), minus the ones the sync hides */
+static void rooms_build(NpcRooms *o)
+{
+    uint8_t **pa = party();
+    int c, k;
+    memset(o, 0, sizeof *o);
+    o->who = (uint8_t)me();
+    for (c = 0; c < NPC_CHARS; c++) o->room[c] = NPC_ROOM_UNKNOWN;
+    for (k = 1; k <= 2; k++) {   /* party: the companion actor is where this player is */
+        uint8_t *a = pa[k];
+        uint32_t ch, v;
+        if (!a || task_killed(a) || !(AT(uint32_t, a, A_STATUS) & SF_PARTY)) continue;
+        ch = AT(uint32_t, a, A_CHAR);
+        v = AT(uint32_t, a, A_ROOM);
+        if (ch == 0 || ch >= NPC_CHARS || v >= 872) continue;
+        o->party |= 1ull << ch;
+        o->room[ch] = (uint16_t)v;
+    }
+    for (c = 1; c < NPC_CHARS; c++) {
+        uint8_t *r = record(c), *a;
+        uint32_t v;
+        Hook *h;
+        if (!r || (o->party & (1ull << c))) continue;
+        a = AT(uint8_t *, r, R_ACTOR);
+        if (a) {
+            uint8_t *node = AT(uint8_t *, a, A_NODE);
+            if (task_killed(a)) continue;   /* being removed */
+            h = hook_of(a);
+            if (h && !h->orphan && h->mode == MODE_HIDE) continue;   /* hidden by the sync here: this view is the one to correct */
+            v = AT(uint32_t, a, A_ROOM);
+            if (v >= 872) continue;
+            if (town_actor(c) == a && !remote_party(c) && !(AT(uint32_t, a, A_CONTROL) & 4) && !(node && (AT(uint32_t, node, N_FLAGS) & 1)))
+                o->shown |= 1ull << c;
+        } else {
+            v = AT(uint16_t, r, R_ROOM);
+        }
+        o->room[c] = (uint16_t)v;
+    }
+}
+
+static void rooms_send(const NpcRooms *body)
+{
+    uint8_t buf[sizeof(NpcMsgHdr) + sizeof(NpcRooms)];
+    fill_hdr((NpcMsgHdr *)buf, NK_ROOMS, NPC_NOBODY, 0);
+    memcpy(buf + sizeof(NpcMsgHdr), body, sizeof *body);
+    mp_npc_send_all(buf, sizeof buf);   /* guest: to the host; host: to every synced guest */
+}
+
+static void rooms_tick(int session)
+{
+    NpcRooms now;
+    if (!session) { memset(s_rooms, 0, sizeof s_rooms); return; }
+    if (!field_ok() || s_tick % 10 != 0) return;
+    rooms_build(&now);
+    now.seq = s_roomsSeq;
+    if (s_tick - s_roomsSentAt >= ROOMS_EVERY || (memcmp(&now, &s_roomsMine, sizeof now) && s_tick - s_roomsSentAt >= ROOMS_GAP)) {
+        now.seq = ++s_roomsSeq;
+        s_roomsMine = now;   /* compared with the next build, which carries this seq */
+        rooms_send(&now);
+        s_roomsSentAt = s_tick;
+    }
+}
+
+static void on_rooms(int from, const uint8_t *msg, int len)
+{
+    const NpcRooms *b = (const NpcRooms *)(msg + sizeof(NpcMsgHdr));
+    int who;
+    if (len < (int)(sizeof(NpcMsgHdr) + sizeof *b)) return;
+    who = b->who;
+    if (who >= 4 || who == me()) return;
+    if (me() == 0 ? (from != who || from == 0) : from != 0) return;   /* a guest's own to the host; the host's (own or relayed) to a guest */
+    if (s_rooms[who].valid && s_tick - s_rooms[who].rx < ROOMS_STALE && (int16_t)(b->seq - s_rooms[who].r.seq) <= 0) return;   /* older */
+    s_rooms[who].r = *b;
+    s_rooms[who].rx = s_tick;
+    s_rooms[who].valid = 1;
+    if (me() == 0) rooms_send(b);   /* relay to every guest (the sender ignores its own) */
+}
+
+/* villager c's room from another PC's view (see above), -1 = not known; *src = whose view */
+static int remote_room(int c, int *src)
+{
+    int p, pass, m = me();
+    uint64_t bit = 1ull << c;
+    for (pass = 0; pass < 2; pass++)
+        for (p = 0; p < 4; p++)
+            if (rooms_fresh(p) && ((pass ? s_rooms[p].r.shown : s_rooms[p].r.party) & bit) && s_rooms[p].r.room[c] != NPC_ROOM_UNKNOWN) { *src = p; return s_rooms[p].r.room[c]; }
+    if (s_role == 2 && rooms_fresh(s_src) && s_rooms[s_src].r.room[c] != NPC_ROOM_UNKNOWN) { *src = s_src; return s_rooms[s_src].r.room[c]; }
+    if (m != 0 && rooms_fresh(0) && s_rooms[0].r.room[c] != NPC_ROOM_UNKNOWN) { *src = 0; return s_rooms[0].r.room[c]; }
+    return -1;
+}
+
+typedef struct { uint8_t *a; uint32_t was; uint16_t c, room; int8_t src; } RoomSwap;
+
+/* every villager hidden here with a known remote room: actor +0x54 = that room, until rooms_unswap */
+static int rooms_swap(RoomSwap *sw)
+{
+    int c, n = 0;
+    if (!s_okRooms || !mp_others_present() || mp_local_scene(0)) return 0;
+    __try {
+        for (c = 1; c < NPC_CHARS; c++) {
+            int v, src = -1;
+            uint8_t *a;
+            if (!npcs_villager_hidden((uint16_t)c) || (v = remote_room(c, &src)) < 0) continue;
+            a = AT(uint8_t *, record(c), R_ACTOR);
+            sw[n].a = a;
+            sw[n].was = AT(uint32_t, a, A_ROOM);
+            sw[n].c = (uint16_t)c;
+            sw[n].room = (uint16_t)v;
+            sw[n].src = (int8_t)src;
+            n++;
+            AT(uint32_t, a, A_ROOM) = (uint32_t)v;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        while (n-- > 0) AT(uint32_t, sw[n].a, A_ROOM) = sw[n].was;
+        n = 0;
+    }
+    return n;
+}
+
+static void rooms_unswap(const RoomSwap *sw, int n, uint16_t op, const uint8_t *vm)
+{
+    uint32_t c = 0;
+    int i;
+    for (i = n - 1; i >= 0; i--) AT(uint32_t, sw[i].a, A_ROOM) = sw[i].was;
+    if (!n || s_tick - s_roomsLogAt < 60) return;
+    __try { if (!op_arg(vm, 0, &c)) c = 0; if (c == 0 && op == 338) c = spouse_id(); } __except (EXCEPTION_EXECUTE_HANDLER) { c = 0; }
+    for (i = 0; i < n; i++)
+        if (sw[i].c == c) {
+            s_roomsLogAt = s_tick;
+            mp_log("npcs: script op %u: villager %u is hidden here (room %u); answered with room %u from player %d's view",
+                   op, c, room_id(), sw[i].room, sw[i].src + 1);
+            break;
+        }
+}
+
+static OpFn s_mapOrig[sizeof k_mapOps / sizeof k_mapOps[0]];
+static char map_call(int i, void *ctx, uint8_t *vm)
+{
+    RoomSwap sw[NPC_CHARS];
+    int n = rooms_swap(sw);
+    char r;
+    __try { r = s_mapOrig[i](ctx, vm); }
+    __finally { rooms_unswap(sw, n, k_mapOps[i].op, vm); }
+    return r;
+}
+static char __fastcall map_226(void *c, uint8_t *v) { return map_call(0, c, v); }
+static char __fastcall map_227(void *c, uint8_t *v) { return map_call(1, c, v); }
+static char __fastcall map_228(void *c, uint8_t *v) { return map_call(2, c, v); }
+static char __fastcall map_339(void *c, uint8_t *v) { return map_call(3, c, v); }
+
 static char here_call(int i, void *ctx, uint8_t *vm, uint32_t first)
 {
-    char r = s_hereOrig[i](ctx, vm);
+    RoomSwap sw[NPC_CHARS];
+    int n = k_hereOps[i].op == 338 ? rooms_swap(sw) : 0;   /* 338's vm +68 (its map) and its compare with the player's room */
+    char r;
     uint32_t k, c;
     int spouse0 = k_hereOps[i].op == 257 || k_hereOps[i].op == 258 || k_hereOps[i].op == 338;   /* 240/241/282: id 0 = no villager */
+    __try { r = s_hereOrig[i](ctx, vm); }
+    __finally { rooms_unswap(sw, n, k_hereOps[i].op, vm); }
     if (!s_okHere || !vm || AT(uint32_t, vm, 64) != 1 || !mp_others_present() || mp_local_scene(0)) return r;
     __try {
         for (k = first; op_arg(vm, k, &c); k++) {
@@ -1322,6 +1520,20 @@ static void chat_install(void)
     s_okHere = ok > 0;
     if (ok != (int)(sizeof k_hereOps / sizeof k_hereOps[0])) mp_log("npcs: \"is X here\" op hooks %d/%d", ok, (int)(sizeof k_hereOps / sizeof k_hereOps[0]));
     s_okSpouse = !memcmp(RF4(NPC_RVA_GameFlags_ReadField), s_sigReadField, sizeof s_sigReadField);
+    /* "where is X": the answers for villagers hidden here come from the other PCs' NK_ROOMS (rooms_swap) */
+    s_okRooms = !memcmp(RF4(NPC_RVA_Npc_GetCurrentScheduleId + 0x1E), s_sigSchedId, sizeof s_sigSchedId);
+    if (!s_okRooms) mp_log("npcs: Npc_GetCurrentScheduleId at +%X has unexpected bytes; \"where is X\" answers stay this PC's own", NPC_RVA_Npc_GetCurrentScheduleId);
+    else {
+        static void *const mapFn[] = { (void *)map_226, (void *)map_227, (void *)map_228, (void *)map_339 };
+        for (i = 0, ok = 0; i < (int)(sizeof k_mapOps / sizeof k_mapOps[0]); i++) {
+            uint64_t expect = (uint64_t)(uintptr_t)RF4(k_mapOps[i].rva), with = (uint64_t)(uintptr_t)mapFn[i];
+            char what[48];
+            s_mapOrig[i] = (OpFn)RF4(k_mapOps[i].rva);
+            wsprintfA(what, "script op %u handler", k_mapOps[i].op);
+            if (patch_bytes(NPC_RVA_SceneActionTable + 8u * k_mapOps[i].op, (const uint8_t *)&expect, (const uint8_t *)&with, 8, what)) ok++;
+        }
+        mp_log("npcs: \"where is X\" answers for villagers hidden here: ops 226-228/339 %d of 4 wrapped, op 338 %s", ok, s_okHere ? "wrapped" : "not wrapped");
+    }
     mp_log("npcs: greetings/chats %s, sent %s, mirror player's own greeting %s, \"is X here\" checks %s (spouse id 0 %s)",
            s_okChat ? "local off on mirrors" : "unchanged", s_okCap ? "on" : "off", s_okGreetLocal ? "on" : "off",
            s_okHere ? "on" : "off", s_okSpouse ? "resolved" : "not looked at");
@@ -1897,6 +2109,7 @@ void npcs_tick(void)
     }
     session = mp_others_present();
     party_tick(session);
+    rooms_tick(session);
     if (!session) {
         int i, any = 0;
         for (i = 0; i < MAX_HOOK; i++)
@@ -1938,6 +2151,7 @@ void npcs_on_message(int from_player, const uint8_t *msg, int len)
     switch (h->kind) {
     case NK_PARTY:  on_party(from_player, msg, len); return;
     case NK_OWNERS: on_owners(from_player, msg, len); return;
+    case NK_ROOMS:  on_rooms(from_player, msg, len); return;
     default: break;
     }
     if (h->room != room_id() || h->place != monsters_place_key()) return;   /* another place */
@@ -1975,6 +2189,7 @@ void npcs_forget_player(int player)
     if (player == s_src) stream_reset(-1);
     if (me() == 0 && player != 0) host_party_update(player, 0, s_pseq[player]);
     if (me() != 0 && player == 0) { s_ownersValid = 0; memset(s_owner, NPC_NOBODY, sizeof s_owner); }
+    s_rooms[player].valid = 0;
 }
 
 int npcs_villager_hidden(uint16_t c)
