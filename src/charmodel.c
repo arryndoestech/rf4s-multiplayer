@@ -77,6 +77,9 @@
 #define CM_RVA_g_minimapTask                0xE95C50  /* work +168 = this player's icon widget */
 #define CM_RVA_Minimap_SetIconSpriteAndScale 0x139C60 /* (unused, icon) */
 #define CM_RVA_StatusFaceIconSite           0x68848   /* StatusWindow_SpawnPlayerFaceIcon (+0x68790): add ecx, 0FC1h; mov [rax+4], ecx */
+#define CM_RVA_EmotePortrait_SetPosition    0x1D83B0  /* (portrait, x, y): body/face widget positions, face offset and pivot by row and slot */
+#define CM_RVA_g_saveConfigFlags            0xE704B0  /* bit 0x40: Newlywed mode (E-mote portraits) */
+#define CM_ARC_EMO_SHY                      2145      /* rom:/effect/tex/emo_SHY_<row>: ActionConstructor_Action186 loads 2145 + row */
 
 #define CM_ARC_NPC_PARAM    14812   /* rom:/param/rf3NpcParam.bin: record = data + 308*id + 28 */
 #define CM_ARC_NPC_NAMES    16369   /* rom:/textAndData/text/rf3TxtNpc_split2_1 (.jpn id; the game swaps the locale), entry = char id */
@@ -876,12 +879,23 @@ static void map_portrait(uint32_t *slot, uint32_t *face, uint32_t *state, void *
 /* EmotePortrait_Show's story-mode compose (call +0x1D8C53; the save menu calls ComposeContent itself with a
  * gender and is not affected). Slot 0 is this PC's player (dialogue, the player's own shop line); every
  * other slot (the villager talking) passes through. Newlywed mode's E-mote portraits do not come here. */
+/* the player's portrait (slot 0) is swapped for the costume's now: a costume with art, this PC's own player,
+ * story mode (Newlywed mode draws E-mote portraits by row, which are left alone), and the portrait object (if
+ * any) without the save menu's gender override (+100) and without an E-mote player (+16) */
+static int portrait_swapped(const uint8_t *portrait)
+{
+    uint8_t *a;
+    if (!s_portraitHooked || s_portraitOff || !s_ok || !s_cur || !s_entry || !s_entry->pslot || s_suspended) return 0;
+    if ((a = party()[0]) == NULL || a != s_actor) return 0;
+    if (RF4V(uint32_t, CM_RVA_g_saveConfigFlags) & 0x40) return 0;
+    if (portrait && (AT(int32_t, portrait, 100) || AT(void *, portrait, 16))) return 0;
+    return 1;
+}
+
 static uint32_t __fastcall cm_portrait_compose(uint32_t slot, uint32_t face, uint32_t state, uint16_t *out, uint32_t gender, void *portrait)
 {
     uint32_t sl = slot, fc = face, st = state;
-    uint8_t *a;
-    if (!(uint8_t)slot && !(uint16_t)gender && !s_portraitOff && s_ok && s_cur && s_entry && s_entry->pslot
-        && !s_suspended && (a = party()[0]) != NULL && a == s_actor) {
+    if (!(uint8_t)slot && !(uint16_t)gender && portrait_swapped((const uint8_t *)portrait)) {
         __try {
             map_portrait(&sl, &fc, &st, portrait);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -891,6 +905,45 @@ static uint32_t __fastcall cm_portrait_compose(uint32_t slot, uint32_t face, uin
         }
     }
     return ((ComposeFn)RF4(CM_RVA_EmotePortrait_ComposeContent))(sl, fc, st, out, gender, portrait);
+}
+
+/* Everything else the portrait draws is placed by row and slot, not by the files it shows: the face sprite's
+ * offset on the body (+0x4DABA0 per row, EmotePortrait_ResolveOffsetWithPerCharOverrides +0x1D9280) and pivot
+ * (+0x4DA580 per row), the body's pivot for slots 4/6/17/20/21 and Margaret's x + 26 (EmotePortrait_SetPosition
+ * +0x1D83B0, which reads the slot from the portrait's +36), the spawn height (+0x4D58D8 per row,
+ * EmotePortrait_SpawnPositioned +0x1D8110), the mood icons' anchor (EmotePortrait_TickTask) and the blush
+ * overlay emo_SHY_<row> (ActionConstructor_Action186 +0xC5FE0). With only the files swapped, the costume's
+ * face square was drawn where the player's face sits. So, while the portrait is swapped: SetPosition runs with
+ * +36 = the costume's slot (put back after; +36 also identifies the speaker, so it stays 0 otherwise), and the
+ * row the other places ask for slot 0 is the costume's row. */
+static uint32_t __fastcall cm_portrait_row(uint32_t slot, void *portrait)
+{
+    if (!(uint16_t)slot && portrait_swapped((const uint8_t *)portrait)) return (uint32_t)s_entry->pslot + 1;
+    return ((RowFn)RF4(CM_RVA_EmotePortrait_ResolveSpriteRow))(slot, portrait);
+}
+
+/* the blush overlay file is 2145 + row: only rows that have one (emo_SHY_*; rows 28/29 run into other icons) */
+static uint32_t __fastcall cm_portrait_row_shy(uint32_t slot, void *portrait)
+{
+    uint32_t row = cm_portrait_row(slot, portrait);
+    if (row > 1 && !wcsstr(path_of(CM_ARC_EMO_SHY + row), L"emo_SHY_"))
+        row = ((RowFn)RF4(CM_RVA_EmotePortrait_ResolveSpriteRow))(slot, portrait);
+    return row;
+}
+
+typedef void (__fastcall *SetPosFn)(void *portrait, uint32_t x, uint32_t y);
+
+static void __fastcall cm_portrait_setpos(void *portrait, uint32_t x, uint32_t y)
+{
+    uint8_t *p = (uint8_t *)portrait;
+    if (p && !AT(uint16_t, p, 36) && portrait_swapped(p)) {
+        uint16_t sl = s_entry->pslot;
+        AT(uint16_t, p, 36) = sl;
+        ((SetPosFn)RF4(CM_RVA_EmotePortrait_SetPosition))(portrait, x, y);
+        if (AT(uint16_t, p, 36) == sl) AT(uint16_t, p, 36) = 0;
+        return;
+    }
+    ((SetPosFn)RF4(CM_RVA_EmotePortrait_SetPosition))(portrait, x, y);
 }
 
 /* the costume's face icons (0 = Lest/Frey): its own, else those of the person whose portrait it shows */
@@ -945,6 +998,30 @@ static void keep_icons(void)
  * "add ecx, 0FC1h; mov [rax+4], ecx" (ecx = 0 / -1 by gender -> face_PC01 / face_PC00) becomes a call of
  * this thunk + 4 nops: the same, with the costume's face icon when s_statusIcon is set. Only rcx/rdx
  * change; the rest of the function reads neither. */
+/* every EmotePortrait_SetPosition call (spawn, tick, shop, quest board, title) and the row calls of the spawn
+ * height, the mood icons and the blush overlay; all are E8 calls checked by hook_call. The costume portrait is
+ * turned on only when all of them are in place (a portrait half swapped is what this fixes). */
+static int install_layout_hooks(void)
+{
+    static const uint32_t posSites[8] = { 0x1D8285, 0x1D9B61, 0x3A7E6, 0x3A862, 0x3BF78, 0x3C01A, 0x15408B, 0x154139 };
+    static const uint32_t rowSites[2] = { 0x1D8232 /* SpawnPositioned: height */, 0x1D96A5 /* TickTask: mood icons */ };
+    const uint8_t *b;
+    int i;
+    for (i = 0; i < 8; i++) {   /* all checked before any is changed */
+        b = (const uint8_t *)RF4(posSites[i]);
+        if (b[0] != 0xE8 || b + 5 + *(const int32_t *)(b + 1) != (const uint8_t *)RF4(CM_RVA_EmotePortrait_SetPosition)) return 0;
+    }
+    for (i = 0; i < 3; i++) {
+        b = (const uint8_t *)RF4(i < 2 ? rowSites[i] : 0xC6121);
+        if (b[0] != 0xE8 || b + 5 + *(const int32_t *)(b + 1) != (const uint8_t *)RF4(CM_RVA_EmotePortrait_ResolveSpriteRow)) return 0;
+    }
+    for (i = 0; i < 8; i++)
+        if (!hook_call(posSites[i], CM_RVA_EmotePortrait_SetPosition, (void *)cm_portrait_setpos)) return 0;
+    for (i = 0; i < 2; i++)
+        if (!hook_call(rowSites[i], CM_RVA_EmotePortrait_ResolveSpriteRow, (void *)cm_portrait_row)) return 0;
+    return hook_call(0xC6121, CM_RVA_EmotePortrait_ResolveSpriteRow, (void *)cm_portrait_row_shy);
+}
+
 static void install_portrait_hooks(void)
 {
     const uint16_t *rows = (const uint16_t *)RF4(CM_RVA_g_portraitRows);
@@ -954,6 +1031,8 @@ static void install_portrait_hooks(void)
     if (memcmp(RF4(CM_RVA_EmotePortrait_ResolveSpriteRow), s_rowHead, sizeof s_rowHead)
         || rows[0] != 2371 || rows[1] != 2376 || rows[6] != 2457 || rows[7] != 2462 || !wcsstr(path_of(rows[1]), L"_face_"))
         mp_log("charmodel: portrait tables not as expected; dialogue shows your own portrait");
+    else if (!install_layout_hooks())
+        mp_log("charmodel: portrait layout sites not as expected; dialogue shows your own portrait");
     else if (hook_call(CM_RVA_PortraitComposeSite, CM_RVA_EmotePortrait_ComposeContent, (void *)cm_portrait_compose))
         s_portraitHooked = 1;
     s_iconsOk = !memcmp(RF4(CM_RVA_HudFaceIconRetarget), s_hudIconHead, sizeof s_hudIconHead)
