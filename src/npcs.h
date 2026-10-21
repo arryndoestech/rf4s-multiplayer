@@ -23,11 +23,17 @@
  * Parties: a villager in a player's party is that player's companion (companions.c shows it to the
  * others). The host keeps one owner per villager (NK_PARTY in, NK_OWNERS out); every PC hides its own
  * town copy of a villager another player owns; a PC that recruited a villager someone else already
- * owned sends it home with the game's own party removal (Companion_SyncToScene). */
+ * owned sends it home with the game's own party removal (Companion_SyncToScene).
+ *
+ * Scene cast (DESIGN.md section 10b, castrules.h): a villager a scene of this PC's own addresses is this
+ * PC's (the local game drives it) while the scene, its chain or a hold it left lasts; the host keeps one
+ * owner per villager (NK_CLAIM in, NK_CLAIMS out); the owner streams it to the players on its map even
+ * as a mirror (NK_STATES with NpcStatesHead.cast = 1), they show the owner's version, and nobody else can
+ * start a talk with it meanwhile. */
 #pragma once
 #include <stdint.h>
 
-#define NPC_VER        1
+#define NPC_VER        2       /* 2: scene cast (NK_CLAIM / NK_CLAIMS, cast streams, NSF_EMOTE) */
 #define NPC_CHARS      48      /* record table size; villagers are 1..47 */
 #define NPC_MAX_STATES 24      /* per NK_STATES message */
 
@@ -36,12 +42,15 @@ enum { NK_STATES = 1,          /* authority -> place, unreliable */
        NK_BUSY,                /* talker -> authority (to), reliable */
        NK_PARTY,               /* guest -> host, reliable: my party's villagers */
        NK_OWNERS,              /* host -> every guest, reliable: who has which villager */
-       NK_ROOMS };             /* guest -> host, host -> every guest (its own and each guest's), reliable: villager rooms */
+       NK_ROOMS,               /* guest -> host, host -> every guest (its own and each guest's), reliable: villager rooms */
+       NK_CLAIM,               /* guest -> host, reliable: the villagers my scenes hold (NpcClaim) */
+       NK_CLAIMS };            /* host -> every guest, reliable: one owner per claimed villager (NpcClaims) */
 
 /* NpcState.flags */
 #define NSF_HIDDEN     0x01    /* node hidden / control 0x4 (a script hid it) */
 #define NSF_LOOP       0x02    /* node flags 0x4: the clip loops */
-#define NSF_BUSY       0x04    /* talking with a player (busy_with), or held for one */
+#define NSF_BUSY       0x04    /* talking with a player (busy_with), or held for one, or in its scene */
+#define NSF_EMOTE      0x08    /* an emote balloon is up: actor +0x140 set and +0x23C bit 0x20 clear */
 
 #define NPC_NOBODY     0xFF
 
@@ -64,7 +73,9 @@ typedef struct {
     uint64_t roster;     /* bit c = villager c is on the map on the authority (streamed) */
     uint8_t  full;       /* 1 = every rostered villager is in this message */
     uint8_t  events;     /* NpcEvents after the states (0 from builds before 2026-10-21, whose receivers ignore them) */
-    uint8_t  reserved[2];
+    uint8_t  cast;       /* 0 = the place authority's stream; 1 = a scene owner's stream of the villagers it owns
+                            (sent while it is not the authority; its own tick clock, roster = those villagers) */
+    uint8_t  reserved;
 } NpcStatesHead;         /* 16 bytes */
 
 typedef struct {
@@ -136,6 +147,25 @@ typedef struct {
     uint64_t party;             /* bit c: in who's party (room = who's room) */
     uint16_t room[NPC_CHARS];   /* NPC_ROOM_UNKNOWN: no answer (no record, being removed, hidden by the sync on who's map) */
 } NpcRooms;              /* 116 bytes */
+
+/* NK_CLAIM (guest -> host) = hdr + NpcClaim: the villagers this PC's scenes hold now (castrules.h), on every
+ * change and every CLAIM_RESEND ticks; the host drops a guest's claims not refreshed for CLAIM_TIMEOUT.
+ * hdr.room = the sender's room. */
+typedef struct {
+    uint64_t mask;              /* bit c */
+    uint64_t active;            /* bit c: a scene of the sender runs with it now (not only a hold it left) */
+    uint16_t seq;
+    uint16_t reserved;
+    uint16_t room[NPC_CHARS];   /* villager c's room on the sender (actor +0x54, else record +188), claimed ones */
+} NpcClaim;              /* 116 bytes */
+
+/* NK_CLAIMS (host -> every guest) = hdr + NpcClaims, on change and every CLAIM_RESEND ticks. */
+typedef struct {
+    uint64_t active;            /* bit c: its owner's scene runs with it now (others cannot start a talk with it) */
+    uint8_t  owner[NPC_CHARS];  /* player index whose scene owns villager c, NPC_NOBODY none */
+    uint16_t vroom[NPC_CHARS];  /* villager c's room on its owner's PC */
+    uint16_t proom[4];          /* each player's room as of its last claim (0xFFFF unknown) */
+} NpcClaims;             /* 160 bytes */
 #pragma pack(pop)
 
 typedef char npc_hdr_size_check[(sizeof(NpcMsgHdr) == 12) ? 1 : -1];
@@ -144,6 +174,8 @@ typedef char npc_state_size_check[(sizeof(NpcState) == 40) ? 1 : -1];
 typedef char npc_owners_size_check[(sizeof(NpcOwners) == 56) ? 1 : -1];
 typedef char npc_event_size_check[(sizeof(NpcEvent) == 12) ? 1 : -1];
 typedef char npc_rooms_size_check[(sizeof(NpcRooms) == 116) ? 1 : -1];
+typedef char npc_claim_size_check[(sizeof(NpcClaim) == 116) ? 1 : -1];
+typedef char npc_claims_size_check[(sizeof(NpcClaims) == 160) ? 1 : -1];
 #define NPC_MSG_MAX (int)(sizeof(NpcMsgHdr) + sizeof(NpcStatesHead) + NPC_MAX_STATES * sizeof(NpcState) \
                           + NPC_MAX_EVENTS * sizeof(NpcEvent))   /* 1084 */
 typedef char npc_msg_size_check[(NPC_MSG_MAX <= 1188) ? 1 : -1];   /* NET_MAX_UNREL (net.h): NK_STATES is unreliable */
@@ -165,6 +197,10 @@ void npcs_forget_player(int player);
 /* companions.c: 1 = this PC's own town copy of villager c is hidden by the sync (another player has c
  * in its party, or the map authority does not have c on this map): show the remote companion. */
 int  npcs_villager_hidden(uint16_t c);
+
+/* Scene cast: player index whose scene owns villager c and drives it on this map now (this PC shows that
+ * player's version), else -1. For a "busy with Player N" check (talks are refused here by npcs.c). */
+int  npcs_scene_owner(uint16_t c);
 
 /* ---------------------------------------------------------------- needed (existing) */
 int  monsters_place_role(int *stream_from);   /* monsters.c: 0 off, 1 authority, 2 mirror (+ whose stream) */

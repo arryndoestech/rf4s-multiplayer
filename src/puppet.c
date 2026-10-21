@@ -1381,7 +1381,7 @@ int puppet_capture(PuppetState *o)
     __except (EXCEPTION_EXECUTE_HANDLER) { s_hpMode = PUPPET_HOLD_OFF; s_hpClip = 0; mp_log("puppet: fault in the hold pose; off"); }
     o->map = room_id();
     if (field_ok()) o->flags |= PST_IN_FIELD;
-    if (RF4V(void *, PUP_RVA_g_currentScene)) o->flags |= PST_BUSY;
+    if (RF4V(void *, PUP_RVA_g_currentScene) || mp_local_scene(0)) o->flags |= PST_BUSY;   /* scenecast: any scene but a plain talk (VM-only story scenes too) */
     if (AT(uint32_t, a, A_CONTROL_FLAGS) & CF_LEST) o->flags |= PST_LEST;
     node = AT(uint8_t *, a, A_NODE);
     model = AT(uint8_t *, a, A_MODEL);
