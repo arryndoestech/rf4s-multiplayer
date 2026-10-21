@@ -2,12 +2,17 @@
 [mp]
 ; off | host | guest
 mode=off
-; guest only: the host's IP address or name
+; guest only: the host's IP address or name, or the host's join code (F9 panel; DESIGN.md section 4)
 host=127.0.0.1
 ; UDP port (forwarded automatically when upnp=1; otherwise forward it by hand)
 port=47774
 ; host only: ask the router to forward the port (UPnP, then NAT-PMP); 0 = forward it by hand
 upnp=1
+; host, and a guest whose host= is a join code: STUN server (name:port) asked for this PC's public
+; address when hosting starts / the join starts, and every 30 s while hosting; empty = no join codes
+stun=stun.l.google.com:19302
+; optional relay (relay/rf4mp_relay.c) both sides reach, name:port (default port 47775); same on both
+relay=
 ; frames between shared-world updates (1 frame = 16.7 ms)
 sync_every=6
 ; host only: folders under Bundle whose files the guests load (';'-separated), e.g. an

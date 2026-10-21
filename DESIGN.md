@@ -74,7 +74,7 @@ Up to 4 players (the host and 3 guests) on separate PCs share one world over the
 
 ## 3. Session flow
 
-**Config.** `rf4mp.ini` next to RF4S.exe, section `[mp]`: `mode` (`off` / `host` / `guest` / `local`), `host`, `port` (default 47774), `upnp` (host, default 1), `storage` (optional base folder instead of the game's save folder, for test copies), `share_folders` (host: `;`-separated folders under `Bundle` whose files the guests load, default `mods\archipelago`; §3 Shared files), `sync_every` (frames between delta messages, default 6), `guest_id` (generated once, 64-bit hex), `name` (§15), `model` (§9), `ignore_version` (§3 Version check), and the HUD keys (§15). `RF4MP_<KEY>` environment variables override the ini. `[options]` holds the options (§14), `[fixes]` the fixes (§16). Logs: `rf4mp_host.log` / `rf4mp_guest.log` / `rf4mp_local.log` / `rf4mp_solo.log`.
+**Config.** `rf4mp.ini` next to RF4S.exe, section `[mp]`: `mode` (`off` / `host` / `guest` / `local`), `host` (an address, or the host's join code: §4 NAT punch-through and relay), `port` (default 47774), `upnp` (host, default 1), `stun` and `relay` (§4 NAT punch-through and relay), `storage` (optional base folder instead of the game's save folder, for test copies), `share_folders` (host: `;`-separated folders under `Bundle` whose files the guests load, default `mods\archipelago`; §3 Shared files), `sync_every` (frames between delta messages, default 6), `guest_id` (generated once, 64-bit hex), `name` (§15), `model` (§9), `ignore_version` (§3 Version check), and the HUD keys (§15). `RF4MP_<KEY>` environment variables override the ini. `[options]` holds the options (§14), `[fixes]` the fixes (§16). Logs: `rf4mp_host.log` / `rf4mp_guest.log` / `rf4mp_local.log` / `rf4mp_solo.log`.
 
 ### Join
 
@@ -193,8 +193,9 @@ Datagram (little-endian, at most 1,200 bytes):
 | ACK 6 | both | u32 next expected seq, u8 bits[64] (bit i: seq next+1+i arrived) |
 | PING 7 / PONG 8 | both | u64 sender clock (µs), every 250 ms; PONG echoes it (RTT) |
 | BYE 9 | both | arg = reason; the host also sends it to unknown addresses |
+| PUNCH 10 | h→g | token = the host's session, no body: opens the host's router for a guest's public endpoint (NAT punch-through, below); a guest only notes that it arrived |
 
-Reliable channel: one fragment sequence per direction and peer, a window of 512 fragments (~600 KB), selective acks, resend after the RTO (RFC 6298 estimate, 300 ms initial, 40 ms..3 s, per-packet backoff) or once three later fragments are acked, AIMD congestion window (initial 32, minimum 16, slow start, halved once per RTT on loss). Reliable messages up to 64 MB, delivered once and in order. A peer silent for 30 s is dropped. Internet play needs the host's UDP port reachable (see Port forwarding); relay or hole punching is future work.
+Reliable channel: one fragment sequence per direction and peer, a window of 512 fragments (~600 KB), selective acks, resend after the RTO (RFC 6298 estimate, 300 ms initial, 40 ms..3 s, per-packet backoff) or once three later fragments are acked, AIMD congestion window (initial 32, minimum 16, slow start, halved once per RTT on loss). Reliable messages up to 64 MB, delivered once and in order. A peer silent for 30 s is dropped. Internet play needs the host's UDP port reachable: directly, by port forwarding (below), by NAT punch-through, or through a relay (below).
 
 ### Session messages (`PROTO` 19)
 
@@ -304,6 +305,47 @@ After `net_host` succeeds the host calls `upnp_start(port, cfg.upnp, mp_log)`; i
 3. **Stop.** `mp_shutdown` → `upnp_stop`: signals the thread (≤ 2.5 s) and deletes the mapping from the calling thread; an interlocked state makes whichever side finishes last delete it. A mapping that could not be deleted expires with its lease.
 
 The F9 panel shows `upnp_join_address` (the address to give guests), `upnp_status` (mapped / not available / failed with the router's reason, e.g. 606 = UPnP off, 718 = port taken by another device) and `upnp_hint` (what to forward by hand; for a private external address, i.e. carrier-grade or double NAT, it says forwarding on this router cannot help). `upnp=0` skips the router but keeps the join address and hint. `tests/upnp_probe.exe [port] [hold_s]` runs the sequence against the real router; `--selftest` runs the parsers and a fake IGD on 127.0.0.1 (44 checks). On this development VM (VMware NAT) no router answers: "not available", as expected.
+
+### NAT punch-through and relay (`net.c`, `natproto.h`, `natpanel.cpp`, `relay/rf4mp_relay.c`)
+
+For a host whose router cannot be opened (UPnP off or refused, carrier-grade or double NAT, no access to the router). Direct addresses and UPnP work exactly as before; punching is used only when a guest's `host=` holds a join code, the relay only when `relay=` is set on both sides. Built 2026-10-21; offline test `tests/nat_test.c` (§17). Not verified in game.
+
+**Config** (`[mp]`, read by `load_config` → `net_set_nat`, before `net_host` / `net_connect`): `stun=name[:port]` (default `stun.l.google.com:19302`; port 3478 when none; empty = off, and no join codes unless a relay is set) and `relay=name[:port]` (default empty = off; port 47775 when none). **Requests to a third party:** the STUN server is contacted only by a host (when hosting starts, then every 30 s while it hosts, which keeps the router's mapping, and so the code, alive) and by a guest whose `host=` is a join code (during its join). Never in solo play, `mode=off`, `mode=local`, or by a guest with a plain address (the test checks this). A binding request is 20 bytes with a random transaction id; the server learns this PC's public address and nothing else. The relay is contacted only when set.
+
+**STUN** (RFC 5389): a binding request from the game socket itself, so the answer (XOR-MAPPED-ADDRESS; MAPPED-ADDRESS from old servers) is the public endpoint the router gives this very socket. 6 tries 0.5 s apart per round; a host that got no answer tries again after 60 s. Names are resolved on a helper thread (`resolver_thread`), never on the game thread. The net thread consumes the answer (`nat_intercept`) ahead of the transport.
+
+**Join code** (`natproto.h`): 12 bytes {0x10 | kind, IPv4, u16 port big-endian, u32 session, check byte = low byte of FNV-1a over the first 11} written as 20 Crockford base32 characters, `XXXXX-XXXXX-XXXXX-XXXXX` (case ignored, O read as 0, I and L as 1; a mistyped character is caught 255 times in 256). Kind 1 = the host's join code: its STUN endpoint (else what the relay saw) and its session (random per `net_host`). Kind 2 = a guest's reply code: its own endpoint and the host's session. A restarted host has a new session, so a reply code made from its old code is refused.
+
+**Punching.** The guest (`netc_connect` with a code in place of the host name; `port` is then ignored) sends its CONNECT to the code's endpoint every 250 ms as always; that opens the guest's router for the host. The host's router drops them until the host has sent to the guest: the host pastes the guest's reply code (shown in the guest's join window) into the F9 panel and presses "Let in" (`net_punch`), and the host sends `PUNCH` to that endpoint every 200 ms for up to 2 minutes, until the guest connects from it. Works through routers that keep one public port per socket (full, restricted and port-restricted cone NAT: most home routers); not through a symmetric NAT (a new public port per destination), which is what the relay is for.
+
+**Relay** (`relay/rf4mp_relay.c`; Windows `relay\build_relay.bat` → `build\rf4mp_relay.exe`, Linux `cc -O2 -o rf4mp_relay relay/rf4mp_relay.c`; run as `rf4mp_relay [port]`, default UDP 47775). A standalone program the players or a friend run on any machine both can reach (a VPS, or a PC with the port forwarded); nothing is hosted by us. The host registers its session (`R_HOST` every 0.5 s until answered, then every 15 s). A guest joining by code sends `R_JOIN`; the relay answers `R_JOINOK` and sends the host `R_PEER` with the guest's public endpoint, and the host punches to it at once (rendezvous: no reply code needed). When no direct link came up 4 s after `R_JOINOK`, the guest's peer-0 address becomes `240.0.0.0:1` and every datagram goes through the relay in `R_DATA`; the host sees each relayed guest at `240.0.x.y:1` (x.y = its channel; 240/4 is reserved and never a real peer). `wire()` wraps datagrams for such addresses, `nat_intercept()` unwraps `R_DATA` from the relay; the reliable channel, pings, timeouts and BYE run unchanged on top. The relay forwards only between a registered host and the guests that joined its session, holds 256 hosts and 1,024 guests, forgets an entry after 60 s of silence, and sees only the game's datagrams.
+
+Relay datagram (little-endian; endpoints in bodies are 6 bytes: IPv4 in network order, port big-endian):
+
+| Offset | Field |
+|---|---|
+| +0 | u32 magic `'RF4R'` |
+| +4 | u8 version (1) |
+| +5 | u8 type |
+| +6 | u16 channel |
+| +8 | u32 session (the join code's) |
+| +12 | body |
+
+| Type | Direction | Body |
+|---|---|---|
+| `R_HOST` 1 | host → relay | none: register or keep alive the session |
+| `R_HOSTOK` 2 | relay → host | the host's endpoint as the relay sees it |
+| `R_JOIN` 3 | guest → relay | none: join the session |
+| `R_JOINOK` 4 | relay → guest | channel = the guest's; the host's endpoint, the guest's endpoint |
+| `R_PEER` 5 | relay → host | channel = the guest's; the guest's endpoint (the host punches to it) |
+| `R_DATA` 6 | both | one transport datagram; host → relay names the guest's channel, relay → host the sender's; the relay finds a guest by its address |
+| `R_ERR` 7 | relay → both | channel = 1 the session is held by another address, 2 no host registered it, 3 the relay is full |
+
+**Link kind** (`net_link`): on the host, `NET_LINK_RELAYED` for a fake address, `NET_LINK_PUNCHED` when the guest came from a punch target, else `NET_LINK_DIRECT`; on a guest, relayed, punched (the host's `PUNCH` arrived before the ACCEPT) or direct.
+
+**UI.** Host, F9 panel, Session tab (`natpanel_draw`, under the port forwarding lines): "Join code: ..." with Copy, a field for a guest's reply code with Paste and "Let in" and what it did, one STUN / relay status line (`net_nat_line`), and "Links: Player 2 punched through, ..." ("direct (UPnP)" when `upnp.c` mapped the port). Guest: "Link to the host: ..." in the panel; while joining by code, the join window (`joinwin.c`, §3 Join) shows "Reply code for the host: ..." with a "Copy reply code" button and the status ("waiting for the host to open its router", "the host is opening its router", "trying through the relay"). Log lines: `net: STUN: this PC's public address is ...`, `net: punching to the guest at ...`, `net: relay: a guest at ... is joining`, `net: no direct link ...; going through the relay`, `net: peer N connected from ... (punched)`.
+
+**Limits.** IPv4 only. Players on one LAN should use the LAN address (a join code goes through the public address, which needs the router to hairpin). When the host's public port changes (the router dropped the mapping), the code changes (logged; the panel shows the new one). When the host's mapping toward the relay changes, the relay refuses the new registration (`R_ERR` 1) until the old entry expires (60 s). The guest's join still gives up after 120 s: the host has two minutes to enter the reply code. `rf4mp_relay.exe` is not in the release zip yet (`tools/make_release.py` is unchanged).
 
 ## 5. Shared world
 
@@ -1342,6 +1384,7 @@ HUD text is the panel font with `menu_size` taken out and `hud_size` put in (`hu
 - `tests/proto_test.c` (`build_tests.bat`): every message type belongs to one module, and the wire structs keep their sizes (a change there is a protocol change).
 - `tests/requests_test.c` (`build_tests.bat`): `requests_core.h` on plain arrays: the kill ring, its expiry into the event queue and the dispatch; a mirror's kill is skipped once, an own kill beside it counts, and a record whose kill vanished (map entry, queue reset) never swallows a later own kill.
 - `tests/relations_test.c` (`build_tests.bat`): relations_rules.h (§10c): the guest's em.bin answers, the guarded game-flag fields and their neighbours, the host's town-event banks, and the invite-menu recognition on a hand-built bank (entry, frame, row count, a forced menu, an EVAL in between, the bank's end). `tests/state_sync_test.c` also checks host-wins numbers (width 4): the host's value wins whole where per byte gave 0x1FC.
+- `tests/nat_test.c` (`build_nat_test.bat`, 56 checks, about 10 s): join codes (round trip, case, every single-character typo), STUN request / response parsing (the RFC 5769 XOR-MAPPED-ADDRESS bytes, MAPPED-ADDRESS, another transaction), relay headers; then on 127.0.0.1 a fake STUN server and the relay (`relay/rf4mp_relay.c` built with `RELAY_NO_MAIN`) with routers emulated in `net.c` (`netc_set_nat_sim`: `NATSIM_FILTER` drops datagrams from addresses the socket has not sent to, a port-restricted cone NAT; `NATSIM_RELAY_ONLY` lets nothing direct through): punching with a reply code (refused codes, link kinds both sides, 300 KB reliable + unreliable through the link), the relay fallback, the relay as rendezvous (no reply code), BYE through the relay, and a plain address that never asks the STUN server.
 - `tests/upnp_probe.c` (`build_upnp_probe.bat`): `--selftest` (parsers and a fake IGD, 44 checks), or the real router (§4).
 
 **`mode=local`** (§3): puppet echo 30 frames late, 32 units right; PvP hits on the echo; companion copies beside the echo; the echo named "Echo" in the HUD; shared monsters with `RF4MP_MON_ECHO`.
@@ -1406,7 +1449,7 @@ HUD text is the panel font with `menu_size` taken out and `hud_size` put in (`hu
 | S14 | Companion and mount puppets, barn suspension; `COMP_VER` 4: KO and emotes, status icons, HP bars, sounds, effects (visual only), boss companions | done; copies and suspension verified; v2..v4 built 2026-10-21, not verified in game |
 | S15 | Character models | done; verified locally |
 | S16 | Two-PC test | a first run 2026-10-20 (ground items, S18); the full test todo |
-| S17 | Relay or NAT punch; 3-player test; dedicated server (§19) | todo |
+| S17 | NAT punch-through with join codes, optional relay (§4); 3-player test; dedicated server (§19) | punch-through and relay built 2026-10-21, unit-tested (`nat_test`), not verified in game; the rest todo |
 | S18 | Shared ground items (sharing, copies, host-arbitrated pickup, expiry) | built 2026-10-20; first two-PC run 2026-10-20 (sharing and pickups worked; items left on a place diverged, fixed: entries outlive map changes, full-list reconcile after every full snapshot); the fix is not run in game; `GI_VER` 3 (host-arbitrated search spots), maze floor items and `killer_loot` kill drops built 2026-10-21, not verified in game |
 | S19 | Villagers (`npcs.c`): per-place stream, talk hold, parties; outfits, held items, greetings and chats from the authority, take-over re-plan, "is X here" / "where is X" (`NK_ROOMS`), minimap | built 2026-10-20, not run in game; the additions of 2026-10-21 not verified in game |
 | S20 | Barn and farm monsters follow the host's (`barnsync.c`, §8b); the place's lowest guest streams without the host, produce rolled once and shared; puzzle floor switches shared (§5 Puzzle switches) | built 2026-10-21, not verified in game |
@@ -1441,6 +1484,7 @@ HUD text is the panel font with `menu_size` taken out and `hud_size` put in (`hu
 22. **Built 2026-10-21, not verified in game** (each in its section): text chat (§15); the festival contest lobby (§13); villager outfits, held items, greetings and chats, take-over, "is X here" and "where is X" (§10b); scene-spawned monsters and shared monsters v5..v8 (§10); companions v2..v4 incl. boss companions (§8); the glove-grab carry pose and `PuppetState` v5, solid players and fixed-mask spells (§11); shared difficulty (§5); shared files and the save-folder redirect, Shift+F10 and window close leaving the session (§3); chests and crates (§5); shops, requests and orders (§5: shared random stock and daily visitor offer, kill-count requests once, order unlock bits, a guest's typhoon orders).
 23. **Romance and family** (§10c): to check in game on a guest: the invite menu, the ring, a date day, the host's wedding event, a child's birthday talk; open: the guest's daily traveller roll (`Town_BuildDailyGuestNpcRoster` on its map entry) can replace the host's travellers through `guest_roster`.
 24. **Puzzle switches** (§5 Puzzle switches): hold-down floor switches count every player's touch, switch frames and latches follow the flag, zone-2 flags 352, 353, 356..361 per PC; built 2026-10-21, not verified in game. Open: the Water Ruins two-lever race, the Rune Prana leave scenes that reset a room another player is still in.
+25. **NAT punch-through and relay** (§4): to check in game. (a) Host as usual: F9 shows a join code. Guest: `host=<the join code>`; its join window shows a reply code; the host pastes it and presses "Let in": the guest joins, F9 "Links: Player 2 punched through" (host) / "Link to the host: punched through" (guest). With UPnP mapped on the host the guest usually connects at once ("direct"). (b) Relay: run `build\rf4mp_relay.exe` on a reachable machine, `relay=<it>:47775` on both; the guest joins with the code and no reply code; F9 shows punched or "through the relay". (c) `host=` with a plain address and `stun=` set: the guest log has no STUN line.
 
 ## 19. Future: dedicated server (after everything runs)
 
@@ -1458,6 +1502,8 @@ Goal: a CLI server on a VPS, running 24/7, with time stopped while nobody is con
 ## 20. Structures touched
 
 Every RF4S.exe data structure, function and code site the mod uses. Offsets are bytes from the structure start. "→" = pointer. Files are under `src/`.
+
+The network layer (`net.c`, `upnp.c`, `natproto.h`, `natpanel.cpp`, `joinwin.c`, `relay/rf4mp_relay.c`) uses no RF4S.exe address; its wire formats are in §4.
 
 | Item | RF4S.exe+RVA | Offsets / bytes used | File |
 |---|---|---|---|
