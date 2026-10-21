@@ -249,6 +249,16 @@ static uint8_t **party(void)  { return (uint8_t **)RF4(NPC_RVA_g_playerActor); }
 static uint32_t gsf(void)     { return RF4V(uint32_t, NPC_RVA_g_globalGameStateFlags); }
 static uint16_t room_id(void) { return RF4V(uint16_t, NPC_RVA_g_currentRoomId); }
 static int scene_on(void)     { return RF4V(void *, NPC_RVA_g_currentScene) != NULL; }
+/* a script scene runs on this PC's scene VM (g_currentSceneContext +0xE3CB10, +8 -> VM, +0x70 state
+ * 2/3/4): story and tutorial scenes, talks. g_currentScene alone misses them. */
+static int vm_scene_on(void)
+{
+    uint8_t *vm = *(uint8_t **)((uint8_t *)RF4(0xE3CB10) + 8);
+    uint32_t st;
+    if (!vm) return 0;
+    st = AT(uint32_t, vm, 0x70);
+    return st >= 2 && st <= 4;
+}
 static int me(void)           { return mp_player_index(); }
 static int slot_of_player(int p) { int m = me(); return (p == 0 && m != 0) ? m : p; }
 
@@ -1063,7 +1073,9 @@ static void modes_tick(int role, int fok, uint16_t room)
         if (!fok) continue;   /* fade or arrival: keep whatever mode it has */
         if (remote_party(c) && !(s_busyChar == c) && !scene) mode = MODE_HIDE;
         else if (s_busyChar == c || scene) mode = MODE_PASS;   /* my talk / my cutscene: the local game drives it */
-        else if (role == 1 && ch->heldBy >= 0) { mode = MODE_HOLD; holdFor = ch->heldBy; }
+        /* not while this PC's own scene runs: a story scene that walks the villager (the Clorica
+         * tutorial) waited forever on a villager held for another player's talk (2026-10-21) */
+        else if (role == 1 && ch->heldBy >= 0 && !vm_scene_on()) { mode = MODE_HOLD; holdFor = ch->heldBy; }
         else if (follow) {
             if (s_roster & (1ull << c)) {
                 NpcState s; float at; uint32_t st; int br;
