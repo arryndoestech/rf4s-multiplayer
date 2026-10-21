@@ -2300,6 +2300,9 @@ static void __fastcall tick_hook(void *block)
         memset(s_peer, 0, sizeof s_peer);
         s_guestSynced = 0;
         set_title("Rune Factory 4 Special");
+        /* a guest's world is the host's (its copy cannot be saved here): back to the title, as when the
+         * host leaves (guest_leave_world_tick). The host keeps playing its own world solo. */
+        if (cfg.mode == MODE_GUEST && s_worldLoaded) { s_toTitle = 1; mp_log("Shift+F10 on a guest: back to the title (the world was the host's)"); }
     }
     if (s_tick % 3600 == 0)
         mp_log("frame %u: world %d arrived %d field %d gsf %08X slot %d synced %d", s_tick, (int)s_worldLoaded,
