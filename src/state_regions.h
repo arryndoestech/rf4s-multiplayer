@@ -103,6 +103,7 @@ static const uint8_t k_gameFlagsOwn[832] = {
     [138] = 0xFE, [139] = 0x07,                              /* REG_FES_2ND, REG_FES_3RD */
     [150] = 0xFE, [151] = 0xFF, [152] = 0xFF, [153] = 0x7F,  /* FLG_FES_ENTRY, REG_FES_WORK, _U6, _U9, REG_FES_1ST */
     [524] = 0x08,                                            /* zone-2 flag 99 */
+    [556] = 0xF3, [557] = 0x03,                              /* zone-2 flags 352, 353, 356..361 (worldobj: hold-down switches) */
 };
 
 static const ss_region_t g_state_regions[] = {
@@ -116,7 +117,15 @@ static const ss_region_t g_state_regions[] = {
      * the room it is in": every boss and arena entry sets it (SetFlagBit(99, 1)), every leave and
      * defeat scene clears it, and 33 maps' barriers (MOBJ type 48, f13 = 99) stand while it is set.
      * Shared, one player's fight raised the barriers in the other players' rooms and its leave
-     * dropped them under a fight (2026-10-20). */
+     * dropped them under a fight (2026-10-20).
+     * Per PC: zone-2 flags 352, 353 and 356..361 (bytes 556 0xF3, 557 0x03; worldobj 2026-10-21): two areas use them
+     * as hold-down switch flags with opposite rest states. The Sechs Territory pillar zones (MOBJ 63 on
+     * L43, L45..L49, L51..L54, L59) SET them every frame while nobody stands inside, the Floating Empire
+     * floor switches (MOBJ 46 on E43/E46/E72/E75/E92) CLEAR them every frame while nobody stands on them
+     * (Object_TickInteractiveFlagSyncAndScriptTrigger +0x14CE30), and entering E42/E45/E71/E73/E76/E90
+     * clears 352/353/356/357. 354 and 355 are chest-opened flags (L48 / L49) and stay shared. Shared, a player in one area and a player in the other rewrote each other's bits
+     * every frame. Each PC on a room computes them from every player's touch (world.c section 5), so
+     * the doors, blocks and pillars they gate still agree there. */
     { "game_flags", 0xE9E4B0, 1, SS_BITS, 0, 0, 0, 1, 0, 16, 832, 1, 0, 832, 0, 0, k_gameFlagsOwn },
 
     /* ---- calendar / clock / weather ---- */
