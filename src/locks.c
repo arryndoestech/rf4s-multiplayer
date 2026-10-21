@@ -28,6 +28,17 @@
 #define RVA_Op_TakeAny                  0x20FEC0
 #define CTX_MENU_ID                     25    /* g_currentSceneContext +25: pending OpenMenu id (u8) */
 #define CTX_OP_STATE                    56    /* +56 low 3 bits: 0 = op 375/376 not yet dispatched */
+/* op 659 MyShopAction = SakuraEvent_DispatchAction (+0x21E560): the Shop Box sales of 27 villager
+ * scenes. Sub-op (arg 1) 1 picks a random sellable slot of the shop box (page 10) into ctx +392 and
+ * returns its item id in vm +64 (0 = nothing: the scene says it wants nothing and ends); 2 / 8 price
+ * and haggle; 7 adds the price to g_playerGold, takes the quantity from that slot and clears ctx +392.
+ * The child branch of sub-op 1 (char 22/23 after the arg 2 27..47 -> actor char mapping) does not
+ * touch the box. The handler always returns 0. */
+#define OP_MYSHOP                       659
+#define RVA_Op_MyShop                   0x21E560
+#define CTX_ACTOR                       32    /* +32: the talking villager's actor (char id u16 at +8) */
+#define CTX_SHOP_PICK                   392   /* +392: the shop-box slot sub-op 1 picked */
+#define VM_RESULT                       64    /* vm +64: the op's result (reg0) */
 
 #define RVA_Inventory_CollectAllPages   0x48900
 #define RVA_Inventory_AddItemToPage     0x46640
@@ -74,6 +85,7 @@ typedef void    *(__fastcall *ToastFn)(void *parent, char altVtbl, float x, floa
 #define REPLY_UNUSED        120   /* a grant nobody picked up (the script went away) */
 #define TAKE_RETRY          30    /* op 428 re-asks this often while refused */
 #define MAX_DEPOSITS        128
+#define SALE_IDLE_FRAMES    10    /* no scene this long = the villager's Shop Box sale is over */
 
 #define CRAFT_MASK  (LK_BIT(LK_FRIDGE) | LK_BIT(LK_STORAGE) | LK_BIT(LK_WEAPONS) | LK_BIT(LK_WARDROBE) | LK_BIT(LK_TOOLS))
 #define TAKE_MASK   ((uint16_t)(LK_ALL & ~LK_BIT(LK_SHOPBOX)))   /* what op 428 scans */
@@ -97,6 +109,7 @@ static struct { int phase; int id; uint16_t mask; uint32_t t; int saw; int clear
 static uint32_t s_takeRetryAt;
 static int      s_takeNoticed;
 static uint16_t s_paused;                /* boxes whose sync region is paused for a resync (pause_tick) */
+static struct { int on; int clear; } s_sale;   /* a villager's Shop Box sale holds the shop box (myshop_hook) */
 
 /* host only */
 static int8_t   s_owner[16];             /* page index -> player (0 = host, 1..3 guests), -1 free */
@@ -110,7 +123,7 @@ static uint32_t s_testFrames, s_testDelay, s_testStart;
 static int      s_testArmed;
 static struct { uint8_t seq; uint16_t mask, granted; uint32_t at; int used; } s_selfReply;
 
-static OpFn      s_origOpen, s_origCal, s_origTake;
+static OpFn      s_origOpen, s_origCal, s_origTake, s_origShop;
 static CollectFn s_origCollect;
 static AddItemFn s_origAdd;
 
@@ -124,6 +137,7 @@ static int      others(void) { return mp_session_running() || (s_testBusy && mp_
 static int      active(void) { return mp_is_host() || others(); }   /* the host keeps its table even alone */
 
 int mp_world_ready(void);   /* mp.c */
+int mp_local_scene(int talkToo);
 int mp_guest_link_up(void);
 int mp_guest_in_host_world(void);
 /* Guest in the host's world, connected, not synced yet (its join or a resync): the full snapshot on
@@ -315,6 +329,11 @@ static int acquire_step(uint16_t need, int op, uint16_t *granted)
     return AQ_GRANTED;
 }
 
+/* The shop box can be held by a box screen and by a villager's sale at once (a screen opened from the
+ * sale's own scene); each release keeps what the other still needs. */
+static uint16_t sale_mask(void) { return (uint16_t)(LK_BIT(LK_SHOPBOX) & ~(s_menu.phase != MS_NONE ? s_menu.mask : 0)); }
+static void     menu_release(void) { schedule_release((uint16_t)(s_menu.mask & ~(s_sale.on ? LK_BIT(LK_SHOPBOX) : 0))); }
+
 /* ------------------------------------------------------------------ op 375 / 376: container screens */
 
 static char open_now(OpFn orig, void *ctx, void *vm)
@@ -355,7 +374,7 @@ static char menu_op(OpFn orig, void *ctx, void *vm, int argk)
     if (!(need = mask_for_menu(id, &any))) return orig(ctx, vm);
     if (s_menu.phase == MS_OPENING && s_menu.id == id) return open_now(orig, ctx, vm);
     if (s_menu.phase != MS_NONE) {   /* an older screen never reported closing: hand it back first */
-        schedule_release(s_menu.mask);
+        menu_release();
         s_menu.phase = MS_NONE;
     }
     if (resyncing()) {   /* no new boxes until the snapshot is in; a craft station opens with the bag only */
@@ -407,6 +426,55 @@ static char __fastcall take_any_hook(void *ctx, void *vm)
     s_takeNoticed = 0;
     r = s_origTake(ctx, vm);
     schedule_release(got);
+    return r;
+}
+
+/* ------------------------------------------------------------------ op 659: villagers buying from the Shop Box */
+
+/* A villager's purchase runs on whichever PC plays its scene: sub-op 1 picks a slot of this PC's copy
+ * of the shop box, sub-op 7 (dialogue and haggling later) takes the items and adds the price to the
+ * shared purse. Two PCs selling at once took the same items twice (the box bytes merge host-wins, the
+ * gold adds up), so one item was paid twice. Now sub-op 1 first gets the shop box lock, as a box screen
+ * does, and the sale keeps it until sub-op 7 has taken the items (or the scene ends without a sale);
+ * the release follows the box delta (RELEASE_DELAY), so the next seller picks from the updated box.
+ * Refused (the box is open or a villager buys on another PC), or no answer: sub-op 1 finds nothing,
+ * which the scenes already handle (the villager wants nothing today). */
+static char __fastcall myshop_hook(void *ctx, void *vm)
+{
+    int sub, who, res;
+    uint16_t got;
+    uint8_t *actor;
+    char r;
+    if (!vm_arg((const uint8_t *)vm, 1, &sub)) return s_origShop(ctx, vm);
+    if (sub == 7) {
+        r = s_origShop(ctx, vm);
+        if (s_sale.on) {
+            s_sale.on = 0;
+            schedule_release(sale_mask());
+            mp_log("locks: Shop Box sale done; box released");
+        }
+        return r;
+    }
+    if (sub != 1 || (!active() && !resyncing())) return s_origShop(ctx, vm);
+    /* the child branch (no box) and a missing actor run as before */
+    actor = *(uint8_t **)((uint8_t *)ctx + CTX_ACTOR);
+    if (!actor || !vm_arg((const uint8_t *)vm, 2, &who)) return s_origShop(ctx, vm);
+    if ((uint16_t)(who - 27) <= 20) who = *(uint16_t *)(actor + 8);
+    if ((uint16_t)(who - 22) <= 1) return s_origShop(ctx, vm);
+    if (resyncing()) res = AQ_DENIED;   /* the box here is about to be replaced by the snapshot */
+    else if ((res = acquire_step(LK_BIT(LK_SHOPBOX), LK_ACQUIRE, &got)) == AQ_WAIT) return 1;   /* the scene waits */
+    if (res == AQ_DENIED) {
+        *(uint32_t *)((uint8_t *)vm + VM_RESULT) = 0;
+        *(void **)((uint8_t *)ctx + CTX_SHOP_PICK) = NULL;
+        mp_log("locks: Shop Box in use elsewhere; this villager buys nothing");
+        return 0;
+    }
+    r = s_origShop(ctx, vm);
+    if (*(uint32_t *)((uint8_t *)vm + VM_RESULT)) {
+        if (!s_sale.on) mp_log("locks: Shop Box held for a villager's purchase (item %u)", *(uint32_t *)((uint8_t *)vm + VM_RESULT));
+        s_sale.on = 1;
+        s_sale.clear = 0;
+    } else if (!s_sale.on) schedule_release(sale_mask());
     return r;
 }
 
@@ -594,13 +662,21 @@ void locks_tick(void)
     if (s_menu.phase == MS_MENU) {
         if (RF4V(uint32_t, RVA_g_globalGameStateFlags) & GSF_FIELD_MENU) { s_menu.saw = 1; s_menu.clear = 0; }
         else if (++s_menu.clear >= MENU_CLOSED_FRAMES && (s_menu.saw || elapsed(s_menu.t, OPEN_GIVEUP))) {
-            schedule_release(s_menu.mask);
+            menu_release();
             s_menu.phase = MS_NONE;
         }
     } else if (s_menu.phase == MS_OPENING && elapsed(s_menu.t, OPEN_GIVEUP)) {
         mp_log("locks: box screen %d never opened; releasing", s_menu.id);
-        schedule_release(s_menu.mask);
+        menu_release();
         s_menu.phase = MS_NONE;
+    }
+    if (s_sale.on) {   /* a sale whose scene ended without sub-op 7 (refused, haggling failed) */
+        if (mp_local_scene(1)) s_sale.clear = 0;
+        else if (++s_sale.clear >= SALE_IDLE_FRAMES) {
+            s_sale.on = 0;
+            schedule_release(sale_mask());
+            mp_log("locks: villager scene over without a sale; Shop Box released");
+        }
     }
     if (s_req.state == RQ_DONE && elapsed(s_req.t, REPLY_UNUSED)) {   /* the script went away */
         uint16_t g = (uint16_t)(s_req.granted & ~s_held);
@@ -662,6 +738,7 @@ void locks_reset(void)
     s_held = s_relMask = 0;
     memset(&s_req, 0, sizeof s_req);
     memset(&s_menu, 0, sizeof s_menu);
+    memset(&s_sale, 0, sizeof s_sale);
     memset(s_replies, 0, sizeof s_replies);
     memset(&s_selfReply, 0, sizeof s_selfReply);
     s_takeRetryAt = 0;
@@ -705,6 +782,7 @@ void locks_install(void)
     s_origOpen    = (OpFn)RF4(RVA_Op_OpenMenu);
     s_origCal     = (OpFn)RF4(RVA_Op_CalMenu);
     s_origTake    = (OpFn)RF4(RVA_Op_TakeAny);
+    s_origShop    = (OpFn)RF4(RVA_Op_MyShop);
     s_origCollect = (CollectFn)RF4(RVA_Inventory_CollectAllPages);
     s_origAdd     = (AddItemFn)RF4(RVA_Inventory_AddItemToPage);
 
@@ -714,6 +792,8 @@ void locks_install(void)
         mp_log("locks: op 376 not hooked");
     if (!patch_slot(OP_TAKE_ANY, RVA_Op_TakeAny, (void *)take_any_hook))
         mp_log("locks: op 428 not hooked; quest item takes do not wait for open boxes");
+    if (!patch_slot(OP_MYSHOP, RVA_Op_MyShop, (void *)myshop_hook))
+        mp_log("locks: op 659 not hooked; villagers on two PCs can sell one Shop Box item twice");
     for (i = 0, ok = 0; i < (int)(sizeof k_collectSites / sizeof k_collectSites[0]); i++)
         ok += hook_call(k_collectSites[i], RVA_Inventory_CollectAllPages, (void *)collect_hook);
     if (ok != (int)(sizeof k_collectSites / sizeof k_collectSites[0]))

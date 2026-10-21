@@ -54,7 +54,9 @@ enum {
 /* region flags */
 #define SSF_HOST_ONLY 0x01  /* guests never send it and are forced back to the host's value */
 #define SSF_CUSTOM    0x02  /* writes go through the write hook (if it returns 1) */
-#define SSF_CLAMP0    0x04  /* SS_SUM: the host clamps a negative result (signed at width) to 0 */
+#define SSF_CLAMP0    0x04  /* SS_SUM: never below 0 in memory. A sum taken below 0 (two PCs spending
+                                   at once) stays exact on the wire; every PC's memory shows 0 and keeps
+                                   the deficit, which this PC's next additions pay first (ss_region_deficit) */
 
 /* A region: logical bytes = ptr_count blocks x count elements x size bytes.
  *   deref 0: block = image + base_rva
@@ -124,6 +126,8 @@ void ssx_set_region_enabled(ss_ctx *c, int region, int on);
 int  ssx_region_index(ss_ctx *c, const char *name);  /* -1 if unknown */
 /* per-region traffic since creation: runs sent, runs applied, host conflicts (bytes/bits rejected) */
 void ssx_region_traffic(ss_ctx *c, int region, uint32_t *runs_out, uint32_t *runs_in, uint32_t *conflicts);
+/* SSF_CLAMP0: how far the element at logical byte off is below 0 here (memory shows 0); 0 = none */
+uint32_t ssx_region_deficit(ss_ctx *c, int region, uint32_t off);
 const char *ssx_region_name(ss_ctx *c, int region);
 
 /* ---- global API (one engine per process) ---- */
@@ -167,3 +171,4 @@ int  ss_region_index(const char *name);
 int  ss_region_count(void);
 const char *ss_region_name(int region);
 void ss_region_traffic(int region, uint32_t *runs_out, uint32_t *runs_in, uint32_t *conflicts);
+uint32_t ss_region_deficit(int region, uint32_t off);

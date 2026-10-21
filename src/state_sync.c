@@ -17,6 +17,8 @@ typedef struct {
     int paused;            /* ss_set_region_paused: this PC neither sends nor restores it; a guest still
                               records the host's values (snap) and gets them back when it ends */
     uint8_t *snap[SS_MAX_PEERS];
+    uint32_t *deficit;     /* SS_SUM + SSF_CLAMP0, per element: how far the shared value is below 0
+                              (memory shows 0; live holds the true, possibly negative value) */
     uint32_t stamp;
     uint32_t t_out, t_in, t_conf;   /* traffic: runs sent, runs applied, host conflicts */
 } ss_rstate;
@@ -103,6 +105,60 @@ static uint8_t *block_ptr(const ss_ctx *c, const ss_region_t *r, uint32_t b)
     return *(uint8_t *const *)(p + r->ptr_off + (size_t)b * r->ptr_stride);
 }
 
+/* ---- SS_SUM + SSF_CLAMP0: overdraft instead of a lossy clamp ----
+ * Two players spending the same purse inside one sync window can take the sum below 0. The true
+ * value (live, snapshots, wire) then goes negative and stays exact on every PC; the game's memory
+ * shows 0 and the element's deficit holds the difference. Whatever this PC's game adds while a
+ * deficit is open pays it first (overdraft_gather), so the overspend is taken back from the next
+ * earnings instead of being lost (the old host-only clamp kept both purchases for the price of one),
+ * and a guest's memory never wraps to ~4.29e9 when the host's spending crosses its own. */
+static uint32_t width_mask(int w) { return w == 4 ? 0xFFFFFFFFu : ((1u << (8 * w)) - 1); }
+static int      width_neg(uint32_t v, int w) { return (v >> (8 * w - 1)) & 1; }
+
+static uint8_t *elem_mem(const ss_region_t *r, uint8_t *bp, uint32_t in)
+{
+    return bp + r->offset + (size_t)(in / r->size) * r->stride + in % r->size;
+}
+
+/* gather, block b just copied to dst: an open deficit takes what the game added here, then dst
+ * becomes the true value (memory - deficit) */
+static void overdraft_gather(ss_ctx *c, int i, uint32_t b, uint8_t *bp, uint8_t *dst)
+{
+    const ss_region_t *r = &c->tab[i];
+    ss_rstate *s = &c->rs[i];
+    int w = r->width;
+    uint32_t in, mask = width_mask(w);
+    for (in = 0; in < s->block_bytes; in += (uint32_t)w) {
+        uint32_t idx = (b * s->block_bytes + in) / (uint32_t)w, d = s->deficit[idx], m;
+        if (!d) continue;
+        m = rd_le(dst + in, w);
+        if (m) {
+            uint32_t pay = m < d ? m : d;
+            m -= pay;
+            d -= pay;
+            s->deficit[idx] = d;
+            wr_le(elem_mem(r, bp, in), w, m);
+        }
+        wr_le(dst + in, w, (m - d) & mask);
+    }
+}
+
+/* put_live for an overdraft region: memory = max(0, true value), the rest is the deficit */
+static void overdraft_put(ss_ctx *c, int i, uint32_t off, uint32_t len)
+{
+    const ss_region_t *r = &c->tab[i];
+    ss_rstate *s = &c->rs[i];
+    uint32_t w = r->width, a, end = off + len, mask = width_mask((int)w);
+    for (a = off - off % w; a < end; a += w) {
+        uint32_t b = a / s->block_bytes, v = rd_le(s->live + a, (int)w);
+        uint8_t *bp;
+        int neg = width_neg(v, (int)w);
+        if (!s->present[b] || !(bp = block_ptr(c, r, b))) continue;
+        s->deficit[a / w] = neg ? (0u - v) & mask : 0;
+        wr_le(elem_mem(r, bp, a % s->block_bytes), (int)w, neg ? 0 : v);
+    }
+}
+
 /* Read the region's live bytes into rs->live; track block presence and pointer changes. */
 static void gather(ss_ctx *c, int i)
 {
@@ -124,6 +180,7 @@ static void gather(ss_ctx *c, int i)
                 for (k = 0; k < s->block_bytes; k++) dst[k] &= (uint8_t)~ign_bits(r, base + k);
             }
         }
+        if (bp && s->deficit) overdraft_gather(c, i, b, bp, dst);
         if ((uintptr_t)bp != s->lastptr[b]) {
             if (bp && s->lastptr[b]) c->st.rebinds++;
             if (bp && !c->is_host && c->valid[0]) {
@@ -143,6 +200,7 @@ static void put_live(ss_ctx *c, int i, uint32_t off, uint32_t len)
 {
     const ss_region_t *r = &c->tab[i];
     ss_rstate *s = &c->rs[i];
+    if (s->deficit) { overdraft_put(c, i, off, len); return; }
     while (len) {
         uint32_t b = off / s->block_bytes, in = off % s->block_bytes;
         uint32_t e = in / r->size, eo = in % r->size;
@@ -232,6 +290,8 @@ ss_ctx *ssx_create(int is_host, uint8_t *image_base, const ss_region_t *table, i
         s->present = (uint8_t *)calloc(r->ptr_count, 1);
         s->lastptr = (uintptr_t *)calloc(r->ptr_count, sizeof(uintptr_t));
         if (!s->live || !s->present || !s->lastptr) { ssx_destroy(c); return NULL; }
+        if (r->rule == SS_SUM && (r->flags & SSF_CLAMP0)
+            && !(s->deficit = (uint32_t *)calloc(s->lsize / r->width, sizeof(uint32_t)))) { ssx_destroy(c); return NULL; }
         for (p = 0; p < c->npeers; p++) {
             s->snap[p] = (uint8_t *)calloc(s->lsize, 1);
             if (!s->snap[p]) { ssx_destroy(c); return NULL; }
@@ -250,6 +310,7 @@ void ssx_destroy(ss_ctx *c)
             free(c->rs[i].live);
             free(c->rs[i].present);
             free(c->rs[i].lastptr);
+            free(c->rs[i].deficit);
             for (p = 0; p < SS_MAX_PEERS; p++) free(c->rs[i].snap[p]);
         }
         free(c->rs);
@@ -266,6 +327,7 @@ void ssx_reset(ss_ctx *c)
     for (i = 0; i < c->n; i++) {
         memset(c->rs[i].lastptr, 0, c->tab[i].ptr_count * sizeof(uintptr_t));
         memset(c->rs[i].present, 0, c->tab[i].ptr_count);
+        if (c->rs[i].deficit) memset(c->rs[i].deficit, 0, c->rs[i].lsize / c->tab[i].width * sizeof(uint32_t));
     }
     if (!c->is_host) c->need_full = 1;
 }
@@ -540,8 +602,7 @@ static void apply_run(ss_ctx *c, int peer, int i, uint32_t off, uint32_t n,
             if (!unit_present(s, a)) continue;
             v = rd_le(live + a, w) + d;
             mask = w == 4 ? 0xFFFFFFFFu : ((1u << (8 * w)) - 1);
-            v &= mask;
-            if (host && (r->flags & SSF_CLAMP0) && (v >> (8 * w - 1)) & 1) v = 0;
+            v &= mask;   /* SSF_CLAMP0: may go negative; put_live shows 0 and keeps the deficit */
             wr_le(live + a, w, v);
             wr_le(snap + a, w, rd_le(snap + a, w) + d);
             TOUCH(a, a + u);
@@ -662,6 +723,8 @@ void ssx_set_region_enabled(ss_ctx *c, int region, int on)
     s = &c->rs[region];
     if (s->disabled == !on) return;
     s->disabled = !on;
+    /* an overdraft of the shared value does not carry into or out of a per-player one */
+    if (s->deficit) memset(s->deficit, 0, s->lsize / c->tab[region].width * sizeof(uint32_t));
     if (on && world_ready(c)) {
         c->stamp++;
         gather(c, region);
@@ -688,6 +751,13 @@ void ssx_region_traffic(ss_ctx *c, int region, uint32_t *runs_out, uint32_t *run
     if (runs_out) *runs_out = s ? s->t_out : 0;
     if (runs_in) *runs_in = s ? s->t_in : 0;
     if (conflicts) *conflicts = s ? s->t_conf : 0;
+}
+
+uint32_t ssx_region_deficit(ss_ctx *c, int region, uint32_t off)
+{
+    const ss_rstate *s = (c && region >= 0 && region < c->n) ? &c->rs[region] : NULL;
+    if (!s || !s->deficit || off >= s->lsize) return 0;
+    return s->deficit[off / c->tab[region].width];
 }
 
 const char *ssx_region_name(ss_ctx *c, int region)
@@ -747,6 +817,7 @@ void ss_set_region_paused(int region, int on) { if (g_ss) ssx_set_region_paused(
 int  ss_region_index(const char *name) { return ssx_region_index(g_ss, name); }
 int  ss_region_count(void) { return g_ss ? g_ss->n : 0; }
 const char *ss_region_name(int region) { return ssx_region_name(g_ss, region); }
+uint32_t ss_region_deficit(int region, uint32_t off) { return ssx_region_deficit(g_ss, region, off); }
 void ss_region_traffic(int region, uint32_t *runs_out, uint32_t *runs_in, uint32_t *conflicts)
 {
     ssx_region_traffic(g_ss, region, runs_out, runs_in, conflicts);
