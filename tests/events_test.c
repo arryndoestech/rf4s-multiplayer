@@ -321,6 +321,23 @@ static void test_sleep_rule(void)
     CHECK(sleep_hold_kind(1, 1, 1, 1) == SLEEP_RUN, "sleep: a sequence already started runs on");
 }
 
+/* a request's turn-in (op 525 / 458) is told from its offer (op 530); the active-request bit is g_npcQuestFlags +6 bit 1 */
+static void test_request_scan(void)
+{
+    static uint8_t b[0x40];
+    uint8_t *img;
+    memset(b, 0, sizeof b);
+    put16(b + 0x00, 458); put16(b + 0x02, 0); put16(b + 0x04, 525); put16(b + 0x06, 0); put16(b + 0x08, 0xFFFF);
+    put16(b + 0x10, 530); put16(b + 0x12, 0); put16(b + 0x14, 0xFFFE); put16(b + 0x16, 0x00); put16(b + 0x18, 0xFFFF);
+    CHECK((scan_scene(b, sizeof b, 0) & (SC_QDONE | SC_QACCEPT)) == SC_QDONE, "request scan: ShowQuestReward + CompleteQuest = a turn-in");
+    CHECK((scan_scene(b, sizeof b, 0x10) & (SC_QDONE | SC_QACCEPT)) == (SC_QDONE | SC_QACCEPT), "request scan: an offer that can also turn in is not one");
+    if (!(img = t_img())) { CHECK(0, "request: no memory"); return; }
+    CHECK(!request_active(), "request: bit clear = no active request");
+    img[RVA_g_npcQuestFlags + 6] = 0x02;
+    CHECK(request_active(), "request: +0xE9AC6A bit 0x02 = the request is active");
+    t_img_free(img);
+}
+
 static void test_req_busy(void)
 {
     memset(&s_req, 0, sizeof s_req);
@@ -342,6 +359,7 @@ int main(void)
     test_sleep_rule();
     test_req_busy();
     test_hand_scan();
+    test_request_scan();
     test_scan();
     test_leave_scan();
     test_leave_diff();

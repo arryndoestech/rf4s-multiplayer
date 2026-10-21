@@ -145,6 +145,7 @@ typedef struct {
     int      morning;                 /* a type 62 SubEventMorningScene: runs on the town event's owner (else the host) */
     int      consume;                 /* gated primary scene of type 4 / 38 / 50: game event 5 used the item up first */
     int      every;                   /* map-bank defeat / area-cleared scene: runs on every PC, pays once */
+    int      qdone;                   /* a request's turn-in (request banks 144..210, op 525 / 458, no op 530) */
     int      kind, bank, pc;
     const char *why;
 } EvClass;
@@ -317,6 +318,8 @@ static int bank_has(const uint8_t *slot, int type, uint32_t pc, int32_t *maxKey)
 #define SC_OPS      (SC_SETFLAG | SC_OTHEROP)   /* what scene_ops() reports; scene_flags() leaves them out */
 #define SC_HAND     0x100 /* op 208 / 209 HandOrDropItem with the player (a constant 0) as the holder: an item into
                              this PC's bag (Script_Action_HandOrDropItem +0x1FF420), like the reward ops */
+#define SC_QDONE    0x200 /* op 525 CompleteQuest / 458 ShowQuestReward: a request's turn-in */
+#define SC_QACCEPT  0x400 /* op 530 CommitQuestAcceptance: a request's offer */
 #define SC_DONE     0x8000
 #define SCAN_MAX_STMTS 4096
 #define SCAN_STACK     96
@@ -369,6 +372,8 @@ static int scan_scene(const uint8_t *buf, uint32_t size, uint32_t entry)
                 else if ((op == 208 || op == 209) && rd16(buf + pc + 2) >= 1 && pc + 6 <= size
                          && expr_is_zero(buf, size, rd16(buf + pc + 4)))
                     flags |= SC_HAND;
+                else if (op == 525 || op == 458) flags |= SC_QDONE;
+                else if (op == 530) flags |= SC_QACCEPT;
                 flags |= op == 443 ? SC_SETFLAG : SC_OTHEROP;
                 pc += 2 * (rd16(buf + pc + 2) + 2);
                 continue;
@@ -419,6 +424,23 @@ static int scene_scan_cached(const uint8_t *slot, uint32_t id, uint32_t pc)
 static int scene_flags(const uint8_t *slot, uint32_t id, uint32_t pc) { return scene_scan_cached(slot, id, pc) & ~SC_OPS; }
 static int scene_ops(const uint8_t *slot, uint32_t id, uint32_t pc)   { return scene_scan_cached(slot, id, pc) & SC_OPS; }
 
+/* ---- a request turned in twice (2026-10-21: a crash, then a wrong reward)
+ * The request banks 144..210 hold each request's offer (CommitQuestAcceptance, op 530) and its turn-in (type 27
+ * talk / type 38 hand-in: ShowQuestReward op 458, CompleteQuest op 525); every op 525 of rf3.mc is in them. One
+ * request is active at a time: g_npcQuestFlags (+0xE9AC64) +6 bit 1 (bit 49), set at acceptance, cleared by
+ * the completion, in the shared region `requests`. The turn-in's talk is offered from the villager's own
+ * state, so a second player could turn in a request the first had already completed: op 458
+ * (Script_VMOp_SpawnNpcQuestRewardPopup +0x20E610) then read a NULL record (+0x20E6C6, a crash; requests.c
+ * guards it since 57c1945) or, with its record pointer cached in the scene context (+0x88), the cleared record
+ * (a wrong reward: a cabbage), and op 525 counted the clear, the prince points and the friendship again. With
+ * other players in the world, a turn-in scene (op 525 / 458 reachable, no op 530) is refused at its start, and
+ * again when its token arrives, while the bit is clear: "Another player already completed this request." */
+#define REQ_BANK_FIRST       144
+#define RVA_g_npcQuestFlags  0xE9AC64
+#define QUEST_ACTIVE_BYTE    6
+#define QUEST_ACTIVE_BIT     0x02
+static int request_active(void) { return (RF4V(uint8_t, RVA_g_npcQuestFlags + QUEST_ACTIVE_BYTE) & QUEST_ACTIVE_BIT) != 0; }
+
 static int read_flag(int bit, int width)
 {
     int v = 0;
@@ -445,6 +467,9 @@ static int classify(const uint8_t *vm, EvClass *c)
             c->key = EVK_STORY; c->policy = POL_REFUSE; c->why = "story bank";
         } else if (c->bank >= 48 && c->bank <= 210) {   /* town event / quest bank */
             c->key = EVK_SUBEV(c->bank); c->policy = POL_REFUSE; c->why = "town-event bank";
+            if (c->bank >= REQ_BANK_FIRST && (scene_flags(slot, c->id, (uint32_t)c->pc) & (SC_QDONE | SC_QACCEPT)) == SC_QDONE) {
+                c->qdone = 1; c->why = "request turn-in";
+            }
             if (relations_hosts_town_event(c->bank)) { c->hostOnly = 1; c->why = "the host's marriage / family town event"; }
             else if (bank_has(slot, 62, (uint32_t)c->pc, NULL)) { c->morning = 1; c->why = "town-event morning scene"; }
         } else if (bank_has(slot, 50, (uint32_t)c->pc, NULL)) {   /* NPC bank: special thrown item (ring) */
@@ -1699,6 +1724,13 @@ static char __fastcall story_check_hook(void)
 static int holder_chain(int holder) { return holder >= 0 && (holder & EV_HOLDER_CHAIN) != 0; }
 static int holder_player(int holder) { return holder >= 0 ? (holder & ~EV_HOLDER_CHAIN) : holder; }
 
+static void request_done_refused(const EvClass *c)
+{
+    char k[64];
+    mp_log("events: %s (%s) refused: no request is active (another player completed it)", key_name(c->id, k, sizeof k), c->why);
+    toast("Another player already completed this request.");
+}
+
 static void toast_chain(int owner)
 {
     char b[96];
@@ -1798,6 +1830,7 @@ static int gate(uint8_t *vm, int site)
             return V_DENY;
         }
     }
+    if (c.qdone && !request_active()) { request_done_refused(&c); return V_DENY; }
     def_drop(c.id);   /* the deferred scene itself (or its natural retrigger) */
     res = acquire_step(c.key, c.id, &holder, c.consume);
     if (res == AQ_GRANTED) { run_add(vm, c.key); return V_RUN; }
@@ -1892,7 +1925,11 @@ static void tick_park(void)
         return;
     }
     s_park.on = 0;
-    if (res == AQ_GRANTED) {
+    if (res == AQ_GRANTED && s_park.c.qdone && !request_active()) {   /* completed by the player that held the token */
+        request_done_refused(&s_park.c);
+        release_now(s_park.c.key);
+        vm[VM_REPLAY] = 1;
+    } else if (res == AQ_GRANTED) {
         if (s_park.holdSince) mp_log("events: parked scene %08X got its token; it runs now", s_park.c.id);
         run_add(vm, s_park.c.key);
     } else {
