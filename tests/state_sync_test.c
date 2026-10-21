@@ -423,12 +423,57 @@ int main(void)
     CHECK(gold(&G2)[1] == 57, "lumber %d", gold(&G2)[1]);
     CHECK(all_same("gold"), "gold convergence");
 
-    /* 5b. overspending clamps at 0 on the host and converges */
+    /* 5b. overspending: memory stops at 0 everywhere, the 20 overspent stay owed on every PC */
     gold(&H)[2] -= 40;
     gold(&G1)[2] -= 40;      /* 60 - 80 < 0 */
     pump();
     CHECK(gold(&H)[2] == 0 && gold(&G1)[2] == 0 && gold(&G2)[2] == 0,
           "clamp %d %d %d", gold(&H)[2], gold(&G1)[2], gold(&G2)[2]);
+    CHECK(ssx_region_deficit(H.c, R_WALLET, 8) == 20 && ssx_region_deficit(G1.c, R_WALLET, 8) == 20
+          && ssx_region_deficit(G2.c, R_WALLET, 8) == 20, "deficit %u %u %u", ssx_region_deficit(H.c, R_WALLET, 8),
+          ssx_region_deficit(G1.c, R_WALLET, 8), ssx_region_deficit(G2.c, R_WALLET, 8));
+    CHECK(ssx_region_deficit(H.c, R_WALLET, 0) == 0, "other elements owe nothing");
+    /* the next earnings pay it back: G2 earns 30, 20 of it goes to the debt */
+    gold(&G2)[2] += 30;
+    pump();
+    CHECK(gold(&H)[2] == 10 && gold(&G1)[2] == 10 && gold(&G2)[2] == 10,
+          "repaid %d %d %d", gold(&H)[2], gold(&G1)[2], gold(&G2)[2]);
+    CHECK(!ssx_region_deficit(H.c, R_WALLET, 8) && !ssx_region_deficit(G1.c, R_WALLET, 8)
+          && !ssx_region_deficit(G2.c, R_WALLET, 8), "deficit cleared");
+    CHECK(all_same("overdraft"), "overdraft convergence");
+
+    /* 5c. the host's spending crosses a guest's: the guest's memory must not wrap (it read as ~4.29e9,
+     * and the game's own cap then turned it into 2e9 gold) */
+    {
+        int n1, n2, k;
+        gold(&H)[3] -= 50;       /* 70 -> 20 */
+        gold(&G1)[3] -= 60;      /* 70 -> 10 */
+        n1 = ssx_collect_for_peer(G1.c, 0, buf, sizeof buf);
+        CHECK(n1 > 0, "G1 delta");
+        {
+            static uint8_t b2[1 << 12];
+            n2 = ssx_collect_for_peer(H.c, 0, b2, sizeof b2);
+            CHECK(n2 > 0, "host delta");
+            ssx_apply_from_peer(H.c, 0, buf, n1);     /* crossing: each applies the other's */
+            ssx_apply_from_peer(G1.c, 0, b2, n2);
+        }
+        CHECK(gold(&G1)[3] == 0 && gold(&H)[3] == 0, "crossed overspend %d %d", gold(&G1)[3], gold(&H)[3]);
+        for (k = 0; k < 6; k++) {
+            round_trip();
+            CHECK(gold(&G1)[3] >= 0 && gold(&G1)[3] <= 70 && gold(&G2)[3] >= 0 && gold(&G2)[3] <= 70,
+                  "no wrap %d %d", gold(&G1)[3], gold(&G2)[3]);
+        }
+        pump();
+        CHECK(ssx_region_deficit(H.c, R_WALLET, 12) == 40 && ssx_region_deficit(G1.c, R_WALLET, 12) == 40
+              && ssx_region_deficit(G2.c, R_WALLET, 12) == 40, "crossed deficit %u %u %u",
+              ssx_region_deficit(H.c, R_WALLET, 12), ssx_region_deficit(G1.c, R_WALLET, 12), ssx_region_deficit(G2.c, R_WALLET, 12));
+        /* a guest spends nothing more (its memory is 0); the host earns 100: 60 left everywhere */
+        gold(&H)[3] += 100;
+        pump();
+        CHECK(gold(&H)[3] == 60 && gold(&G1)[3] == 60 && gold(&G2)[3] == 60,
+              "after earning %d %d %d", gold(&H)[3], gold(&G1)[3], gold(&G2)[3]);
+        CHECK(all_same("crossed overdraft"), "crossed overdraft convergence");
+    }
 
     /* 6. flags: different bits of one byte set/cleared at once all survive */
     H.flags[16 + 4] = 0x00;

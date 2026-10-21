@@ -2069,6 +2069,7 @@ static void session_frame(void)
     GUARDED("monspawn", monspawn_tick());
     GUARDED("npcs", npcs_tick());
     GUARDED("barnsync", barnsync_tick());
+    GUARDED("requests", requests_tick());   /* lefts-economy: overspent purse notice */
     GUARDED("grounditems", grounditems_tick(0));
     GUARDED("chests", chests_tick());
     if (cfg.mode == MODE_HOST) GUARDED("sharedfiles", sharedfiles_host_tick());

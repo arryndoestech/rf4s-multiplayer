@@ -29,7 +29,13 @@
  * SUM regions prince_points, lumber_stone, gold) and applies. Every effect writes shared regions except
  * 94 / 95 (typhoon sooner / later: weather work +0x4C, in the host-only region weather_state): a guest's
  * order was paid and then reverted by the host's weather. The call at +0x21E15C goes through order_hook:
- * a guest that paid for 94 / 95 sends M_ORDER and the host moves its own countdown the same way. */
+ * a guest that paid for 94 / 95 sends M_ORDER and the host moves its own countdown the same way.
+ *
+ * Overspent purse: gold, lumber, stone and compost are SS_SUM regions with SSF_CLAMP0. Every PC checks
+ * a price against its own copy (shop checkout, script payments, orders), so two players spending in
+ * one sync window can spend more than the purse held. state_sync keeps the true (negative) sum and the
+ * deficit, memory shows 0, and the next earnings on any PC pay it back first (state_sync.c overdraft).
+ * requests_tick only tells the players when that happens. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdint.h>
@@ -38,6 +44,8 @@
 #include "patch.h"
 #include "requests_core.h"
 #include "requests.h"
+#include "state_sync.h"
+#include "hud.h"
 
 int  monsters_is_mirror_actor(const void *actor);   /* monsters.c */
 void mp_send(int peer, int reliable, const void *msg, int len);   /* mp.c */
@@ -182,6 +190,35 @@ static int install_orders(void)
     if (!hook_call(SITE_OrderDispatch, RVA_Effects_DispatchById, (void *)order_hook)) return 0;
     mp_log("requests: a guest's typhoon orders go to the host");
     return 1;
+}
+
+/* ---- overspent purse: tell the players (the overdraft itself is state_sync's) ---- */
+static const struct { const char *region; uint32_t off; const char *unit; } k_purse[] = {
+    { "gold", 0, "G" }, { "lumber_stone", 0, "lumber" }, { "lumber_stone", 4, "stone" }, { "compost", 0, "compost" },
+};
+#define PURSE_N ((int)(sizeof k_purse / sizeof k_purse[0]))
+static uint32_t s_prev[PURSE_N], s_told[PURSE_N];
+
+void requests_tick(void)
+{
+    static uint32_t frame;
+    int i;
+    if (++frame % 30) return;
+    for (i = 0; i < PURSE_N; i++) {
+        int r = ss_region_index(k_purse[i].region);
+        uint32_t d = r >= 0 ? ss_region_deficit(r, k_purse[i].off) : 0;
+        /* two samples in a row: a dip while one PC's earnings are still on their way is no overspend */
+        if (d && s_prev[i] && d > s_told[i]) {
+            mp_log("requests: shared %s overspent by %u (two players paid at once); the next earnings pay it back", k_purse[i].unit, d);
+            if (i == 0) hud_toastf("Spent at the same time: the purse is %u G short. Your next earnings pay it back.", d);
+            else hud_toastf("Spent at the same time: %u %s short. The next you get pays it back.", d, k_purse[i].unit);
+            s_told[i] = d;
+        } else if (!d && s_told[i]) {
+            mp_log("requests: shared %s overdraft paid back", k_purse[i].unit);
+        }
+        if (!d) s_told[i] = 0;
+        s_prev[i] = d;
+    }
 }
 
 /* Once at load (mp.c). 0 = something not installed: that part behaves as before. */

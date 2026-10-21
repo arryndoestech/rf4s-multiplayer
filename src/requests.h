@@ -16,5 +16,7 @@ typedef struct { uint8_t type; uint8_t effect; } MsgOrder;
 /* Once at load (mp.c): the kill-count hooks and the order hook. 0 = something did not match; what
  * did install still works on its own. */
 int  requests_install(void);
+/* every frame (mp.c session_frame): tells the players when the shared purse was overspent */
+void requests_tick(void);
 /* host: an M_ORDER from synced guest `from` */
 void requests_on_message(int from, const uint8_t *msg, int len);
