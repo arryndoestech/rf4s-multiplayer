@@ -46,6 +46,7 @@ void hud_set_player(int player, int slot, const char *utf8Name);   /* M_NAME rec
 void hud_set_vitals(int player, const HudVitals *v);                /* M_VITALS received */
 void hud_player_left(int player);                                   /* forget name, vitals, tag */
 const char *hud_player_name(int player);                            /* "" if unknown (host: re-send to a new guest) */
+uint32_t hud_player_color(int player);                              /* ImU32 of the player's tag / list colour */
 
 /* this PC's player */
 int  hud_capture_vitals(HudVitals *out);           /* 0 = no player actor (title / loading) */

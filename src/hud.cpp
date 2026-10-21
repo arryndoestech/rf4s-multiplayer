@@ -38,7 +38,9 @@ extern "C" {
 #include "options.h"
 #include "puppet.h"
 #include "hud.h"
+#include "chat.h"
 void mp_log(const char *fmt, ...);
+int  overlay_chat_open(void);
 int  mp_status_short(char *buf, int n);   /* the status line; 0 = nothing to say */
 void overlay_note_text(const char *utf8);
 }
@@ -92,6 +94,10 @@ typedef struct {
 #define TOASTS      4
 #define TOAST_MS    4000
 #define TOAST_FADE  600
+#define CHAT_LINES      8       /* chat log: the newest lines ... */
+#define CHAT_SHOW_MS    10000   /* ... each for 10 s (all of them while the chat box is open) */
+#define CHAT_FADE_MS    1000
+#define CHAT_BUBBLE_MS  6000    /* the bubble over the sender's name tag */
 typedef struct { char text[128]; ULONGLONG at; } Toast;
 
 static CRITICAL_SECTION s_lock;
@@ -567,6 +573,17 @@ static void text_outlined(ImDrawList *dl, float size, ImVec2 pos, ImU32 col, con
     dl->AddText(f, size, pos, col, s);
 }
 
+static void text_outlined_wrap(ImDrawList *dl, float size, ImVec2 pos, ImU32 col, const char *s, float wrap)
+{
+    ImFont *f = ImGui::GetFont();
+    ImU32 sh = IM_COL32(0, 0, 0, (col >> IM_COL32_A_SHIFT) * 200 / 255);
+    dl->AddText(f, size, ImVec2(pos.x + 1, pos.y + 1), sh, s, NULL, wrap);
+    dl->AddText(f, size, ImVec2(pos.x - 1, pos.y + 1), sh, s, NULL, wrap);
+    dl->AddText(f, size, ImVec2(pos.x + 1, pos.y - 1), sh, s, NULL, wrap);
+    dl->AddText(f, size, ImVec2(pos.x - 1, pos.y - 1), sh, s, NULL, wrap);
+    dl->AddText(f, size, pos, col, s, NULL, wrap);
+}
+
 static void bar(ImDrawList *dl, float x, float y, float w, float h, float f, ImU32 col)
 {
     if (f < 0) f = 0;
@@ -580,6 +597,33 @@ static const char *label_of(int i, char *buf, int n)
     if (s_pl[i].name[0]) return s_pl[i].name;
     snprintf(buf, n, "Player %d", i + 1);
     return buf;
+}
+
+/* the newest chat line of this player, if it is younger than CHAT_BUBBLE_MS; *alpha fades the end */
+static int chat_bubble(int player, ChatLine *l, float *alpha)
+{
+    ULONGLONG now = GetTickCount64();
+    int k;
+    for (k = 0; k < CHAT_LINES && chat_get(k, l); k++) {
+        ULONGLONG age = now - l->at;
+        if (age >= CHAT_BUBBLE_MS) return 0;
+        if (l->player != player) continue;
+        *alpha = age > CHAT_BUBBLE_MS - TOAST_FADE ? (float)(CHAT_BUBBLE_MS - age) / TOAST_FADE : 1.0f;
+        return 1;
+    }
+    return 0;
+}
+
+/* a speech bubble whose tail points down at (x, y) */
+static void draw_bubble(ImDrawList *dl, float size, float x, float y, const char *text, float a)
+{
+    float wrap = size * 14.0f, pad = size * 0.35f, tail = size * 0.4f;
+    ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, wrap, text);
+    float bx = floorf(x - ts.x * 0.5f), by = floorf(y - tail - pad - ts.y);
+    ImU32 bg = IM_COL32(250, 250, 245, (int)(225 * a));
+    dl->AddRectFilled(ImVec2(bx - pad, by - pad), ImVec2(bx + ts.x + pad, by + ts.y + pad), bg, pad);
+    dl->AddTriangleFilled(ImVec2(x - tail * 0.6f, y - tail), ImVec2(x + tail * 0.6f, y - tail), ImVec2(x, y), bg);
+    dl->AddText(ImGui::GetFont(), size, ImVec2(bx, by), IM_COL32(25, 25, 30, (int)(255 * a)), text, NULL, wrap);
 }
 
 static void draw_tags(ImDrawList *dl, const float V[12], const float P[16], const GameRect &r)
@@ -608,8 +652,54 @@ static void draw_tags(ImDrawList *dl, const float V[12], const float P[16], cons
             y -= bh + 2.0f;
         }
         text_outlined(dl, size, ImVec2(floorf(x - ts.x * 0.5f), floorf(y - ts.y)), s_color[i], name);
+        {   /* what this player said last (chat.c), over the tag */
+            ChatLine l;
+            float ba;
+            if (chat_bubble(i, &l, &ba)) draw_bubble(dl, size, x, y - ts.y - 2.0f, l.text, ba);
+        }
     }
 }
+
+/* The chat log: the newest CHAT_LINES lines, lower left, ending at 80% of the height (the chat box,
+ * overlay.cpp, sits right under it). A line shows for CHAT_SHOW_MS; all of them while the box is open. */
+static void draw_chat(ImDrawList *dl, const GameRect &r)
+{
+    float size = hud_px() * 0.8f, wrap = r.w * 0.45f, x = r.x + ImGui::GetFontSize() * 0.6f + 6.0f, y = r.y + r.h * 0.80f;
+    ULONGLONG now = GetTickCount64();
+    int open = overlay_chat_open(), k;
+    ChatLine l;
+    if (wrap < size * 16) wrap = size * 16;
+    for (k = 0; k < CHAT_LINES && chat_get(k, &l); k++) {
+        char full[24 + CHAT_TEXT_BYTES + 4];
+        ULONGLONG age = now - l.at;
+        float a = 1.0f;
+        ImVec2 ts;
+        if (!open) {
+            if (age >= CHAT_SHOW_MS) break;   /* the older ones are older still */
+            if (age > CHAT_SHOW_MS - CHAT_FADE_MS) a = (float)(CHAT_SHOW_MS - age) / CHAT_FADE_MS;
+        }
+        snprintf(full, sizeof full, "%s: %s", l.name, l.text);
+        ts = ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, wrap, full);
+        y -= ts.y + 4.0f;
+        dl->AddRectFilled(ImVec2(x - 6, y - 2), ImVec2(x + ts.x + 6, y + ts.y + 2), IM_COL32(0, 0, 0, (int)(110 * a)), 4.0f);
+        text_outlined_wrap(dl, size, ImVec2(floorf(x), floorf(y)), IM_COL32(255, 255, 255, (int)(255 * a)), full, wrap);
+        {   /* the name in the player's colour, over the white copy */
+            ImU32 c = (s_color[l.player & 3] & ~IM_COL32_A_MASK) | ((ImU32)(255 * a) << IM_COL32_A_SHIFT);
+            char nm[28];
+            snprintf(nm, sizeof nm, "%s:", l.name);
+            dl->AddText(ImGui::GetFont(), size, ImVec2(floorf(x), floorf(y)), c, nm);
+        }
+    }
+}
+
+static int chat_wants_frame(void)
+{
+    ChatLine l;
+    if (!chat_get(0, &l) || GetTickCount64() - l.at >= CHAT_SHOW_MS) return 0;
+    return in_field();
+}
+
+extern "C" uint32_t hud_player_color(int player) { return s_color[player & 3]; }
 
 static void draw_list(ImDrawList *dl, const GameRect &r)
 {
@@ -771,6 +861,7 @@ extern "C" int hud_wants_frame(void)
     char line[200];
     if (s_toastCount) return 1;
     if (s_debug && player0()) return 1;
+    if (chat_wants_frame()) return 1;
     if (options_get(OPT_SHOW_STATUS) && mp_status_short(line, sizeof line)) return 1;
     for (i = 0; i < 4; i++) any |= s_pl[i].known;
     if (!any || !(options_get(OPT_SHOW_NAMES) || options_get(OPT_SHOW_PLAYER_LIST))) return 0;
@@ -788,6 +879,7 @@ extern "C" void hud_draw(void)
         if (options_get(OPT_SHOW_PLAYER_LIST)) draw_list(dl, r);
         if (cam && s_debug) draw_debug(dl, V, P, r);
     }
+    if (in_field() || overlay_chat_open()) draw_chat(dl, r);
     draw_toasts(dl, r);
     if (options_get(OPT_SHOW_STATUS)) draw_status(dl, r);
 }
