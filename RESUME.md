@@ -2,8 +2,10 @@
 
 Branch `state-sync` (committed, not pushed; see `git log`). All agent branches are merged and
 their worktrees removed. Build clean, all offline tests pass (`tests\build_tests.bat`,
-`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-21-848ed79-ea4b5ec2.zip` (same code as e2e9f38; installed 2026-10-21; before it the game folder ran
-`bc11b55`). e2e9f38 adds the whole cutscene-safety round and the bug reports after bc11b55: Volkanon/Clorica
+`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-21-f7f4e16-4b7d9b87.zip` (NOT installed; the game folder runs 848ed79 = e2e9f38
+code). f7f4e16 adds: overlays movable with the mouse while F9 is open (rf4mp.ini [ui] *_pos), chat while waiting in
+bed / the festival lobby, and the swapped portrait laid out with the costume's speaker slot (no stray face square).
+e2e9f38 had: `bc11b55`). e2e9f38 adds the whole cutscene-safety round and the bug reports after bc11b55: Volkanon/Clorica
 (story-locked villagers, kept story prompts), scene cast (scenes own their villagers, claims, talk refusal,
 unlock re-plan, emote balloons, nav path guard), scene gating (one-shot triggers kept, item scenes parked, town
 events owned by their starter, pay-once, story sleeps wait for everyone, request turn-in gate), scene results
