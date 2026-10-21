@@ -273,7 +273,8 @@ void ssx_peer_join(ss_ctx *c, int peer)
     if (!c->is_host || peer < 0 || peer >= SS_MAX_PEERS) return;
     c->peer_on[peer] = 1;
     c->valid[peer] = 0;
-    c->sent[peer] = 0;
+    /* sent[peer] keeps counting: the next full snapshot carries it, so the guest's acks (and any of
+     * its messages that crossed the full) are numbered against this counter, also after a rejoin */
 }
 
 void ssx_peer_leave(ss_ctx *c, int peer)
@@ -448,12 +449,15 @@ int ssx_full_snapshot_for_peer(ss_ctx *c, int peer, uint8_t *out, int cap)
     if (!c->is_host || peer < 0 || peer >= SS_MAX_PEERS || !c->peer_on[peer] || !out) return -1;
     if (!world_ready(c)) return 0;
     if (cap < ssx_full_size(c)) return -ssx_full_size(c);
-    pos = put_hdr(out, cap, 1, 0);
+    /* ack field = this guest's message count including this full: the guest numbers its acks from it */
+    pos = put_hdr(out, cap, 1, c->sent[peer] + 1);
     c->stamp++;
     for (i = 0; i < c->n; i++) {
         ss_rstate *s = &c->rs[i];
         uint32_t b = 0, nb = c->tab[i].ptr_count;
-        if (s->disabled || s->paused) continue;
+        /* a paused region is sent too: a full is absolute, and a guest without it would restore a
+         * host-only region (weather) to a baseline it never received */
+        if (s->disabled) continue;
         gather(c, i);
         while (b < nb) {
             uint32_t b0, start, len;
@@ -601,7 +605,7 @@ static int apply_msg(ss_ctx *c, int peer, const uint8_t *msg, int len)
     if (c->is_host && kind != 0) { c->st.rejected++; return -1; }  /* guests never send fulls */
     c->st.msgs_in++;
     c->st.bytes_in += (uint32_t)len;
-    if (!c->is_host) c->recv++;
+    if (!c->is_host) c->recv = kind == 1 ? ack : c->recv + 1;   /* a full restarts the count at the host's */
     if (!world_ready(c)) {          /* cannot touch memory: drop and resync */
         if (!c->is_host) c->need_full = 1;
         return 0;

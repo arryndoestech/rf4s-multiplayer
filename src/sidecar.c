@@ -59,10 +59,10 @@ static const uint8_t *sc_find(const uint8_t *buf, uint32_t size, uint64_t id, ui
     for (i = 0; i < count; i++) {
         uint64_t rid;
         uint32_t rlen;
-        if (off + 12 > size) return NULL;
+        if (off + 12 > size) return NULL;   /* the count (+6) is outside the CRC: trust only the sizes */
         rid = *(uint64_t *)(buf + off);
         rlen = *(uint32_t *)(buf + off + 8);
-        if (off + 12 + rlen > size) return NULL;
+        if (rlen > size - off - 12) return NULL;
         if (rid == id) { *len = rlen; return buf + off + 12; }
         off += 12 + rlen;
     }
@@ -96,9 +96,12 @@ int sidecar_store(const char *path, uint64_t id, const uint8_t *payload, uint32_
     if (old) {   /* keep every other guest's record */
         uint32_t ro = 12, oc = *(uint16_t *)(old + 6);
         for (i = 0; i < oc; i++) {
-            uint64_t rid = *(uint64_t *)(old + ro);
-            uint32_t rlen = *(uint32_t *)(old + ro + 8);
-            if (ro + 12 + rlen > oldSize) break;
+            uint64_t rid;
+            uint32_t rlen;
+            if (ro + 12 > oldSize) break;
+            rid = *(uint64_t *)(old + ro);
+            rlen = *(uint32_t *)(old + ro + 8);
+            if (rlen > oldSize - ro - 12) break;
             if (rid != id) { memcpy(out + off, old + ro, 12 + rlen); off += 12 + rlen; count++; }
             ro += 12 + rlen;
         }

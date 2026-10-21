@@ -20,7 +20,7 @@ uint8_t *savepack_build(const char *folder, uint8_t type, int *outLen, savepack_
     WIN32_FIND_DATAA fd;
     HANDLE h;
     char pattern[MAX_PATH], path[MAX_PATH];
-    uint32_t count = 0, total = 5, off;
+    uint32_t count = 0, total = 5, off, listed;
     uint8_t *buf;
     snprintf(pattern, sizeof pattern, "%s\\rf4_*.sav", folder);
     if ((h = FindFirstFileA(pattern, &fd)) == INVALID_HANDLE_VALUE) { if (log) log("no saves in %s", folder); return NULL; }
@@ -31,6 +31,7 @@ uint8_t *savepack_build(const char *folder, uint8_t type, int *outLen, savepack_
     if (total > SAVEPACK_MAX || !(buf = (uint8_t *)malloc(total))) return NULL;
     buf[0] = type;
     off = 5 + count * SAVEPACK_ENTRY;
+    listed = count;
     count = 0;
     if ((h = FindFirstFileA(pattern, &fd)) == INVALID_HANDLE_VALUE) { free(buf); return NULL; }
     do {
@@ -38,7 +39,9 @@ uint8_t *savepack_build(const char *folder, uint8_t type, int *outLen, savepack_
         uint8_t *ent;
         uint32_t got;
         uint64_t mt = ft64(fd.ftLastWriteTime);
-        if (!is_save_file(fd.cFileName) || strlen(fd.cFileName) >= SAVEPACK_NAME || off + fd.nFileSizeLow > total) continue;
+        /* the folder can change between the two passes (a save being written): no more entries than
+         * the first pass made room for */
+        if (count >= listed || !is_save_file(fd.cFileName) || strlen(fd.cFileName) >= SAVEPACK_NAME || off + fd.nFileSizeLow > total) continue;
         snprintf(path, sizeof path, "%s\\%s", folder, fd.cFileName);
         if (!(f = fopen(path, "rb"))) continue;
         ent = buf + 5 + count * SAVEPACK_ENTRY;
@@ -52,6 +55,10 @@ uint8_t *savepack_build(const char *folder, uint8_t type, int *outLen, savepack_
         count++;
     } while (FindNextFileA(h, &fd));
     FindClose(h);
+    if (count < listed) {   /* a file went missing: the data must follow the entries directly */
+        memmove(buf + 5 + count * SAVEPACK_ENTRY, buf + 5 + listed * SAVEPACK_ENTRY, off - (5 + listed * SAVEPACK_ENTRY));
+        off -= (listed - count) * SAVEPACK_ENTRY;
+    }
     memcpy(buf + 1, &count, 4);
     *outLen = (int)off;
     if (log) log("save folder packed: %u files, %u bytes", count, off);

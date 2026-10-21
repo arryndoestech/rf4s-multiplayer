@@ -19,7 +19,9 @@
  *   u8  version
  *   u8  kind          0 = delta, 1 = full snapshot
  *   u32 ack           guest->host: number of host messages the guest had applied when it
- *                     collected (lets the host detect crossing messages); host->guest: 0
+ *                     collected (lets the host detect crossing messages); host->guest: 0 in a
+ *                     delta, in a full snapshot the host's message count for that guest
+ *                     including the full (the guest's count restarts there)
  *   runs until the end of the message:
  *     u16    region index (into the table both sides were built with)
  *     varint logical offset inside the region
