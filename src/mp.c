@@ -44,6 +44,7 @@
 #include "emotes.h"
 #include "chat.h"
 #include "grounditems.h"
+#include "monspawn.h"
 int  chests_install(void);   /* chests.c */
 void chests_tick(void);
 void chests_on_message(int from, const uint8_t *msg, int len);
@@ -1920,6 +1921,7 @@ static void session_frame(void)
     GUARDED("companions", companions_tick());
     GUARDED("pvp", pvp_frame());
     GUARDED("monsters", monsters_tick());
+    GUARDED("monspawn", monspawn_tick());
     GUARDED("npcs", npcs_tick());
     GUARDED("grounditems", grounditems_tick(0));
     GUARDED("chests", chests_tick());
