@@ -2,29 +2,28 @@
 
 Branch `state-sync` (committed, not pushed; see `git log`). All agent branches are merged and
 their worktrees removed. Build clean, all offline tests pass (`tests\build_tests.bat`,
-`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-21-ec95f8c-11e4c47b.zip` (installed into the game folder 2026-10-21). Since f355476 it adds: the open box kept through a resync; the brainstorm round (5 agents,
-merged): story / town-event / request scene fights shared from the scene's PC and no room handoff mid-scene
-(the Yokmir orc bug, `MON_VER` 9, `MK_WANT`), seal doors wait for the authority; romance, marriage and
-children host-only for guests (`relations.c`, §10c), friendship as one host-wins unit; shared shop random
-pages and daily visitor, kill requests counted once, Prince bits per bit, guest typhoon orders (`requests.c`,
-`M_ORDER` 45); judged festival results per entrant, guest festival morning, per-player White Day presents;
-floor switches shared live, per-PC flags 352..361, barn produce claimed once, barn positions on every map
-(`M_WOBJ` 47). Nothing of it is verified in game; each agent's test steps are in DESIGN.md §18 open items.
+`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-21-597cd4f-9b6bd054.zip` (NOT installed; the game folder runs
+`ec95f8c`, the brainstorm round: scene fights, romance host-only, shops/requests, festivals, puzzles/barn).
+597cd4f adds the leftovers round and session/network (5 agents, merged): shared-purse debt instead of a
+lost overspend, Shop Box sales under the box lock; travellers follow the host's roll, no festival-eve invite
+for a guest, per-player milestone talks, birthday talks host-only; Water Ruins crystal pair, Rune Prana leave
+scenes wait for the room to empty, fishing catches after another's results, per-PC flags 1041/1044/1676;
+join codes (STUN + hole punching), optional relay (`relay/` in the zip), F9 connection panel; rejoin from
+the title (Shift+F10), `M_PEERLEFT` 50, duplicate links dropped before "full", multi-guest offline session
+test; dedicated server assessed (§19, not built). Nothing of it is verified in game; test steps per item are
+in DESIGN.md §18 open items 23..27.
 
 Install: copy `rf4mp.exe` + `rf4mpdriver.dll` from the zip into `Documents\rf4s\` with RF4S closed
 (`python tools/make_release.py --no-install` builds a new zip; never auto-install).
 
 ## Still open
-- Brainstorm items left by the user: fast travel with the other player in the room (explained, untested);
-  storm days (explained, on hold); the ending/credits with two players (explained, not investigated).
-- Agent leftovers: Water Ruins B17 two-lever race; Rune Prana leave scenes reset another player's levers;
-  festival-eve date invite to a guest plays lines; milestone/birthday talks go to the first talker; a guest's
-  daily traveller roll can replace the host's (`guest_roster`); fishing entrant's catches after another
-  player's results; gold overspent by both inside one sync window; Shop Box sold twice by villagers on two
-  PCs; flags 1041/1044/1676 cleared on map entry still shared.
-- `tests/bot_guest.c`: the guest id is fixed (`0xB07B07B07`), so two bot guests on one host now replace
-  each other (duplicate-connection drop). Make it configurable or random.
-- `tests/`: no `net_test` case for `netc_drop` yet.
+- Explained to the user, not done: fast travel with the other player in the room (untested); storm days (on
+  hold); the ending/credits with two players (not investigated).
+- Dedicated server (§19): blocked on nights without the host's bed, saving outside the save menu, and the
+  server's own player; leads listed there.
+- Small known limits: search actors used up a second time by the other player; the purse debt is not saved
+  (reloading forgives it); a guest whose first join failed at boot needs a restart to join; join codes are
+  IPv4 only and symmetric NATs need the relay; the relay's Linux build is untested.
 
 ## In-game checks for the new release
 - Two-player clock: about one game minute per real minute; the hour rolls promptly.
