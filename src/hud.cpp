@@ -41,6 +41,7 @@ extern "C" {
 #include "hud.h"
 #include "chat.h"
 #include "companions.h"
+#include "vitals.h"
 void mp_log(const char *fmt, ...);
 int  overlay_chat_open(void);
 int  overlay_is_open(void);               /* the F9 panel: the movable pieces show frames and can be dragged */
@@ -80,6 +81,11 @@ int  mp_player_index(void);
 #define HUD_GSF_NO_WORLD                    0x401000u /* the game nulls g_playerActor while any is set */
 #define HUD_INPUT_LOCK                      0x40108u  /* ActorInner +0x758: menu, talk, event */
 #define HUD_MAX_ROOMS                       1024
+/* status in the player list (vitals.h) */
+#define HUD_A_AILMENTS                      0xB4      /* u32 status conditions (Actor_TickStatusConditionDamageAndIcon +0xA5440) */
+#define HUD_RVA_Item_GetNameString          0x38830   /* (Save_Item_t *) -> name: g_itemDatabase +0x88 blob, entry id & 0x7FF
+                                                         (the item detail window, rf4DetailWindowTask_Init +0x3073B) */
+#define HUD_MAX_ITEMS                       2048
 
 typedef struct { char *ptr; uint32_t len; uint32_t pad; } TextBuffer;
 typedef char (__fastcall *LoadStrFn)(TextBuffer *out, unsigned int archive, int64_t entry, int64_t unused);
@@ -119,6 +125,9 @@ static float     s_listX = 6.0f, s_listY = 62.0f; /* logical px (240 high) */
 static char     *s_mapName[HUD_MAX_ROOMS];
 static uint8_t   s_mapTried[HUD_MAX_ROOMS];
 static int       s_mapNamesOk = -1;               /* -1 unchecked, 0 off (unexpected bytes), 1 on */
+static char     *s_itemName[HUD_MAX_ITEMS];       /* food buff names (the tooltip), each looked up once */
+static uint8_t   s_itemTried[HUD_MAX_ITEMS];
+static int       s_itemNamesOk = -1;              /* as s_mapNamesOk */
 
 static const ImU32 s_color[4] = {
     IM_COL32(255, 214, 102, 255),   /* player 1 (host) */
@@ -337,6 +346,14 @@ extern "C" int hud_capture_vitals(HudVitals *out)
         out->hp_max = *(int32_t *)(st + HUD_STATS_HP_MAX);
         out->rp     = *(int32_t *)(st + HUD_STATS_RP_Q12) >> 12;
         out->rp_max = *(int32_t *)(st + HUD_STATS_RP_MAX);
+        /* status conditions and the food buff (DESIGN.md section 15, "Status in the player list"): the bits
+         * Actor_TickStatusConditionDamageAndIcon (+0xA5440) ticks and draws; the buff record's item id and
+         * timer as Item_UseOnActor (+0xB4150) sets them and Actor_PreTickFrameCleanupAndDecay (+0x9FC90)
+         * counts down (id cleared at 0) */
+        out->ailments  = (uint8_t)(*(uint32_t *)(me + HUD_A_AILMENTS) & VX_AILMENTS);
+        out->food_left = *(uint32_t *)(me + ACTOR_FOOD_TIMER);
+        out->food_item = (uint16_t)(*(uint16_t *)(me + ACTOR_FOOD_BUFF) & 0x7FF);
+        if (!out->food_left || !out->food_item) { out->food_left = 0; out->food_item = 0; }
     } __except (EXCEPTION_EXECUTE_HANDLER) { memset(out, 0, sizeof *out); out->room = 0xFFFF; return 0; }
     out->room   = RF4V(uint16_t, RVA_g_currentRoomId);
     out->in_field = (uint8_t)in_field();
@@ -415,6 +432,41 @@ static void load_map_name(int room)
     overlay_note_text(tmp);
 }
 
+/* ------------------------------------------------------------------ food buff names */
+
+static int item_names_ok(void)
+{
+    /* mov rax, [rip+g_itemDatabase]; mov rdx, [rax+88h] */
+    static const uint8_t getName[12] = { 0x48,0x8B,0x05,0x99,0x66,0xE3,0x00,0x48,0x8B,0x90,0x88,0x00 };
+    if (s_itemNamesOk < 0) {
+        s_itemNamesOk = !memcmp(RF4(HUD_RVA_Item_GetNameString), getName, 12);
+        if (!s_itemNamesOk) mp_log("hud: unexpected code bytes; food buff names off (\"item N\")");
+    }
+    return s_itemNamesOk;
+}
+
+/* one item name the way the item detail window gets it, game thread only (the database is loaded in the field) */
+static void load_item_name(int id)
+{
+    typedef const char *(__fastcall *GetNameFn)(const uint16_t *slot);
+    uint16_t rec[14];                                           /* a Save_Item_t: only the id word is read */
+    const char *p;
+    char tmp[64], *at;
+    s_itemTried[id] = 1;
+    memset(rec, 0, sizeof rec);
+    rec[0] = (uint16_t)id;
+    p = ((GetNameFn)RF4(HUD_RVA_Item_GetNameString))(rec);
+    utf8_copy(tmp, sizeof tmp, p);
+    if ((at = strstr(tmp, "\xEF\xBC\xA0")) != NULL) *at = 0;   /* a fullwidth @ control token */
+    {
+        size_t n = strlen(tmp);
+        while (n && tmp[n - 1] == ' ') tmp[--n] = 0;
+    }
+    if (!tmp[0]) return;
+    s_itemName[id] = _strdup(tmp);
+    overlay_note_text(tmp);
+}
+
 static const char *map_name(int room, char *fallback, int n)
 {
     if (room >= 0 && room < HUD_MAX_ROOMS && s_mapName[room]) return s_mapName[room];
@@ -436,6 +488,17 @@ extern "C" void hud_tick(void)
             if (r >= 0 && r < HUD_MAX_ROOMS && !s_mapTried[r]) {
                 __try { load_map_name(r); }
                 __except (EXCEPTION_EXECUTE_HANDLER) { s_mapNamesOk = 0; mp_log("hud: map name lookup faulted; map names off"); }
+                break;
+            }
+        }
+    }
+    /* the other players' food buff names (the list's tooltip), also at most one per tick */
+    if (options_get(OPT_SHOW_PLAYER_LIST) && item_names_ok() && in_field()) {
+        for (i = 0; i < 4; i++) {
+            int id = s_pl[i].haveVitals ? s_pl[i].v.food_item : 0;
+            if (id > 0 && id < HUD_MAX_ITEMS && !s_itemTried[id]) {
+                __try { load_item_name(id); }
+                __except (EXCEPTION_EXECUTE_HANDLER) { s_itemNamesOk = 0; mp_log("hud: item name lookup faulted; food buff names off"); }
                 break;
             }
         }
@@ -699,6 +762,68 @@ static void sample_box(ImDrawList *dl, float size, ImVec2 tl, float w, float h, 
     text_outlined(dl, size, ImVec2(floorf(tl.x + (w - ts.x) * 0.5f), floorf(tl.y + (h - ts.y) * 0.5f)), IM_COL32(235, 235, 235, 200), text);
 }
 
+
+/* ------------------------------------------------------------------ status chips
+ * Another player's status conditions (and, in the list, its food buff) as small coloured tags in the
+ * order of the game's own icon sheet (vitals.h). While the F9 panel is open a tag under the mouse shows
+ * what it means. */
+static const ImU32 s_condColor[VX_COUNT] = {
+    IM_COL32(178, 102, 235, 235),   /* poison */
+    IM_COL32(160, 165, 185, 235),   /* seal */
+    IM_COL32(240, 210,  60, 235),   /* paralysis */
+    IM_COL32(120, 150, 255, 235),   /* sleep */
+    IM_COL32(240, 145,  60, 235),   /* fatigue */
+    IM_COL32(110, 220, 240, 235),   /* cold */
+    IM_COL32(235,  80,  70, 235),   /* faint */
+};
+#define HUD_FOOD_COLOR IM_COL32(120, 215, 110, 235)
+
+static int vitals_fresh(int i)
+{
+    return s_pl[i].haveVitals && GetTickCount64() - s_pl[i].vitalsAt <= 5000;
+}
+
+static void chip_tooltip(float x0, float y0, float x1, float y1, int cond, int player)
+{
+    ImGuiIO &io = ImGui::GetIO();
+    if (!s_layout || s_drag >= 0 || io.WantCaptureMouse || !ImGui::IsMousePosValid()) return;
+    if (io.MousePos.x < x0 || io.MousePos.x >= x1 || io.MousePos.y < y0 || io.MousePos.y >= y1) return;
+    if (cond >= 0) { ImGui::SetTooltip("%s: %s", k_vxConditions[cond].name, k_vxConditions[cond].what); return; }
+    {
+        char t[16], fb[24];
+        int id = s_pl[player].v.food_item;
+        const char *nm = id > 0 && id < HUD_MAX_ITEMS && s_itemName[id] ? s_itemName[id] : (snprintf(fb, sizeof fb, "item %d", id), fb);
+        vx_food_time(s_pl[player].v.food_left, t, sizeof t);
+        ImGui::SetTooltip("Food buff: %s\nabout %s left (counts down while the clock runs)", nm, t);
+    }
+}
+
+/* the tags of one player from (x, y) (top-left), or only their width (draw = 0); food = also the buff */
+static float status_chips(ImDrawList *dl, float size, float x, float y, int player, int food, int draw)
+{
+    const HudVitals *v = &s_pl[player].v;
+    float pad = floorf(size * 0.25f + 1.0f), gap = floorf(size * 0.2f + 1.0f), w = 0.0f, h = size + 2.0f;
+    int i;
+    if (!vitals_fresh(player)) return 0.0f;
+    for (i = -1; i < VX_COUNT; i++) {
+        const char *tag = i < 0 ? "FOOD" : k_vxConditions[i].tag;
+        ImU32 col = i < 0 ? HUD_FOOD_COLOR : s_condColor[i];
+        float tw;
+        if (i < 0 ? !(food && v->food_item) : !(v->ailments & k_vxConditions[i].bit)) continue;
+        tw = ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, tag).x + pad * 2.0f;
+        if (w > 0.0f) w += gap;
+        if (draw) {
+            float cx = floorf(x + w);
+            dl->AddRectFilled(ImVec2(cx, y), ImVec2(cx + tw, y + h), col, 3.0f);
+            dl->AddRect(ImVec2(cx, y), ImVec2(cx + tw, y + h), IM_COL32(0, 0, 0, 160), 3.0f);
+            dl->AddText(ImGui::GetFont(), size, ImVec2(cx + pad, y + 1.0f), IM_COL32(15, 15, 15, 255), tag);
+            chip_tooltip(cx, y, cx + tw, y + h, i, player);
+        }
+        w += tw;
+    }
+    return w;
+}
+
 static const char *label_of(int i, char *buf, int n)
 {
     if (s_pl[i].name[0]) return s_pl[i].name;
@@ -773,6 +898,13 @@ static void draw_tags(ImDrawList *dl, const float V[12], const float P[16], cons
             y -= bh + 2.0f;
         }
         text_outlined(dl, size, ImVec2(floorf(x - ts.x * 0.5f), floorf(y - ts.y)), s_color[i], name);
+        {   /* its status conditions (no food buff here), a row of small tags over the name */
+            float cs = size * 0.7f, cw = status_chips(dl, cs, 0, 0, i, 0, 0);
+            if (cw > 0.0f) {
+                status_chips(dl, cs, floorf(x - cw * 0.5f), floorf(y - ts.y - cs - 4.0f), i, 0, 1);
+                y -= cs + 4.0f;
+            }
+        }
         {   /* what this player said last (chat.c), over the tag */
             ChatLine l;
             float ba;
@@ -888,6 +1020,10 @@ static void draw_list(ImDrawList *dl, const GameRect &r, int show)
         else snprintf(where[i], sizeof where[i], "%s", s_pl[i].v.room == myRoom ? "here" : "elsewhere");   /* no map names */
         wn = ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, names[i]).x;
         ww = ImGui::GetFont()->CalcTextSizeA(size * 0.85f, FLT_MAX, 0.0f, where[i]).x;
+        {   /* status conditions and the food buff behind where they are */
+            float cw = status_chips(dl, size * 0.7f, 0, 0, i, 1, 0);
+            if (cw > 0.0f) ww += size * 0.4f + cw;
+        }
         if (indent + wn + size * 0.5f + ww > wmax) wmax = indent + wn + size * 0.5f + ww;
         if (indent + bw > wmax) wmax = indent + bw;
         h += lineH;
@@ -912,6 +1048,8 @@ static void draw_list(ImDrawList *dl, const GameRect &r, int show)
         {
             float nx = x + indent + ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, names[i]).x + size * 0.5f;
             text_outlined(dl, size * 0.85f, ImVec2(nx, y + size * 0.1f), IM_COL32(230, 230, 230, 230), where[i]);
+            nx += ImGui::GetFont()->CalcTextSizeA(size * 0.85f, FLT_MAX, 0.0f, where[i]).x + size * 0.4f;
+            status_chips(dl, size * 0.7f, floorf(nx), floorf(y + size * 0.15f), i, 1, 1);
         }
         y += lineH;
         if (s_pl[i].haveVitals && s_pl[i].v.hp_max > 0) {

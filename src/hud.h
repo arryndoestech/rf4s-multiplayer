@@ -20,6 +20,9 @@ typedef struct {
     int32_t  rp, rp_max;    /* stats +4 >> 12 (Q12) / +12 */
     uint16_t room;          /* g_currentRoomId (base room id); 0xFFFF = not in a world */
     uint8_t  in_field;      /* 1 = in the field (no scene, no fade) */
+    uint8_t  ailments;      /* actor +0xB4 & 0x7F: status conditions (vitals.h VX_*) */
+    uint16_t food_item;     /* the active food buff's item id (actor +0x1F0 & 0x7FF), 0 = none */
+    uint32_t food_left;     /* actor +0x210: the buff's frames left */
 } HudVitals;
 
 /* mp_init, after options_load: reads [mp] name= (default: the Windows user name), hud_debug=,

@@ -32,6 +32,7 @@
 #include "locks.h"
 #include "world.h"
 #include "hud.h"
+#include "vitals.h"
 #include "events.h"
 #include "upnp.h"
 #include "companions.h"
@@ -1619,7 +1620,8 @@ void mp_chat_send(const char *text, int len)
 int mp_chat_active(void) { return cfg.mode == MODE_LOCAL || (cfg.mode != MODE_OFF && s_netUp && mp_others_present()); }
 
 /* Names (on change and every 5 s; the host also forwards the other guests' names, so a late joiner
- * learns everyone) and vitals (every 30 frames) for the name tags and the player list. */
+ * learns everyone) and vitals (every 30 frames, and at once when the status conditions or the food buff
+ * change) for the name tags and the player list. */
 static void hud_frame(void)
 {
     static uint32_t lastName;
@@ -1642,13 +1644,19 @@ static void hud_frame(void)
             }
         } else send_to(0, 1, &m, sizeof m);
     }
-    if (s_tick % 30 == 0) {
+    {
+        static uint8_t lastAil;
+        static uint16_t lastFood;
         HudVitals v;
-        MsgVitals m;
+        struct { MsgVitals b; VitalsExt x; } m;   /* M_VITALS + its status extension (vitals.h) */
+        int got = hud_capture_vitals(&v);
+        if (!(s_tick % 30 == 0 || (got && (v.ailments != lastAil || v.food_item != lastFood)))) return;
+        if (!got) return;
+        lastAil = v.ailments; lastFood = v.food_item;
         memset(&m, 0, sizeof m);
-        if (!hud_capture_vitals(&v)) return;
-        m.type = M_VITALS; m.from = (uint8_t)s_me; m.room = v.room;
-        m.hp = v.hp; m.hp_max = v.hp_max; m.rp = v.rp; m.rp_max = v.rp_max; m.in_field = v.in_field;
+        m.b.type = M_VITALS; m.b.from = (uint8_t)s_me; m.b.room = v.room;
+        m.b.hp = v.hp; m.b.hp_max = v.hp_max; m.b.rp = v.rp; m.b.rp_max = v.rp_max; m.b.in_field = v.in_field;
+        vx_fill(&m.x, v.ailments, v.food_item, v.food_left);
         if (cfg.mode == MODE_HOST) { for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].connected) send_to(i, 0, &m, sizeof m); }
         else send_to(0, 0, &m, sizeof m);
     }
@@ -1971,8 +1979,12 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             MsgVitals *m = (MsgVitals *)msg;
             int from = cfg.mode == MODE_HOST ? peer : m->from, i;
             HudVitals v;
+            VitalsExt x;
             if (from < 0 || from >= MAX_PEERS || from == s_me) break;
+            memset(&v, 0, sizeof v);
             v.hp = m->hp; v.hp_max = m->hp_max; v.rp = m->rp; v.rp_max = m->rp_max; v.room = m->room; v.in_field = m->in_field;
+            vx_read(msg, len, (int)sizeof(MsgVitals), &x);   /* an older sender has none: no conditions shown */
+            v.ailments = x.ailments; v.food_item = x.food_item; v.food_left = x.food_left;
             hud_set_player(from, puppet_slot(from), NULL);
             hud_set_vitals(from, &v);
             if (cfg.mode == MODE_HOST) { m->from = (uint8_t)peer; for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].connected) send_to(i, 0, m, len); }
