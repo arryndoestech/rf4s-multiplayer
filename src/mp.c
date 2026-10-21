@@ -2300,7 +2300,8 @@ static void local_frame(void)
     GUARDED("locks", locks_tick());
     GUARDED("events", events_tick());
     if (ready && options_get(OPT_SHOW_PLAYERS)) puppet_local_echo(30, 32 << 12);
-    else puppet_world_unloading();   /* not monsters_world_unloading: it ran every frame here and dropped every mirror */
+    else if (ready) puppet_forget_peer(1);   /* show_players off: despawn the echo (puppet_world_unloading only unlinks it, leaving it standing) */
+    else puppet_world_unloading();           /* not monsters_world_unloading: it ran every frame here and dropped every mirror */
     companions_local_echo(ready && options_get(OPT_SHOW_PLAYERS), 30, 32 << 12);
     GUARDED("puppet", puppet_tick());
     GUARDED("companions", companions_tick());
@@ -2365,7 +2366,21 @@ static void __fastcall tick_hook(void *block)
         upload_and_drain();   /* a guest's character up to the moment it leaves */
         net_shutdown();
         s_netUp = 0;
-        puppet_world_unloading(); monsters_world_unloading(); companions_world_unloading(); npcs_world_unloading();
+        /* the world keeps running here: every other player goes as on a disconnect. The *_world_unloading
+         * calls only forget bodies the game's teardown is about to destroy; in a running world they left
+         * the puppets, companion puppets and monster mirrors standing frozen for good. */
+        {
+            int j;
+            for (j = 0; j < MAX_PEERS; j++) {
+                if (j == s_me) continue;
+                if (cfg.mode == MODE_HOST) companions_return_monsters(puppet_slot(j));   /* the barn monsters a guest had out */
+                puppet_forget_peer(puppet_slot(j));
+                companions_forget_peer(puppet_slot(j));
+                monsters_forget_player(j);   /* their mirrors adopt here at once */
+                npcs_forget_player(j);
+            }
+        }
+        puppet_world_unloading(); companions_world_unloading();   /* nothing left to forget; resets their state */
         locks_reset(); events_reset(); grounditems_session_end();
         {   int j; for (j = 0; j < MAX_PEERS; j++) hud_player_left(j); }
         hud_toast("You left the session");
