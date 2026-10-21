@@ -173,6 +173,11 @@ static uint16_t s_pRoom[4];
 static uint32_t s_pPlace[4];
 static uint64_t s_removed[REMOVED_RING];
 static uint32_t s_removedPos;
+/* guest: own shared items left on the ground as plain items when a long pause ended sharing with the
+ * world still loaded; the host still lists them (M_LOADED keeps a guest's entries), so they are
+ * reported gone when sharing resumes, or every other PC kept a copy next to this PC's plain item */
+static uint64_t s_unshared[MAX_COPIES];
+static int      s_unsharedN;
 
 /* guest: one pickup at a time; spot = a search-spot item (actor = this PC's own item, map / seed / x / y
  * name the spot as in GI_SPOT) */
@@ -313,6 +318,14 @@ static void clear_local(int destroyCopies)
     memset(s_copy, 0, sizeof s_copy);
     memset(s_watch, 0, sizeof s_watch);
     memset(s_pend, 0, sizeof s_pend);
+}
+
+static void note_unshared(void)
+{
+    int i;
+    for (i = 0; i < MAX_COPIES && s_unsharedN < MAX_COPIES; i++)
+        if (s_copy[i].used && s_copy[i].origin && !s_copy[i].echo && !s_copy[i].gone && s_copy[i].actor)
+            s_unshared[s_unsharedN++] = s_copy[i].id;
 }
 
 /* ---------------------------------------------------------------- messages */
@@ -989,8 +1002,11 @@ static void run_pending(void)
         if (!(c = copy_new())) continue;
         if (!(a = spawn_copy(&q->m, q->echo ? ECHO_DX : 0))) { c->used = 0; mp_log("ground items: could not spawn item %u", *(uint16_t *)q->m.item & 0x7FF); continue; }
         c->id = id; c->actor = a; c->echo = q->echo; c->room = q->m.room; c->place = q->m.place;
+        /* a guest's own item it no longer had (its world reloaded, or the game removed it behind a
+         * fade): it is this player's item again, so it expires here and is re-announced like one */
+        c->origin = (uint8_t)(!mp_is_host() && !q->echo && (int)(id >> 32) == s_me);
         mp_log("ground items: spawned %u/%u (item %u x%u)%s", (unsigned)(id >> 32), (unsigned)id, *(uint16_t *)q->m.item & 0x7FF,
-               *(uint16_t *)q->m.item >> 11, q->echo ? " as the echo" : "");
+               *(uint16_t *)q->m.item >> 11, q->echo ? " as the echo" : c->origin ? " (mine again)" : "");
     }
 }
 
@@ -1027,6 +1043,11 @@ static void send_enter(int all)
 {
     MsgGround m;
     int i;
+    if (s_unsharedN) {   /* first, the own items that became plain while sharing was off: the host drops them */
+        for (i = 0; i < s_unsharedN; i++) send_host(GI_GONE, s_unshared[i], 0);
+        mp_log("ground items: %d item(s) of mine stayed local while sharing was off; removed from the others", s_unsharedN);
+        s_unsharedN = 0;
+    }
     for (i = 0; i < MAX_COPIES; i++) {
         Copy *c = &s_copy[i];
         if (!c->used || !c->origin || c->gone || !c->actor || !resting(c->actor) || dying(c->actor)) continue;
@@ -1140,6 +1161,7 @@ void grounditems_tick(int local_echo)
          * guest's resync its GIE_ALL found an empty table and dropped the copies of every host item,
          * which stayed unshared on the host */
         if (s_paused && (local_echo || !mp_world_ready() || ++s_pauseTicks > PAUSE_MAX)) {
+            if (!mp_is_host() && mp_world_ready()) note_unshared();
             end_sharing(mp_world_ready());
             s_paused = 0;
             mp_log("ground items: sharing stopped");
@@ -1290,6 +1312,7 @@ void grounditems_session_end(void)
     if (!s_ok) return;
     if (s_active) mp_log("ground items: session ended; other players' items removed here");
     end_sharing(1);
+    s_unsharedN = 0;
     s_active = s_paused = 0;
 }
 
@@ -1297,6 +1320,7 @@ void grounditems_reset(void)
 {
     if (!s_ok) return;
     end_sharing(0);
+    s_unsharedN = 0;   /* gone with the world; the host keeps those entries (see grounditems_player_left) */
     s_active = s_paused = 0;
 }
 

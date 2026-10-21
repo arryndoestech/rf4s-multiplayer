@@ -1459,7 +1459,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             s_peer[peer].slotFile = ((MsgLoaded *)msg)->slotFile;
             s_peer[peer].synced = 0;
             s_peer[peer].place = 0;
-            locks_player_left(peer); events_player_left(peer);
+            locks_player_reloaded(peer, s_peer[peer].slotFile < 0); events_player_left(peer);
             world_player_left(peer); companions_return_monsters(puppet_slot(peer));
             npcs_forget_player(peer);
             grounditems_player_left(peer, 0);
