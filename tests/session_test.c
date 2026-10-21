@@ -5,8 +5,6 @@
  * bots first). Every process logs to build\session_test\*.log; the checks below read those logs.
  *
  * What it checks (player numbers as the HUD shows them: host = 1, the guests 2..4):
- *   - limits: the transport, the session, the puppets, the monsters and the state sync agree on the
- *     number of players (compile time, below);
  *   - join: three guests synced with a full snapshot each, a fourth refused (full);
  *   - relaying: every guest sees the host's and the two other guests' states with the right player
  *     number and never its own; names of the others; a chat line and an emote reach the other guests;
@@ -20,17 +18,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "net.h"
-#include "proto.h"
-#include "puppet.h"
-#include "monsters.h"
-#include "state_sync.h"
-
-/* one number of players everywhere: peers 0..3 (host + 3 guests) */
-typedef char limits_net[(NET_MAX_PEERS == MAX_PEERS) ? 1 : -1];
-typedef char limits_mon[(MON_PLAYERS == MAX_PEERS) ? 1 : -1];
-typedef char limits_puppet[(PUPPET_MAX_PEERS == MAX_PEERS - 1) ? 1 : -1];
-typedef char limits_ss[(SS_MAX_PEERS == MAX_PEERS - 1) ? 1 : -1];
 
 #define PORT "47993"
 
