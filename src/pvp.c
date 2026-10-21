@@ -19,6 +19,7 @@
 #include "patch.h"
 #include "pvp.h"
 #include "options.h"
+#include "companions.h"
 
 /* puppet.c accessors (declared in puppet.h; repeated here so pvp.c does not depend on its other contents) */
 extern void *puppet_actor(int peer);          /* live body of peer 1..3, NULL if none or despawning */
@@ -607,6 +608,7 @@ static void __fastcall pairs_hook(void)
 static int16_t __fastcall pvp_pair_cb(uint8_t *a, uint8_t *b)
 {
     PairFn fn;
+    if (companions_pair_filter(a, b)) return 1;   /* a companion puppet's replayed effect: never a hit here (companions.c) */
     /* channel 7 is only ever set by register_puppet_volume, so this is a puppet body. Matching on
      * the channel (not on this tick's list) also covers a stale pool entry left from a tick in which
      * HitTask_Tick did not run, even after PvP was switched off: Combat_ResolveHit never sees a puppet. */

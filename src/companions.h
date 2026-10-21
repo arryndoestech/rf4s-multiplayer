@@ -26,12 +26,15 @@
  *
  * v3: the sender's status conditions (+0xB4) are drawn as the game's status icon over the puppet, its HP
  * goes to the HUD (companions_hp), and the sounds its actor plays (attack-timeline op 45, the villager
- * voice functions) are replayed at the puppet. Attack effects (op 43) are not replayed: an effect spawned
- * on a puppet would carry live hit volumes and heals on this PC. */
+ * voice functions) are replayed at the puppet.
+ * v4: the attack effects of a party-slot companion (attack-timeline op 43, Effect_ApplyByKindAndSpawn) are
+ * replayed on its puppet, visual only: companions_pair_filter (called first in pvp.c's pair handler) keeps
+ * every hit volume whose owner chain leads to a companion puppet from hitting or healing anything here,
+ * and the kinds that act without hit volumes (broadcasts, summons, ...) are never replayed. */
 #pragma once
 #include <stdint.h>
 
-#define COMP_VER        3       /* 2: CSF_KO, CompState.emote; 3: ailments, hp_q8, sounds (72-byte CompState) */
+#define COMP_VER        4       /* 2: CSF_KO, CompState.emote; 3: ailments, hp_q8, sounds; 4: effects (124-byte CompState) */
 #define COMP_MAX        3       /* party slots 1, 2 + a mount outside the party */
 #define COMP_SEND_EVERY 2       /* sender ticks between messages (30 Hz) */
 
@@ -53,8 +56,18 @@
 
 /* CompState.sfx: the newest COMP_SFX sounds the sender's actor played (v3), sfx[i] has number sfx_seq - i */
 #define COMP_SFX        3
+/* CompState.fx: the newest COMP_FX effects the sender's actor cast through op 43 (v4), fx[i] has number fx_seq - i */
+#define COMP_FX         3
 
 #pragma pack(push, 1)
+/* one op 43 effect cast (Effect_ApplyByKindAndSpawn as it reached the kind dispatch) */
+typedef struct {
+    uint16_t kind;          /* g_currentEffectKind (+0xE956AC) after the call; COMP_FX_NONE = empty */
+    int16_t  level;         /* g_currentEffectLevel (+0xE956A8) */
+    uint16_t face9c, face9e;/* caster +0x9C / +0x9E at the call (projectiles fly along +0x9E) */
+    uint64_t rng;           /* g_mmixRandomState (+0xE980A8) at the call (spreads) */
+} CompFx;                   /* 16 bytes */
+#define COMP_FX_NONE    0xFFFFu
 typedef struct {
     uint8_t  slot;          /* CSLOT_* */
     uint8_t  gen;           /* sender: +1 whenever the actor in this slot changes (receiver respawns) */
@@ -87,7 +100,10 @@ typedef struct {
     uint8_t  sfx_seq;       /* v3: number of the newest sound (+1 per sound, mod 256) */
     uint8_t  reserved;
     uint32_t sfx[COMP_SFX]; /* v3: sound ids (Sfx_PlayAtWorldPos), newest first; 0 = none */
-} CompState;                /* 72 bytes */
+    uint8_t  fx_seq;        /* v4: number of the newest effect cast (+1 per cast, mod 256) */
+    uint8_t  fx_reserved[3];
+    CompFx   fx[COMP_FX];   /* v4: newest first; kind COMP_FX_NONE = none */
+} CompState;                /* 124 bytes */
 
 typedef struct {
     uint8_t  type;          /* proto message type (M_COMPANIONS) */
@@ -97,11 +113,12 @@ typedef struct {
     uint8_t  count;         /* entries that follow (0..COMP_MAX); length = 8 + count * 72 */
     uint8_t  version;       /* COMP_VER */
     CompState e[COMP_MAX];
-} MsgCompanions;            /* 8 + 3 * 72 = 224 bytes max, sent with only `count` entries */
+} MsgCompanions;            /* 8 + 3 * 124 = 380 bytes max, sent with only `count` entries */
 #pragma pack(pop)
 
-typedef char comp_state_size_check[(sizeof(CompState) == 72) ? 1 : -1];
-typedef char comp_msg_size_check[(sizeof(MsgCompanions) == 224) ? 1 : -1];
+typedef char comp_fx_size_check[(sizeof(CompFx) == 16) ? 1 : -1];
+typedef char comp_state_size_check[(sizeof(CompState) == 124) ? 1 : -1];
+typedef char comp_msg_size_check[(sizeof(MsgCompanions) == 380) ? 1 : -1];
 #define COMP_MSG_HDR 8
 
 /* Once, after puppet_install(). Verifies code bytes; 0 = companion puppets disabled. */
@@ -120,6 +137,12 @@ void *companions_actor(int peer, int slot);
 /* hud.cpp (v3): the HP of the companion puppet in CSLOT_* `slot` of player-puppet `peer` as a fraction 0..1,
  * from the sender's stats; returns the puppet (NULL = no bar: none, hidden, the sender rides it, no HP). */
 void *companions_hp(int peer, int slot, float *frac);
+/* pvp.c's pair handler (Hit_InvokePairHandlersAndRecordRecentHitId's +0x98 call, a = attacker volume, b =
+ * target volume), before anything else (v4): 1 = the pair belongs to a companion puppet's replayed effect and
+ * must not count (return "handled, not a hit"): a's owner chain (HV_OWNER +0x90, through projectile parents)
+ * leads to a companion puppet, or b's does through at least one projectile (monsters.c's ch0 hurt volume of a
+ * companion puppet is owned by the puppet itself and still takes the authority's monster hits). 0 = not ours. */
+int  companions_pair_filter(void *a, void *b);
 /* Wherever puppet_world_unloading() is called: forget everything, touch nothing. */
 void companions_world_unloading(void);
 /* Wherever puppet_forget_peer() is called. */
