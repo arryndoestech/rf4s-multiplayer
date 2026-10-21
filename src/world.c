@@ -1094,6 +1094,7 @@ typedef void     (__fastcall *BindFrameFn)(void *sprite, uint64_t a2, uint32_t f
 uint32_t monsters_place_key(void);   /* monsters.c: the maze place key (0 outside the maze) */
 int      mp_player_index(void);      /* mp.c */
 int      mp_peer_synced(int peer);   /* mp.c: that player shares this PC world right now */
+int      mp_player_room(int i);      /* mp.c: player i's room, -1 when unknown */
 
 static int        s_swOk;
 static struct { int16_t flag; uint16_t room; uint32_t place, at; } s_swLocal[WO_TOUCH_MAX];   /* real touches here */
@@ -1280,6 +1281,74 @@ static void on_touch(int peer, const MsgWorldObj *m)
 
 static void sw_forget(int peer) { if (peer >= 0 && peer < 4) memset(&s_swRemote[peer], 0, sizeof s_swRemote[peer]); }
 
+/* ---- two colour switches, one check: Water Ruins B17 (room 300)
+ *
+ * MOBJ type 45 (Actor_InitFlagGatedRes15289Object +0x14C6B0, char 1045) is a crystal pillar. Interacting
+ * with it (Player_TickFieldInteraction +0x166770, its char-1045 branch) sets its flag (f13) and,
+ * with f10 (+577) set, queues game event 27 with key 1024 + f10 (g_gameEventQueue +0xE3CCB0, {u32 27, u16 0,
+ * u16 key}); NpcAi_TickEventMovementOrFinalize (+0x1F3070) starts the map bank's type 2 scene of that key.
+ * A stay-down crystal (f9 = 1, +576) whose flag is set does nothing when touched again. In B17 both crystals
+ * (flags 154, 155, f10 = 1) run scene 1025 (tail bank 300 pc 0x0C02), which only proceeds when both flags
+ * are set: the quake, flags 86 = 0 / 87 = 1 (the way on) and AdvanceStoryProgress(82). Two players pressing
+ * one each less than a sync delay apart both found the other flag clear, and neither crystal fires again.
+ * Of all 872 maps' type 45 records with f10 (B17, E30, E53, E91, M37, M39, M40, M43, M44, M59), only B17's
+ * scene checks more than its own flag; floor switches with f10 (D10, D20, E27, E28, J26) check none.
+ * So, in a session: when both flags are set and the scene's result flag 87 is still clear for 5 s (a
+ * scene that succeeded sets 87 about 1.5 s after the press), the lowest-numbered player in the room queues
+ * the same game event the crystal queues (at most 3 times per visit). Op 651 AdvanceStoryProgress is a
+ * maximum (Script_VMOp_AdvanceStoryProgressMax +0x21DB10), so a second run would change nothing lasting. */
+#define RVA_g_gameEventQueue      0xE3CCB0   /* 32 x 8 B game events, kind u16 at +0 (0 = free) */
+#define GE_RUN_MAP_SCENE_BY_KEY   27         /* {u32 27, u16 0, u16 key}: the map bank's type 2 scene of key */
+#define LP_WAIT                   300        /* frames both flags must stay set without the result */
+#define LP_TRIES                  3
+static const struct { uint16_t room; int16_t a, b, done; uint16_t key; } k_leverPairs[] = {
+    { 300, 154, 155, 87, 1025 },   /* MAP_DUNG_B17: crystals 154 / 155, result 87, scene 1025 */
+};
+static struct { uint16_t room; uint32_t since; int tries; } s_lp;
+
+static int zone2_flag(int16_t id)
+{
+    uint8_t mask = 0, *b = gate_byte(id, &mask);
+    return b ? (*b & mask) != 0 : -1;
+}
+
+static int lowest_in_room(uint16_t room)
+{
+    int i, me = mp_player_index();
+    for (i = 0; i < me; i++) if (mp_player_room(i) == (int)room) return 0;
+    return 1;
+}
+
+static int queue_game_event(uint64_t ev)
+{
+    uint64_t *q = (uint64_t *)RF4(RVA_g_gameEventQueue);
+    int i;
+    for (i = 0; i < 32; i++) if (!(uint16_t)q[i]) { q[i] = ev; return 1; }
+    return 0;
+}
+
+static void tick_lever_pairs(void)
+{
+    uint16_t room = RF4V(uint16_t, RVA_g_currentRoomId);
+    int i;
+    if (room != s_lp.room) { memset(&s_lp, 0, sizeof s_lp); s_lp.room = room; }
+    if (!mp_session_running()) { s_lp.since = 0; return; }
+    for (i = 0; i < (int)(sizeof k_leverPairs / sizeof k_leverPairs[0]) && k_leverPairs[i].room != room; i++) {}
+    if (i == (int)(sizeof k_leverPairs / sizeof k_leverPairs[0])) return;
+    if (zone2_flag(k_leverPairs[i].a) != 1 || zone2_flag(k_leverPairs[i].b) != 1 || zone2_flag(k_leverPairs[i].done) != 0) {
+        s_lp.since = 0;
+        return;
+    }
+    if (!s_lp.since) { s_lp.since = mp_tick() | 1; return; }
+    if (mp_tick() - s_lp.since < LP_WAIT || s_lp.tries >= LP_TRIES) return;
+    if (!lowest_in_room(room) || mp_local_scene(1) || *(uint16_t *)RF4(RVA_g_gameEventQueue)) return;
+    if (!queue_game_event(GE_RUN_MAP_SCENE_BY_KEY | (uint64_t)k_leverPairs[i].key << 48)) return;
+    s_lp.tries++;
+    s_lp.since = mp_tick() | 1;
+    mp_log("world: room %u: switches %d and %d are both on but their scene never ran; scene %u queued here (try %d)",
+           room, k_leverPairs[i].a, k_leverPairs[i].b, k_leverPairs[i].key, s_lp.tries);
+}
+
 /* ------------------------------------------------------------------ frame / lifecycle */
 
 void world_tick(void)
@@ -1292,6 +1361,7 @@ void world_tick(void)
     tick_pools_guest();
     tick_switches();
     if (!map_settled()) return;      /* map objects wait until the map is in place */
+    tick_lever_pairs();
     tick_furniture();
     tick_forage_respawn();
     tick_objects();
