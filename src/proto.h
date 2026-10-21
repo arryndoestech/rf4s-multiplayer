@@ -27,6 +27,10 @@ typedef struct { uint32_t proto, exeStamp, exeSize; uint64_t guestId; uint64_t b
 typedef struct { uint32_t proto; uint8_t accepted; uint8_t you; char why[64]; uint64_t build; char label[16]; } JoinReply;
 typedef struct { uint8_t type; uint8_t from; uint8_t flags; int16_t slotFile; PuppetState st; } MsgPlayer;
 typedef struct { uint8_t type; int16_t slotFile; } MsgLoaded;
+/* optional 4th byte of M_LOADED (3-byte messages read as 0): the guest is still in the host's world
+ * and only asks for a full snapshot again (out of step, a night it slept alone); the host keeps what
+ * it holds there (box locks, event tokens, tile reservations, its companions, claims) */
+#define ML_RESYNC 0x01
 typedef struct { uint8_t type; uint8_t hasPayload; uint32_t night; } MsgFull;            /* + snapshot */
 typedef struct { uint8_t type; uint32_t bits; } MsgOptions;                  /* host's session options */
 /* The host's world: in_world = loaded and arrived; slot_file 1..40 (-1 none: at the title, or a new

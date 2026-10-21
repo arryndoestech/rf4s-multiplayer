@@ -62,7 +62,11 @@ int     netc_poll(NetCtx *c, NetEvent *ev);              /* 1 = *ev filled, 0 = 
  * its length / the reason), NET_RECV_TOOBIG if the message exceeds cap (it stays queued). */
 int     netc_recv(NetCtx *c, int *peer, void *buf, int cap);
 int     netc_peer_connected(NetCtx *c, int peer);
-int     netc_my_id(NetCtx *c);                           /* 0 host, 1..3 guest, -1 not connected */
+/* Host: says BYE (reason) to a connected guest and drops it; its DISCONNECT event (code = reason)
+ * is queued like any other. Callable from the accept callback (queued ahead of the new CONNECT).
+ * Returns 1 if the peer was connected. */
+int     netc_drop(NetCtx *c, int peer, int reason);
+int     netc_my_id(NetCtx *c);                          /* 0 host, 1..3 guest, -1 not connected */
 int     netc_rtt_ms(NetCtx *c, int peer);                /* smoothed, -1 if not connected */
 int     netc_stats(NetCtx *c, int peer, NetStats *out);  /* 1 if connected */
 void    netc_set_timeout(NetCtx *c, int ms);             /* silence before a peer is dropped */
@@ -80,6 +84,7 @@ int  net_poll(NetEvent *ev);
 int  net_recv(int *peer, void *buf, int cap);
 void net_free(void *data);
 int  net_peer_connected(int peer);
+int  net_drop(int peer, int reason);
 int  net_my_id(void);
 int  net_rtt_ms(int peer);
 int  net_stats(int peer, NetStats *out);

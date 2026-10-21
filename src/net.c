@@ -903,6 +903,21 @@ int netc_peer_connected(NetCtx *c, int peer)
     return peer >= 0 && peer < NET_MAX_PEERS && c->peer[peer].state == P_LIVE;
 }
 
+int netc_drop(NetCtx *c, int peer, int reason)
+{
+    int ok = 0;
+    if (!c->running || !c->host || peer < 1 || peer >= NET_MAX_PEERS) return 0;
+    EnterCriticalSection(&c->cs);   /* recursive: the accept callback already holds it */
+    if (c->peer[peer].state == P_LIVE) {
+        LOG(c, "net: peer %d dropped (reason %d)", peer, reason);
+        send_pkt(c, &c->peer[peer], T_BYE, reason, NULL, 0);
+        drop_peer(c, &c->peer[peer], reason);
+        ok = 1;
+    }
+    LeaveCriticalSection(&c->cs);
+    return ok;
+}
+
 int netc_my_id(NetCtx *c)
 {
     if (!c->running) return -1;
@@ -973,6 +988,7 @@ int  net_poll(NetEvent *ev) { return netc_poll(gctx(), ev); }
 int  net_recv(int *peer, void *buf, int cap) { return netc_recv(gctx(), peer, buf, cap); }
 void net_free(void *data) { free(data); }
 int  net_peer_connected(int peer) { return netc_peer_connected(gctx(), peer); }
+int  net_drop(int peer, int reason) { return netc_drop(gctx(), peer, reason); }
 int  net_my_id(void) { return netc_my_id(gctx()); }
 int  net_rtt_ms(int peer) { return netc_rtt_ms(gctx(), peer); }
 int  net_stats(int peer, NetStats *out) { return netc_stats(gctx(), peer, out); }
