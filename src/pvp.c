@@ -510,8 +510,9 @@ void pvp_set_monster_hit_cb(PvpMonsterHitCb cb) { s_monCb = cb; }
  * A puppet's body is not registered by the game (puppet.c replaces the post-tick), so the player
  * walked through it. With the session option solid_players on, the puppet's ch7 volume (the same one
  * friendly fire uses) carries that handler and slot 0's body volume also tests ch7: the pair comes
- * here and runs the game's push. Only slot 0's own body volume is pushed this way (nothing else tests
- * ch7 but slot 0's attacks, spells and thrown items, which go to friendly fire); the puppet's drift is
+ * here and runs the game's push. Slot 0's own body volume is pushed this way, and so are this PC's
+ * companions and villagers (pairs_hook below gives their bodies ch7 for the pair pass); everything else
+ * that tests ch7 is slot 0's attacks, spells and thrown items, which go to friendly fire. The puppet's drift is
  * put back at once, so the puppet never moves (its position is the stream's) and the player gives way
  * by the push's half every frame, as before a mirror (monsters.c). No push while this player is
  * carried (+0x110: a glove grab or Marionetta's carry holds it against its carrier). */
@@ -521,16 +522,86 @@ void pvp_set_monster_hit_cb(PvpMonsterHitCb cb) { s_monCb = cb; }
 static const uint8_t s_sigPush[10] = {0x48,0x89,0x5C,0x24,0x18,0x48,0x89,0x7C,0x24,0x20};
 static int s_okPush, s_solid;
 
+/* a: a body volume whose own handler is the push (slot 0's, or one pairs_hook gave ch7); b: a puppet's */
 static int16_t solid_push(uint8_t *a, uint8_t *b)
 {
-    uint8_t *me = local_actor(), *puppet = AT(uint8_t *, b, HV_OWNER);
+    uint8_t *owner = AT(uint8_t *, a, HV_OWNER), *puppet = AT(uint8_t *, b, HV_OWNER);
     uint8_t drift[8];
     int16_t r;
-    if (!puppet || AT(uint8_t *, me, A_CARRIED_BY)) return 1;
+    if (!puppet || !owner || AT(uint8_t *, owner, A_CARRIED_BY)) return 1;
     memcpy(drift, puppet + A_DRIFT_PVP, sizeof drift);
     r = ((PairFn)RF4(RVA_Actor_CollideAndPushPairApart))(a, b);
     memcpy(puppet + A_DRIFT_PVP, drift, sizeof drift);   /* a push never moves a puppet */
     return r;                                            /* 1: not a hit, nothing recorded */
+}
+
+/* ---------------------------------------------------------------- the pool just before the pairs
+ * HitTask_Tick (+0x243260) sorts the frame's pool by channel (Renderer_SortDrawListsAndBuildPrefixSum
+ * +0x243110) and then calls HitTask_Tick_IterateAllChannelPairs (+0x243380, E8 at +0x24328F), which is
+ * wrapped here. At that point every volume in the pool (g_hitTaskScratchState +0, u16 count +0x30) was
+ * registered this frame, so it is alive. HitTask_IteratePairsAndDispatchCollisionWithDedup (+0x243440)
+ * tests each attacker's own +0x8B against the target channel, and HitTask_RegisterChildTaskInChannels
+ * (+0x243000) ORs every registered test mask into the per-channel byte at scratch +40 + channel (zeroed
+ * again at the end of HitTask_Tick), which gates the channel pair.
+ * - Stale ch7: with friendly fire off, every ch7 test bit is cleared from the pool (except slot 0's
+ *   body while solid_players is on). A spell copies the caster's masks when it is cast
+ *   (EffectTask_BindDescriptorAndApply +0xED450), so one cast while friendly fire was on kept ch7 after
+ *   it was turned off (homing toward puppets, `Combat_FindNearestEnemyTo` +0x138720, and a counted
+ *   pair on a puppet); thrown items (throw_hook) likewise. Cleared for good: the bit is the mod's.
+ * - Others are solid (solid_players): the body volumes of everyone else this PC simulates -- party
+ *   companions (body ch0, Companion_FinalizeInPartyAllocStatsAndGauge +0x15AFD8) and villagers (ch2) --
+ *   whose own handler is the push (Actor_CollideAndPushPairApart) get ch7 in their test mask for the
+ *   pair pass only (put back right after it, so nothing outside HitTask_Tick ever sees it), and their
+ *   channel's gate byte gets ch7. The pair comes to pvp_pair_cb, which runs solid_push: the other body
+ *   gives way, the puppet's drift is put back. Field monsters (status 4 with a ch2 body) are left out:
+ *   on the room's authority monsters.c already pushes tracked monsters against its ch0 hurt volume of
+ *   each puppet, and a mirror monster discards its drift. Items, projectiles and puppets are left out. */
+#define RVA_HitTask_IterateAllChannelPairs 0x243380
+#define RVA_IteratePairsCallSite           0x24328F   /* E8 in HitTask_Tick, after the channel sort */
+#define HS_GATE_PVP      40       /* scratch +40 + channel index: test masks of that channel's volumes */
+#define SOLID_MAX        48
+static int      s_okPairs;
+static uint8_t *s_solidVol[SOLID_MAX];       /* body volumes given ch7 for this frame's pair pass */
+static int      s_nSolid;
+
+static int is_solid_other(const uint8_t *v)
+{
+    int i;
+    for (i = 0; i < s_nSolid; i++) if (s_solidVol[i] == v) return 1;
+    return 0;
+}
+
+static void pool_prepare(uint8_t *hs)
+{
+    uint8_t **pool = AT(uint8_t **, hs, 0), *me = local_actor(), *myBody, *v, *o;
+    uint16_t n = AT(uint16_t, hs, 0x30);
+    void *push = RF4(RVA_Actor_CollideAndPushPairApart);
+    int i, c, others = s_solid && s_nreg > 0 && field_ok();
+    if (!pool) return;
+    myBody = me ? AT(uint8_t *, me, A_BODY_VOL) : NULL;
+    for (i = 0; i < n && i < 256; i++) {
+        uint8_t ch;
+        if (!(v = pool[i]) || (ch = AT(uint8_t, v, HV_CHANNEL)) == CH_PVP) continue;
+        if (!s_on && (AT(uint8_t, v, HV_TESTMASK) & CH_PVP) && !(v == myBody && s_solid) && !is_solid_other(v))
+            AT(uint8_t, v, HV_TESTMASK) &= (uint8_t)~CH_PVP;
+        if (!others || v == myBody || (AT(uint8_t, v, HV_TESTMASK) & CH_PVP) || s_nSolid >= SOLID_MAX) continue;
+        if (AT(void *, v, HV_CB_ATTACKER) != push || !(o = AT(uint8_t *, v, HV_OWNER)) || AT(uint8_t *, o, A_BODY_VOL) != v) continue;
+        if ((AT(uint32_t, o, A_FLAGS) & 0x111) || ((AT(uint32_t, o, A_FLAGS) & 4) && ch == 0x04) || puppet_player_of(o)) continue;
+        AT(uint8_t, v, HV_TESTMASK) |= CH_PVP;
+        for (c = 0; c < 8; c++) if (ch & (1u << c)) AT(uint8_t, hs, HS_GATE_PVP + c) |= CH_PVP;
+        s_solidVol[s_nSolid++] = v;
+    }
+}
+
+static void __fastcall pairs_hook(void)
+{
+    uint8_t *hs = RF4V(uint8_t *, PVP_RVA_g_hitTaskScratchState);
+    int i;
+    s_nSolid = 0;
+    if (s_ok && hs) __try { pool_prepare(hs); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    ((void (__fastcall *)(void))RF4(RVA_HitTask_IterateAllChannelPairs))();
+    for (i = 0; i < s_nSolid; i++) AT(uint8_t, s_solidVol[i], HV_TESTMASK) &= (uint8_t)~CH_PVP;   /* the game's mask again */
+    s_nSolid = 0;
 }
 
 static int16_t __fastcall pvp_pair_cb(uint8_t *a, uint8_t *b)
@@ -543,7 +614,12 @@ static int16_t __fastcall pvp_pair_cb(uint8_t *a, uint8_t *b)
         uint8_t *me = local_actor();
         if (me && a == AT(uint8_t *, me, A_BODY_VOL))   /* slot 0's body: solid players, never a hit */
             return s_solid ? solid_push(a, b) : 1;
-        if (s_on && !item_hit(a, b)) on_puppet_hit(a, b);
+        if (is_solid_other(a)) return s_solid ? solid_push(a, b) : 1;   /* a companion's or villager's body */
+        if (!s_on) {    /* a leftover ch7 bit (pairs_hook missed it): never a hit, and not again */
+            AT(uint8_t, a, HV_TESTMASK) &= (uint8_t)~CH_PVP;
+            return 1;
+        }
+        if (!item_hit(a, b)) on_puppet_hit(a, b);
         return 0;       /* counted: the target's ring records this hit window, the attacker gets 0x408 */
     }
     if (s_monCb) {      /* shared monsters (monsters.c): 0 not a shared-monster pair, 1 counted, 2 rejected */
@@ -712,6 +788,8 @@ int pvp_install(void)
     s_okPush = !memcmp(RF4(RVA_Actor_CollideAndPushPairApart), s_sigPush, sizeof s_sigPush);
     if (!s_okPush) mp_log("pvp: Actor_CollideAndPushPairApart at +%X has unexpected bytes; players are not solid", RVA_Actor_CollideAndPushPairApart);
     spells_install();
+    s_okPairs = hook_call(RVA_IteratePairsCallSite, RVA_HitTask_IterateAllChannelPairs, (void *)pairs_hook);
+    if (!s_okPairs) mp_log("pvp: pair pass not wrapped; spells cast with friendly fire on keep it, and only this player is pushed by puppets");
     {   /* thrown items meet the puppets (throw_hook) */
         int k, n = 0;
         for (k = 0; k < (int)(sizeof s_throwSites / sizeof s_throwSites[0]); k++)
@@ -731,7 +809,7 @@ void pvp_set_enabled(int on)
     on = on ? 1 : 0;
     if (on != s_on) mp_log("pvp: friendly fire %s", on ? "ON" : "off");
     s_on = s_ok && on;
-    if (!s_on) {
+    if (!s_on) {   /* the spells and thrown items still carrying ch7 lose it in pairs_hook */
         uint8_t *me = local_actor(), *atk = me ? AT(uint8_t *, me, A_ATTACK_VOL) : NULL;
         if (atk) AT(uint8_t, atk, HV_TESTMASK) &= (uint8_t)~CH_PVP;
         s_inN = 0;
