@@ -96,6 +96,11 @@
 #define CMP_RVA_g_mmixRandomState                   0xE980A8  /* u64 */
 #define CMP_RVA_PairCallSite                        0x2440BC  /* Hit_InvokePairHandlersAndRecordRecentHitId's +0x98 call: pvp.c's patch */
 #define CMP_EFFECT_KINDS                            452       /* g_effectKindSpawnTable entries (kind 452 is past its end) */
+/* v4: boss companions (char 200..253): the two global side effects of Actor_SpawnByCharId's boss branch, undone */
+#define CMP_RVA_g_currentBossState                  0xE95CF0  /* -> the maze's "dung" work: +200 = boss BGM id playing (0 = none) */
+#define CMP_RVA_g_currentPlayerTaskForCamera        0xE12D68  /* Task_t*: work +40 / +48 = the kill aggregate's attacker slots */
+#define CMP_RVA_BossBgmTest                         0x15B63A  /* in it: test rdx,rdx; jz; cmp [rdx+0C8h], r12d (r12d = 0); jnz = no switch */
+#define CMP_RVA_BossKillAggregateCall               0x15C372  /* test [rdi+10h],800h; jz; cmp [rdi+8],0EDh; jz; mov rcx,rdi; call KillAggregate_SetOrClearAttacker */
 /* the Sfx_PlayAtWorldPos call of each villager voice function (actor +0x58 / +0x5C passed as the position) */
 static const uint32_t k_voiceSites[] = {
     0x15D1B4,   /* Actor_PlayExertionGrunt (voice slots 28/29) */
@@ -133,6 +138,10 @@ static const uint8_t s_sigOp45[12] = {0x48,0x83,0xEC,0x28,0x48,0x8B,0x51,0x20,0x
 static const uint8_t s_sigOp43[12]  = {0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x20,0x48,0x8B};  /* AnimEvent_Op43 */
 static const uint8_t s_sigEffect[12] = {0x66,0x44,0x89,0x44,0x24,0x18,0x53,0x55,0x41,0x55,0x48,0x83}; /* Effect_ApplyByKindAndSpawn */
 static const uint8_t s_pvpPairPatch[7] = {0x48,0x8B,0xCB,0x48,0x8B,0xD7,0xE8};   /* mov rcx,rbx; mov rdx,rdi; call (pvp.c) */
+/* v4, boss companions: a mismatch keeps bosses out */
+static const uint8_t s_sigBossBgm[16] = {0x48,0x85,0xD2,0x0F,0x84,0xDA,0x00,0x00,0x00,0x44,0x39,0xA2,0xC8,0x00,0x00,0x00};
+static const uint8_t s_sigBossAggr[26] = {0xF7,0x47,0x10,0x00,0x08,0x00,0x00,0x74,0x11,0x81,0x7F,0x08,0xED,0x00,0x00,0x00,0x74,0x08,
+                                          0x48,0x8B,0xCF,0xE8,0x44,0x09,0xF4,0xFF};
 
 /* ---------------------------------------------------------------- struct offsets */
 #define T_POOL         0x18       /* Task_t: its pool (+112 / +116 nonzero = paused) */
@@ -334,6 +343,8 @@ static int      s_capSfx;               /* v3: sender hooks in (op 45 entry and/
 static uint8_t  s_sfxSeq[COMP_MAX];     /* sender: sounds seen per slot (mod 256) */
 static uint32_t s_sfxId[COMP_MAX][COMP_SFX];   /* sender: the newest sound ids per slot, newest first */
 static int      s_okFx;                 /* v4: receiver replays effects (Effect_ApplyByKindAndSpawn as expected, pvp.c's pair patch in) */
+static int      s_pairOk;               /* v4: pvp.c's pair patch is in, so companions_pair_filter sees every pair */
+static int      s_okBoss;               /* v4: boss companions shown (pair filter in, boss-branch bytes as expected) */
 static int      s_capFx;                /* v4: sender hook in (op 43 entry) */
 static uint8_t  s_fxSeq[COMP_MAX];      /* sender: effect casts seen per slot (mod 256) */
 static CompFx   s_fxRec[COMP_MAX][COMP_FX];    /* sender: the newest casts per slot, newest first */
@@ -349,10 +360,13 @@ static int world_ok(void)
 }
 static int field_ok(void) { return world_ok() && !(gsf() & GSF_FADE_); }
 
-/* char ids whose Actor_SpawnAtPos path only builds an actor (see companions.h) */
+static int boss_char(uint16_t c) { return c >= 200 && c <= 253; }
+
+/* char ids whose Actor_SpawnAtPos path only builds an actor (see companions.h); v4: bosses with their two
+ * global side effects undone (spawn) */
 static int char_supported(uint16_t c)
 {
-    return (c >= 1 && c < 48) || (c >= 48 && c < 200) || (c >= 359 && c < 392);
+    return (c >= 1 && c < 48) || (c >= 48 && c < 200) || (c >= 359 && c < 392) || (s_okBoss && boss_char(c));
 }
 
 /* npcs.c: 1 = this PC's town copy of villager c is hidden by the villager sync (another player has
@@ -458,7 +472,30 @@ static Act *spawn(int peer, const CompState *s)
     if (!e)   /* destroys never seen (world teardown): reclaim a dying entry, leaking its clip refs */
         for (i = 0; i < MAX_ACT; i++) if (s_act[i].dying) { e = &s_act[i]; memset(e, 0, sizeof *e); break; }
     if (!e) return NULL;
-    task = (uint8_t *)((SpawnAtPosFn)RF4(CMP_RVA_Actor_SpawnAtPos))(RF4V(void *, CMP_RVA_g_gameMainTask), s->char_id, 0, s->x, s->y);
+    if (boss_char(s->char_id)) {
+        /* v4: Actor_SpawnByCharId's boss branch (mode 0) has two side effects outside the actor, undone here:
+         *  - the boss BGM (+0x15B643): BGM_SwitchWithCrossfade and g_currentBossState +200 = its id, only while
+         *    g_currentBossState is set and its +200 is 0. +200 is held nonzero for the call (nothing else in the
+         *    spawn reads it) and put back to 0, so the music is not switched and no boss fight is recorded;
+         *  - KillAggregate_SetOrClearAttacker (+0x9CCD0, called at +0x15C387 for every 0x800 char but 237): the
+         *    actor goes into the camera player task's work +40 (or +48 when +40 holds another); both are put back.
+         *    Its other branch (g_globalGameStateFlags 0x1000, the co-op player tasks) cannot run: world_ok.
+         * The rest of the branch stays on the puppet: status 0x800 / control +568 0x40 (its readers are per-actor
+         * code that never runs for a puppet: hits, defeat, items, taming, AI, status ticks; the node sync tilts a
+         * state-13 boss as on the sender), the spawn effects and actions of 202 / 203 (kind 0x1C2), 225 (0x1C3),
+         * 238 (action 0xC6), 240 / 241 (0xA5 / 0xA6), 242..245 (0xC2 / 0xC3), all in the puppet's task subtree,
+         * so companions_pair_filter keeps their volumes from hitting anything. */
+        uint8_t *bs = RF4V(uint8_t *, CMP_RVA_g_currentBossState), *ct = RF4V(uint8_t *, CMP_RVA_g_currentPlayerTaskForCamera);
+        uint8_t *cw = ct ? AT(uint8_t *, ct, T_WORK) : NULL;
+        void *slot40 = cw ? AT(void *, cw, 40) : NULL, *slot48 = cw ? AT(void *, cw, 48) : NULL;
+        int held = bs && !AT(int32_t, bs, 200);
+        if (gsf() & 0x1000) return NULL;
+        if (held) AT(int32_t, bs, 200) = 1;
+        task = (uint8_t *)((SpawnAtPosFn)RF4(CMP_RVA_Actor_SpawnAtPos))(RF4V(void *, CMP_RVA_g_gameMainTask), s->char_id, 0, s->x, s->y);
+        if (held) AT(int32_t, bs, 200) = 0;
+        if (cw) { AT(void *, cw, 40) = slot40; AT(void *, cw, 48) = slot48; }
+    } else
+        task = (uint8_t *)((SpawnAtPosFn)RF4(CMP_RVA_Actor_SpawnAtPos))(RF4V(void *, CMP_RVA_g_gameMainTask), s->char_id, 0, s->x, s->y);
     a = task ? AT(uint8_t *, task, T_WORK) : NULL;
     if (!a) { mp_log("companions: spawn of char %u failed", s->char_id); return NULL; }
     memset(e, 0, sizeof *e);
@@ -488,7 +525,7 @@ static Act *spawn(int peer, const CompState *s)
     memcpy(a + A_PREV, a + A_X, 12);
     AT(uint16_t, a, A_FACING) = AT(uint16_t, a, A_FACING2) = s->facing;
     mp_log("companions: peer %d slot %d char %u spawned (%s, model %u)", peer, s->slot, s->char_id,
-           s->char_id < 48 ? "villager" : "monster", AT(uint32_t, a, A_MODEL_RES));
+           s->char_id < 48 ? "villager" : boss_char(s->char_id) ? "boss" : "monster", AT(uint32_t, a, A_MODEL_RES));
     return e;
 }
 
@@ -1224,12 +1261,16 @@ int companions_install(void)
     /* v4: effects. Replayed only when pvp.c's pair patch (which calls companions_pair_filter first) is in: without
      * it a replayed effect would hit and heal for real here. */
     s_okFx = s_capFx = 0;
+    s_pairOk = !memcmp(RF4(CMP_RVA_PairCallSite), s_pvpPairPatch, sizeof s_pvpPairPatch);
+    s_okBoss = s_pairOk && !memcmp(RF4(CMP_RVA_BossBgmTest), s_sigBossBgm, sizeof s_sigBossBgm)
+               && !memcmp(RF4(CMP_RVA_BossKillAggregateCall), s_sigBossAggr, sizeof s_sigBossAggr);
+    if (!s_okBoss) mp_log("companions: %s; boss companions are not shown", s_pairOk ? "boss spawn branch has unexpected bytes" : "pvp pair handler not in");
     memset(s_fxRec, 0xFF, sizeof s_fxRec);   /* kind COMP_FX_NONE: no casts yet */
     if (memcmp(RF4(CMP_RVA_Effect_ApplyByKindAndSpawn), s_sigEffect, sizeof s_sigEffect))
         mp_log("companions: Effect_ApplyByKindAndSpawn at +%X has unexpected bytes; companion effects off", CMP_RVA_Effect_ApplyByKindAndSpawn);
     else {
         uint64_t was = (uint64_t)(uintptr_t)RF4(CMP_RVA_AnimEvent_Op43), now = (uint64_t)(uintptr_t)op43_hook;
-        s_okFx = !memcmp(RF4(CMP_RVA_PairCallSite), s_pvpPairPatch, sizeof s_pvpPairPatch);
+        s_okFx = s_pairOk;
         if (!s_okFx) mp_log("companions: pvp pair handler not in; companion effects are not replayed (they would hit here)");
         if (!memcmp(RF4(CMP_RVA_AnimEvent_Op43), s_sigOp43, sizeof s_sigOp43)
             && patch_bytes(CMP_RVA_AnimEventOp43Entry, (const uint8_t *)&was, (const uint8_t *)&now, 8, "anim-event op 43 entry (companion effects)"))
@@ -1237,9 +1278,9 @@ int companions_install(void)
         else mp_log("companions: anim-event op 43 not hooked; companion effects are not sent");
     }
     s_ok = 1;
-    mp_log("companions: installed (state %u bytes, message up to %u; status icons %s, sounds %s, effects %s)", (unsigned)sizeof(CompState),
+    mp_log("companions: installed (state %u bytes, message up to %u; status icons %s, sounds %s, effects %s, bosses %s)", (unsigned)sizeof(CompState),
            (unsigned)sizeof(MsgCompanions), s_okIcon ? "on" : "off", !s_okSfx ? "off" : s_capSfx ? "on" : "played, not sent",
-           s_okFx && s_capFx ? "on" : s_okFx ? "replayed, not sent" : s_capFx ? "sent, not replayed" : "off");
+           s_okFx && s_capFx ? "on" : s_okFx ? "replayed, not sent" : s_capFx ? "sent, not replayed" : "off", s_okBoss ? "on" : "off");
     return 1;
 }
 

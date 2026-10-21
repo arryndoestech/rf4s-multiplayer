@@ -12,8 +12,8 @@
  * v1 rules: a remote VILLAGER companion is not shown while that villager has its own actor on this
  * PC (NPC record +0x40 set: standing on this map, or this player's own companion); it is despawned
  * (not hidden) while a scene runs here. Char ids shown: 1..47 (villagers), 48..199 and 359..391
- * (monsters); bosses 200..253 and the event/special ranges 254..358 are skipped (their spawn paths
- * switch BGM, register kill aggregates or join the party).
+ * (monsters), v4: bosses 200..253 (the boss BGM and the kill-aggregate slot of their spawn undone); the
+ * event/special ranges 254..358 are skipped (their spawn paths register event actors or join the party).
  *
  * Barn monsters (CompState.farm_slot_p1, the g_MonsterFarmTable record) are one animal in a shared
  * barn. While another player has record r out (party slot or mount), a barn actor of r on this PC
