@@ -1686,6 +1686,7 @@ static void release_held(void)
 
 void mp_lock_send(int peer, const void *msg, int len) { send_to(peer, 1, msg, len); }
 void mp_ground_send(int peer, const void *msg, int len) { send_to(peer, 1, msg, len); }
+void mp_ground_send_unreliable(int peer, const void *msg, int len) { send_to(peer, 0, msg, len); }   /* grounditems.c: items in flight (M_FLIGHT 53) */
 /* grounditems.c: does player i share this PC's world right now (host: a synced guest; guest: the host)? */
 int mp_peer_synced(int i)
 {

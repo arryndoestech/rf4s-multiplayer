@@ -270,6 +270,22 @@ typedef struct {
 static int      s_ok;              /* puppet_install passed */
 static uint32_t s_tick;
 static uint16_t s_capSeq;
+
+/* Throw clips (DESIGN.md section 7, "Throws"). Player_TickThrowAction_BranchOnHeldFlagsAndScene
+ * (+0x172890) starts a throw of the held item like any other state change: Actor_ClearCurrentAnimAndReset,
+ * action state 20 and clip anim base + 19 (00_020_set) for an item, state 168 and clip anim base + 167
+ * for a held actor with +0x10 bit 4; the release (Item_ApplyThrowVelocity) is on the first tick of
+ * Player_TickThrowItem (+0x172CC0). So PuppetState.anim / action_state carry it and apply_anim binds
+ * it like any clip. Both ends log the first throws of a session, so an in-game report can tell a clip
+ * that never left the thrower from one the watcher did not bind. */
+#define THROW_CLIP_ITEM   19
+#define THROW_CLIP_ACTOR  167
+#define THROW_LOG_MAX     12
+static int s_throwLogs;
+static int is_throw_clip(uint32_t clip, uint16_t base)
+{
+    return base && clip > base && (clip - base == THROW_CLIP_ITEM || clip - base == THROW_CLIP_ACTOR);
+}
 static int      s_readyTicks;
 static Peer     s_peer[PUPPET_MAX_PEERS + 1];
 static Body     s_body[MAX_BODIES];
@@ -648,7 +664,14 @@ static void apply_anim(Peer *p, Body *b, uint8_t *a, const PuppetState *s, float
             if (cur) ((ReleaseFn)RF4(PUP_RVA_nsFileArchive_Release))((int)cur, 0);
             keep_clip(b, s->anim);
         }
+        if (is_throw_clip(s->anim, s->anim_base) && s_throwLogs < THROW_LOG_MAX) {
+            s_throwLogs++;
+            mp_log("puppet: throw clip %u (state %u) %s on a puppet", s->anim, s->action_state, arc ? "shown" : "could not be loaded");
+        }
         p->animDirty = 0;
+    } else if (s->anim != cur && is_throw_clip(s->anim, s->anim_base) && s_throwLogs < THROW_LOG_MAX) {
+        s_throwLogs++;
+        mp_log("puppet: throw clip %u (state %u) not shown: not a clip file", s->anim, s->action_state);
     }
     AT(int32_t, a, A_ACTION_STATE) = s->action_state;
     if (s->flags & PST_ANIM_LOOP) AT(uint32_t, model, N_FLAGS) |= M_FLAG_LOOP;
@@ -1322,6 +1345,14 @@ int puppet_capture(PuppetState *o)
     o->model_yaw = AT(uint16_t, a, A_MODEL_YAW);
     o->anim = (uint16_t)AT(uint32_t, a, A_ANIM_ID);
     o->action_state = (uint16_t)AT(int32_t, a, A_ACTION_STATE);
+    {
+        static uint16_t lastAnim;
+        if (o->anim != lastAnim && is_throw_clip(o->anim, AT(uint16_t, a, A_ANIM_BASE)) && s_throwLogs < THROW_LOG_MAX) {
+            s_throwLogs++;
+            mp_log("puppet: my throw (state %u, clip %u) goes out in the stream", o->action_state, o->anim);
+        }
+        lastAnim = o->anim;
+    }
     o->model_res = (uint16_t)AT(uint32_t, a, A_MODEL_RES);
     o->model_base = AT(uint16_t, a, A_MODEL_BASE);
     o->anim_base = AT(uint16_t, a, A_ANIM_BASE);

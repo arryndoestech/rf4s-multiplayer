@@ -18,6 +18,7 @@
 #include "requests.h"
 #include "net.h"
 #include "state_sync.h"
+#include "flight_logic.h"
 
 #define M_CHESTS 30   /* chests.c keeps its own define */
 
@@ -42,6 +43,7 @@ int main(void)
         { M_ORDER, "M_ORDER" },
         { M_WOBJ, "M_WOBJ" },
         { M_PEERLEFT, "M_PEERLEFT" },
+        { M_FLIGHT, "M_FLIGHT" },
     };
     int n = (int)(sizeof ids / sizeof ids[0]), i, j;
 
@@ -77,6 +79,8 @@ int main(void)
     SIZE(MsgPlace, 40);
     SIZE(MonMazeRun, 28);
     SIZE(MsgGround, 56);
+    SIZE(MsgFlightHdr, 12);
+    SIZE(FlightRec, 24);
     SIZE(MsgWorldAlloc, 18);
     SIZE(MsgWorldObj, 36);
     SIZE(MsgShareList, 3);

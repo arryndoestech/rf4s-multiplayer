@@ -44,6 +44,8 @@
 #include "monsters.h"
 #include "options.h"
 #include "hud.h"
+#include "puppet.h"        /* puppet_sync_node / puppet_shadow_forget for the flight visuals */
+#include "flight_logic.h"
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs */
 #define GI_RVA_ItemDrop_SpawnInWorld     0xE9840   /* (u16 *record, x, y, char exact) -> item task; exact: no jitter, no RNG */
@@ -213,9 +215,11 @@ static void kill_actor(uint8_t *a)   { if (a && !dying(a)) ((ActorFn)RF4(GI_RVA_
 
 /* ---------------------------------------------------------------- lifetime (destroy wrapper) */
 
+static void flight_forget(const uint8_t *a);
 static void forget_actor(uint8_t *a)
 {
     int i;
+    flight_forget(a);
     for (i = 0; i < MAX_WATCH; i++) if (s_watch[i].used && s_watch[i].actor == a) s_watch[i].used = 0;
     for (i = 0; i < MAX_COPIES; i++)
         if (s_copy[i].used && s_copy[i].actor == a) {
@@ -971,6 +975,280 @@ static void scan_watches(void)
     }
 }
 
+/* ---------------------------------------------------------------- items in flight
+ * An item this player throws flies only on this PC: the other players saw nothing until the shared
+ * copy appeared where it landed. The player's five throw calls of Item_ApplyThrowVelocity (+0xEA960,
+ * pvp.c's throw_hook) report the item here (grounditems_on_throw); every tick of its flight
+ * (task tick Projectile_TickPhysicsAndLanding +0xEB040) its x / y / height / depth go to the players
+ * on this place (M_FLIGHT FLK_POS, unreliable; a guest's through the host, which relays to the guests
+ * whose last GI_ENTER names that place), and when the tick changes (landed: the game snapped x/y to the
+ * tile grid and installed the resting tick) or the actor goes (used up on a target, water, a wall)
+ * FLK_END says so once (reliable). The item is also watched like the carried item (watch_add), so
+ * where it comes to rest it is shared as before: one item, the thrower's.
+ *
+ * A watching PC draws each flight with an item actor of its own: Item_SpawnVisualTask (+0xE9A20) under
+ * g_gameMainTask with the record word (the icon sprite, as the game draws a flying item), its task tick
+ * a no-op (not Actor_ReleaseHeldEntityAsProjectile: no landing, no resting tick, no RNG), the anim-end
+ * callback (+0x48) a no-op, the post-tick only the scene-node sync (no hit volumes: it touches
+ * nobody, nobody can pick it up), the destroy wrapped. Its position is the newest received one (carried
+ * on by the last step for up to FL_EXTRAP ticks when one is late). A landed one lies at the landing
+ * spot until the shared ground copy of that thrower's item with that id spawns within FL_MATCH_Q12
+ * (run_pending: then it goes at once, so the item is never there twice for longer than a tick) or
+ * FL_HOLD ticks pass; a gone one goes at once. A scene, a fade or another place removes every
+ * visual. The pure rules are flight_logic.h (tests/flight_test.c). */
+typedef struct { uint8_t *actor; uint16_t fid, word; uint32_t at; int32_t last[4]; uint8_t used; } FlOut;
+static FlOut    s_flOut[FL_MAX];      /* thrower: this player's items in flight */
+static uint16_t s_flSerial;
+static FlWatch  s_flw;                /* watcher: the other players' items in flight, drawn here */
+static int      s_flLogged;
+
+#define A_ROOM_ID      0x54       /* u16 room of an actor (Actor_RecomputePerFrameVisibilityFlags hides other rooms) */
+#define A_Z            0x50       /* height (Q12, negative = up) */
+#define A_DEPTH        0x60
+#define A_PREV_POS     0x64       /* x, y, depth of the previous tick */
+#define A_NODE         0x18
+#define A_CB_ANIM_END  0x48       /* Item_SpawnVisualTask: Actor_ReleaseHeldEntityAsProjectile */
+#define A_MISC_FLAGS   0x23C      /* bit 4: culled this frame */
+#define T_FLAGS        0x20       /* Task_t: 0x100 kill */
+#define T_POST         0x40
+#define N_FLAGS        0x08       /* node bit 0: hidden */
+
+/* the destroy wrapper (forget_actor): a followed item of this player is gone */
+static void flight_forget(const uint8_t *a)
+{
+    int i;
+    for (i = 0; i < FL_MAX; i++) if (s_flOut[i].used && s_flOut[i].actor == a) s_flOut[i].actor = NULL;
+}
+
+static void __fastcall fl_noop(void *actor) { (void)actor; }
+
+static void __fastcall fl_post(void *actor)
+{
+    if (AT(uint32_t, actor, A_MISC_FLAGS) & 4) return;
+    if (AT(void *, actor, A_NODE)) puppet_sync_node(actor, 1);   /* one blob shadow, as a flying item has */
+}
+
+static void __fastcall fl_destroy(void *actor, void *arg)
+{
+    int i;
+    for (i = 0; i < FL_VIS_MAX; i++) if (s_flw.v[i].actor == actor) { s_flw.v[i].actor = NULL; s_flw.v[i].state = FLV_DEAD; }
+    puppet_shadow_forget(actor);
+    ((DestroyFn)RF4(GI_RVA_ItemDestroy))(actor, arg);
+}
+
+/* A visual-only item actor for a flight (NULL: none could be made; ids >= 0x454 have no icon). */
+static uint8_t *fl_spawn(uint16_t word)
+{
+    uint8_t rec[32], *task, *a, *p = player();
+    uint32_t *disc, discSave;
+    uint16_t id = word & 0x7FF;
+    if (!id || id >= 0x454 || !p || !RF4V(void *, RVA_g_gameMainTask)) return NULL;
+    memset(rec, 0, sizeof rec);
+    *(uint16_t *)rec = word;
+    disc = (uint32_t *)RF4(GI_RVA_g_itemDiscoveredBitset) + (id >> 5);   /* ids 1025..1082 are marked discovered */
+    discSave = *disc;
+    task = (uint8_t *)((VisualFn)RF4(GI_RVA_Item_SpawnVisualTask))(RF4V(void *, RVA_g_gameMainTask), rec);
+    *disc = discSave;
+    if (!task) return NULL;
+    a = AT(uint8_t *, task, TASK_WORK_BUFFER);
+    if (!a || !AT(void *, a, A_NODE) || AT(void *, task, T_DESTROY) != RF4(GI_RVA_ItemDestroy)) {
+        AT(uint32_t, task, T_FLAGS) |= 0x100;
+        return NULL;
+    }
+    AT(void *, task, T_TICK)    = (void *)fl_noop;      /* non-NULL, or the scheduler skips pre/post too */
+    AT(void *, task, T_POST)    = (void *)fl_post;
+    AT(void *, task, T_DESTROY) = (void *)fl_destroy;
+    AT(void *, a, A_CB_ANIM_END) = (void *)fl_noop;
+    AT(uint16_t, a, A_ROOM_ID) = AT(uint16_t, p, A_ROOM_ID);
+    return a;
+}
+
+static void fl_kill(uint8_t *a)
+{
+    uint8_t *task, *node;
+    if (!a) return;
+    if ((node = AT(uint8_t *, a, A_NODE)) != NULL) AT(uint32_t, node, N_FLAGS) |= 1;
+    if ((task = AT(uint8_t *, a, 0)) != NULL) AT(uint32_t, task, T_FLAGS) |= 0x100;   /* fl_destroy runs in the destroy phase */
+    puppet_shadow_forget(a);
+}
+
+/* every visual goes (destroy = 0: the world is gone, only forget) */
+static void flight_clear(int destroy)
+{
+    int i;
+    for (i = 0; i < FL_VIS_MAX; i++)
+        if (s_flw.v[i].state != FLV_FREE) {
+            if (destroy) fl_kill((uint8_t *)s_flw.v[i].actor);
+            s_flw.v[i].actor = NULL;
+            s_flw.v[i].state = FLV_FREE;
+        }
+    memset(s_flOut, 0, sizeof s_flOut);
+}
+
+/* a shared ground copy spawned here (run_pending): the landed visual of that item goes */
+static void flight_copy_spawned(int owner, uint16_t word, int32_t x, int32_t y)
+{
+    int i = fl_on_copy(&s_flw, owner, word, x, y);
+    if (i >= 0) { fl_kill((uint8_t *)s_flw.v[i].actor); s_flw.v[i].actor = NULL; s_flw.v[i].state = FLV_FREE; }
+}
+
+static void fl_send(int kind, const uint8_t *buf, int n)
+{
+    int len = (int)sizeof(MsgFlightHdr) + n * (int)sizeof(FlightRec), p;
+    if (mp_is_host()) {
+        for (p = 1; p < 4; p++)
+            if (peer_on(p, s_room, s_place)) { if (kind == FLK_END) mp_ground_send(p, buf, len); else mp_ground_send_unreliable(p, buf, len); }
+    } else if (mp_peer_synced(0)) {
+        if (kind == FLK_END) mp_ground_send(0, buf, len); else mp_ground_send_unreliable(0, buf, len);
+    }
+}
+
+/* the records of one tick, as received (from, place checked by the caller) */
+static void fl_take(int kind, int from, const FlightRec *r, int n, int32_t dx)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        FlightRec c = r[i];
+        c.x += dx;
+        if (kind == FLK_POS) fl_on_pos(&s_flw, from, &c, tick());
+        else fl_on_end(&s_flw, from, &c, tick());
+    }
+}
+
+/* thrower: one tick of each followed item */
+static void flight_send_tick(void)
+{
+    struct { MsgFlightHdr h; FlightRec r[FL_MAX]; } pos, end;
+    int i, np = 0, ne = 0;
+    for (i = 0; i < FL_MAX; i++) {
+        FlOut *o = &s_flOut[i];
+        uint8_t *a = o->actor;
+        int alive = a && !dying(a), st;
+        FlightRec r;
+        if (!o->used) continue;
+        if (alive) {
+            o->last[0] = AT(int32_t, a, A_X); o->last[1] = AT(int32_t, a, A_Y);
+            o->last[2] = AT(int32_t, a, A_Z); o->last[3] = AT(int32_t, a, A_DEPTH);
+        }
+        st = fl_sender_step(alive, alive && tick_of(a) == RF4(GI_RVA_ItemFlightTick), tick() - o->at);
+        memset(&r, 0, sizeof r);
+        r.fid = o->fid; r.word = o->word;
+        r.x = o->last[0]; r.y = o->last[1]; r.z = o->last[2]; r.depth = o->last[3];
+        if (st == FLS_POS) { pos.r[np++] = r; continue; }
+        r.gone = (uint8_t)(st == FLS_END_GONE);
+        end.r[ne++] = r;
+        o->used = 0;
+        o->actor = NULL;
+    }
+    if (!s_haveRoom) return;
+    if (np) {
+        memset(&pos.h, 0, sizeof pos.h);
+        pos.h.type = M_FLIGHT; pos.h.kind = FLK_POS; pos.h.from = (uint8_t)s_me; pos.h.n = (uint8_t)np;
+        pos.h.room = s_room; pos.h.ver = FL_VER; pos.h.place = s_place;
+        if (s_echo) fl_take(FLK_POS, s_me, pos.r, np, ECHO_DX);   /* drawn here too, 32 units to the right */
+        else fl_send(FLK_POS, (const uint8_t *)&pos, np);
+    }
+    if (ne) {
+        memset(&end.h, 0, sizeof end.h);
+        end.h.type = M_FLIGHT; end.h.kind = FLK_END; end.h.from = (uint8_t)s_me; end.h.n = (uint8_t)ne;
+        end.h.room = s_room; end.h.ver = FL_VER; end.h.place = s_place;
+        if (s_echo) fl_take(FLK_END, s_me, end.r, ne, ECHO_DX);
+        else fl_send(FLK_END, (const uint8_t *)&end, ne);
+    }
+}
+
+/* watcher: spawn, place and remove the visuals */
+static void flight_draw_tick(void)
+{
+    int i, show = s_settled && field_ok() && !in_scene();
+    uint8_t *p = player();
+    fl_tick(&s_flw, tick());
+    for (i = 0; i < FL_VIS_MAX; i++) {
+        FlVis *e = &s_flw.v[i];
+        uint8_t *a;
+        int32_t q[4];
+        if (e->state == FLV_FREE) continue;
+        if (e->state == FLV_DEAD || !show) {
+            fl_kill((uint8_t *)e->actor);
+            e->actor = NULL;
+            e->state = FLV_FREE;
+            continue;
+        }
+        if (!e->actor) {
+            if (e->state != FLV_FLYING || !(e->actor = fl_spawn(e->word))) {   /* nothing to draw: not again for this flight */
+                fl_note_ended(&s_flw, e->from, e->fid);
+                e->state = FLV_FREE;
+                continue;
+            }
+            if (!s_flLogged) { s_flLogged = 1; mp_log("ground items: drawing player %d's thrown item %u in flight", e->from + 1, e->word & 0x7FF); }
+        }
+        a = (uint8_t *)e->actor;
+        fl_pos_at(e, tick(), q);
+        memcpy(a + A_PREV_POS, a + A_X, 12);
+        AT(int32_t, a, A_X) = q[0];
+        AT(int32_t, a, A_Y) = q[1];
+        AT(int32_t, a, A_Z) = q[2];
+        AT(int32_t, a, A_DEPTH) = q[3];
+        if (p) AT(uint16_t, a, A_ROOM_ID) = AT(uint16_t, p, A_ROOM_ID);
+    }
+}
+
+static void flight_on_message(int peer, const uint8_t *msg, int len)
+{
+    const MsgFlightHdr *h = (const MsgFlightHdr *)msg;
+    const FlightRec *r = (const FlightRec *)(h + 1);
+    int n, from, p;
+    if (!s_ok || len < (int)sizeof *h || h->ver != FL_VER || (h->kind != FLK_POS && h->kind != FLK_END)) return;
+    n = h->n;
+    if (n < 1 || n > FL_MAX || len < (int)sizeof *h + n * (int)sizeof *r) return;
+    len = (int)sizeof *h + n * (int)sizeof *r;
+    if (mp_is_host()) {
+        if (peer < 1 || peer > 3 || !mp_peer_synced(peer) || h->from != peer) return;
+        from = peer;
+        for (p = 1; p < 4; p++)   /* to the other guests on that place, on the channel it came on */
+            if (p != peer && peer_on(p, h->room, h->place)) {
+                if (h->kind == FLK_END) mp_ground_send(p, msg, len); else mp_ground_send_unreliable(p, msg, len);
+            }
+    } else {
+        if (peer != 0) return;
+        from = h->from;
+        if (from < 0 || from > 3 || from == s_me) return;
+    }
+    if (!s_active) return;
+    if (h->kind == FLK_POS && (!s_settled || h->room != s_room || h->place != s_place)) return;
+    fl_take(h->kind, from, r, n, 0);   /* an end is noted anywhere: a late position must not bring it back */
+}
+
+/* pvp.c's throw_hook, after Item_ApplyThrowVelocity: this player threw `item` */
+void grounditems_on_throw(void *item)
+{
+    uint8_t *a = (uint8_t *)item, *p = player();
+    int i, f = -1;
+    if (!live() || !a || !p || !s_active) return;
+    if (!(AT(uint32_t, a, A_STATUS) & SF_ITEM) || AT(uint8_t *, a, A_CARRIER) != p || tick_of(a) != RF4(GI_RVA_ItemFlightTick)) return;
+    if (!(AT(uint16_t, a, A_RECORD) & 0x7FF) || !hook_destroy(a)) return;
+    watch_add(a);   /* where it rests it is shared, like the carried item (also a Golden Bullet's extra four) */
+    for (i = 0; i < FL_MAX; i++) {
+        if (s_flOut[i].used && s_flOut[i].actor == a) return;
+        if (!s_flOut[i].used && f < 0) f = i;
+    }
+    if (f < 0) return;
+    memset(&s_flOut[f], 0, sizeof s_flOut[f]);
+    if (!++s_flSerial) ++s_flSerial;
+    s_flOut[f].used = 1;
+    s_flOut[f].actor = a;
+    s_flOut[f].fid = s_flSerial;
+    s_flOut[f].word = AT(uint16_t, a, A_RECORD);
+    s_flOut[f].at = tick();
+    mp_log("ground items: threw item %u; its flight is shown to the others", s_flOut[f].word & 0x7FF);
+}
+
+static void flight_tick(void)
+{
+    flight_send_tick();
+    flight_draw_tick();
+}
+
 static uint8_t *spawn_copy(const MsgGround *m, int32_t dx)
 {
     uint8_t rec[32], *task, *a;
@@ -1016,6 +1294,7 @@ static void run_pending(void)
         c->origin = (uint8_t)(!mp_is_host() && !q->echo && (int)(id >> 32) == s_me);
         mp_log("ground items: spawned %u/%u (item %u x%u)%s", (unsigned)(id >> 32), (unsigned)id, *(uint16_t *)q->m.item & 0x7FF,
                *(uint16_t *)q->m.item >> 11, q->echo ? " as the echo" : c->origin ? " (mine again)" : "");
+        flight_copy_spawned((int)(id >> 32), *(uint16_t *)q->m.item, q->m.x + (q->echo ? ECHO_DX : 0), q->m.y);   /* the landed flight visual goes */
     }
 }
 
@@ -1117,6 +1396,7 @@ static void track_place(void)
 static void end_sharing(int destroyCopies)
 {
     clear_local(destroyCopies);
+    flight_clear(destroyCopies);
     s_spotMng = NULL;   /* the manager is found again at its next spawn */
     memset(s_spotClaim, 0, sizeof s_spotClaim);
     memset(s_ent, 0, sizeof s_ent);
@@ -1164,7 +1444,7 @@ void grounditems_tick(int local_echo)
     s_echo = local_echo;
     active = mp_world_ready() && (local_echo || mp_session_running());
     if (!active) {
-        if (s_active) { s_active = 0; s_paused = 1; s_pauseTicks = 0; }
+        if (s_active) { s_active = 0; s_paused = 1; s_pauseTicks = 0; flight_clear(mp_world_ready()); }
         /* nobody shares this world for a moment (a guest's resync or lone night: its M_LOADED unsyncs it):
          * wait before the table and the copies go. The host ended at once before, so after the only
          * guest's resync its GIE_ALL found an empty table and dropped the copies of every host item,
@@ -1181,6 +1461,7 @@ void grounditems_tick(int local_echo)
     s_active = 1;
     s_me = mp_player_index();
     track_place();
+    flight_tick();   /* items in flight: this player's to the others, the others' drawn here */
     if (!s_settled) return;
     /* a newer request replaces an unanswered one; one asking for every place keeps that scope */
     if (!mp_is_host() && (s_allWanted || !s_enterValid || s_enterRoom != s_room || s_enterPlace != s_place))
@@ -1198,6 +1479,7 @@ int grounditems_on_message(int peer, const uint8_t *msg, int len)
 {
     const MsgGround *m = (const MsgGround *)msg;
     uint64_t id;
+    if (len >= 1 && msg[0] == M_FLIGHT) { flight_on_message(peer, msg, len); return 1; }
     if (len < 1 || msg[0] != M_GROUND) return 0;
     if (len < (int)sizeof(MsgGround) || m->ver != GI_VER || !s_ok) return 1;
     id = msg_id(m);

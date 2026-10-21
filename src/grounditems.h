@@ -95,7 +95,12 @@ void grounditems_reset(void);
 /* barnsync.c: share an item actor this PC just dropped (a barn produce roll that ran on this PC only)
  * once it rests, like a maze floor item. Does nothing while nobody shares the world. */
 void grounditems_share_item(void *itemActor);
+/* pvp.c's throw_hook, right after Item_ApplyThrowVelocity: this player threw the item actor. Its flight
+ * is shown on the other players' PCs (M_FLIGHT 53, flight_logic.h; a visual-only item there), and where
+ * it comes to rest it is shared like the carried item. Does nothing while nobody shares the world. */
+void grounditems_on_throw(void *itemActor);
 
 /* ---- provided by mp.c ---- */
 void mp_ground_send(int peer, const void *msg, int len);   /* reliable, ordered (guest: peer 0 = host) */
+void mp_ground_send_unreliable(int peer, const void *msg, int len);   /* the same, unreliable (items in flight) */
 int  mp_peer_synced(int peer);                             /* that player shares this PC's world right now */
