@@ -322,6 +322,53 @@ static int item_hit(uint8_t *a, uint8_t *b)
     return 1;
 }
 
+/* ---------------------------------------------------------------- thrown-item numbers
+ * Item_UseOnActor (+0xB4150) shows what an item did (HP/RP healed, damage, ...) with its own
+ * DamageNumber_Spawn calls, on the PC whose player it is used on: the thrower and the others saw
+ * nothing. While item_incoming applies a thrown item, those calls are recorded (value, kind, the two
+ * style bytes, x/y relative to the player) and sent to every player, whose PC spawns the same numbers
+ * over this player's puppet. */
+static const uint32_t s_numSites[] = {   /* every E8 call of DamageNumber_Spawn in Item_UseOnActor */
+    0xB469A, 0xB46F0, 0xB4746, 0xB479C, 0xB4901, 0xB49FD, 0xB4AA3, 0xB4B48, 0xB4BDE, 0xB4C80, 0xB4D22,
+};
+static uint8_t   *s_numActor;            /* recording for this actor (item_incoming) */
+static PvpNumbers s_numRec;              /* being recorded */
+#define NUM_Q 8
+static PvpNumbers s_numQ[NUM_Q];  static int s_numHead, s_numN;
+
+static void __fastcall num_hook(void *actor, int value, int x, int y, char kind, char a6, uint8_t a7)
+{
+    if (actor && actor == s_numActor && s_numRec.count < PVP_NUM_MAX) {
+        PvpNumber *n = &s_numRec.n[s_numRec.count++];
+        n->value = value;
+        n->dx = x - AT(int32_t, actor, A_X);
+        n->dy = y - AT(int32_t, actor, A_Y);
+        n->kind = (uint8_t)kind; n->a6 = (uint8_t)a6; n->a7 = a7; n->pad = 0;
+    }
+    ((DmgNumFn)RF4(PVP_RVA_DamageNumber_Spawn))(actor, value, x, y, kind, a6, a7);
+}
+
+int pvp_take_numbers(PvpNumbers *out)
+{
+    if (!s_numN) return 0;
+    *out = s_numQ[s_numHead];
+    s_numHead = (s_numHead + 1) % NUM_Q;
+    s_numN--;
+    return 1;
+}
+
+void pvp_show_numbers(int slot, const PvpNumbers *nb)
+{
+    uint8_t *p = (uint8_t *)puppet_actor(slot);
+    int i;
+    if (!s_ok || !nb || !p || task_dying(p) || !field_ok()) return;
+    for (i = 0; i < nb->count && i < PVP_NUM_MAX; i++) {
+        const PvpNumber *n = &nb->n[i];
+        ((DmgNumFn)RF4(PVP_RVA_DamageNumber_Spawn))(p, n->value, AT(int32_t, p, A_X) + n->dx, AT(int32_t, p, A_Y) + n->dy,
+                                                    (char)n->kind, (char)n->a6, n->a7);
+    }
+}
+
 /* victim: an item another player threw at me */
 static int item_incoming(const InHit *e, uint8_t *me, uint8_t *p)
 {
@@ -335,12 +382,21 @@ static int item_incoming(const InHit *e, uint8_t *me, uint8_t *p)
         AT(uint16_t, s_fakeItem, A_ITEM_STATUS) = h->item_status;
         memcpy(s_fakeItem + A_ITEM_REC_PVP, h->item, sizeof h->item);
         AT(uint8_t *, s_fakeItem, A_THROWER) = p;
+        memset(&s_numRec, 0, sizeof s_numRec);
+        s_numActor = me;
         used = ((int16_t (__fastcall *)(void *, void *))RF4(RVA_Item_UseOnActor))(me, s_fakeItem);
+        s_numActor = NULL;
+        if (s_numRec.count) {
+            if (s_numN == NUM_Q) { s_numHead = (s_numHead + 1) % NUM_Q; s_numN--; }
+            s_numQ[(s_numHead + s_numN) % NUM_Q] = s_numRec;
+            s_numN++;
+        }
         if (used && !AT(uint32_t, me, 0x08))   /* the player character: its voice, as the game does */
             ((void (__fastcall *)(void *, uint32_t))RF4(RVA_Player_PlayVoiceLine))(me, used == 1 ? 16777563u : 16777671u);
     }
     hp1 = st ? AT(int32_t, st, S_HP) : 0;
-    push_result(e->attacker, used ? PVPR_APPLIED : PVPR_DROPPED, hp0 - hp1, h->serial);
+    /* no damage in the result: the item's own numbers reach the thrower with everyone else's */
+    push_result(e->attacker, used ? PVPR_APPLIED : PVPR_DROPPED, 0, h->serial);
     mp_log("pvp: player %d threw item %u at me: %s (HP %d -> %d)", e->attacker, h->item[0] | ((h->item[1] & 7) << 8),
            used ? "used" : "nothing (busy or no effect)", hp0, hp1);
     return 1;
@@ -524,6 +580,10 @@ int pvp_install(void)
         for (k = 0; k < (int)(sizeof s_throwSites / sizeof s_throwSites[0]); k++)
             n += hook_call(s_throwSites[k], RVA_Item_ApplyThrowVelocity, (void *)throw_hook);
         mp_log("pvp: %d/%d throw sites hooked (thrown items hit players)", n, (int)(sizeof s_throwSites / sizeof s_throwSites[0]));
+        for (n = 0, k = 0; k < (int)(sizeof s_numSites / sizeof s_numSites[0]); k++)
+            n += hook_call(s_numSites[k], PVP_RVA_DamageNumber_Spawn, (void *)num_hook);
+        if (n != (int)(sizeof s_numSites / sizeof s_numSites[0]))
+            mp_log("pvp: thrown-item numbers %d/%d hooked; some are not shown to the others", n, (int)(sizeof s_numSites / sizeof s_numSites[0]));
     }
     mp_log("pvp: installed (off until enabled)");
     return 1;

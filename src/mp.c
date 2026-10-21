@@ -1346,6 +1346,15 @@ static void pvp_frame(void)
         m.type = M_PVP_RESULT; m.from = (uint8_t)s_me; m.to = (uint8_t)player_of_slot(r.attacker); m.r = r;
         route(m.to, &m, sizeof m);
     }
+    {   /* what a thrown item did to my player: to everyone (a guest's goes through the host) */
+        MsgPvpNumbers m;
+        int i;
+        while (pvp_take_numbers(&m.n)) {
+            m.type = M_PVP_NUMBERS; m.from = (uint8_t)s_me;
+            if (cfg.mode == MODE_GUEST) send_to(0, 1, &m, sizeof m);
+            else for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_to(i, 1, &m, sizeof m);
+        }
+    }
 }
 
 static void release_held(void)
@@ -1484,6 +1493,17 @@ static void handle_msg(int peer, uint8_t *msg, int len)
                     if (i != peer && s_peer[i].synced && s_peer[i].room == room) send_to(i, s_msgReliable, msg, len);
             }
             chests_on_message(from, msg, len);
+        }
+        break;
+    case M_PVP_NUMBERS:
+        if (len >= (int)sizeof(MsgPvpNumbers)) {
+            int from = cfg.mode == MODE_HOST ? peer : msg[1], i;
+            if (from < 0 || from >= MAX_PEERS || from == s_me) break;
+            if (cfg.mode == MODE_HOST) {
+                msg[1] = (uint8_t)peer;
+                for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 1, msg, len);
+            }
+            pvp_show_numbers(puppet_slot(from), &((MsgPvpNumbers *)msg)->n);
         }
         break;
     case M_EMOTE:
@@ -2188,7 +2208,9 @@ static void local_frame(void)
         PvpResult r;
         pvp_tick();
         while (pvp_take_outgoing(&h)) pvp_apply_incoming(&h, h.victim);
+        PvpNumbers nb;
         while (pvp_take_result(&r)) pvp_show_result(1, &r);
+        while (pvp_take_numbers(&nb)) {}   /* my own numbers: the game showed them here */
         pvp_local_echo_attacks(ready && options_get(OPT_SHOW_PLAYERS), 30, 32 << 12);   /* and its swings hit me */
     }
     monsters_local_echo(getenv("RF4MP_MON_ECHO") != NULL, 48 << 12);

@@ -80,6 +80,14 @@ void pvp_tick(void);                        /* once per tick, AFTER puppet_tick 
 int  pvp_take_outgoing(PvpHit *out);        /* hits this PC's player landed on puppets; 1 = got one */
 void pvp_apply_incoming(const PvpHit *h, int attacker_player);   /* queue a hit on my slot 0 (applied in pvp_tick) */
 int  pvp_take_result(PvpResult *out);       /* results of applied/dropped incoming hits; send to out->attacker */
+/* the numbers a thrown item (food, medicine, ...) made over my player, for every other player */
+#define PVP_NUM_MAX 8
+#pragma pack(push, 1)
+typedef struct { int32_t value, dx, dy; uint8_t kind, a6, a7, pad; } PvpNumber;   /* DamageNumber_Spawn args, x/y from the actor */
+typedef struct { uint8_t count, pad[3]; PvpNumber n[PVP_NUM_MAX]; } PvpNumbers;
+#pragma pack(pop)
+int  pvp_take_numbers(PvpNumbers *out);
+void pvp_show_numbers(int slot, const PvpNumbers *n);   /* over the puppet in slot */
 void pvp_show_result(int victim_player, const PvpResult *r);    /* attacker side: damage number over the puppet */
 /* mode=local test: the echo's swings (this player's own, `delay` ticks late, dx right) hit this player */
 void pvp_local_echo_attacks(int on, int delay, int32_t dx_q12);

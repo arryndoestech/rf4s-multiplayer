@@ -35,6 +35,8 @@ typedef struct { uint8_t type; uint32_t bits; } MsgOptions;                  /* 
 typedef struct { uint8_t type; uint8_t in_world; int16_t slot_file; uint8_t bank; uint32_t file_size; uint64_t file_mtime; } MsgHostState;
 typedef struct { uint8_t type, from, to; PvpHit h; } MsgPvpHit;             /* attacker -> victim (the host relays) */
 typedef struct { uint8_t type, from, to; PvpResult r; } MsgPvpResult;       /* victim -> attacker */
+#define M_PVP_NUMBERS 35   /* both, reliable: MsgPvpNumbers, to everyone (the host relays a guest's) */
+typedef struct { uint8_t type, from; PvpNumbers n; } MsgPvpNumbers;
 typedef struct { uint8_t type, from; char name[24]; } MsgName;                /* reliable, UTF-8 */
 typedef struct { uint8_t type, from; uint16_t room; int32_t hp, hp_max, rp, rp_max;
                  uint8_t in_field, reserved[3]; } MsgVitals;                  /* unreliable, every 30 frames */
