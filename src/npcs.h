@@ -35,7 +35,8 @@
 enum { NK_STATES = 1,          /* authority -> place, unreliable */
        NK_BUSY,                /* talker -> authority (to), reliable */
        NK_PARTY,               /* guest -> host, reliable: my party's villagers */
-       NK_OWNERS };            /* host -> every guest, reliable: who has which villager */
+       NK_OWNERS,              /* host -> every guest, reliable: who has which villager */
+       NK_ROOMS };             /* guest -> host, host -> every guest (its own and each guest's), reliable: villager rooms */
 
 /* NpcState.flags */
 #define NSF_HIDDEN     0x01    /* node hidden / control 0x4 (a script hid it) */
@@ -121,6 +122,20 @@ typedef struct {
     uint8_t  owner[NPC_CHARS];  /* player index with villager c in its party, NPC_NOBODY = none */
     uint16_t ack[4];            /* newest NpcParty.seq the host applied, per player (host = its own) */
 } NpcOwners;             /* 56 bytes */
+
+/* NK_ROOMS = hdr + NpcRooms: where player `who`'s game has each villager, as Npc_GetCurrentScheduleId
+ * (+0x227230) reads it (record +64 actor's +0x54, else record room +188). Every PC sends its own to the host
+ * every 60 ticks and on change (at most every 20); the host sends its own and relays each guest's to every
+ * guest. Used to answer the "where is X" script ops for a villager hidden here (npcs.c, rooms_swap). */
+#define NPC_ROOM_UNKNOWN 0xFFFF
+typedef struct {
+    uint8_t  who;               /* whose view (player index) */
+    uint8_t  reserved;
+    uint16_t seq;               /* +1 per send of `who` */
+    uint64_t shown;             /* bit c: on who's map and shown there (town villager, not hidden by the sync or a script) */
+    uint64_t party;             /* bit c: in who's party (room = who's room) */
+    uint16_t room[NPC_CHARS];   /* NPC_ROOM_UNKNOWN: no answer (no record, being removed, hidden by the sync on who's map) */
+} NpcRooms;              /* 116 bytes */
 #pragma pack(pop)
 
 typedef char npc_hdr_size_check[(sizeof(NpcMsgHdr) == 12) ? 1 : -1];
@@ -128,6 +143,7 @@ typedef char npc_head_size_check[(sizeof(NpcStatesHead) == 16) ? 1 : -1];
 typedef char npc_state_size_check[(sizeof(NpcState) == 40) ? 1 : -1];
 typedef char npc_owners_size_check[(sizeof(NpcOwners) == 56) ? 1 : -1];
 typedef char npc_event_size_check[(sizeof(NpcEvent) == 12) ? 1 : -1];
+typedef char npc_rooms_size_check[(sizeof(NpcRooms) == 116) ? 1 : -1];
 #define NPC_MSG_MAX (int)(sizeof(NpcMsgHdr) + sizeof(NpcStatesHead) + NPC_MAX_STATES * sizeof(NpcState) \
                           + NPC_MAX_EVENTS * sizeof(NpcEvent))   /* 1084 */
 typedef char npc_msg_size_check[(NPC_MSG_MAX <= 1188) ? 1 : -1];   /* NET_MAX_UNREL (net.h): NK_STATES is unreliable */
