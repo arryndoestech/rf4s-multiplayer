@@ -63,6 +63,12 @@
 #define NPC_RVA_nsFileArchive_Release             0x241B80
 #define NPC_RVA_Actor_ApplyAnimArchiveToWidget    0x1B6390
 #define NPC_RVA_Companion_SyncToScene             0x1EA160  /* (u8 k): companion k leaves the party */
+#define NPC_RVA_Item_SpawnVisualTask              0xE9A20   /* (parent task, u16 record[14]) -> item task (+0xB0 the actor) */
+#define NPC_RVA_Actor_BeginCarryingHeldEntity     0xEBBC0   /* Actor_BeginCarryingHeldEntityWithCloth(item, carrier) */
+#define NPC_RVA_Task_MarkForDestruction           0xA17A0   /* (actor) */
+#define NPC_RVA_g_gameMainTask                    0xE12878
+#define NPC_RVA_g_mmixRandomState                 0xE980A8
+#define NPC_RVA_g_itemDiscoveredBitset            0xE94110  /* 160 B, a synced region: Item_SpawnVisualTask sets bits */
 
 static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; } s_sig[] = {
     { NPC_RVA_Actor_PostTickEnvironmental,   16, {0x40,0x57,0x48,0x83,0xEC,0x40,0xF6,0x81,0x3C,0x02,0x00,0x00,0x04,0x48,0x8B,0xF9}, "Actor_PostTickEnvironmentalAndStatusDamage" },
@@ -183,6 +189,9 @@ typedef struct {
     int       holdFace;           /* player index to face */
     /* authority: exempt from the range freeze while a puppet is near (as monsters.c's trk_near_puppets) */
     uint8_t   forcedNear, hadNear;
+    /* mirror: the held item put into its hands for the stream (held_sync) */
+    uint8_t  *heldOurs;
+    uint32_t  heldAt;
 } Hook;
 
 typedef struct { uint32_t stamp; uint8_t have; NpcState s; } Ent;
@@ -393,6 +402,84 @@ static void hold_begin(Hook *h, int player)
 
 static int sample(int c, NpcState *out, float *animTime, uint32_t *stampA, int *bracketed);
 
+/* ---------------------------------------------------------------- held items
+ * A villager holds an item as the carrier of an item actor: actor +0x108 = the item (status 0x10),
+ * stats (+0x130) +178 = its id, set by Npc_AttachHeldItem (+0x160450) from the schedule
+ * (NpcSchedule_TickActiveBehavior, Npc_RollAndAttachContextualHeldItem with its own RNG roll,
+ * NpcAction_Kind17_EatFood) and scripts. The local schedule keeps running on a mirror, so each PC put
+ * items into a villager's hands at its own times. The authority sends the held id (NpcState
+ * held_item); a following mirror whose villager holds another item (or none) has that one removed
+ * and gets the authority's: Item_SpawnVisualTask (+0xE9A20) and Actor_BeginCarryingHeldEntityWithCloth
+ * (+0xEBBC0), the game's own attach minus the carrier's tick and clip (the stream drives those). The
+ * item's tick is then held_follow instead of Actor_TickHeldItem_FollowOrThrowOrDrop, whose slip and
+ * throw paths are a player's: it only follows the carrier (as that tick's first lines do) and its node
+ * callback draws it in the hands. Item_SpawnVisualTask sets discovered-item bits (a synced region) and
+ * the gameplay RNG is saved around it. At most one change per villager every 20 ticks. */
+#define HELD_GAP 20
+typedef void *(__fastcall *SpawnVisualFn)(void *parent, uint16_t *rec);
+typedef void  (__fastcall *CarryFn)(void *item, void *carrier);
+
+static int is_item(const uint8_t *e) { return e && (AT(uint32_t, e, A_STATUS) & 0x10) && !task_killed(e); }
+
+static uint16_t held_id(const uint8_t *a)
+{
+    const uint8_t *e = AT(uint8_t *, a, 0x108);
+    return is_item(e) ? (uint16_t)(AT(uint16_t, e, 380) & 0x7FF) : 0;
+}
+
+static int16_t __fastcall held_follow(void *actor)
+{
+    uint8_t *it = (uint8_t *)actor, *c = AT(uint8_t *, it, 0x108);
+    if (!c || task_killed(c) || AT(uint8_t *, c, 0x108) != it) { ((ActorFn)RF4(NPC_RVA_Task_MarkForDestruction))(it); return 0; }
+    memcpy(it + 100, it + A_X, 12);                   /* previous position, as the game's tick */
+    memcpy(it + A_X, c + A_X, 12);                    /* x, y, depth */
+    AT(uint32_t, it, 84) = AT(uint32_t, c, 84);       /* room */
+    AT(uint32_t, it, 568) = (AT(uint32_t, it, 568) & ~4u) | (AT(uint32_t, c, 568) & 4u);
+    return 0;
+}
+
+static void held_drop(uint8_t *a)
+{
+    uint8_t *e = AT(uint8_t *, a, 0x108), *st = AT(uint8_t *, a, 0x130);
+    if (e && !task_killed(e)) ((ActorFn)RF4(NPC_RVA_Task_MarkForDestruction))(e);
+    AT(void *, a, 0x108) = NULL;
+    if (st) AT(uint16_t, st, 178) = 0;
+}
+
+/* leaving FOLLOW (or unhooked): an item put in its hands for the stream goes */
+static void held_release(Hook *h)
+{
+    if (h->heldOurs && h->actor && !h->orphan && AT(uint8_t *, h->actor, 0x108) == h->heldOurs) held_drop(h->actor);
+    h->heldOurs = NULL;
+}
+
+static void held_sync(Hook *h, uint8_t *a, uint16_t want)
+{
+    uint8_t *e = AT(uint8_t *, a, 0x108), *task, *it, *st;
+    uint16_t rec[14];
+    uint8_t disc[160];
+    uint64_t rng;
+    if (e && !is_item(e) && !task_killed(e)) return;   /* carrying something else (not an item): leave it */
+    if (held_id(a) == want || s_tick - h->heldAt < HELD_GAP) return;
+    h->heldAt = s_tick;
+    if (AT(uint8_t *, a, 0x108)) held_drop(a);
+    h->heldOurs = NULL;
+    if (!want) return;
+    memset(rec, 0, sizeof rec);
+    rec[0] = (uint16_t)(want | 0x800);
+    memcpy(disc, RF4(NPC_RVA_g_itemDiscoveredBitset), sizeof disc);
+    rng = RF4V(uint64_t, NPC_RVA_g_mmixRandomState);
+    task = (uint8_t *)((SpawnVisualFn)RF4(NPC_RVA_Item_SpawnVisualTask))(RF4V(void *, NPC_RVA_g_gameMainTask), rec);
+    RF4V(uint64_t, NPC_RVA_g_mmixRandomState) = rng;
+    memcpy(RF4(NPC_RVA_g_itemDiscoveredBitset), disc, sizeof disc);
+    if (!task || !(it = AT(uint8_t *, task, T_WORK))) return;
+    ((CarryFn)RF4(NPC_RVA_Actor_BeginCarryingHeldEntity))(it, a);
+    AT(void *, AT(uint8_t *, it, A_TASK), T_TICK) = (void *)held_follow;
+    AT(void *, a, 0x108) = it;
+    if ((st = AT(uint8_t *, a, 0x130)) != NULL) AT(uint16_t, st, 178) = want;
+    h->heldOurs = it;
+}
+
 static void apply_follow(Hook *h, uint8_t *a)
 {
     NpcState s;
@@ -402,6 +489,7 @@ static void apply_follow(Hook *h, uint8_t *a)
     uint8_t *model = AT(uint8_t *, a, A_MODEL), *node = AT(uint8_t *, a, A_NODE);
     float rate;
     if (!sample(h->chr, &s, &animTime, &stampA, &bracketed)) return;
+    __try { held_sync(h, a, s.held_item); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     memcpy(a + A_PREV, a + A_X, 8);
     AT(int32_t, a, A_X) = s.x;
     AT(int32_t, a, A_Y) = s.y;
@@ -485,10 +573,13 @@ static void __fastcall npc_posttick(void *actor)
 
 static void __fastcall npc_destroy(void *actor, void *arg);
 
+static void held_release(Hook *h);
+
 static void unhook(Hook *h, const char *why)
 {
     uint8_t *t = h->task;
     hold_end(h, why);
+    __try { held_release(h); } __except (EXCEPTION_EXECUTE_HANDLER) { h->heldOurs = NULL; }
     if (!h->orphan && h->forcedNear && !h->hadNear && h->actor) AT(uint32_t, h->actor, A_CONTROL) &= ~0x40u;
     h->forcedNear = 0;
     if (!h->orphan && t && !(AT(uint32_t, t, T_FLAGS) & TF_KILL)) {
@@ -568,6 +659,7 @@ static void set_mode(Hook *h, int mode, int holdFor)
 {
     if (h->mode == mode && (mode != MODE_HOLD || h->holdFace == holdFor)) return;
     if (h->mode == MODE_HOLD) hold_end(h, mode == MODE_PASS ? "talk over" : "mode change");
+    if (h->mode == MODE_FOLLOW) { __try { held_release(h); } __except (EXCEPTION_EXECUTE_HANDLER) { h->heldOurs = NULL; } }
     if (h->mode == MODE_HIDE && mode != MODE_HIDE) {
         uint8_t *node = AT(uint8_t *, h->actor, A_NODE);
         if (node && !(AT(uint32_t, h->actor, A_CONTROL) & 4)) AT(uint32_t, node, N_FLAGS) &= ~1u;
@@ -751,6 +843,7 @@ static void capture(int c, uint8_t *a, NpcState *o, int busyWith)
     if (busyWith >= 0) { o->flags |= NSF_BUSY; o->busy_with = (uint8_t)busyWith; }
     o->scale = (uint16_t)AT(int32_t, a, A_SCALE);
     o->model_res = (uint16_t)AT(uint32_t, a, A_MODEL_RES);
+    o->held_item = held_id(a);
 }
 
 static int changed(const NpcState *a, const NpcState *b)
@@ -758,7 +851,7 @@ static int changed(const NpcState *a, const NpcState *b)
     int16_t df = (int16_t)(a->facing - b->facing);
     return abs(a->x - b->x) > 256 || abs(a->y - b->y) > 256 || abs(a->z - b->z) > 1024 || df > 0x80 || df < -0x80
         || a->anim != b->anim || a->action_state != b->action_state || a->flags != b->flags || a->busy_with != b->busy_with
-        || a->rate_q8 != b->rate_q8 || a->model_res != b->model_res;
+        || a->rate_q8 != b->rate_q8 || a->model_res != b->model_res || a->held_item != b->held_item;
 }
 
 static void auth_send(void)

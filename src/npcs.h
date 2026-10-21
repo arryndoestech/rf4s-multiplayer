@@ -73,7 +73,7 @@ typedef struct {
     int16_t  rate_q8;    /* model +384 x 256 */
     uint16_t scale;      /* actor +0x88 (informational) */
     uint16_t model_res;  /* actor +0x1D8 (informational: outfits follow the local schedule) */
-    uint16_t reserved2;
+    uint16_t held_item;  /* item id the villager holds (actor +0x108 an item actor: its record +380 & 0x7FF), 0 none */
 } NpcState;              /* 40 bytes */
 
 /* NK_BUSY (to = the authority) = hdr + NpcBusy: my player talks with villager char_id (on 1), or
