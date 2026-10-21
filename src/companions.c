@@ -34,6 +34,12 @@
  * AnimEvent_Op45_PlaySfxAtActor +0xACCB0, its g_animEventOpHandlerTable entry is replaced) and through the
  * four villager voice functions (their Sfx_PlayAtWorldPos calls, attributed by the position they pass) is
  * streamed as sound ids and played with Sfx_PlayAtWorldPos at the puppet.
+ * Effects (v4): what a party-slot companion casts through its attack timeline (op 43,
+ * AnimEvent_Op43_TriggerEffectKind +0xAC940, its g_animEventOpHandlerTable entry is replaced) is streamed as
+ * (kind, level, facings, RNG) and cast again on the puppet with Effect_ApplyByKindAndSpawn (+0xECEC0), as
+ * monsters.c replays a monster's projectiles on its mirrors. Visual only: companions_pair_filter, called
+ * first by pvp.c's pair handler, rejects every hit volume owned in a companion puppet's task subtree, and
+ * the kinds that act on other actors without hit volumes are never replayed (fx_replayable).
  * companions_install() checks the first bytes of every function used. */
 #include <windows.h>
 #include <string.h>
@@ -79,6 +85,22 @@
 #define CMP_RVA_AnimEvent_Op45                      0xACCB0   /* AnimEvent_Op45_PlaySfxAtActor(anim task): Sfx_PlayAtWorldPos(op +4, actor x, y, 1.0) */
 #define CMP_RVA_AnimEventOp45Entry                  0x4BB958  /* g_animEventOpHandlerTable (+0x4BB7F0, .rdata, dispatched by
                                                                  Actor_PreTickFrameCleanupAndDecay at +0xA02F3) entry 45 */
+/* v4: effects */
+#define CMP_RVA_AnimEvent_Op43                      0xAC940   /* AnimEvent_Op43_TriggerEffectKind(anim task): Effect_ApplyByKindAndSpawn
+                                                                 (actor task, kind, level) at +0xACC14 (monsters.c redirects that call) */
+#define CMP_RVA_AnimEventOp43Entry                  0x4BB948  /* g_animEventOpHandlerTable entry 43 */
+#define CMP_RVA_Effect_ApplyByKindAndSpawn          0xECEC0   /* (caster task, kind, level): gates, then g_currentEffectLevel / Kind, then
+                                                                 g_effectKindSpawnTable (+0x4CE330, 452 entries) [kind](task, actor) */
+#define CMP_RVA_g_currentEffectKind                 0xE956AC  /* u16, written at +0xED1D7 just before the kind dispatch */
+#define CMP_RVA_g_currentEffectLevel                0xE956A8  /* i16, written at +0xED1CD */
+#define CMP_RVA_g_mmixRandomState                   0xE980A8  /* u64 */
+#define CMP_RVA_PairCallSite                        0x2440BC  /* Hit_InvokePairHandlersAndRecordRecentHitId's +0x98 call: pvp.c's patch */
+#define CMP_EFFECT_KINDS                            452       /* g_effectKindSpawnTable entries (kind 452 is past its end) */
+/* v4: boss companions (char 200..253): the two global side effects of Actor_SpawnByCharId's boss branch, undone */
+#define CMP_RVA_g_currentBossState                  0xE95CF0  /* -> the maze's "dung" work: +200 = boss BGM id playing (0 = none) */
+#define CMP_RVA_g_currentPlayerTaskForCamera        0xE12D68  /* Task_t*: work +40 / +48 = the kill aggregate's attacker slots */
+#define CMP_RVA_BossBgmTest                         0x15B63A  /* in it: test rdx,rdx; jz; cmp [rdx+0C8h], r12d (r12d = 0); jnz = no switch */
+#define CMP_RVA_BossKillAggregateCall               0x15C372  /* test [rdi+10h],800h; jz; cmp [rdi+8],0EDh; jz; mov rcx,rdi; call KillAggregate_SetOrClearAttacker */
 /* the Sfx_PlayAtWorldPos call of each villager voice function (actor +0x58 / +0x5C passed as the position) */
 static const uint32_t k_voiceSites[] = {
     0x15D1B4,   /* Actor_PlayExertionGrunt (voice slots 28/29) */
@@ -112,6 +134,14 @@ static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigIcon
 };
 static const uint8_t s_sigSfx[10]  = {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x6C,0x24,0x18};   /* Sfx_PlayAtWorldPos */
 static const uint8_t s_sigOp45[12] = {0x48,0x83,0xEC,0x28,0x48,0x8B,0x51,0x20,0x48,0x85,0xD2,0x74};   /* AnimEvent_Op45 */
+/* v4, checked on their own: a mismatch turns only the effects off */
+static const uint8_t s_sigOp43[12]  = {0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x20,0x48,0x8B};  /* AnimEvent_Op43 */
+static const uint8_t s_sigEffect[12] = {0x66,0x44,0x89,0x44,0x24,0x18,0x53,0x55,0x41,0x55,0x48,0x83}; /* Effect_ApplyByKindAndSpawn */
+static const uint8_t s_pvpPairPatch[7] = {0x48,0x8B,0xCB,0x48,0x8B,0xD7,0xE8};   /* mov rcx,rbx; mov rdx,rdi; call (pvp.c) */
+/* v4, boss companions: a mismatch keeps bosses out */
+static const uint8_t s_sigBossBgm[16] = {0x48,0x85,0xD2,0x0F,0x84,0xDA,0x00,0x00,0x00,0x44,0x39,0xA2,0xC8,0x00,0x00,0x00};
+static const uint8_t s_sigBossAggr[26] = {0xF7,0x47,0x10,0x00,0x08,0x00,0x00,0x74,0x11,0x81,0x7F,0x08,0xED,0x00,0x00,0x00,0x74,0x08,
+                                          0x48,0x8B,0xCF,0xE8,0x44,0x09,0xF4,0xFF};
 
 /* ---------------------------------------------------------------- struct offsets */
 #define T_POOL         0x18       /* Task_t: its pool (+112 / +116 nonzero = paused) */
@@ -144,6 +174,7 @@ static const uint8_t s_sigOp45[12] = {0x48,0x83,0xEC,0x28,0x48,0x8B,0x51,0x20,0x
 #define A_TILE_X       0x0CC      /* also added to the status icon's screen x / y (+0xA576E / +0xA579B) */
 #define A_TILE_Y       0x0D0
 #define A_HELD         0x108      /* rider: the mount */
+#define T_PARENT       0x58       /* Task_t: parent task */
 #define A_STATS        0x130      /* stats +0 = HP (i32) */
 #define A_EMOTE        0x140      /* u32 +320: speech-bubble icon (Actor_ShowEmote); stays set after a one-shot bubble ends */
 #define A_ICON         0x150      /* +336 SpriteWidget_t*: the status-condition icon (NULL = none) */
@@ -164,6 +195,9 @@ static const uint8_t s_sigOp45[12] = {0x48,0x83,0xEC,0x28,0x48,0x8B,0x51,0x20,0x
 #define SF_WILD        0x4u
 #define SF_PARTY       0x200u
 #define SF_RIDING      0x4000u
+#define SF_PLAYER      0x1u
+#define SF_RIDDEN      0x8000u    /* Effect_ApplyByKindAndSpawn pays RP / gives XP to a ridden caster's +264 rider */
+#define HV_OWNER       0x90       /* hit volume: owner actor */
 
 #define N_FLAGS        0x008
 #define W_NODE         0x08       /* SpriteWidget_t */
@@ -207,6 +241,7 @@ typedef uint16_t (__fastcall *U16Fn)(void);
 typedef uint16_t (__fastcall *ActorU16Fn)(void *actor);
 typedef void *(__fastcall *SfxFn)(uint32_t id, int x, int y, float vol);
 typedef int64_t (__fastcall *AnimOpFn)(void *animTask);
+typedef void  (__fastcall *EffectFn)(void *task, uint16_t kind, int16_t level);
 
 /* ---------------------------------------------------------------- tuning */
 #define RING           16         /* messages kept per peer */
@@ -256,6 +291,9 @@ typedef struct {
     int       sfxInit;            /* v3: sound numbering taken over from the stream */
     uint8_t   sfxSeq;             /* v3: CompState.sfx_seq last played */
     uint32_t  sfxSu;              /* v3: stream position of the message it came from */
+    int       fxInit;             /* v4: effect numbering taken over from the stream */
+    uint8_t   fxSeq;              /* v4: CompState.fx_seq last cast */
+    uint32_t  fxSu;               /* v4: stream position of the message it came from */
 } Act;
 
 typedef struct { uint32_t su; uint8_t have, count; CompState e[COMP_MAX]; uint16_t map; } Snap;
@@ -304,6 +342,12 @@ static int      s_okSfx;                /* v3: Sfx_PlayAtWorldPos as expected (r
 static int      s_capSfx;               /* v3: sender hooks in (op 45 entry and/or voice sites) */
 static uint8_t  s_sfxSeq[COMP_MAX];     /* sender: sounds seen per slot (mod 256) */
 static uint32_t s_sfxId[COMP_MAX][COMP_SFX];   /* sender: the newest sound ids per slot, newest first */
+static int      s_okFx;                 /* v4: receiver replays effects (Effect_ApplyByKindAndSpawn as expected, pvp.c's pair patch in) */
+static int      s_pairOk;               /* v4: pvp.c's pair patch is in, so companions_pair_filter sees every pair */
+static int      s_okBoss;               /* v4: boss companions shown (pair filter in, boss-branch bytes as expected) */
+static int      s_capFx;                /* v4: sender hook in (op 43 entry) */
+static uint8_t  s_fxSeq[COMP_MAX];      /* sender: effect casts seen per slot (mod 256) */
+static CompFx   s_fxRec[COMP_MAX][COMP_FX];    /* sender: the newest casts per slot, newest first */
 
 static uint8_t **party(void)  { return (uint8_t **)RF4(CMP_RVA_g_playerActor); }
 static uint32_t gsf(void)     { return RF4V(uint32_t, CMP_RVA_g_globalGameStateFlags); }
@@ -316,10 +360,13 @@ static int world_ok(void)
 }
 static int field_ok(void) { return world_ok() && !(gsf() & GSF_FADE_); }
 
-/* char ids whose Actor_SpawnAtPos path only builds an actor (see companions.h) */
+static int boss_char(uint16_t c) { return c >= 200 && c <= 253; }
+
+/* char ids whose Actor_SpawnAtPos path only builds an actor (see companions.h); v4: bosses with their two
+ * global side effects undone (spawn) */
 static int char_supported(uint16_t c)
 {
-    return (c >= 1 && c < 48) || (c >= 48 && c < 200) || (c >= 359 && c < 392);
+    return (c >= 1 && c < 48) || (c >= 48 && c < 200) || (c >= 359 && c < 392) || (s_okBoss && boss_char(c));
 }
 
 /* npcs.c: 1 = this PC's town copy of villager c is hidden by the villager sync (another player has
@@ -425,7 +472,30 @@ static Act *spawn(int peer, const CompState *s)
     if (!e)   /* destroys never seen (world teardown): reclaim a dying entry, leaking its clip refs */
         for (i = 0; i < MAX_ACT; i++) if (s_act[i].dying) { e = &s_act[i]; memset(e, 0, sizeof *e); break; }
     if (!e) return NULL;
-    task = (uint8_t *)((SpawnAtPosFn)RF4(CMP_RVA_Actor_SpawnAtPos))(RF4V(void *, CMP_RVA_g_gameMainTask), s->char_id, 0, s->x, s->y);
+    if (boss_char(s->char_id)) {
+        /* v4: Actor_SpawnByCharId's boss branch (mode 0) has two side effects outside the actor, undone here:
+         *  - the boss BGM (+0x15B643): BGM_SwitchWithCrossfade and g_currentBossState +200 = its id, only while
+         *    g_currentBossState is set and its +200 is 0. +200 is held nonzero for the call (nothing else in the
+         *    spawn reads it) and put back to 0, so the music is not switched and no boss fight is recorded;
+         *  - KillAggregate_SetOrClearAttacker (+0x9CCD0, called at +0x15C387 for every 0x800 char but 237): the
+         *    actor goes into the camera player task's work +40 (or +48 when +40 holds another); both are put back.
+         *    Its other branch (g_globalGameStateFlags 0x1000, the co-op player tasks) cannot run: world_ok.
+         * The rest of the branch stays on the puppet: status 0x800 / control +568 0x40 (its readers are per-actor
+         * code that never runs for a puppet: hits, defeat, items, taming, AI, status ticks; the node sync tilts a
+         * state-13 boss as on the sender), the spawn effects and actions of 202 / 203 (kind 0x1C2), 225 (0x1C3),
+         * 238 (action 0xC6), 240 / 241 (0xA5 / 0xA6), 242..245 (0xC2 / 0xC3), all in the puppet's task subtree,
+         * so companions_pair_filter keeps their volumes from hitting anything. */
+        uint8_t *bs = RF4V(uint8_t *, CMP_RVA_g_currentBossState), *ct = RF4V(uint8_t *, CMP_RVA_g_currentPlayerTaskForCamera);
+        uint8_t *cw = ct ? AT(uint8_t *, ct, T_WORK) : NULL;
+        void *slot40 = cw ? AT(void *, cw, 40) : NULL, *slot48 = cw ? AT(void *, cw, 48) : NULL;
+        int held = bs && !AT(int32_t, bs, 200);
+        if (gsf() & 0x1000) return NULL;
+        if (held) AT(int32_t, bs, 200) = 1;
+        task = (uint8_t *)((SpawnAtPosFn)RF4(CMP_RVA_Actor_SpawnAtPos))(RF4V(void *, CMP_RVA_g_gameMainTask), s->char_id, 0, s->x, s->y);
+        if (held) AT(int32_t, bs, 200) = 0;
+        if (cw) { AT(void *, cw, 40) = slot40; AT(void *, cw, 48) = slot48; }
+    } else
+        task = (uint8_t *)((SpawnAtPosFn)RF4(CMP_RVA_Actor_SpawnAtPos))(RF4V(void *, CMP_RVA_g_gameMainTask), s->char_id, 0, s->x, s->y);
     a = task ? AT(uint8_t *, task, T_WORK) : NULL;
     if (!a) { mp_log("companions: spawn of char %u failed", s->char_id); return NULL; }
     memset(e, 0, sizeof *e);
@@ -455,7 +525,7 @@ static Act *spawn(int peer, const CompState *s)
     memcpy(a + A_PREV, a + A_X, 12);
     AT(uint16_t, a, A_FACING) = AT(uint16_t, a, A_FACING2) = s->facing;
     mp_log("companions: peer %d slot %d char %u spawned (%s, model %u)", peer, s->slot, s->char_id,
-           s->char_id < 48 ? "villager" : "monster", AT(uint32_t, a, A_MODEL_RES));
+           s->char_id < 48 ? "villager" : boss_char(s->char_id) ? "boss" : "monster", AT(uint32_t, a, A_MODEL_RES));
     return e;
 }
 
@@ -734,6 +804,186 @@ static void apply_sfx(Act *e, uint8_t *a, const CompState *s, uint32_t su)
         }
 }
 
+/* ---------------------------------------------------------------- effects (v4)
+ * Sender: op 43 of a party-slot companion's attack timeline (AnimEvent_Op43_TriggerEffectKind +0xAC940, through
+ * its g_animEventOpHandlerTable entry) picks the kind (a literal operand, or for operand 0 / -1 the actor's
+ * stats / weapon element) and calls Effect_ApplyByKindAndSpawn (+0xECEC0, at +0xACC14, where monsters.c's
+ * effect_hook sits). That function writes g_currentEffectLevel and g_currentEffectKind (+0xED1CD / +0xED1D7)
+ * only once every gate passed (seal, anti-magic map, RP), right before the kind handler runs. So op43_hook
+ * parks a sentinel in g_currentEffectKind around the original: a changed value is the kind that was cast, with
+ * the level beside it; an unchanged one is put back (nothing in op 43 before that store reads it). With a
+ * literal operand the kind must equal it (a summon's spawned monster could cast inside the call; such a cast is
+ * dropped). Facings and the RNG are taken before the call, as monsters.c's effect_hook does. The ridden mount
+ * and a ridden or player-class caster are not sent: Effect_ApplyByKindAndSpawn hands RP and cast XP to the
+ * rider (+264) of a 0x8000 caster. Each slot keeps a cast counter and its last COMP_FX casts in every message.
+ * Receiver: each newly numbered cast from a message newer than the last applied one is cast on the puppet's
+ * task with the sent facings and the sender's RNG (this PC's RNG put back after), not while the puppet is
+ * hidden. A puppet has no player bit, so no RP is paid and no XP given here. Everything it spawns is a child of
+ * the puppet's task (dies with it) and visual only:
+ *   - companions_pair_filter (pvp.c's pair handler calls it before anything else) rejects every pair whose
+ *     attacker volume's owner is a companion puppet or in its task subtree (puppet_depth): no damage, heal,
+ *     knockback, status, push or friendly-fire hit from it, nothing recorded; and every pair whose target
+ *     volume's owner is in that subtree (the local player's sword cannot hit a visual projectile).
+ *     Target-side handlers (volume +0xA0, called by Hit_InvokePairHandlersAndRecordRecentHitId after +0x98)
+ *     are not filtered: no combat code installs one (a scan of the lea + mov [reg+0A0h] stores finds only menu
+ *     widgets; the same scan for +0x98 finds Combat_ResolveHit, the Slot90 / Slot166 hit handlers, ...).
+ *   - kinds that act on other actors WITHOUT a hit volume are never replayed (fx_replayable): checked in IDA by
+ *     a bounded walk over every kind handler, the magic-effect dispatch slots it starts, the action constructors
+ *     and the ticks they install (names and g_playerActor reads flagged, each hit reviewed).
+ * The real effect of the cast (damage to monsters, a heal of the owner's party) happens on the owner's PC and
+ * reaches this PC through the monster and player streams. */
+
+/* not replayed (g_effectKindSpawnTable +0x4CE330 handler, or what it starts, acts outside hit volumes):
+ *   46, 47, 49..52, 324, 325, 426..428: Combat_BroadcastAlert* / Combat_BroadcastMagicHit* / Combat_CastMagicOnLowestHpCompanion
+ *        (+0xF0A40..+0xF1B00): walk g_playerActor and the hostiles and apply directly (heals, alerts, hits);
+ *   246, 247, 319..323, 352: Monster_SpawnLeveledAndTrackInKillList (+0x138C80): real monsters here;
+ *   348: Player_gainEXP and ItemDrop_SpawnInWorld;
+ *   100, 116, 117, 211, 229, 230, 236, 239..245, 252, 253, 315, 326..332, 358, 359: dispatch slot 41's
+ *        Effect_AttackActionTrigger_Tick (+0x10AD60) starts combat actions (grabs) on the caster;
+ *   118, 129, 213..215, 225, 226, 263, 264: their ticks cast further kinds (Effect_ApplyByKindAndSpawn) later;
+ *   164, 203, 309, 310: read g_playerActor (a random ally, homing to the player); 313: camera;
+ *   380..383: read game flags (not in any shipped timeline). */
+static int fx_replayable(uint16_t k)
+{
+    if (k >= CMP_EFFECT_KINDS) return 0;
+    switch (k) {
+    case 46: case 47: case 49: case 50: case 51: case 52: case 324: case 325: case 426: case 427: case 428:
+    case 246: case 247: case 319: case 320: case 321: case 322: case 323: case 352:
+    case 348:
+    case 100: case 116: case 117: case 211: case 229: case 230: case 236: case 239: case 240: case 241: case 242:
+    case 243: case 244: case 245: case 252: case 253: case 315: case 326: case 327: case 328: case 329: case 330:
+    case 331: case 332: case 358: case 359:
+    case 118: case 129: case 213: case 214: case 215: case 225: case 226: case 263: case 264:
+    case 164: case 203: case 309: case 310: case 313:
+    case 380: case 381: case 382: case 383:
+        return 0;
+    }
+    return 1;
+}
+
+/* How many task levels above a hit volume's owner the task of a companion puppet is (0 = the puppet owns
+ * it), -1 = none. Every volume in the pool belongs to an actor (HitTask_RegisterChildTaskInChannels +0x243000
+ * is called for combat volumes only by Actor_PostTickEnvironmentalAndStatusDamage +0xA0530), and everything a
+ * replayed cast makes is in the puppet's task subtree: effect actors (status 0x100, Combat_ResolveHit's
+ * projectile chain), the action tasks between them (not actors, which that chain does not cross) and their
+ * children. So the task-parent walk (+0x58) catches what the projectile chain would miss. */
+static int puppet_depth(const uint8_t *vol)
+{
+    int d = -1, i, k;
+    __try {
+        uint8_t *o = AT(uint8_t *, vol, HV_OWNER), *t = o ? AT(uint8_t *, o, A_TASK) : NULL;
+        for (i = 0; t && i < 10 && d < 0; i++) {
+            uint8_t *w = AT(uint8_t *, t, T_WORK);
+            for (k = 0; k < MAX_ACT; k++) if (s_act[k].actor && s_act[k].actor == w) { d = i; break; }
+            t = AT(uint8_t *, t, T_PARENT);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { d = -1; }
+    return d;
+}
+
+int companions_pair_filter(void *av, void *bv)
+{
+    int i, any = 0;
+    if (!s_ok || !av || !bv) return 0;
+    for (i = 0; i < MAX_ACT && !any; i++) if (s_act[i].actor) any = 1;   /* no companion puppet: nothing to do */
+    if (!any) return 0;
+    if (puppet_depth((const uint8_t *)av) >= 0) return 1;   /* the attacker is the puppet's or in its subtree */
+    if (puppet_depth((const uint8_t *)bv) > 0) return 1;    /* the target is in its subtree (not monsters.c's hurt volume) */
+    return 0;
+}
+
+static void fx_push(int slot, const CompFx *f)
+{
+    if (slot < 0 || slot >= COMP_MAX) return;
+    memmove(&s_fxRec[slot][1], &s_fxRec[slot][0], sizeof(CompFx) * (COMP_FX - 1));
+    s_fxRec[slot][0] = *f;
+    s_fxSeq[slot]++;
+}
+
+/* the CSLOT_PARTY* slot of a streamed actor whose casts are sent, or -1 */
+static int fx_slot_of(const uint8_t *actor)
+{
+    uint8_t *own[COMP_MAX], *mount;
+    int k;
+    if (!s_ok || !actor || !world_ok()) return -1;
+    own_actors(own, &mount);
+    for (k = CSLOT_PARTY1; k <= CSLOT_PARTY2; k++)
+        if (own[k] == actor && actor != mount && !(AT(uint32_t, actor, A_STATUS) & (SF_PLAYER | SF_RIDDEN))) return k;
+    return -1;
+}
+
+static int64_t __fastcall op43_hook(void *animTask)
+{
+    uint8_t *t = (uint8_t *)animTask, *a = NULL, *op = NULL;
+    uint16_t kind0 = 0;
+    int slot = -1;
+    int32_t arg = 0;
+    CompFx f;
+    int64_t r;
+    memset(&f, 0, sizeof f);
+    __try {
+        a = t ? AT(uint8_t *, t, 0x20) : NULL;
+        op = t ? AT(uint8_t *, t, 0x18) : NULL;
+        if (a && op && (slot = fx_slot_of(a)) >= 0) {
+            arg = AT(int32_t, op, 4);
+            f.face9c = AT(uint16_t, a, A_FACING);
+            f.face9e = AT(uint16_t, a, A_FACING2);
+            f.rng = RF4V(uint64_t, CMP_RVA_g_mmixRandomState);
+            kind0 = RF4V(uint16_t, CMP_RVA_g_currentEffectKind);
+            RF4V(uint16_t, CMP_RVA_g_currentEffectKind) = COMP_FX_NONE;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { slot = -1; }
+    r = ((AnimOpFn)RF4(CMP_RVA_AnimEvent_Op43))(animTask);
+    if (slot >= 0) {
+        uint16_t k = RF4V(uint16_t, CMP_RVA_g_currentEffectKind);
+        if (k == COMP_FX_NONE) RF4V(uint16_t, CMP_RVA_g_currentEffectKind) = kind0;   /* refused by a gate: nothing cast */
+        else if (arg == 0 || arg == -1 || (uint32_t)arg == k) {
+            f.kind = k;
+            f.level = RF4V(int16_t, CMP_RVA_g_currentEffectLevel);
+            fx_push(slot, &f);
+        }
+    }
+    return r;
+}
+
+/* Receiver: the casts of a sampled message that the puppet has not replayed yet. */
+static void apply_fx(Act *e, uint8_t *a, const CompState *s, uint32_t su)
+{
+    uint8_t d, *task, *stats;
+    int i, n;
+    if (!s_okFx) return;
+    if (!e->fxInit) { e->fxInit = 1; e->fxSeq = s->fx_seq; e->fxSu = su; return; }   /* old casts: not replayed */
+    if (su <= e->fxSu) return;   /* the drift correction stepped back to an older message */
+    e->fxSu = su;
+    d = (uint8_t)(s->fx_seq - e->fxSeq);
+    if (!d || d >= 128) return;
+    e->fxSeq = s->fx_seq;
+    if (e->hide || e->dying || (s->flags & CSF_MOUNT) || task_killed(a) || !(task = AT(uint8_t *, a, A_TASK))) return;
+    if (AT(uint32_t, a, A_STATUS) & (SF_PLAYER | SF_RIDDEN)) return;
+    n = d < COMP_FX ? d : COMP_FX;
+    for (i = n - 1; i >= 0; i--) {   /* oldest first */
+        const CompFx *f = &s->fx[i];
+        uint16_t f9c = AT(uint16_t, a, A_FACING), f9e = AT(uint16_t, a, A_FACING2);
+        uint64_t rng;
+        int32_t hp = 0;
+        if (f->kind == COMP_FX_NONE || !fx_replayable(f->kind)) continue;
+        rng = RF4V(uint64_t, CMP_RVA_g_mmixRandomState);
+        if ((stats = AT(uint8_t *, a, A_STATS)) != NULL) hp = AT(int32_t, stats, 0);
+        __try {
+            AT(uint16_t, a, A_FACING) = f->face9c;
+            AT(uint16_t, a, A_FACING2) = f->face9e;
+            RF4V(uint64_t, CMP_RVA_g_mmixRandomState) = f->rng;
+            ((EffectFn)RF4(CMP_RVA_Effect_ApplyByKindAndSpawn))(task, f->kind, f->level);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        RF4V(uint64_t, CMP_RVA_g_mmixRandomState) = rng;
+        /* a contact-damage kind (EffectTask_BindDescriptorAndApply +0xED450, effect +568 bit 0x20) takes its cost
+         * or heal from the caster with Actor_DecrementHP at the spawn: the puppet's HP stays what it was */
+        if (stats) AT(int32_t, stats, 0) = hp;
+        AT(uint16_t, a, A_FACING) = f9c;     /* the stream's again (the spawn read the cast's) */
+        AT(uint16_t, a, A_FACING2) = f9e;
+    }
+}
+
 /* ---------------------------------------------------------------- stream sampling */
 
 static const CompState *snap_slot(const Snap *n, int slot)
@@ -1008,9 +1258,29 @@ int companions_install(void)
         if (n < (int)(sizeof k_voiceSites / sizeof k_voiceSites[0]))
             mp_log("companions: %d of %d villager voice calls hooked", n, (int)(sizeof k_voiceSites / sizeof k_voiceSites[0]));
     }
+    /* v4: effects. Replayed only when pvp.c's pair patch (which calls companions_pair_filter first) is in: without
+     * it a replayed effect would hit and heal for real here. */
+    s_okFx = s_capFx = 0;
+    s_pairOk = !memcmp(RF4(CMP_RVA_PairCallSite), s_pvpPairPatch, sizeof s_pvpPairPatch);
+    s_okBoss = s_pairOk && !memcmp(RF4(CMP_RVA_BossBgmTest), s_sigBossBgm, sizeof s_sigBossBgm)
+               && !memcmp(RF4(CMP_RVA_BossKillAggregateCall), s_sigBossAggr, sizeof s_sigBossAggr);
+    if (!s_okBoss) mp_log("companions: %s; boss companions are not shown", s_pairOk ? "boss spawn branch has unexpected bytes" : "pvp pair handler not in");
+    memset(s_fxRec, 0xFF, sizeof s_fxRec);   /* kind COMP_FX_NONE: no casts yet */
+    if (memcmp(RF4(CMP_RVA_Effect_ApplyByKindAndSpawn), s_sigEffect, sizeof s_sigEffect))
+        mp_log("companions: Effect_ApplyByKindAndSpawn at +%X has unexpected bytes; companion effects off", CMP_RVA_Effect_ApplyByKindAndSpawn);
+    else {
+        uint64_t was = (uint64_t)(uintptr_t)RF4(CMP_RVA_AnimEvent_Op43), now = (uint64_t)(uintptr_t)op43_hook;
+        s_okFx = s_pairOk;
+        if (!s_okFx) mp_log("companions: pvp pair handler not in; companion effects are not replayed (they would hit here)");
+        if (!memcmp(RF4(CMP_RVA_AnimEvent_Op43), s_sigOp43, sizeof s_sigOp43)
+            && patch_bytes(CMP_RVA_AnimEventOp43Entry, (const uint8_t *)&was, (const uint8_t *)&now, 8, "anim-event op 43 entry (companion effects)"))
+            s_capFx = 1;
+        else mp_log("companions: anim-event op 43 not hooked; companion effects are not sent");
+    }
     s_ok = 1;
-    mp_log("companions: installed (state %u bytes, message up to %u; status icons %s, sounds %s)", (unsigned)sizeof(CompState),
-           (unsigned)sizeof(MsgCompanions), s_okIcon ? "on" : "off", !s_okSfx ? "off" : s_capSfx ? "on" : "played, not sent");
+    mp_log("companions: installed (state %u bytes, message up to %u; status icons %s, sounds %s, effects %s, bosses %s)", (unsigned)sizeof(CompState),
+           (unsigned)sizeof(MsgCompanions), s_okIcon ? "on" : "off", !s_okSfx ? "off" : s_capSfx ? "on" : "played, not sent",
+           s_okFx && s_capFx ? "on" : s_okFx ? "replayed, not sent" : s_capFx ? "sent, not replayed" : "off", s_okBoss ? "on" : "off");
     return 1;
 }
 
@@ -1064,6 +1334,8 @@ static void capture_one(CompState *o, uint8_t *a, int slot, int isMount)
     o->ailments = (uint8_t)(AT(uint32_t, a, A_AILMENTS) & 0x7F);
     o->sfx_seq = s_sfxSeq[slot];
     memcpy(o->sfx, s_sfxId[slot], sizeof o->sfx);
+    o->fx_seq = s_fxSeq[slot];
+    memcpy(o->fx, s_fxRec[slot], sizeof o->fx);
     emote_watch(slot, a);
     {
         uint32_t ic = s_emoLast[slot];
@@ -1216,6 +1488,7 @@ void companions_tick(void)
             e->hide = (c.flags & CSF_HIDDEN) || scene;
             apply_emote(e, a, &c, srcU);
             apply_sfx(e, a, &c, srcU);
+            apply_fx(e, a, &c, srcU);
             e->ail = c.ailments;
             e->hpq = c.hp_q8;
             e->hpOk = (c.hp_q8 || (c.flags & CSF_KO)) && !(c.flags & CSF_MOUNT);
