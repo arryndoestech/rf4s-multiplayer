@@ -981,6 +981,9 @@ static void keep_icons(void)
     uint8_t *task, *w;
     uint32_t *wid;
     if (!s_iconsOk || s_iconsOff) return;
+    /* not on the title screen: it runs the minimap task too (MiniMap_Tick -> TitleMenu_Tick), and setting
+     * the player icon there drew the costume's face over the title menu (2026-10-22) */
+    if (RF4V(uint32_t, RVA_g_globalGameStateFlags) & (GSF_TITLE_MODE | 0x401000u)) return;
     __try {
         if (hud && (task = RF4V(uint8_t *, CM_RVA_g_fMenuTask)) != NULL && (w = AT(uint8_t *, task, T_WORK)) != NULL
             && (wid = AT(uint32_t *, w, 200)) != NULL && (wid[0] == 4032 || wid[0] == 4033))

@@ -1073,7 +1073,7 @@ static void mm_tick(void)
     if (!s_mmOk) return;
     task = RF4V(uint8_t *, PUP_RVA_g_minimapTask);
     if (!task) { mm_forget(); return; }                                   /* destroyed with its widgets */
-    if (gsf() & GSF_TITLE_OR_COOP) {                                      /* the world is going down: hide, then let go */
+    if (gsf() & (GSF_TITLE_OR_COOP | GSF_TITLE_MODE)) {                   /* the world is going down or the title runs: hide, then let go */
         if (task == s_mmTask) for (i = 1; i <= PUPPET_MAX_PEERS; i++) mm_hide(s_mark[i].w);
         mm_forget();
         return;
