@@ -21,7 +21,16 @@ typedef struct {
                               (memory shows 0; live holds the true, possibly negative value) */
     uint32_t stamp;
     uint32_t t_out, t_in, t_conf;   /* traffic: runs sent, runs applied, host conflicts */
+    int16_t *fmap;         /* region with fields: per logical bit, the field index or -1 */
 } ss_rstate;
+
+/* a guest message the host holds for later (ssx_defer_from_peer) */
+typedef struct ss_held {
+    struct ss_held *next;
+    int peer, len;
+    uint8_t msg[1];
+} ss_held;
+#define SS_HELD_CAP (8u << 20)   /* bytes held at most (a night's deltas are a few KB) */
 
 struct ss_ctx {
     int is_host;
@@ -41,6 +50,8 @@ struct ss_ctx {
     uint32_t stamp;
     int need_full;
     ss_stats st;
+    ss_held *held, **heldTail;      /* host: deferred guest messages, arrival order */
+    uint32_t heldBytes;
 };
 
 /* ------------------------------------------------------------------ helpers */
@@ -94,6 +105,66 @@ static uint8_t ign_bits(const ss_region_t *r, uint32_t k)
 }
 
 static int has_ign(const ss_region_t *r) { return r->ign_period && (r->ign_pat || r->ign_mask); }
+
+/* ---- multi-bit fields of an SS_BITS region (ss_field_t; the game flags' REG_ numbers) ----
+ * Bit n of the region = byte n >> 3, bit n & 7; a field's first bit is its most significant
+ * (PackedFlags_ReadField_MSBFirst +0x241210). `p` points at logical byte `base`. */
+static uint32_t fld_get(const uint8_t *p, uint32_t base, const ss_field_t *f)
+{
+    uint32_t v = 0, n;
+    for (n = f->bit; n < (uint32_t)f->bit + f->width; n++) v = (v << 1) | ((p[(n >> 3) - base] >> (n & 7)) & 1u);
+    return v;
+}
+
+static void fld_put(uint8_t *p, uint32_t base, const ss_field_t *f, uint32_t v)
+{
+    uint32_t n, i = 0;
+    for (n = f->bit; n < (uint32_t)f->bit + f->width; n++, i++) {
+        uint8_t m = (uint8_t)(1u << (n & 7));
+        if ((v >> (f->width - 1 - i)) & 1u) p[(n >> 3) - base] |= m; else p[(n >> 3) - base] &= (uint8_t)~m;
+    }
+}
+
+static uint32_t fld_max(const ss_field_t *f) { return f->width >= 32 ? 0xFFFFFFFFu : (1u << f->width) - 1; }
+
+static uint32_t fld_add(const ss_field_t *f, uint32_t v, int64_t d)
+{
+    int64_t x = (int64_t)v + d;
+    return x < 0 ? 0 : x > (int64_t)fld_max(f) ? fld_max(f) : (uint32_t)x;
+}
+
+/* first and one-past-last byte of a field */
+static uint32_t fld_lo(const ss_field_t *f) { return (uint32_t)f->bit >> 3; }
+static uint32_t fld_hi(const ss_field_t *f) { return (((uint32_t)f->bit + f->width - 1) >> 3) + 1; }
+
+/* the bits of byte a that belong to a field lying wholly inside bytes [off, off + n) */
+static uint8_t fld_bits_in(const ss_region_t *r, const ss_rstate *s, uint32_t a, uint32_t off, uint32_t n)
+{
+    uint8_t m = 0;
+    int j;
+    for (j = 0; j < 8; j++) {
+        int fi = s->fmap[a * 8 + (uint32_t)j];
+        if (fi >= 0 && fld_lo(&r->fields[fi]) >= off && fld_hi(&r->fields[fi]) <= off + n) m |= (uint8_t)(1u << j);
+    }
+    return m;
+}
+
+/* grow [*start, *end) until no field crosses either end */
+static void fld_extend(const ss_region_t *r, const ss_rstate *s, uint32_t *start, uint32_t *end)
+{
+    for (;;) {
+        uint32_t lo = *start, hi = *end;
+        int j;
+        for (j = 0; j < 8; j++) {
+            int a = s->fmap[*start * 8 + (uint32_t)j], b = s->fmap[(*end - 1) * 8 + (uint32_t)j];
+            if (a >= 0 && fld_lo(&r->fields[a]) < lo) lo = fld_lo(&r->fields[a]);
+            if (b >= 0 && fld_hi(&r->fields[b]) > hi) hi = fld_hi(&r->fields[b]);
+        }
+        if (lo == *start && hi == *end) return;
+        *start = lo;
+        *end = hi;
+    }
+}
 
 static uint8_t *block_ptr(const ss_ctx *c, const ss_region_t *r, uint32_t b)
 {
@@ -248,6 +319,23 @@ static int world_ready(ss_ctx *c)
 
 /* ------------------------------------------------------------------ lifecycle */
 
+static void drop_deferred(ss_ctx *c, int peer);   /* peer -1: all */
+
+/* fields: SS_BITS, one block of one element, sorted, inside the region, no overlap, no own bit */
+static int fields_valid(const ss_region_t *r)
+{
+    uint32_t k, end = 0, n, bits = r->size * 8;
+    if (!r->nfields) return 1;
+    if (!r->fields || r->rule != SS_BITS || r->ptr_count != 1 || r->count != 1) return 0;
+    for (k = 0; k < r->nfields; k++) {
+        const ss_field_t *f = &r->fields[k];
+        if (f->width < 2 || f->width > 32 || f->rule > SS_FIELD_SUM || f->bit < end || (uint32_t)f->bit + f->width > bits) return 0;
+        end = (uint32_t)f->bit + f->width;
+        for (n = f->bit; n < end; n++) if ((ign_bits(r, n >> 3) >> (n & 7)) & 1u) return 0;
+    }
+    return 1;
+}
+
 ss_ctx *ssx_create(int is_host, uint8_t *image_base, const ss_region_t *table, int count,
                    ss_ready_fn ready, void *ready_ctx)
 {
@@ -266,6 +354,7 @@ ss_ctx *ssx_create(int is_host, uint8_t *image_base, const ss_region_t *table, i
         if (r->rule == SS_MAX_LEX && r->size % 4) return NULL;
         if (r->rule > SS_MAX_LEX) return NULL;
         if (r->ign_pat && !r->ign_period) return NULL;
+        if (!fields_valid(r)) return NULL;
     }
     c = (ss_ctx *)calloc(1, sizeof *c);
     if (!c) return NULL;
@@ -292,12 +381,20 @@ ss_ctx *ssx_create(int is_host, uint8_t *image_base, const ss_region_t *table, i
         if (!s->live || !s->present || !s->lastptr) { ssx_destroy(c); return NULL; }
         if (r->rule == SS_SUM && (r->flags & SSF_CLAMP0)
             && !(s->deficit = (uint32_t *)calloc(s->lsize / r->width, sizeof(uint32_t)))) { ssx_destroy(c); return NULL; }
+        if (r->nfields) {
+            uint32_t k, n;
+            if (!(s->fmap = (int16_t *)malloc((size_t)s->lsize * 8 * sizeof(int16_t)))) { ssx_destroy(c); return NULL; }
+            for (n = 0; n < s->lsize * 8; n++) s->fmap[n] = -1;
+            for (k = 0; k < r->nfields; k++)
+                for (n = r->fields[k].bit; n < (uint32_t)r->fields[k].bit + r->fields[k].width; n++) s->fmap[n] = (int16_t)k;
+        }
         for (p = 0; p < c->npeers; p++) {
             s->snap[p] = (uint8_t *)calloc(s->lsize, 1);
             if (!s->snap[p]) { ssx_destroy(c); return NULL; }
         }
     }
     if (!is_host) { c->peer_on[0] = 1; c->need_full = 1; }
+    c->heldTail = &c->held;
     return c;
 }
 
@@ -311,10 +408,12 @@ void ssx_destroy(ss_ctx *c)
             free(c->rs[i].present);
             free(c->rs[i].lastptr);
             free(c->rs[i].deficit);
+            free(c->rs[i].fmap);
             for (p = 0; p < SS_MAX_PEERS; p++) free(c->rs[i].snap[p]);
         }
         free(c->rs);
     }
+    if (c->heldTail) drop_deferred(c, -1);
     free(c);
 }
 
@@ -330,6 +429,7 @@ void ssx_reset(ss_ctx *c)
         if (c->rs[i].deficit) memset(c->rs[i].deficit, 0, c->rs[i].lsize / c->tab[i].width * sizeof(uint32_t));
     }
     if (!c->is_host) c->need_full = 1;
+    drop_deferred(c, -1);
 }
 
 void ssx_peer_join(ss_ctx *c, int peer)
@@ -337,6 +437,7 @@ void ssx_peer_join(ss_ctx *c, int peer)
     if (!c->is_host || peer < 0 || peer >= SS_MAX_PEERS) return;
     c->peer_on[peer] = 1;
     c->valid[peer] = 0;
+    drop_deferred(c, peer);   /* held against the snapshot that is replaced now */
     /* sent[peer] keeps counting: the next full snapshot carries it, so the guest's acks (and any of
      * its messages that crossed the full) are numbered against this counter, also after a rejoin */
 }
@@ -346,6 +447,7 @@ void ssx_peer_leave(ss_ctx *c, int peer)
     if (!c->is_host || peer < 0 || peer >= SS_MAX_PEERS) return;
     c->peer_on[peer] = 0;
     c->valid[peer] = 0;
+    drop_deferred(c, peer);
 }
 
 int ssx_peer_needs_full(ss_ctx *c, int peer)
@@ -417,12 +519,21 @@ static int emit_delta(ss_ctx *c, int i, int p, uint8_t *out, int cap, int pos)
             if (!found || gaps > gap_units) break;
             end = probe + u;
         }
+        if (s->fmap) fld_extend(r, s, &start, &end);   /* every field it touches, whole: old and new value travel */
         len = end - start;
         {   /* split a run that does not fit; the rest goes in the next message */
             int avail = cap - pos - 12, mul = r->rule == SS_BITS ? 2 : 1;
             uint32_t maxlen = avail > 0 ? (uint32_t)(avail / mul) / u * u : 0;
             if (maxlen < u) return -pos - 1;
-            if (len > maxlen) { len = maxlen; end = start + len; }
+            if (len > maxlen) {
+                len = maxlen;
+                end = start + len;
+                /* never through a field: end before the field that crosses the cut */
+                while (s->fmap && end < s->lsize && s->fmap[end * 8 - 1] >= 0 && s->fmap[end * 8 - 1] == s->fmap[end * 8])
+                    end = fld_lo(&r->fields[s->fmap[end * 8]]);
+                if (end <= start) return -pos - 1;
+                len = end - start;
+            }
         }
         pl = (int)len * (r->rule == SS_BITS ? 2 : 1);
         /* header */
@@ -611,19 +722,57 @@ static void apply_run(ss_ctx *c, int peer, int i, uint32_t off, uint32_t n,
         const uint8_t *m = pl, *v = pl + n;
         for (k = 0; k < n; k++) {
             uint32_t a = off + k;
-            uint8_t acc, nl;
-            if (!unit_present(s, a) || !m[k]) continue;
-            acc = m[k];
+            uint8_t acc, nl, mk = m[k];
+            if (s->fmap) mk &= (uint8_t)~fld_bits_in(r, s, a, off, n);   /* whole fields: below */
+            if (!unit_present(s, a) || !mk) continue;
+            acc = mk;
             if (host) {
                 uint8_t seen = (uint8_t)(live[a] ^ snap[a]);  /* bits this guest has not seen */
                 if (acc & seen) { c->st.conflicts++; s->t_conf++; }
                 acc &= (uint8_t)~seen;
-                if (!crossing) snap[a] = (uint8_t)((snap[a] & ~m[k]) | (v[k] & m[k]));
+                if (!crossing) snap[a] = (uint8_t)((snap[a] & ~mk) | (v[k] & mk));
             } else {
                 snap[a] = (uint8_t)((snap[a] & ~acc) | (v[k] & acc));
             }
             nl = (uint8_t)((live[a] & ~acc) | (v[k] & acc));
             if (nl != live[a]) { live[a] = nl; TOUCH(a, a + 1); }
+        }
+        /* each field wholly in the run, as one number: the sender's new value N (value bits) and old value
+         * O (value ^ mask), this PC's current value cur and baseline sn */
+        if (s->fmap && unit_present(s, off)) {
+            uint32_t bit = off * 8;
+            while (bit < (off + n) * 8) {
+                int fi = s->fmap[bit];
+                const ss_field_t *f;
+                uint32_t N, O, M, cur, sn, res, ns;
+                if (fi < 0) { bit++; continue; }
+                f = &r->fields[fi];
+                bit = (uint32_t)f->bit + f->width;
+                if (fld_lo(f) < off || fld_hi(f) > off + n || !(M = fld_get(m, off, f))) continue;
+                N = fld_get(v, off, f);
+                O = N ^ M;
+                cur = fld_get(live, 0, f);
+                sn = fld_get(snap, 0, f);
+                res = cur;
+                ns = sn;
+                if (f->rule == SS_FIELD_SUM) {
+                    int64_t d = (int64_t)N - (int64_t)O;
+                    res = fld_add(f, cur, d);
+                    ns = fld_add(f, sn, d);
+                } else if (f->rule == SS_FIELD_MAX) {
+                    if (N > cur) res = N;
+                    if (!host || !crossing) ns = N;
+                } else if (host) {         /* SS_FIELD_VALUE: taken whole when nobody changed it since O */
+                    if (cur == O) res = N;
+                    else if (N != cur) { c->st.conflicts++; s->t_conf++; }
+                    if (!crossing) ns = N;
+                } else {
+                    res = N;
+                    ns = N;
+                }
+                if (res != cur) { fld_put(live, 0, f, res); TOUCH(fld_lo(f), fld_hi(f)); }
+                if (ns != sn) fld_put(snap, 0, f, ns);
+            }
         }
     } else if (r->rule == SS_MAX || r->rule == SS_MAX_LEX) {
         for (k = 0; k < n; k += u) {
@@ -710,6 +859,168 @@ static int apply_msg(ss_ctx *c, int peer, const uint8_t *msg, int len)
 int ssx_apply_from_peer(ss_ctx *c, int peer, const uint8_t *msg, int len)
 {
     return apply_msg(c, peer, msg, len);
+}
+
+/* ------------------------------------------------------------------ local changes over a full */
+
+/* Put region i's unsent local change (local = live before the full, old = its baseline then) back on
+ * top of the full just applied (live = snap = the full). Returns the units / bits / fields kept. */
+static uint32_t keep_region(ss_ctx *c, int i, const uint8_t *local, const uint8_t *old)
+{
+    const ss_region_t *r = &c->tab[i];
+    ss_rstate *s = &c->rs[i];
+    uint8_t *live = s->live;
+    uint32_t u = s->unit, a, kept = 0, lo = 0xFFFFFFFF, hi = 0;
+    int w = (int)u;
+#define KEEP(x, y) do { if ((x) < lo) lo = (x); if ((y) > hi) hi = (y); } while (0)
+    for (a = 0; a < s->lsize; a += u) {
+        if (!unit_present(s, a) || !memcmp(local + a, old + a, u)) continue;
+        if (r->rule == SS_SUM) {
+            uint32_t d = rd_le(local + a, w) - rd_le(old + a, w);
+            wr_le(live + a, w, (rd_le(live + a, w) + d) & width_mask(w));
+            kept++; KEEP(a, a + u);
+        } else if (r->rule == SS_MAX) {
+            if (rd_le(local + a, w) > rd_le(live + a, w)) { memcpy(live + a, local + a, u); kept++; KEEP(a, a + u); }
+        } else if (r->rule == SS_MAX_LEX) {
+            if (lex_greater(local + a, live + a, u)) { memcpy(live + a, local + a, u); kept++; KEEP(a, a + u); }
+        } else if (r->rule == SS_HOST_WINS) {
+            if (!memcmp(live + a, old + a, u)) { memcpy(live + a, local + a, u); kept++; KEEP(a, a + u); }
+        } else {   /* SS_BITS: the bits changed here and not by the host; fields below */
+            uint8_t m = (uint8_t)((local[a] ^ old[a]) & ~(live[a] ^ old[a])), nl;
+            if (s->fmap) {
+                int j;
+                for (j = 0; j < 8; j++) if (s->fmap[a * 8 + (uint32_t)j] >= 0) m &= (uint8_t)~(1u << j);
+            }
+            nl = (uint8_t)((live[a] & ~m) | (local[a] & m));
+            if (nl != live[a]) { live[a] = nl; kept++; KEEP(a, a + 1); }
+        }
+    }
+    if (s->fmap) {
+        uint32_t k;
+        for (k = 0; k < r->nfields; k++) {
+            const ss_field_t *f = &r->fields[k];
+            uint32_t L = fld_get(local, 0, f), O = fld_get(old, 0, f), F = fld_get(live, 0, f), res = F;
+            if (L == O) continue;
+            if (f->rule == SS_FIELD_SUM) res = fld_add(f, F, (int64_t)L - (int64_t)O);
+            else if (f->rule == SS_FIELD_MAX) res = L > F ? L : F;
+            else if (F == O) res = L;              /* the host kept the old value: this PC's change stands */
+            if (res != F) { fld_put(live, 0, f, res); kept++; KEEP(fld_lo(f), fld_hi(f)); }
+        }
+    }
+#undef KEEP
+    if (lo < hi) put_live(c, i, lo, hi - lo);
+    return kept;
+}
+
+int ssx_apply_full_keep_local(ss_ctx *c, const uint8_t *msg, int len)
+{
+    int kind, i, rc;
+    uint32_t ack, kept = 0;
+    uint8_t **local, **old;
+    if (!c || c->is_host || !c->valid[0] || validate(c, msg, len, &kind, &ack) < 0 || kind != 1 || !world_ready(c))
+        return c ? apply_msg(c, 0, msg, len) : -1;
+    local = (uint8_t **)calloc((size_t)c->n, sizeof *local);
+    old = (uint8_t **)calloc((size_t)c->n, sizeof *old);
+    if (!local || !old) { free(local); free(old); return apply_msg(c, 0, msg, len); }
+    c->stamp++;
+    for (i = 0; i < c->n; i++) {
+        ss_rstate *s = &c->rs[i];
+        if (s->disabled || s->paused || (c->tab[i].flags & SSF_HOST_ONLY)) continue;
+        gather(c, i);
+        if (!memcmp(s->live, s->snap[0], s->lsize)) continue;
+        local[i] = (uint8_t *)malloc(s->lsize);
+        old[i] = (uint8_t *)malloc(s->lsize);
+        if (!local[i] || !old[i]) { free(local[i]); free(old[i]); local[i] = old[i] = NULL; continue; }
+        memcpy(local[i], s->live, s->lsize);
+        memcpy(old[i], s->snap[0], s->lsize);
+    }
+    rc = apply_msg(c, 0, msg, len);
+    if (rc == 0) {
+        c->stamp++;
+        for (i = 0; i < c->n; i++)
+            if (local[i] && !c->rs[i].disabled && !c->rs[i].paused) {
+                gather(c, i);   /* the full's values (deficit-aware) */
+                kept += keep_region(c, i, local[i], old[i]);
+            }
+        c->st.kept += kept;
+    }
+    for (i = 0; i < c->n; i++) { free(local[i]); free(old[i]); }
+    free(local);
+    free(old);
+    return rc;
+}
+
+void ssx_region_agree(ss_ctx *c, int region)
+{
+    int p;
+    ss_rstate *s;
+    if (!c || region < 0 || region >= c->n || !world_ready(c)) return;
+    s = &c->rs[region];
+    c->stamp++;
+    gather(c, region);
+    for (p = 0; p < c->npeers; p++) if (c->peer_on[p]) memcpy(s->snap[p], s->live, s->lsize);
+}
+
+/* ------------------------------------------------------------------ held guest messages (host) */
+
+static void drop_deferred(ss_ctx *c, int peer)
+{
+    ss_held **pp = &c->held, *h;
+    while ((h = *pp) != NULL) {
+        if (peer >= 0 && h->peer != peer) { pp = &h->next; continue; }
+        *pp = h->next;
+        c->heldBytes -= (uint32_t)h->len;
+        c->st.deferred_lost++;
+        free(h);
+    }
+    c->heldTail = pp;
+    for (h = c->held; h; h = h->next) c->heldTail = &h->next;
+    if (!c->held) c->heldTail = &c->held;
+}
+
+int ssx_defer_from_peer(ss_ctx *c, int peer, const uint8_t *msg, int len)
+{
+    ss_held *h;
+    if (!c || !c->is_host || peer < 0 || peer >= c->npeers || !msg || len < SS_HDR_BYTES || msg[1] != 0) return -1;
+    if (c->heldBytes + (uint32_t)len > SS_HELD_CAP || !(h = (ss_held *)malloc(sizeof *h + (size_t)len))) {
+        c->st.deferred_lost++;
+        return -1;
+    }
+    h->next = NULL;
+    h->peer = peer;
+    h->len = len;
+    memcpy(h->msg, msg, (size_t)len);
+    *c->heldTail = h;
+    c->heldTail = &h->next;
+    c->heldBytes += (uint32_t)len;
+    c->st.deferred++;
+    return 0;
+}
+
+int ssx_apply_deferred(ss_ctx *c)
+{
+    ss_held *h, *n;
+    int applied = 0;
+    if (!c) return 0;
+    h = c->held;
+    c->held = NULL;
+    c->heldTail = &c->held;
+    c->heldBytes = 0;
+    for (; h; h = n) {
+        n = h->next;
+        if (c->peer_on[h->peer] && c->valid[h->peer] && apply_msg(c, h->peer, h->msg, h->len) == 0) applied++;
+        else c->st.deferred_lost++;
+        free(h);
+    }
+    return applied;
+}
+
+int ssx_deferred_count(ss_ctx *c)
+{
+    int k = 0;
+    ss_held *h;
+    for (h = c ? c->held : NULL; h; h = h->next) k++;
+    return k;
 }
 
 /* Stop or resume syncing one region. While off, its bytes are neither sent nor applied. When it
@@ -808,6 +1119,15 @@ int  ss_apply_full(const uint8_t *msg, int len)
     if (!g_ss || g_ss->is_host || len < 2 || msg[1] != 1) return -1;
     return apply_msg(g_ss, 0, msg, len);
 }
+int  ss_apply_full_keep_local(const uint8_t *msg, int len)
+{
+    if (!g_ss || g_ss->is_host || len < 2 || msg[1] != 1) return -1;
+    return ssx_apply_full_keep_local(g_ss, msg, len);
+}
+void ss_region_agree(int region) { ssx_region_agree(g_ss, region); }
+int  ss_defer_from_peer(int peer, const uint8_t *msg, int len) { return ssx_defer_from_peer(g_ss, peer, msg, len); }
+int  ss_apply_deferred(void) { return ssx_apply_deferred(g_ss); }
+int  ss_deferred_count(void) { return ssx_deferred_count(g_ss); }
 int  ss_full_size(void) { return g_ss ? ssx_full_size(g_ss) : 0; }
 int  ss_need_full(void) { return g_ss ? g_ss->need_full : 0; }
 void ss_rebaseline(void) { if (g_ss) ssx_rebaseline(g_ss); }

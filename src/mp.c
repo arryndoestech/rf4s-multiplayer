@@ -1116,6 +1116,9 @@ static struct Held { struct Held *next; int len; uint8_t *msg; } *s_held, **s_he
 static int world_ready(void) { return s_worldLoaded && s_arrived; }
 static int ss_ready(void *ctx) { (void)ctx; return world_ready(); }
 static int s_applyingFull;
+/* guest: the resync after a lone night is on its way (sceneresults): its full also replaces this PC's
+ * clock, which the night moved to the next morning and a scene may have moved on (SkipToTime) */
+static int s_loneResync;
 
 /* The clock region (calendar work +4..+23: minute, hour, day, season, year; the later time wins).
  * A full snapshot copies it as is: the world arrives with it. A delta never jumps the clock across an
@@ -1791,7 +1794,18 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             if (!world_ready()) break;
             guest_apply_self_now();
             s_applyingFull = 1;
-            ss_apply_full(msg + sizeof *m, len - (int)sizeof *m);
+            if (s_inNight) ss_apply_full(msg + sizeof *m, len - (int)sizeof *m);   /* the morning replaces this PC's own night */
+            else {
+                /* sceneresults: what this PC changed and did not send yet (a scene's flags and story progress,
+                 * gold) is kept on top of the full wherever the host did not change it, and goes out with the
+                 * next collect (the host's day change, a resync, the resync after a lone night) */
+                const ss_stats *st = ss_get_stats();
+                uint32_t kept = st ? st->kept : 0;
+                if (s_loneResync) ss_region_agree(ss_region_index("clock"));
+                ss_apply_full_keep_local(msg + sizeof *m, len - (int)sizeof *m);
+                if (st && st->kept != kept) mp_log("world: %u change(s) of yours kept over the host's snapshot", st->kept - kept);
+            }
+            s_loneResync = 0;
             s_applyingFull = 0;
             world_on_full_applied();
             grounditems_on_full_applied();   /* its ground follows the host's list (DESIGN.md section 5, Ground items) */
@@ -1803,7 +1817,15 @@ static void handle_msg(int peer, uint8_t *msg, int len)
         }
         break;
     case M_DELTA:
-        if (s_inNight) break;   /* the post-night snapshot replaces whatever this was */
+        if (s_inNight) {
+            /* a guest's own night: the post-night snapshot replaces whatever this was. The host's night
+             * (sceneresults): what an awake guest changes meanwhile is held and applied just before the
+             * morning's rebaseline, so it is in the morning (dropped, gold spent then was free and a scene's
+             * flags were lost) */
+            if (cfg.mode == MODE_HOST && s_peer[peer].synced && ss_defer_from_peer(peer - 1, msg + 1, len - 1) < 0)
+                mp_log("player %d: a world update during the night could not be kept", peer + 1);
+            break;
+        }
         if (cfg.mode == MODE_HOST) {
             if (s_peer[peer].synced && world_ready() && ss_apply_from_peer(peer - 1, msg + 1, len - 1) < 0)
                 mp_log("player %d sent a malformed world update", peer + 1);
@@ -2411,6 +2433,7 @@ static void night_reset(void)
     s_held = NULL; s_heldTail = &s_held;
     if (s_inNight || s_morningPending || s_loneNight) mp_log("world unloaded: the night in progress was dropped");
     s_inNight = s_nightDoneLocal = s_loneNight = s_morningPending = 0;
+    s_loneResync = 0;
     s_inBedAtNight = 0;
     s_myFlags &= (uint8_t)~(PF_IN_BED | PF_NIGHT | PF_BED_GO);
 }
@@ -2419,6 +2442,14 @@ void mp_night_begin(void)
 {
     int i;
     if (!mp_others_present()) return;
+    if (cfg.mode == MODE_GUEST && s_guestSynced && world_ready()) {
+        /* sceneresults: what changed since the last collect goes out before the night (a night of its
+         * own replaces this PC's world, and a lone night's results are never sent) */
+        int n;
+        s_scratch[0] = M_DELTA;
+        n = ss_collect(s_scratch + 1, SCRATCH_BYTES - 1);
+        if (n > 0) send_to(0, 1, s_scratch, n + 1);
+    }
     if (cfg.mode == MODE_GUEST && !mp_all_in_bed()) { s_loneNight = 1; mp_log("a night only you slept; the host's world is fetched again afterwards"); return; }
     s_inNight = 1;
     s_nightDoneLocal = 0;
@@ -2435,6 +2466,11 @@ void mp_night_end(void)
 {
     if (s_loneNight) {
         s_loneNight = 0;
+        /* sceneresults: the night's own results (the next morning, the rested villagers) are agreed here and
+         * never sent; what the scene changes after it (a story sleep's AdvanceStoryProgress at its end) is
+         * kept over the host's full and sent then */
+        ss_rebaseline();
+        s_loneResync = 1;
         s_guestSynced = 0;
         send_resync();
         return;
@@ -2479,6 +2515,10 @@ static void host_morning(void)
     s_night++;
     s_inNight = 0;
     s_myFlags &= (uint8_t)~(PF_IN_BED | PF_NIGHT | PF_BED_GO);
+    {   /* sceneresults: the awake guests' changes from the night, against their snapshots from before it */
+        int held = ss_deferred_count(), n = held ? ss_apply_deferred() : 0;
+        if (held) mp_log("night %u: %d of %d world update(s) received during the night applied", s_night, n, held);
+    }
     ss_rebaseline();   /* the new morning is the baseline; each guest gets it in full */
     for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_full(i);
     mp_log("night %u: the morning was sent to everyone%s", s_night, ready ? "" : " (some guests did not sleep in time)");

@@ -34,6 +34,10 @@
  *    the host, a day change during play (not in a bed) calls mp_host_day_advanced().
  * 4. Town events. Request word bit 0x4 ("a town event was started") must equal REG_SUBEV_NOW != 0;
  *    the host repairs a disagreement that persists for 3 s while no scene runs.
+ * 4b. Story chapter cache. g_storyProgressFlag9bit is the game's copy of REG_MAIN_SCENARIO; the sync
+ *    writes the flag only, so after another player's chapter arrived the copy stayed old until a local
+ *    scene ended. In a session, while no scene runs here, a flag that differs from the copy is copied
+ *    into it, as the game does at a scene's end.
  * 5. Puzzle switches. Every dungeon puzzle keeps its lasting state in zone-2 game flags (shared), and
  *    the doors, walls, blocks, pillars and barriers re-read their flag every frame. The floor switches
  *    (MOBJ 46 / 63, Object_TickInteractiveFlagSyncAndScriptTrigger) are the exception: a hold-down
@@ -60,6 +64,7 @@
 #define RVA_g_npcBonusRecords          0xE729B0   /* 27 x 100 B (npc_bonus) */
 #define RVA_g_monsterBonusRecords      0xE7343C   /* 200 x 100 B (monster_bonus) */
 #define RVA_g_requestWord              0xE9AC50   /* u16, slot 0 of g_npcDailyRequestArray */
+#define RVA_g_storyProgressFlag9bit    0xE94F70   /* u32, cached REG_MAIN_SCENARIO (game flag bits 0..8) */
 #define RVA_str_furniture              0x4E5528   /* "furniture", the furniture actor's task name */
 
 #define RVA_FarmTile_DestroyAndClear   0x190BD0   /* (tile) */
@@ -103,6 +108,7 @@
 
 #define RVA_Actor_RecomputeStats       0xB0180    /* (actor): derived stats from template + record + equipment; keeps HP/RP */
 #define GF_REG_SUBEV_NOW   162
+#define GF_REG_MAIN_SCENARIO 0                    /* width 9 */
 #define GSF_NO_PLAYER      0x401000u
 
 /* g_currentMapTiles work */
@@ -1044,6 +1050,30 @@ static void tick_event_bit(void)
     mp_log("world: town-event bit repaired (REG_SUBEV_NOW %d, bit 0x4 now %s)", now, running ? "set" : "clear");
 }
 
+/* ------------------------------------------------------------------ 4b. story chapter cache */
+
+/* g_storyProgressFlag9bit (+0xE94F70) is a cached copy of REG_MAIN_SCENARIO. Writers: op 651
+ * Script_VMOp_AdvanceStoryProgressMax (+0x21DB10: flag and copy together), the loaders
+ * (rf3BackupLoadDataApply +0x7FF57, Game_BeginNewGame +0x887FE), and the re-reads at a scene's end
+ * (NpcAi_FinalizeEventAndPostTick: GameFlags_ReadField(0, 0, 9) then +0x1F6394) and in
+ * World_DispatchInteractionEvent / Schedule_RefreshKeyNpcs. Its readers include the eat trigger
+ * (Player_TickConsumeHeldItemAndApplyEffect +0x173692: chapter 9 queues game event 18, the Clorica
+ * apple pie), shop tiers, item and rune drops, damage and the save menu. The sync writes only the flag,
+ * so a chapter another player reached was seen here by scripts but not by those readers until a scene of
+ * this PC ended (the apple pie: eating at chapter 9 queued nothing while the copy still said 8). In a
+ * session, with no scene of this PC running (a scene's own EVAL writes are re-read at its end) and a
+ * player in the world (op 651 reads the flag only then), the copy follows the flag. */
+static void tick_story_cache(void)
+{
+    int now = 0;
+    uint32_t *cache = (uint32_t *)RF4(RVA_g_storyProgressFlag9bit);
+    if (!mp_session_running() || !mp_world_ready() || !RF4V(void *, RVA_g_gameFlagsBuffer)
+        || (RF4V(uint32_t, RVA_g_globalGameStateFlags) & GSF_NO_PLAYER) || mp_local_scene(1)) return;
+    if (!((ReadFieldFn)RF4(RVA_GameFlags_ReadField))(&now, 0, GF_REG_MAIN_SCENARIO, 9) || (uint32_t)now == *cache) return;
+    mp_log("world: story chapter %u arrived (the cached chapter was %u)", (unsigned)now, *cache);
+    *cache = (uint32_t)now;
+}
+
 /* ------------------------------------------------------------------ 5. puzzle switches */
 
 /* MOBJ type 46 (Actor_InitFlagGatedInteractiveObject +0x14CB40, model 15218 "floor_switch") and
@@ -1356,6 +1386,7 @@ void world_tick(void)
     if (!s_installed) return;
     tick_day();
     tick_event_bit();
+    tick_story_cache();
     tick_records();
     tick_pools_host();
     tick_pools_guest();

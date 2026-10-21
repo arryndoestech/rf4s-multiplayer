@@ -119,9 +119,148 @@ static const uint8_t k_gameFlagsOwn[832] = {
     [275] = 0xC0, [280] = 0xC0, [285] = 0xC0, [290] = 0x0C, [296] = 0x03, [301] = 0x03, [305] = 0x80,
     [306] = 0x01, [311] = 0x0C, [316] = 0x03,
     [209] = 0x10,                                            /* FLG_SUBEV_ALL_DEEAT 1676 (lefts-world) */
+    /* sceneresults 2026-10-21: REG_SKILL_TALK_<name> x 28 (3 bits each, bits 906..989: VIZNAR .. SYELZA, the _B ones
+     * a villager's second skill): how many of the villager's four skill-milestone talks this player has seen.
+     * em.bin EV_SKILL_<name> (entries 91..118, the type 44 ConditionTalk44 talks) is "SKILL_x >= 10 / 35 / 50 / 99
+     * AND REG_SKILL_TALK_<name> == 0 / 1 / 2 / 3", SKILL_x being the talking player's own skill level; the
+     * talk adds 1, applies that many friendship points and plays the tier's lines (all 28 type-44 scenes of the
+     * shipped rf3.mc). Shared, the first player to reach a level used the villager's talk up for everyone, and
+     * the next player's milestone talk never came (as REG_LOVE_TALK_* before task hearts) */
+    [113] = 0xFC, [114] = 0xFF, [115] = 0xFF, [116] = 0xFF, [117] = 0xFF, [118] = 0xFF, [119] = 0xFF, [120] = 0xFF,
+    [121] = 0xFF, [122] = 0xFF, [123] = 0x3F,
     [524] = 0x08,                                            /* zone-2 flag 99 */
     [556] = 0xF3, [557] = 0x03,                              /* zone-2 flags 352, 353, 356..361 (worldobj: hold-down switches) */
 };
+
+/* sceneresults 2026-10-21: the multi-bit fields of region game_flags (REG_ numbers), merged as one number
+ * each instead of bit by bit. Every multi-bit variable of the game's own variable table (emdeb.bin, 395 with
+ * a width of 2..10 over bits 0..3016; no two overlap, and every packed var the shipped rf3.mc reads or
+ * writes, off | (width - 1) << 12, names one of them exactly), less the 56 that are this PC's own bits
+ * (k_gameFlagsOwn: REG_LOVE_TALK_*, REG_SKILL_TALK_*, the festival registers). Per bit, two values written
+ * in one delta window gave a third that nobody wrote (story progress 10 on one PC and 12 on the other
+ * became 14 on both) and two counter increments lost one or mixed (3 + 1 and 3 + 2 gave 4).
+ *   SS_FIELD_MAX:   REG_MAIN_SCENARIO (bits 0..8): op 651 Script_VMOp_AdvanceStoryProgressMax (+0x21DB10)
+ *                   only raises it; the scripts that store it outright are the newlywed banks 132..143 (511)
+ *                   and the debug rooms (tail banks 4 / 44).
+ *   SS_FIELD_SUM:   counters of player actions that the talks add to / take from (EVAL +=, -=): Porcoline's
+ *                   bread stock REG_RECIPE_BREAD_NUM (set each morning by bank 1120, -1 per loaf sold), the bath
+ *                   counters, FLG_RECIPE_PAN_SELLOUT_NUM, REG_HOTCAKE_COOK / REG_ICECREAM_COOK, REG_AKIKAN_BADO.
+ *   SS_FIELD_VALUE: every other field (state machines, ids, dates, counters of once-a-day events such as
+ *                   REG_DAY_COUNT_CHECK, which a second PC must not count twice). */
+static const ss_field_t k_gameFlagsFields[] = {
+    { 0, 9, SS_FIELD_MAX },  /* REG_MAIN_SCENARIO */
+    { 9, 5, SS_FIELD_VALUE }, { 14, 5, SS_FIELD_VALUE }, { 29, 2, SS_FIELD_VALUE }, { 65, 2, SS_FIELD_VALUE },
+    { 142, 2, SS_FIELD_VALUE }, { 144, 9, SS_FIELD_VALUE }, { 153, 9, SS_FIELD_VALUE }, { 162, 9, SS_FIELD_VALUE },
+    { 171, 9, SS_FIELD_VALUE }, { 180, 9, SS_FIELD_VALUE }, { 189, 9, SS_FIELD_VALUE }, { 198, 5, SS_FIELD_VALUE },
+    { 204, 9, SS_FIELD_SUM },  /* REG_RECIPE_BREAD_NUM */
+    { 213, 2, SS_FIELD_VALUE }, { 215, 5, SS_FIELD_VALUE }, { 220, 3, SS_FIELD_VALUE }, { 223, 2, SS_FIELD_VALUE },
+    { 225, 5, SS_FIELD_VALUE }, { 230, 2, SS_FIELD_VALUE }, { 232, 5, SS_FIELD_VALUE }, { 237, 2, SS_FIELD_VALUE },
+    { 239, 5, SS_FIELD_VALUE },
+    { 245, 9, SS_FIELD_SUM },  /* REG_BATH_COUNT */
+    { 254, 5, SS_FIELD_VALUE }, { 259, 9, SS_FIELD_VALUE }, { 270, 5, SS_FIELD_VALUE }, { 277, 2, SS_FIELD_VALUE },
+    { 279, 5, SS_FIELD_VALUE }, { 295, 2, SS_FIELD_VALUE }, { 297, 6, SS_FIELD_VALUE }, { 305, 3, SS_FIELD_VALUE },
+    { 323, 9, SS_FIELD_VALUE }, { 343, 2, SS_FIELD_VALUE }, { 345, 2, SS_FIELD_VALUE }, { 347, 2, SS_FIELD_VALUE },
+    { 349, 2, SS_FIELD_VALUE }, { 351, 4, SS_FIELD_VALUE }, { 355, 4, SS_FIELD_VALUE }, { 359, 4, SS_FIELD_VALUE },
+    { 363, 4, SS_FIELD_VALUE }, { 367, 8, SS_FIELD_VALUE }, { 375, 8, SS_FIELD_VALUE }, { 383, 8, SS_FIELD_VALUE },
+    { 391, 8, SS_FIELD_VALUE }, { 426, 2, SS_FIELD_VALUE }, { 428, 2, SS_FIELD_VALUE }, { 430, 2, SS_FIELD_VALUE },
+    { 432, 2, SS_FIELD_VALUE }, { 434, 4, SS_FIELD_VALUE }, { 438, 4, SS_FIELD_VALUE }, { 442, 4, SS_FIELD_VALUE },
+    { 446, 4, SS_FIELD_VALUE }, { 450, 8, SS_FIELD_VALUE }, { 458, 8, SS_FIELD_VALUE }, { 466, 8, SS_FIELD_VALUE },
+    { 474, 8, SS_FIELD_VALUE }, { 483, 9, SS_FIELD_VALUE }, { 492, 5, SS_FIELD_VALUE }, { 497, 5, SS_FIELD_VALUE },
+    { 502, 5, SS_FIELD_VALUE }, { 507, 5, SS_FIELD_VALUE }, { 512, 5, SS_FIELD_VALUE }, { 517, 5, SS_FIELD_VALUE },
+    { 522, 5, SS_FIELD_VALUE }, { 527, 5, SS_FIELD_VALUE }, { 532, 5, SS_FIELD_VALUE }, { 537, 5, SS_FIELD_VALUE },
+    { 614, 5, SS_FIELD_VALUE }, { 619, 5, SS_FIELD_VALUE }, { 624, 5, SS_FIELD_VALUE }, { 629, 5, SS_FIELD_VALUE },
+    { 634, 5, SS_FIELD_VALUE }, { 639, 5, SS_FIELD_VALUE }, { 644, 5, SS_FIELD_VALUE }, { 649, 5, SS_FIELD_VALUE },
+    { 654, 5, SS_FIELD_VALUE }, { 659, 5, SS_FIELD_VALUE }, { 664, 5, SS_FIELD_VALUE }, { 669, 5, SS_FIELD_VALUE },
+    { 674, 5, SS_FIELD_VALUE }, { 679, 5, SS_FIELD_VALUE }, { 684, 5, SS_FIELD_VALUE }, { 689, 5, SS_FIELD_VALUE },
+    { 694, 5, SS_FIELD_VALUE }, { 699, 5, SS_FIELD_VALUE }, { 704, 5, SS_FIELD_VALUE }, { 709, 5, SS_FIELD_VALUE },
+    { 714, 5, SS_FIELD_VALUE }, { 719, 5, SS_FIELD_VALUE }, { 724, 5, SS_FIELD_VALUE }, { 776, 2, SS_FIELD_VALUE },
+    { 778, 2, SS_FIELD_VALUE }, { 780, 2, SS_FIELD_VALUE }, { 782, 2, SS_FIELD_VALUE }, { 784, 2, SS_FIELD_VALUE },
+    { 786, 2, SS_FIELD_VALUE }, { 788, 2, SS_FIELD_VALUE }, { 790, 2, SS_FIELD_VALUE }, { 792, 2, SS_FIELD_VALUE },
+    { 794, 2, SS_FIELD_VALUE }, { 796, 2, SS_FIELD_VALUE }, { 798, 2, SS_FIELD_VALUE }, { 800, 2, SS_FIELD_VALUE },
+    { 802, 2, SS_FIELD_VALUE }, { 804, 2, SS_FIELD_VALUE }, { 806, 2, SS_FIELD_VALUE }, { 808, 2, SS_FIELD_VALUE },
+    { 815, 3, SS_FIELD_VALUE }, { 818, 3, SS_FIELD_VALUE }, { 821, 3, SS_FIELD_VALUE }, { 824, 3, SS_FIELD_VALUE },
+    { 827, 3, SS_FIELD_VALUE }, { 830, 3, SS_FIELD_VALUE }, { 833, 3, SS_FIELD_VALUE }, { 836, 3, SS_FIELD_VALUE },
+    { 839, 3, SS_FIELD_VALUE }, { 842, 3, SS_FIELD_VALUE }, { 845, 3, SS_FIELD_VALUE }, { 852, 9, SS_FIELD_VALUE },
+    { 886, 4, SS_FIELD_VALUE }, { 890, 4, SS_FIELD_VALUE }, { 894, 4, SS_FIELD_VALUE }, { 898, 4, SS_FIELD_VALUE },
+    { 990, 2, SS_FIELD_VALUE }, { 992, 3, SS_FIELD_VALUE }, { 995, 3, SS_FIELD_VALUE }, { 998, 2, SS_FIELD_VALUE },
+    { 1000, 2, SS_FIELD_VALUE }, { 1002, 2, SS_FIELD_VALUE }, { 1004, 2, SS_FIELD_VALUE },
+    { 1006, 2, SS_FIELD_VALUE }, { 1008, 2, SS_FIELD_VALUE }, { 1010, 3, SS_FIELD_VALUE },
+    { 1013, 3, SS_FIELD_VALUE }, { 1047, 4, SS_FIELD_VALUE },
+    { 1090, 3, SS_FIELD_SUM },  /* FLG_RECIPE_PAN_SELLOUT_NUM */
+    { 1101, 3, SS_FIELD_SUM },  /* FLG_BATH_FREE_TIME */
+    { 1121, 5, SS_FIELD_VALUE }, { 1126, 5, SS_FIELD_VALUE }, { 1138, 5, SS_FIELD_VALUE },
+    { 1177, 5, SS_FIELD_VALUE }, { 1183, 5, SS_FIELD_VALUE }, { 1188, 8, SS_FIELD_VALUE },
+    { 1196, 5, SS_FIELD_VALUE }, { 1231, 2, SS_FIELD_VALUE }, { 1267, 3, SS_FIELD_VALUE },
+    { 1488, 3, SS_FIELD_VALUE }, { 1491, 3, SS_FIELD_VALUE }, { 1494, 3, SS_FIELD_VALUE },
+    { 1497, 3, SS_FIELD_VALUE }, { 1500, 3, SS_FIELD_VALUE }, { 1503, 3, SS_FIELD_VALUE },
+    { 1506, 3, SS_FIELD_VALUE }, { 1509, 3, SS_FIELD_VALUE }, { 1512, 3, SS_FIELD_VALUE },
+    { 1515, 3, SS_FIELD_VALUE }, { 1518, 3, SS_FIELD_VALUE }, { 1521, 3, SS_FIELD_VALUE },
+    { 1524, 3, SS_FIELD_VALUE }, { 1527, 3, SS_FIELD_VALUE }, { 1530, 3, SS_FIELD_VALUE },
+    { 1533, 3, SS_FIELD_VALUE }, { 1536, 3, SS_FIELD_VALUE }, { 1539, 3, SS_FIELD_VALUE },
+    { 1542, 3, SS_FIELD_VALUE }, { 1545, 3, SS_FIELD_VALUE }, { 1548, 3, SS_FIELD_VALUE },
+    { 1551, 3, SS_FIELD_VALUE }, { 1554, 3, SS_FIELD_VALUE }, { 1557, 5, SS_FIELD_VALUE },
+    { 1562, 6, SS_FIELD_VALUE }, { 1568, 9, SS_FIELD_VALUE }, { 1578, 9, SS_FIELD_VALUE },
+    { 1588, 9, SS_FIELD_VALUE }, { 1685, 2, SS_FIELD_VALUE }, { 1689, 2, SS_FIELD_VALUE },
+    { 1691, 2, SS_FIELD_VALUE }, { 1693, 4, SS_FIELD_VALUE }, { 1697, 4, SS_FIELD_VALUE },
+    { 1701, 8, SS_FIELD_VALUE }, { 1726, 2, SS_FIELD_VALUE }, { 1730, 2, SS_FIELD_VALUE },
+    { 1732, 2, SS_FIELD_VALUE }, { 1734, 4, SS_FIELD_VALUE }, { 1738, 4, SS_FIELD_VALUE },
+    { 1742, 8, SS_FIELD_VALUE }, { 1768, 2, SS_FIELD_VALUE }, { 1770, 2, SS_FIELD_VALUE },
+    { 1772, 2, SS_FIELD_VALUE }, { 1774, 8, SS_FIELD_VALUE }, { 1782, 8, SS_FIELD_VALUE },
+    { 1806, 2, SS_FIELD_VALUE }, { 1810, 2, SS_FIELD_VALUE }, { 1812, 2, SS_FIELD_VALUE },
+    { 1814, 4, SS_FIELD_VALUE }, { 1818, 4, SS_FIELD_VALUE }, { 1822, 8, SS_FIELD_VALUE },
+    { 1848, 2, SS_FIELD_VALUE }, { 1850, 2, SS_FIELD_VALUE }, { 1852, 2, SS_FIELD_VALUE },
+    { 1854, 4, SS_FIELD_VALUE }, { 1858, 4, SS_FIELD_VALUE }, { 1862, 8, SS_FIELD_VALUE },
+    { 1888, 2, SS_FIELD_VALUE }, { 1890, 2, SS_FIELD_VALUE }, { 1892, 2, SS_FIELD_VALUE },
+    { 1894, 4, SS_FIELD_VALUE }, { 1898, 4, SS_FIELD_VALUE }, { 1902, 8, SS_FIELD_VALUE },
+    { 1928, 2, SS_FIELD_VALUE }, { 1930, 2, SS_FIELD_VALUE }, { 1932, 2, SS_FIELD_VALUE },
+    { 1934, 4, SS_FIELD_VALUE }, { 1938, 4, SS_FIELD_VALUE }, { 1942, 8, SS_FIELD_VALUE },
+    { 1968, 2, SS_FIELD_VALUE }, { 1970, 2, SS_FIELD_VALUE }, { 1972, 2, SS_FIELD_VALUE },
+    { 1974, 4, SS_FIELD_VALUE }, { 1978, 4, SS_FIELD_VALUE }, { 1982, 8, SS_FIELD_VALUE },
+    { 2008, 2, SS_FIELD_VALUE }, { 2010, 2, SS_FIELD_VALUE }, { 2012, 2, SS_FIELD_VALUE },
+    { 2014, 4, SS_FIELD_VALUE }, { 2018, 4, SS_FIELD_VALUE }, { 2022, 8, SS_FIELD_VALUE },
+    { 2048, 2, SS_FIELD_VALUE }, { 2050, 2, SS_FIELD_VALUE }, { 2052, 2, SS_FIELD_VALUE },
+    { 2054, 4, SS_FIELD_VALUE }, { 2058, 4, SS_FIELD_VALUE }, { 2062, 8, SS_FIELD_VALUE },
+    { 2088, 2, SS_FIELD_VALUE }, { 2090, 2, SS_FIELD_VALUE }, { 2092, 2, SS_FIELD_VALUE },
+    { 2094, 4, SS_FIELD_VALUE }, { 2098, 4, SS_FIELD_VALUE }, { 2102, 8, SS_FIELD_VALUE },
+    { 2128, 2, SS_FIELD_VALUE }, { 2130, 2, SS_FIELD_VALUE }, { 2132, 2, SS_FIELD_VALUE },
+    { 2134, 4, SS_FIELD_VALUE }, { 2138, 4, SS_FIELD_VALUE },
+    { 2142, 8, SS_FIELD_SUM },  /* REG_BATH_MISS */
+    { 2168, 2, SS_FIELD_VALUE }, { 2170, 2, SS_FIELD_VALUE }, { 2172, 2, SS_FIELD_VALUE },
+    { 2174, 4, SS_FIELD_VALUE }, { 2178, 4, SS_FIELD_VALUE }, { 2182, 8, SS_FIELD_VALUE },
+    { 2208, 2, SS_FIELD_VALUE }, { 2210, 2, SS_FIELD_VALUE }, { 2212, 2, SS_FIELD_VALUE },
+    { 2214, 4, SS_FIELD_VALUE }, { 2218, 4, SS_FIELD_VALUE }, { 2222, 8, SS_FIELD_VALUE },
+    { 2248, 2, SS_FIELD_VALUE }, { 2250, 2, SS_FIELD_VALUE }, { 2252, 2, SS_FIELD_VALUE },
+    { 2254, 4, SS_FIELD_VALUE }, { 2258, 4, SS_FIELD_VALUE }, { 2262, 8, SS_FIELD_VALUE },
+    { 2288, 2, SS_FIELD_VALUE }, { 2290, 2, SS_FIELD_VALUE }, { 2292, 2, SS_FIELD_VALUE },
+    { 2294, 4, SS_FIELD_VALUE }, { 2298, 4, SS_FIELD_VALUE }, { 2302, 8, SS_FIELD_VALUE },
+    { 2318, 2, SS_FIELD_VALUE }, { 2320, 2, SS_FIELD_VALUE }, { 2324, 2, SS_FIELD_VALUE },
+    { 2326, 4, SS_FIELD_VALUE }, { 2330, 8, SS_FIELD_VALUE }, { 2344, 3, SS_FIELD_VALUE },
+    { 2347, 5, SS_FIELD_VALUE }, { 2370, 2, SS_FIELD_VALUE }, { 2372, 2, SS_FIELD_VALUE },
+    { 2374, 2, SS_FIELD_VALUE }, { 2376, 4, SS_FIELD_VALUE }, { 2380, 4, SS_FIELD_VALUE },
+    { 2384, 8, SS_FIELD_VALUE }, { 2410, 2, SS_FIELD_VALUE }, { 2412, 2, SS_FIELD_VALUE },
+    { 2414, 2, SS_FIELD_VALUE }, { 2416, 4, SS_FIELD_VALUE }, { 2420, 4, SS_FIELD_VALUE },
+    { 2424, 8, SS_FIELD_VALUE }, { 2449, 2, SS_FIELD_VALUE }, { 2451, 2, SS_FIELD_VALUE },
+    { 2453, 2, SS_FIELD_VALUE }, { 2455, 4, SS_FIELD_VALUE }, { 2459, 4, SS_FIELD_VALUE },
+    { 2463, 8, SS_FIELD_VALUE }, { 2488, 2, SS_FIELD_VALUE }, { 2492, 2, SS_FIELD_VALUE },
+    { 2494, 2, SS_FIELD_VALUE }, { 2496, 4, SS_FIELD_VALUE }, { 2500, 4, SS_FIELD_VALUE },
+    { 2504, 8, SS_FIELD_VALUE }, { 2530, 2, SS_FIELD_VALUE }, { 2532, 2, SS_FIELD_VALUE },
+    { 2534, 2, SS_FIELD_VALUE }, { 2536, 4, SS_FIELD_VALUE }, { 2540, 4, SS_FIELD_VALUE },
+    { 2544, 8, SS_FIELD_VALUE }, { 2570, 2, SS_FIELD_VALUE }, { 2572, 2, SS_FIELD_VALUE },
+    { 2574, 2, SS_FIELD_VALUE }, { 2576, 4, SS_FIELD_VALUE }, { 2580, 4, SS_FIELD_VALUE },
+    { 2584, 8, SS_FIELD_VALUE }, { 2622, 4, SS_FIELD_VALUE }, { 2626, 3, SS_FIELD_VALUE },
+    { 2629, 5, SS_FIELD_VALUE }, { 2639, 5, SS_FIELD_VALUE }, { 2644, 5, SS_FIELD_VALUE },
+    { 2649, 5, SS_FIELD_VALUE }, { 2654, 7, SS_FIELD_VALUE }, { 2661, 7, SS_FIELD_VALUE },
+    { 2668, 7, SS_FIELD_VALUE }, { 2849, 8, SS_FIELD_VALUE }, { 2857, 2, SS_FIELD_VALUE },
+    { 2859, 2, SS_FIELD_VALUE }, { 2861, 3, SS_FIELD_VALUE }, { 2865, 3, SS_FIELD_VALUE },
+    { 2868, 9, SS_FIELD_VALUE },
+    { 2887, 9, SS_FIELD_SUM },  /* REG_HOTCAKE_COOK */
+    { 2896, 9, SS_FIELD_SUM },  /* REG_ICECREAM_COOK */
+    { 2909, 10, SS_FIELD_VALUE }, { 2919, 10, SS_FIELD_VALUE }, { 2929, 10, SS_FIELD_VALUE },
+    { 2939, 5, SS_FIELD_VALUE }, { 2944, 6, SS_FIELD_VALUE },
+    { 2966, 9, SS_FIELD_SUM },  /* REG_AKIKAN_BADO */
+    { 2980, 10, SS_FIELD_VALUE }, { 2997, 7, SS_FIELD_VALUE }, { 3006, 10, SS_FIELD_VALUE },
+};
+#define GAME_FLAGS_FIELDS ((uint16_t)(sizeof k_gameFlagsFields / sizeof k_gameFlagsFields[0]))
 
 static const ss_region_t g_state_regions[] = {
     /* ---- story / event / game flags ---- */
@@ -159,7 +298,9 @@ static const ss_region_t g_state_regions[] = {
      * 1044 is clear) and NpcAi_TickEventPriorityCascade (+0x1F2E96: no priority-1 event during that fight).
      * Shared, another player's map entry cleared them under the scene's player (a rematch box could fire
      * again mid-fight) and a late joiner's own box never fired. */
-    { "game_flags", 0xE9E4B0, 1, SS_BITS, 0, 0, 0, 1, 0, 16, 832, 1, 0, 832, 0, 0, k_gameFlagsOwn },
+    /* sceneresults 2026-10-21: k_gameFlagsFields, the multi-bit fields merged as numbers (above) */
+    { "game_flags", 0xE9E4B0, 1, SS_BITS, 0, 0, 0, 1, 0, 16, 832, 1, 0, 832, 0, 0, k_gameFlagsOwn,
+      k_gameFlagsFields, GAME_FLAGS_FIELDS },
 
     /* ---- calendar / clock / weather ---- */
     /* Clock: g_calendarTask (Task_t*) -> work buffer at +0xB0 (Game_BootMainWorld +0x82EBB spawns

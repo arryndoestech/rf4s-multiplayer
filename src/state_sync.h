@@ -29,6 +29,12 @@
  *     payload: delta SS_BITS: length mask bytes, then length value bytes
  *              delta SS_SUM: length bytes of per-element deltas (two's complement, width w)
  *              everything else (and every run of a full snapshot): length value bytes
+ *
+ * Multi-bit fields in an SS_BITS region (ss_region_t.fields: the game flags' REG_ numbers): a delta
+ * run always covers every byte of a field it touches, and its value bytes hold all of the sender's
+ * bits (mask = sender's live ^ snapshot), so a receiver reads the sender's old value (value ^ mask)
+ * and new value of each field it carries and merges the field as one number by the field's rule,
+ * never bit by bit into a value nobody wrote.
  */
 #pragma once
 #include <stdint.h>
@@ -50,6 +56,23 @@ enum {
     SS_MAX_LEX   = 4   /* one element = a multi-word u32 number, least significant word first
                           (e.g. minute, hour, day, season, year); the larger element wins whole */
 };
+
+/* rules of a multi-bit field inside an SS_BITS region (ss_field_t.rule) */
+enum {
+    SS_FIELD_VALUE = 0, /* one number taken or refused whole: the host takes a guest's value when the host's
+                           current value is the guest's old one (nobody else changed it), else keeps its own;
+                           a guest takes the host's value */
+    SS_FIELD_MAX   = 1, /* the larger value wins on every PC (story progress) */
+    SS_FIELD_SUM   = 2  /* a counter: the sender's new - old is added, clamped to 0 .. 2^width - 1 */
+};
+/* A field: game-flags layout (GameFlags_ReadField +0x1D74B0 / PackedFlags_ReadField_MSBFirst +0x241210):
+ * bit n of the region is byte n >> 3, bit n & 7; the field's bit `bit` is its most significant bit,
+ * bit + width - 1 its least significant. Fields are sorted, do not overlap and hold no own bit. */
+typedef struct ss_field {
+    uint16_t bit;
+    uint8_t  width;      /* 2..32 */
+    uint8_t  rule;       /* SS_FIELD_* */
+} ss_field_t;
 
 /* region flags */
 #define SSF_HOST_ONLY 0x01  /* guests never send it and are forced back to the host's value */
@@ -86,6 +109,9 @@ typedef struct ss_region {
     uint16_t ign_off;
     uint8_t  ign_mask;
     const uint8_t *ign_pat;
+    /* optional, SS_BITS with ptr_count 1 and count 1 only: the region's multi-bit fields (see ss_field_t) */
+    const ss_field_t *fields;
+    uint16_t nfields;
 } ss_region_t;
 
 typedef int (*ss_ready_fn)(void *ctx);  /* 1 = world loaded, region memory may be read */
@@ -100,6 +126,9 @@ typedef struct ss_stats {
     uint32_t rebinds;     /* a block pointer changed */
     uint32_t restored;    /* guest: host-only bytes forced back */
     uint32_t rejected;    /* malformed messages */
+    uint32_t kept;        /* guest: local changes (units / bits / fields) kept over a full snapshot */
+    uint32_t deferred;    /* host: guest messages held for later (ssx_defer_from_peer) */
+    uint32_t deferred_lost;  /* host: held messages dropped (a rejoin, a reset, the cap) */
 } ss_stats;
 
 typedef struct ss_ctx ss_ctx;
@@ -129,6 +158,25 @@ void ssx_region_traffic(ss_ctx *c, int region, uint32_t *runs_out, uint32_t *run
 /* SSF_CLAMP0: how far the element at logical byte off is below 0 here (memory shows 0); 0 = none */
 uint32_t ssx_region_deficit(ss_ctx *c, int region, uint32_t off);
 const char *ssx_region_name(ss_ctx *c, int region);
+/* Guest: apply a full snapshot without losing this PC's changes that were not sent yet. Before the
+ * full, the difference of every region from its baseline (what the next collect would send) is put
+ * aside; after it, each changed unit is put back on top of the full where the host did not change it
+ * since this PC's baseline (HW per unit, BITS per bit, fields by their rule), SUM deltas are added,
+ * MAX / MAX_LEX keep the larger value. So the next collect sends them, and every decision the full
+ * carries (a value the host changed) stands. Host-only, paused and disabled regions are left to the
+ * plain full. Without a baseline (the join, after a reset) it is the plain full. 0 ok, <0 malformed. */
+int  ssx_apply_full_keep_local(ss_ctx *c, const uint8_t *msg, int len);
+/* Take the region's current memory as agreed without sending it (snapshot = live): a change made so
+ * far is never sent and a following full replaces it (mp.c: the clock after a lone night). */
+void ssx_region_agree(ss_ctx *c, int region);
+/* Host: hold a message of a guest to apply later (mp.c: received during the host's own night, applied
+ * just before the morning's rebaseline). Copies it; 0 ok, -1 dropped (cap reached or not a delta).
+ * Dropped automatically when that guest leaves, joins again or the engine resets. */
+int  ssx_defer_from_peer(ss_ctx *c, int peer, const uint8_t *msg, int len);
+/* Host: apply every held message in arrival order (each against its guest's snapshot, as on arrival);
+ * returns how many were applied. */
+int  ssx_apply_deferred(ss_ctx *c);
+int  ssx_deferred_count(ss_ctx *c);
 
 /* ---- global API (one engine per process) ---- */
 /* table NULL = the built-in g_state_regions catalogue */
@@ -155,6 +203,11 @@ int  ss_apply_from_peer(int peer, const uint8_t *msg, int len);  /* 0 ok, <0 mal
 int  ss_full_snapshot(uint8_t *out, int cap);                      /* for peer 0 */
 int  ss_full_snapshot_for_peer(int peer, uint8_t *out, int cap);
 int  ss_apply_full(const uint8_t *msg, int len);                   /* guest */
+int  ss_apply_full_keep_local(const uint8_t *msg, int len);        /* guest, see ssx_apply_full_keep_local */
+void ss_region_agree(int region);
+int  ss_defer_from_peer(int peer, const uint8_t *msg, int len);    /* host */
+int  ss_apply_deferred(void);                                       /* host */
+int  ss_deferred_count(void);
 int  ss_full_size(void);
 int  ss_need_full(void);          /* guest: dropped data or a block re-bound; ask for a full */
 /* take the current memory as agreed without sending anything (host: before the full
