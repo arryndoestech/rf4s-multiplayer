@@ -12,7 +12,10 @@
  *   - after BOT_BED_AT seconds (default 25, 0 = never) reports "in bed" (a host that is waiting in
  *     bed then sleeps); once the host's PF_NIGHT shows while it is in bed it runs its "night"
  *     (PF_NIGHT up) until the host's morning snapshot arrives, as a real guest does (mp.c nights);
- *   - logs every world delta it receives (region names and sizes);
+ *   - logs every world delta it receives (region names and sizes), and every M_CHAT, M_EMOTE and
+ *     changed M_NAME;
+ *   - sends M_NAME (BOT_NAME, default "bot") at once and every 5 s, and M_VITALS every 500 ms (HP 180/200,
+ *     RP 90/100, in the host's room), as mp.c's hud_frame does: the host's name tag and player list show it;
  *   - polls a command file (BOT_CMD, default bot_cmd.txt in the current folder; read, then deleted),
  *     one command per line:
  *       bed 1 | bed 0          report / stop reporting PF_IN_BED
@@ -30,6 +33,8 @@
  *       comp R C               stream a companion: char C (a monster) that is barn record R, standing 96
  *                              units left of the host (M_COMPANIONS every 66 ms); "comp off" stops
  *       saved                  send M_SAVED (as a guest's save menu does): the host shows a toast
+ *       chat TEXT              send M_CHAT TEXT (at most 240 bytes; the host shows it and relays it)
+ *       emote N                send M_EMOTE icon N (emotes.c's list: 6 = !, 1 = heart, ...)
  *       quit
  *     Tile edits go out as a crop_tiles delta (docs/35 section 7 has the 12-byte layout). */
 #define WIN32_LEAN_AND_MEAN
@@ -44,6 +49,8 @@
 #include "state_regions.h"
 #include "proto.h"
 #include "world.h"
+#include "chat.h"
+#include "emotes.h"
 
 #define IMAGE_BYTES (16u << 20)
 /* crop tiles in the fake image: *(image + 0xE95D50) = map work, +72 + 8f = field f's 76 x 64 B tiles */
@@ -59,6 +66,9 @@ static uint8_t s_poolSeq;
 static int      s_compOn, s_compRec, s_compChar;
 static PuppetState s_hostSt;
 static int      s_haveHostSt;
+static int      s_me;
+static char     s_name[24];
+static char     s_names[4][24];   /* the other players' names as last logged */
 
 static void logf_(const char *fmt, ...)
 {
@@ -130,6 +140,39 @@ static void send_companion(int me)
     net_send(0, 0, &m, COMP_MSG_HDR + (int)sizeof(CompState));
 }
 
+static void send_name(void)
+{
+    MsgName m;
+    memset(&m, 0, sizeof m);
+    m.type = M_NAME; m.from = (uint8_t)s_me;
+    memcpy(m.name, s_name, sizeof m.name);
+    net_send(0, 1, &m, sizeof m);
+}
+
+static void send_vitals(void)
+{
+    MsgVitals m;
+    memset(&m, 0, sizeof m);
+    m.type = M_VITALS; m.from = (uint8_t)s_me;
+    m.room = s_haveHostSt ? s_hostSt.map : 0;
+    m.hp = 180; m.hp_max = 200; m.rp = 90; m.rp_max = 100; m.in_field = 1;
+    net_send(0, 0, &m, sizeof m);
+}
+
+static void send_chat(const char *t)
+{
+    uint8_t m[3 + CHAT_TEXT_BYTES];
+    int n;
+    while (*t == ' ') t++;
+    n = (int)strcspn(t, "\r\n");
+    if (n > CHAT_TEXT_BYTES - 1) n = CHAT_TEXT_BYTES - 1;
+    if (n <= 0) return;
+    m[0] = M_CHAT; m[1] = (uint8_t)s_me; m[2] = (uint8_t)n;
+    memcpy(m + 3, t, n);
+    net_send(0, 1, m, 3 + n);
+    logf_("chat sent: %.*s", n, t);
+}
+
 /* Returns 0 to quit. */
 static int run_command(char *line, int *bed, int wallet, uint8_t *image)
 {
@@ -140,6 +183,13 @@ static int run_command(char *line, int *bed, int wallet, uint8_t *image)
     if (!strcmp(cmd, "quit")) return 0;
     if (!strcmp(cmd, "bed") && sscanf(line, "%*s %d", &a) == 1) { *bed = a != 0; logf_("bed %d", *bed); }
     else if (!strcmp(cmd, "saved")) { uint8_t t = M_SAVED; net_send(0, 1, &t, 1); logf_("M_SAVED sent"); }
+    else if (!strcmp(cmd, "chat")) send_chat(strstr(line, "chat") + 4);
+    else if (!strcmp(cmd, "emote") && sscanf(line, "%*s %d", &a) == 1 && a > 0 && a < 256) {
+        uint8_t m[3];
+        m[0] = M_EMOTE; m[1] = (uint8_t)s_me; m[2] = (uint8_t)a;
+        net_send(0, 1, m, sizeof m);
+        logf_("emote %d sent", a);
+    }
     else if (!strcmp(cmd, "pvp") && s_haveHostSt) {   /* friendly fire: "my" puppet hits the host for <base> */
         static uint32_t serial;
         MsgPvpHit m;
@@ -289,7 +339,8 @@ int main(int argc, char **argv)
     b.build = getenv("BOT_BUILD") ? _strtoui64(getenv("BOT_BUILD"), NULL, 16) : version_id();
     memcpy(b.label, version_label(), sizeof b.label);
     b.flags = version_ignore() ? JF_IGNORE_VERSION : 0;
-    strcpy(b.name, "bot");
+    strncpy(s_name, getenv("BOT_NAME") ? getenv("BOT_NAME") : "bot", sizeof s_name - 1);
+    memcpy(b.name, s_name, sizeof b.name);
     if (!exe_identity(argv[1], &b.exeStamp, &b.exeSize)) { printf("cannot read %s\n", argv[1]); return 2; }
     bedAt = getenv("BOT_BED_AT") ? atoi(getenv("BOT_BED_AT")) : 25;
     image = (uint8_t *)VirtualAlloc(NULL, IMAGE_BYTES, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -306,8 +357,9 @@ int main(int argc, char **argv)
     memset(&r, 0, sizeof r);
     i = net_connect(host, (uint16_t)port, &b, sizeof b, 20000, &r, &rl);
     if (i != NET_OK || !r.accepted) { logf_("join failed (%d): %.64s", i, r.why); return 1; }
-    me = r.you;
+    s_me = me = r.you;
     logf_("joined as player %d (host build %.16s, id %016llX; mine %016llX)", me + 1, r.label, (unsigned long long)r.build, (unsigned long long)b.build);
+    send_name();
     ml.type = M_LOADED; ml.slotFile = (int16_t)slot;
     start = GetTickCount();
     for (;;) {
@@ -324,7 +376,10 @@ int main(int argc, char **argv)
             if (!poll_commands(cmdPath, &bed, wallet, image)) break;
             {
                 static DWORD lastComp;
+                static DWORD lastName, lastVitals;
                 if (GetTickCount() - lastComp >= 66) { lastComp = GetTickCount(); send_companion(me); }
+                if (GetTickCount() - lastName >= 5000) { lastName = GetTickCount(); send_name(); }
+                if (GetTickCount() - lastVitals >= 500) { lastVitals = GetTickCount(); send_vitals(); }
             }
             Sleep(2);
             continue;
@@ -382,6 +437,23 @@ int main(int argc, char **argv)
             break;
         case M_TEXT:
             logf_("host says: %.*s", ev.len - 1, (const char *)ev.data + 1);
+            break;
+        case M_CHAT:
+            if (ev.len >= 3 && ev.len >= 3 + ev.data[2])
+                logf_("chat from player %d: %.*s", ev.data[1] + 1, ev.data[2], (const char *)ev.data + 3);
+            break;
+        case M_EMOTE:
+            if (ev.len >= 3) logf_("emote from player %d: icon %u", ev.data[1] + 1, ev.data[2]);
+            break;
+        case M_NAME:
+            if (ev.len >= (int)sizeof(MsgName) && ((MsgName *)ev.data)->from < 4) {
+                MsgName *m = (MsgName *)ev.data;
+                m->name[sizeof m->name - 1] = 0;
+                if (strcmp(s_names[m->from], m->name)) {
+                    memcpy(s_names[m->from], m->name, sizeof m->name);
+                    logf_("player %d is named %s", m->from + 1, m->name);
+                }
+            }
             break;
         }
         net_free(ev.data);

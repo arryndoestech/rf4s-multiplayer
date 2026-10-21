@@ -13,6 +13,7 @@
 #include "patch.h"
 #include "rf4s.h"
 #include "emotes.h"
+#include "overlay.h"
 
 void *puppet_actor(int peer);
 int  mp_world_ready(void);
@@ -86,6 +87,9 @@ void emotes_tick(void)
         if (pid == GetCurrentProcessId() && key(VK_CONTROL))
             for (i = 0; i < 9; i++) if (key('1' + i)) now |= 1 << i;
     }
-    for (i = 0; i < 9; i++) if ((now & (1 << i)) && !(s_keys & (1 << i))) emotes_play(s_quick[i]);
+    /* not while the chat box or the panel has the keyboard (Ctrl+1 typed there, or still held while the
+     * closed box blocks its keys); the keys are still tracked, so one held across the close does not fire */
+    if (!overlay_wants_input())
+        for (i = 0; i < 9; i++) if ((now & (1 << i)) && !(s_keys & (1 << i))) emotes_play(s_quick[i]);
     s_keys = now;
 }

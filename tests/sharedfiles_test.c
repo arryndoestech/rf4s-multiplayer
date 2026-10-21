@@ -17,11 +17,11 @@ void mp_log(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vprintf(fmt, 
 
 /* loopback: the last message each side sent */
 static uint8_t *s_msg[64];
-static int      s_len[64], s_n;
+static int      s_len[64], s_to[64], s_n;
 void mp_send(int peer, int reliable, const void *msg, int len)
 {
-    (void)peer; (void)reliable;
-    if (s_n < 64) { s_msg[s_n] = (uint8_t *)malloc(len); memcpy(s_msg[s_n], msg, len); s_len[s_n++] = len; }
+    (void)reliable;
+    if (s_n < 64) { s_msg[s_n] = (uint8_t *)malloc(len); memcpy(s_msg[s_n], msg, len); s_to[s_n] = peer; s_len[s_n++] = len; }
 }
 static void drain(void) { while (s_n) free(s_msg[--s_n]); }
 
@@ -238,6 +238,83 @@ int main(void)
     }
     CHECK(s_n == 0 && sharedfiles_guest_pending() == 0 && !sharedfiles_status(line, sizeof line));
     snprintf(p, sizeof p, "%s\\rf4mp\\guest\\shared\\cached.texture", guest); CHECK(!exists(p));
+
+    /* two guests whose lists differ: a file appears in the host's folder between player 2's connect
+     * and player 3's, so index 0 is b_one.bin for player 2 and a_new.bin for player 3. The host keeps
+     * the list each guest was sent: both get the file their own index names, and player 2 leaving
+     * does not touch player 3's list. */
+    {
+        static const char *const twoDirs[] = { "Bundle\\mods\\two", NULL };
+        static uint8_t one[700], nw[900];
+        char guestA[MAX_PATH], guestB[MAX_PATH];
+        uint8_t *list1, *list2, req[sizeof(MsgShareReq) + 2];
+        int l1, l2;
+        ShareEntry *e1, *e2;
+        for (i = 0; i < (int)sizeof one; i++) one[i] = (uint8_t)(i * 3);
+        for (i = 0; i < (int)sizeof nw; i++) nw[i] = (uint8_t)(i * 5 + 1);
+        snprintf(guestA, sizeof guestA, "%srf4mp_share_test_guestA", tmp);
+        snprintf(guestB, sizeof guestB, "%srf4mp_share_test_guestB", tmp);
+        mkdirs(host, twoDirs);
+        mkdirs(guestA, guestDirs);
+        mkdirs(guestB, guestDirs);
+        snprintf(p, sizeof p, "%s\\Bundle\\mods\\two\\a_new.bin", host); DeleteFileA(p);
+        snprintf(p, sizeof p, "%s\\Bundle\\mods\\two\\b_one.bin", host); put(p, one, sizeof one);
+        drain();
+        sharedfiles_init(host, "mods\\two", 0);
+        sharedfiles_host_list(1);
+        CHECK(s_n == 1 && s_to[0] == 1);
+        list1 = s_msg[0]; l1 = s_len[0]; s_n = 0;
+        snprintf(p, sizeof p, "%s\\Bundle\\mods\\two\\a_new.bin", host); put(p, nw, sizeof nw);
+        sharedfiles_host_list(2);
+        CHECK(s_n == 1 && s_to[0] == 2);
+        list2 = s_msg[0]; l2 = s_len[0]; s_n = 0;
+        e1 = (ShareEntry *)((MsgShareList *)list1 + 1);
+        e2 = (ShareEntry *)((MsgShareList *)list2 + 1);
+        CHECK(((MsgShareList *)list1)->count == 1 && ((MsgShareList *)list2)->count == 2);
+        CHECK(!strcmp(e1[0].name, "b_one.bin") && !strcmp(e2[0].name, "a_new.bin") && !strcmp(e2[1].name, "b_one.bin"));
+        /* both ask for their index 0 */
+        ((MsgShareReq *)req)->type = M_SHAREREQ; ((MsgShareReq *)req)->count = 1;
+        ((uint16_t *)((MsgShareReq *)req + 1))[0] = 0;
+        sharedfiles_host_request(1, req, sizeof req);
+        sharedfiles_host_request(2, req, sizeof req);
+        sharedfiles_host_tick(); sharedfiles_host_tick();
+        CHECK(s_n == 2 && s_to[0] == 1 && s_to[1] == 2);
+        if (s_n == 2) {
+            MsgShareFile *f1 = (MsgShareFile *)s_msg[0], *f2 = (MsgShareFile *)s_msg[1];
+            uint8_t *m1 = s_msg[0], *m2 = s_msg[1];
+            int n1 = s_len[0], n2 = s_len[1];
+            CHECK(f1->comp != SHARE_GONE && f1->size == sizeof one && f1->hash == e1[0].hash);
+            CHECK(f2->comp != SHARE_GONE && f2->size == sizeof nw && f2->hash == e2[0].hash);
+            s_n = 0;
+            /* each guest takes the file its own list names */
+            sharedfiles_init(guestA, "", 1);
+            sharedfiles_guest_list(list1, l1);
+            drain();
+            sharedfiles_guest_file(m1, n1);
+            CHECK(sharedfiles_guest_pending() == 0);
+            snprintf(p, sizeof p, "%s\\rf4mp\\guest\\shared\\b_one.bin", guestA); CHECK(same(p, one, sizeof one));
+            sharedfiles_init(guestB, "", 1);
+            sharedfiles_guest_list(list2, l2);
+            drain();
+            sharedfiles_guest_file(m2, n2);
+            CHECK(sharedfiles_guest_pending() == 1);           /* b_one.bin still to come */
+            snprintf(p, sizeof p, "%s\\rf4mp\\guest\\shared\\a_new.bin", guestB); CHECK(same(p, nw, sizeof nw));
+            free(m1); free(m2);
+        }
+        drain();
+        /* player 2 leaves: its indexes mean nothing now, player 3's still do */
+        sharedfiles_init(host, "mods\\two", 0);
+        sharedfiles_peer_left(1);
+        sharedfiles_host_request(1, req, sizeof req);
+        ((uint16_t *)((MsgShareReq *)req + 1))[0] = 1;
+        sharedfiles_host_request(2, req, sizeof req);
+        sharedfiles_host_tick(); sharedfiles_host_tick();
+        CHECK(s_n == 2 && ((MsgShareFile *)s_msg[0])->comp == SHARE_GONE);
+        CHECK(s_n == 2 && s_to[1] == 2 && ((MsgShareFile *)s_msg[1])->comp != SHARE_GONE && ((MsgShareFile *)s_msg[1])->hash == e2[1].hash);
+        drain();
+        free(list1); free(list2);
+        sharedfiles_peer_left(2);
+    }
 
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
