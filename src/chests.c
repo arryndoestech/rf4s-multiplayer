@@ -346,19 +346,33 @@ static int carry_of(const uint8_t *a)
     return -1;
 }
 
-/* the parked crate's post-tick: above the carrier's head, then the scene node */
+/* The parked crate's post-tick: at the carrier, then the scene node, then the node where the game
+ * draws a carried crate. CarriedItem_TickSpriteFollowCarrier (+0xEC520, the carried item's node
+ * callback in the game's own carry) writes node +80/+84/+88 = the carrier's bone signal slot (actor
+ * +0x250, rf3CharNodeCallBackSignalSlot): the mean of its floats +100..+108 and +52..+60, y 8 lower: the
+ * hands of the carry pose above the head. The old estimate (half the puppet's height + 6 units, as
+ * actor z) put the crate low, inside the character (2026-10-21); it stays for a puppet without a slot. */
 static void __fastcall crate_post(void *actor)
 {
-    uint8_t *a = (uint8_t *)actor, *p;
+    uint8_t *a = (uint8_t *)actor, *p = NULL, *slot = NULL, *node;
     int i = carry_of(a);
     if (i >= 0 && (p = (uint8_t *)puppet_actor(s_carry[i].slot)) != NULL) {
-        int head = AT(uint16_t, p, 0xAC) / 2 + 6;              /* units: half the puppet's height, a bit above */
         AT(int32_t, a, 0x58) = AT(int32_t, p, 0x58);
         AT(int32_t, a, 0x5C) = AT(int32_t, p, 0x5C);
         AT(int32_t, a, 0x60) = AT(int32_t, p, 0x60);
-        AT(int32_t, a, 0x50) = -(head << 12);
+        slot = AT(uint8_t *, p, 0x250);
+        if (slot) AT(int32_t, a, 0x50) = 0;                     /* the game resets z when the carry starts */
+        else {
+            int head = AT(uint16_t, p, 0xAC) / 2 + 6;          /* units: half the puppet's height, a bit above */
+            AT(int32_t, a, 0x50) = -(head << 12);
+        }
     }
     ((ActorFn)RF4(RVA_Actor_SyncSceneNode))(a);
+    if (slot && (node = AT(uint8_t *, a, 0x18)) != NULL) {
+        AT(float, node, 80) = (AT(float, slot, 100) + AT(float, slot, 52)) * 0.5f;
+        AT(float, node, 84) = (AT(float, slot, 104) + AT(float, slot, 56)) * 0.5f - 8.0f;
+        AT(float, node, 88) = (AT(float, slot, 108) + AT(float, slot, 60)) * 0.5f;
+    }
 }
 
 static void carry_start(uint8_t *a, int slot)
