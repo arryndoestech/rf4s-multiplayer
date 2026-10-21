@@ -536,6 +536,7 @@ typedef struct {
     uint32_t  carryUntil;
     float     prevTime;        /* model time last tick (wing-flap sound) */
     int32_t   prevX, prevY;    /* position last tick (motion flag) */
+    uint8_t   sceneDrive;      /* bound scene copy: a scene of this PC's own drives it now (scene_drive) */
 } Mir;
 
 typedef struct { MonHit h; int from; uint32_t t; } InHit;
@@ -990,6 +991,7 @@ static void tame_reaction_reset(void);
 #define MON_RVA_g_mmixRandomState          0xE980A8
 #define FX_DELAY  ((uint32_t)(s_ad.d + 0.5))   /* the mirrors' playback delay */
 #define FX_Q      16
+#define MON_FX_KINDS 452                       /* g_effectKindSpawnTable's entries (see on_effect) */
 typedef void (__fastcall *EffectFn)(void *task, uint16_t kind, int16_t level);
 static struct { MonEffect e; uint32_t at; uint8_t act; } s_fxq[FX_Q];   /* act: v8 MK_ACTION */
 static int s_fxN, s_okFx;
@@ -1084,6 +1086,10 @@ static void on_effect(const uint8_t *msg, int len, int act)
 {
     if (len < (int)(sizeof(MonMsgHdr) + sizeof(MonEffect)) || s_fxN >= FX_Q) return;
     if (!act && !s_okFx) return;   /* op 43's call site did not verify here: the effect function is not trusted */
+    /* Effect_ApplyByKindAndSpawn calls g_effectKindSpawnTable[kind] (+0x4CE330, 452 entries up to the next
+     * table, g_crateLoot_DUNG_G +0x4CF150) without a bound; Action_TriggerAttacker's g_actionConstructorTable
+     * (+0x4C74E0, 496 entries) neither: act_replayable admits only ids far below that */
+    if (!act && ((const MonEffect *)(msg + sizeof(MonMsgHdr)))->kind >= MON_FX_KINDS) return;
     if (act && !act_replayable(((const MonEffect *)(msg + sizeof(MonMsgHdr)))->kind)) return;
     s_fxq[s_fxN].e = *(const MonEffect *)(msg + sizeof(MonMsgHdr));
     s_fxq[s_fxN].at = s_tick + FX_DELAY;
@@ -1985,7 +1991,7 @@ static int apply_player_hit(const InHit *e)
     Trk *t = (h->id < MON_IDS) ? &s_trk[h->id] : NULL;
     uint8_t *m, *p, *pstats, *body;
     uint8_t snapA[ACTOR_BYTES], snapS[STATS_BYTES];
-    int32_t hp0, hp1, dx, dy;
+    int32_t hp0, hp1, dx, dy, ox, oy;
     int64_t rc;
     if (!t || !t->actor || t->killSent || t->gone || t->gen != h->gen || h->version != MON_VER || s_role != ROLE_AUTH) {
         send_result(e->from, h, MRF_DROPPED, 0, 0);
@@ -1997,8 +2003,18 @@ static int apply_player_hit(const InHit *e)
     if (!p || task_dying(p) || actor_paused(p)) return 0;
     body = AT(uint8_t *, m, A_BODY_VOL);
     if (!body || actor_gone(m) || hp_of(m) <= 0) { send_result(e->from, h, MRF_DROPPED, 0, 0); return 1; }
-    dx = (AT(int32_t, p, A_X) - AT(int32_t, m, A_X)) >> 12;
-    dy = (AT(int32_t, p, A_Y) - AT(int32_t, m, A_Y)) >> 12;
+    /* the hit's origin: the player puppet, or for a companion's hit (target 1 / 2 = the sender's
+     * g_playerActor[1] / [2]) that companion's puppet when it is here. Combat_ResolveHit pushes the
+     * victim away from its attacker's +0x58/+0x5C (the Math_Atan2_Q12 of the knockback), so the dressed
+     * player puppet stands at the companion's spot during the call (the snapshot puts it back). */
+    ox = AT(int32_t, p, A_X);
+    oy = AT(int32_t, p, A_Y);
+    if ((h->flags & MHF_COMPANION) && (h->target == 1 || h->target == 2)) {
+        uint8_t *c = (uint8_t *)companions_actor(slot_of_player(e->from), h->target - 1);
+        if (c && !task_dying(c)) { ox = AT(int32_t, c, A_X); oy = AT(int32_t, c, A_Y); }
+    }
+    dx = (ox - AT(int32_t, m, A_X)) >> 12;
+    dy = (oy - AT(int32_t, m, A_Y)) >> 12;
     if (dx < -400 || dx > 400 || dy < -400 || dy > 400) { send_result(e->from, h, MRF_DROPPED, 0, 0); return 1; }
 
     volume_from_hit(h, p);
@@ -2019,6 +2035,8 @@ static int apply_player_hit(const InHit *e)
     AT(uint32_t, p, A_CONTROL) &= ~0x40000020u;
     if (h->flags & MHF_OWNER_BOOST) AT(uint32_t, p, A_MISC) |= 0x10000; else AT(uint32_t, p, A_MISC) &= ~0x10000u;
     AT(int32_t, p, A_Z) = 0;
+    AT(int32_t, p, A_X) = ox;
+    AT(int32_t, p, A_Y) = oy;
     if (pstats) {
         memset(s_acc, 0, sizeof s_acc);
         AT(uint32_t, s_acc, 8) = h->acc_bits;
@@ -2987,7 +3005,7 @@ static int mirror_hit(uint8_t *a, uint8_t *b, Mir *m)
     hit_from_volume(h, a, owner, proj);
     h->id = (uint8_t)m->id;
     h->gen = m->gen;
-    if (comp) h->flags |= MHF_COMPANION;
+    if (comp) { h->flags |= MHF_COMPANION; h->target = (uint8_t)(owner == party(1) ? 1 : 2); }
     h->acc_bits = ((CheckFlagFn)RF4(MON_RVA_Player_CheckStatusFlag))(me, 0xFFFFFFFFu);
     fill_hdr((MonMsgHdr *)buf, MK_HIT, s_echo ? 0 : s_streamFrom, s_echo ? 1 : me_player());
     send_msg(buf, sizeof buf, 1, 1);
@@ -3170,6 +3188,40 @@ static void boss_mirror_tick(void)
     }
 }
 
+/* A bound scene copy (event_bind / demote_all) while a scene of this PC's own that may address it runs
+ * (monspawn_scene_drives: a map- or global-bank scene, the copy still registered under its event key).
+ * The scene's ops drive an event actor the game's way: a walk (ops 160/161) is a move task
+ * (EventActor_TickMoveOrComplete +0x1D3CF0) that writes the actor's velocity +0x70 each frame
+ * (Monster_TryStepWithCollision +0x23A900) for the actor's physics post-tick to apply, a turn (op 163)
+ * sets the target facing +0x9E, an animation (op 167) starts a clip on the model. WaitEventActorMoveDone
+ * (op 164, +0x214BC0) waits until record +10 bit 0x4 (move task) is clear and, with bit 0x8, until
+ * +0x9C == +0x9E; WaitEventActorAnimDone (op 169) until the node's clip-finished bit. Mirroring every
+ * frame (stream position, clip and clip time; velocity zeroed; mir_posttick instead of the physics)
+ * kept those waits from ever ending: the scene stalled. While such a scene runs the stream is not
+ * applied (the inert hooks stay: no state tick, no AI); the velocity is applied as the replaced post-tick
+ * would (without its collision), a pending turn is completed at once, and the clip plays out through
+ * mir_posttick's sync. When the scene ends the stream takes the copy back. 1 = driven by the scene. */
+static int scene_drive(Mir *m)
+{
+    uint8_t *a = m->actor;
+    int turn = 0;
+    if (!monspawn_scene_drives(a, &turn)) {
+        if (m->sceneDrive) { m->sceneDrive = 0; mp_log("monsters: mirror id %d (own scene copy): the scene ended; streamed again", m->id); }
+        return 0;
+    }
+    if (!m->sceneDrive) {
+        m->sceneDrive = 1;
+        mp_log("monsters: mirror id %d (own scene copy, char %u): a scene here drives it until it ends", m->id, m->chr);
+    }
+    memcpy(a + A_PREV, a + A_X, 8);
+    AT(int32_t, a, A_X) += AT(int32_t, a, A_VEL);
+    AT(int32_t, a, A_Y) += AT(int32_t, a, A_VEL + 4);
+    memset(a + A_VEL, 0, 8);                            /* the move task writes it again each frame */
+    memset(a + A_DRIFT, 0, 8);
+    if (turn) AT(uint16_t, a, A_FACING) = AT(uint16_t, a, A_FACING + 2);
+    return 1;
+}
+
 static void mirrors_tick(void)
 {
     double target;
@@ -3194,6 +3246,7 @@ static void mirrors_tick(void)
         if (actor_gone(m->actor)) { m->released = 1; drop_carrier(m->actor); continue; }     /* the game removed it */
         install_hooks(m);                               /* reassert: alerts/actions may switch the state tick */
         if (m->parked) { memset(m->actor + A_VEL, 0, 20); continue; }
+        if (m->bound && !m->boss && scene_drive(m)) continue;
         if (s_tick - s_lastRx < 30 && (m->lastStamp ? (int32_t)(s_newest - m->lastStamp) > MIRROR_STALE
                                                     : s_tick - m->born > 2 * MIRROR_STALE)) { mir_remove(m, "no longer streamed"); continue; }
         mir_apply(m, s_play);
@@ -3243,7 +3296,12 @@ static void promote_restore(Mir *m, uint8_t *leader)
             ((ScriptSpawnFn)RF4(MON_RVA_MonsterScript_SpawnTask))(args);
         }
     }
-    AT(uint32_t, task, T_FLAGS) = (AT(uint32_t, task, T_FLAGS) & ~0x5000000u) | 0x2000000u;   /* as the descriptor spawn */
+    /* spawn class (flags >> 24 & 7: a task ticks while it is not below the pool's pause level) 2, as
+     * Actor_SpawnFromSpawnDescriptor (+0x1E9360) leaves a Gen monster; a mirror got its parent's class
+     * (Task_Spawn copies the parent's 0x7000000) | 2 (Actor_SpawnAtPos +0x15A4E0). A bound copy (own scene
+     * monster or event boss) keeps the class its own spawn gave it (EventActorMng_Tick +0x1D36A0 spawns a
+     * scene monster as a plain mirror is spawned; an event boss's spawner may differ): we never changed it */
+    if (!m->bound) AT(uint32_t, task, T_FLAGS) = (AT(uint32_t, task, T_FLAGS) & ~0x5000000u) | 0x2000000u;
     for (i = 0; i < m->nkeep; i++) ((ReleaseFn)RF4(MON_RVA_nsFileArchive_Release))(m->keep[i], 0);
     m->nkeep = 0;
 }

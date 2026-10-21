@@ -15,3 +15,8 @@ int  monspawn_track(const uint8_t *actor);
 
 /* monsters.c (mirror side): this PC's live hostile scene monsters (as monspawn_track), at most max. */
 int  monspawn_own_event_monsters(uint8_t **out, int max);
+
+/* monsters.c (mirror side): a map- or global-bank scene runs here and `actor` is still registered
+ * under an event key, so that scene's ops may drive it and wait on it (ops 160..169). *turn = the
+ * record's turn-pending bit (+10 bit 0x8, op 163; WaitEventActorMoveDone waits for +0x9C == +0x9E). */
+int  monspawn_scene_drives(const uint8_t *actor, int *turn);

@@ -58,7 +58,7 @@
 #define EM_MAX          32
 #define ER_KEY          0
 #define ER_CHAR         2
-#define ER_FLAGS        10        /* u16: 1 spawn pending, 2 remove */
+#define ER_FLAGS        10        /* u16: 1 spawn pending, 2 remove, 4 move task (op 160/161), 8 turn pending (op 163) */
 #define ER_ACTOR        32
 /* gate_mng */
 #define GM_KILL         0x10
@@ -186,6 +186,25 @@ int monspawn_own_event_monsters(uint8_t **out, int max)
         if (a && hostile(a)) out[k++] = a;
     }
     return k;
+}
+
+int monspawn_scene_drives(const uint8_t *actor, int *turn)
+{
+    uint8_t *mng, *vm, *slot;
+    uint32_t st;
+    int i, n;
+    if (turn) *turn = 0;
+    if (s_ok != 1 || !actor || !(mng = event_mng())) return 0;
+    vm = AT(uint8_t *, RF4(MS_RVA_g_currentSceneContext), 8);
+    if (!vm || (st = AT(uint32_t, vm, 0x70)) < 2 || st > 4) return 0;
+    slot = AT(uint8_t *, vm, 0x20);
+    if (slot && AT(int32_t, slot, 8) == 1) return 0;   /* a primary bank (talk, town event, story): not its scene */
+    for (i = 0, n = rec_count(mng); i < n; i++)
+        if (rec_raw(mng, i) == actor) {
+            if (turn) *turn = (AT(uint16_t, mng + EM_REC * i, ER_FLAGS) & 8) != 0;
+            return 1;
+        }
+    return 0;
 }
 
 static int kill_slot_of(uint8_t *gm, const uint8_t *a)
