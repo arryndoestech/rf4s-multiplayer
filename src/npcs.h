@@ -13,7 +13,12 @@
  * parked, idle pose, turned toward the talker's puppet) until the talk ends, so every PC sees it stop.
  *
  * Greetings and chats: a mirror's own schedule AI starts none for a villager it follows or hides; the
- * authority's voices and emote balloons ride in NK_STATES (NpcEvent) and play on the mirrors.
+ * authority's voices and emote balloons ride in NK_STATES (NpcEvent) and play on the mirrors. A mirror's own
+ * player walking up to a followed villager is greeted here (voice and emote, no gesture).
+ *
+ * Take-over: when this PC starts to drive a villager it followed (the authority left, the stream stopped,
+ * nobody shares the world), the game re-plans its schedule from where it stands (Npc_ApplyScheduleState);
+ * one spawned here for the stream stays.
  *
  * Parties: a villager in a player's party is that player's companion (companions.c shows it to the
  * others). The host keeps one owner per villager (NK_PARTY in, NK_OWNERS out); every PC hides its own
