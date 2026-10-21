@@ -191,6 +191,11 @@ static int s_busyOk;
 #define STATS_TASK_SECONDARY 256
 #define STATS_TASK_TERTIARY 264
 #define TASK_WORK           0xB0   /* Task_t +176: work buffer */
+#define A_HEIGHT            0x0AC  /* u16 body height (units) */
+#define HELD_NON_ITEM       1108   /* stats +178 while carrying an actor that is no item (Player_AttachHeldItem) */
+#define SF_CRATE            0x2000000 /* actor +0x10: a crate (MapEntity_InitFlagGatedTreasure +0x1512B0 sets it; chests.c draws it) */
+#define SF_FURNITURE        0x200000  /* actor +0x10: furniture (TileObject_SpawnFurnitureVisualTask; grounditems.c draws it) */
+#define PUP_RVA_Actor_TickHeldItem 0xEBD90 /* Actor_TickHeldItem_FollowOrThrowOrDrop: a carried entity's tick (compared) */
 #define EQW_ABILITY         32     /* equip task work +32: bit 0x20000 = model forced hidden (HeldItemSpriteTask_TickMain) */
 #define EQW_FORCE_HIDE      0x20000u
 #define NODE_CB_ANCHOR      128    /* node callbacks, run by the draw-list walk after the tick chain: +128 rider anchor */
@@ -265,6 +270,7 @@ typedef struct {
     uint32_t spawnFails;
     uint8_t *mountWant;        /* companions.c: this peer's mount puppet (puppet_set_mount), NULL = none */
     uint8_t  carrier;          /* PuppetState.carrier of the state shown (player index + 1 of the carrier, 0 none) */
+    uint16_t lifted;           /* PuppetState.lifted of the state shown */
 } Peer;
 
 static int      s_ok;              /* puppet_install passed */
@@ -1311,6 +1317,55 @@ static void hold_pose_step(uint8_t *a)
     else if (s_hpPhase == HPP_THROWING) { s_hpMode = PUPPET_HOLD_OFF; s_hpPhase = HPP_NONE; }
 }
 
+/* ---------------------------------------------------------------- lifted actors
+ * PuppetState.lifted names the char of a non-item actor the sender carries. Here that actor is a
+ * monster mirror (monsters.c: only the room's authority can grab a monster, a mirror's tick is empty so
+ * Npc_IsBusyOrInaccessible never lets this PC grab it) or a companion puppet (companions.c), both
+ * children of g_gameMainTask placed from their own streams in monsters_tick / companions_tick, which run
+ * before this. The nearest actor of that char within LIFT_RANGE of the sender's puppet (not a player) gets
+ * the puppet's x/y/depth and a height above its head (the puppet's +0xAC height + 4 units, the top of a
+ * lifted pose), then its own post-tick draws it there. Visual only: nothing is sent, nothing else changes. */
+#define LIFT_RANGE   (40 << 12)
+#define LIFT_ABOVE   4
+static void lift_one(uint8_t *pp, uint16_t chr)
+{
+    uint8_t *root = RF4V(uint8_t *, PUP_RVA_g_gameMainTask), *first, *t, *best = NULL;
+    int64_t bd = 0;
+    int guard = 0;
+    if (!root || !(first = AT(uint8_t *, root, 0x60))) return;   /* TASK_FIRST_CHILD */
+    t = first;
+    do {
+        uint8_t *a = AT(uint8_t *, t, TASK_WORK);
+        if (a && a != pp && AT(uint32_t, a, 0x08) == chr && !(AT(uint32_t, a, A_STATUS_FLAGS) & (1 | SF_ITEM))
+            && !(AT(uint32_t, t, P_TASK_FLAGS) & 0x100)) {
+            int64_t dx = (int64_t)AT(int32_t, a, A_X) - AT(int32_t, pp, A_X), dy = (int64_t)AT(int32_t, a, A_Y) - AT(int32_t, pp, A_Y);
+            if (dx >= -LIFT_RANGE && dx <= LIFT_RANGE && dy >= -LIFT_RANGE && dy <= LIFT_RANGE && (!best || dx * dx + dy * dy < bd)) {
+                best = a; bd = dx * dx + dy * dy;
+            }
+        }
+        t = AT(uint8_t *, t, 0x70);   /* TASK_CHILD_NEXT */
+    } while (t && t != first && ++guard < 8192);
+    if (!best) return;
+    AT(int32_t, best, A_X) = AT(int32_t, pp, A_X);
+    AT(int32_t, best, A_Y) = AT(int32_t, pp, A_Y);
+    AT(int32_t, best, A_DEPTH) = AT(int32_t, pp, A_DEPTH);
+    AT(int32_t, best, A_Z) = -((int32_t)(AT(uint16_t, pp, A_HEIGHT) + LIFT_ABOVE) << 12);
+}
+
+void puppet_lift_tick(void)
+{
+    int i;
+    static int faulted;
+    if (!s_ok || faulted) return;
+    __try {
+        for (i = 1; i <= PUPPET_MAX_PEERS; i++) {
+            Peer *p = &s_peer[i];
+            if (p->body < 0 || !p->lifted || p->hide || !s_body[p->body].actor || s_body[p->body].dying) continue;
+            lift_one(s_body[p->body].actor, p->lifted);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { faulted = 1; mp_log("puppet: fault while lifting a carried actor; off for this session"); }
+}
+
 int puppet_capture(PuppetState *o)
 {
     uint8_t *a = (uint8_t *)party()[0], *model, *node, *stats;
@@ -1397,6 +1452,16 @@ int puppet_capture(PuppetState *o)
         if (AT(uint16_t, stats, STATS_HELD) && ent && !(o->flags & PST_RIDING) && (AT(uint32_t, ent, A_STATUS_FLAGS) & SF_ITEM)
             && (AT(uint16_t, ent, I_ITEM_RECORD) & 0x7FF))
             o->carried = AT(uint16_t, ent, I_ITEM_RECORD);   /* id | quantity << 11 */
+        /* a carried actor that is no item, crate or furniture (those three are drawn by the carried item,
+         * chests.c and grounditems.c): a glove-grabbed monster, a battle-seed plant (chars 349..358, status
+         * 0x10000), a companion. Its own stream (monsters.c MK_STATES, companions.c) puts it at this player's
+         * feet with height 0 (Actor_BeginCarryingHeldEntityWithCloth +0xEBBC0 zeroes it; the game draws it
+         * at the hands through the node callback CarriedItem_TickSpriteFollowCarrier, which no stream
+         * carries), so its char goes out here and the watchers lift it (puppet_lift_tick) */
+        if (AT(uint16_t, stats, STATS_HELD) == HELD_NON_ITEM && ent && !(o->flags & PST_RIDING)
+            && !(AT(uint32_t, ent, A_STATUS_FLAGS) & (SF_ITEM | SF_CRATE | SF_FURNITURE))
+            && AT(uint8_t *, ent, A_TASK) && AT(void *, AT(uint8_t *, ent, A_TASK), P_TASK_TICK) == RF4(PUP_RVA_Actor_TickHeldItem))
+            o->lifted = (uint16_t)AT(uint32_t, ent, 0x08);
     }
     charmodel_capture_anim(o);   /* an own-rig costume: the monster clip actually drawn, not the human one */
     return o->map;
@@ -1497,7 +1562,7 @@ void puppet_tick(void)
         int want = fieldNow && nw && (s_tick - p->rxTick) < STALE_TICKS && (nw->flags & PST_IN_FIELD) && nw->map == room;
 
         if (p->body >= 0 && (!want || p->room != room)) despawn_peer(p, !fieldNow ? "field not ready" : "peer elsewhere / stale");
-        if (!want) { p->playValid = 0; p->carrier = 0; continue; }
+        if (!want) { p->playValid = 0; p->carrier = 0; p->lifted = 0; continue; }
         advance_clock(p);
         if (!sample(p, &c, &animTime)) continue;
         if (p->body < 0) {
@@ -1524,6 +1589,7 @@ void puppet_tick(void)
         AT(uint16_t, a, A_MODEL_YAW) = c.model_yaw;
         apply_anim(p, &s_body[p->body], a, &c, animTime);
         p->carrier = c.carrier;
+        p->lifted = c.lifted;
         apply_equipment(&s_body[p->body], a, &c);
         apply_carried(&s_body[p->body], a, (c.flags & PST_RIDING) ? 0 : c.carried);
         place_hands(&s_body[p->body]);

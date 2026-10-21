@@ -1885,6 +1885,7 @@ void grounditems_tick(int local_echo)
 {
     int active;
     if (!s_ok) return;
+    puppet_lift_tick();   /* after monsters_tick / companions_tick: actors other players carry, drawn above them */
     s_lastTick = tick();
     s_echo = local_echo;
     active = mp_world_ready() && (local_echo || mp_session_running());
