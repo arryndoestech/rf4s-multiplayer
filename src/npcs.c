@@ -157,7 +157,8 @@ typedef void     (__fastcall *SyncSceneFn)(uint8_t k);
 #define RING            8
 #define STREAM_FRESH    45        /* no NK_STATES for this long: the stream counts as gone */
 #define STREAM_SETTLE   30        /* ticks of a stream before absence hides anything */
-#define ABSENT_HIDE     20        /* not in the roster this long: hidden here */
+#define ABSENT_HIDE     90        /* not in the roster this long: hidden here (20 before 2026-10-21: villagers
+                                     that dropped out for a moment blinked out and in) */
 #define TELEPORT_Q12    (64 << 12)
 #define KEEP_CLIPS      6
 #define MAX_HOOK        32
@@ -199,6 +200,8 @@ typedef struct { uint32_t stamp; uint8_t have; NpcState s; } Ent;
 typedef struct {
     Ent      ring[RING];
     uint32_t absentSince;         /* s_tick it left the roster (0 = in it) */
+    uint8_t  inRoster;            /* authority: in the last roster sent (diagnostics) */
+    uint32_t outLogAt;            /* authority: last "left the roster" log */
     uint32_t spawnAt;
     uint8_t  spawnTries;
     /* try_spawn rewrote this PC's schedule record (room, x/y) to show the authority's villager here:
@@ -655,6 +658,8 @@ static void hook_refresh(Hook *h)
     }
 }
 
+static const char *s_modeWhy = "";   /* modes_tick: why a villager is hidden (for the log) */
+
 static void set_mode(Hook *h, int mode, int holdFor)
 {
     if (h->mode == mode && (mode != MODE_HOLD || h->holdFace == holdFor)) return;
@@ -667,7 +672,7 @@ static void set_mode(Hook *h, int mode, int holdFor)
     if (mode == MODE_HOLD) hold_begin(h, holdFor);
     if (mode == MODE_FOLLOW) h->appliedStamp = 0;
     if ((h->mode == MODE_HIDE) != (mode == MODE_HIDE))
-        mp_log("npcs: villager %u %s", h->chr, mode == MODE_HIDE ? "hidden here" : "shown again");
+        mp_log("npcs: villager %u %s%s", h->chr, mode == MODE_HIDE ? "hidden here: " : "shown again", mode == MODE_HIDE ? s_modeWhy : "");
     h->mode = mode;
 }
 
@@ -854,6 +859,20 @@ static int changed(const NpcState *a, const NpcState *b)
         || a->rate_q8 != b->rate_q8 || a->model_res != b->model_res || a->held_item != b->held_item;
 }
 
+/* authority: why villager c is not in the roster (diagnostics for villagers that vanish elsewhere) */
+static const char *roster_why(int c)
+{
+    uint8_t *r = record(c), *a = r ? AT(uint8_t *, r, R_ACTOR) : NULL;
+    if (!r) return "no record";
+    if (!a) return "no actor on this map";
+    if (task_killed(a)) return "its actor is being removed";
+    if (in_my_party(a) || (AT(uint32_t, a, A_STATUS) & SF_PARTY)) return "in a party here";
+    if (AT(uint32_t, a, A_CONTROL) & 0x40000000u) return "its actor is on another room (control 0x40000000)";
+    if ((uint32_t)AT(uint32_t, a, A_CHAR) != (uint32_t)c) return "the record's actor is another character";
+    if (remote_party(c)) return "in another player's party";
+    return "hidden here";
+}
+
 static void auth_send(void)
 {
     uint8_t buf[NPC_MSG_MAX];
@@ -867,9 +886,17 @@ static void auth_send(void)
         Hook *hk;
         NpcState s;
         int busyWith = -1;
-        if (!a || remote_party(c)) { s_chr[c].lastValid = 0; continue; }
-        hk = hook_of(a);
-        if (hk && hk->mode == MODE_HIDE) { s_chr[c].lastValid = 0; continue; }
+        if (!a || remote_party(c) || ((hk = hook_of(a)) != NULL && hk->mode == MODE_HIDE)) {
+            s_chr[c].lastValid = 0;
+            if (s_chr[c].inRoster && s_tick - s_chr[c].outLogAt >= 60) {
+                s_chr[c].outLogAt = s_tick;
+                mp_log("npcs: villager %d left the roster sent to the others: %s (record room %u, this room %u)", c, roster_why(c),
+                       record(c) ? AT(uint16_t, record(c), R_ROOM) : 0, room_id());
+            }
+            s_chr[c].inRoster = 0;
+            continue;
+        }
+        s_chr[c].inRoster = 1;
         roster |= 1ull << c;
         if (s_chr[c].heldBy >= 0) busyWith = s_chr[c].heldBy;
         else if (s_busyChar == c) busyWith = me();
@@ -1167,6 +1194,7 @@ static void modes_tick(int role, int fok, uint16_t room)
         Hook *h;
         int mode = MODE_PASS, holdFor = -1;
         Chr *ch = &s_chr[c];
+        s_modeWhy = "";
         if (role == 1 && ch->heldBy >= 0) {   /* holds end without refresh, or when the talker is gone */
             int slot = slot_of_player(ch->heldBy);
             if (s_tick - ch->heldRx >= HOLD_TIMEOUT || !puppet_actor(slot)) { mp_log("npcs: hold of villager %d by player %d timed out", c, ch->heldBy + 1); ch->heldBy = -1; }
@@ -1176,7 +1204,7 @@ static void modes_tick(int role, int fok, uint16_t room)
             continue;
         }
         if (!fok) continue;   /* fade or arrival: keep whatever mode it has */
-        if (remote_party(c) && !(s_busyChar == c) && !scene) mode = MODE_HIDE;
+        if (remote_party(c) && !(s_busyChar == c) && !scene) { mode = MODE_HIDE; s_modeWhy = "in another player's party"; }
         else if (s_busyChar == c || scene) mode = MODE_PASS;   /* my talk / my cutscene: the local game drives it */
         /* not while this PC's own scene runs: a story scene that walks the villager (the Clorica
          * tutorial) waited forever on a villager held for another player's talk (2026-10-21) */
@@ -1185,8 +1213,10 @@ static void modes_tick(int role, int fok, uint16_t room)
             if (s_roster & (1ull << c)) {
                 NpcState s; float at; uint32_t st; int br;
                 if (sample(c, &s, &at, &st, &br)) mode = (s.flags & NSF_HIDDEN) ? MODE_HIDE : MODE_FOLLOW;
+                if (mode == MODE_HIDE) s_modeWhy = "hidden on the authority (node hidden or script-hidden)";
             } else if (ch->absentSince && s_tick - ch->absentSince >= ABSENT_HIDE && s_tick - s_srcSince >= STREAM_SETTLE) {
                 mode = MODE_HIDE;   /* the authority does not have it on this map */
+                s_modeWhy = "not in the authority's roster for 1.5 s";
                 if (ch->forced) { unforce(c, "the authority does not have it here"); continue; }
             }
         }
