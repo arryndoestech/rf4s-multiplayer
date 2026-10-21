@@ -32,6 +32,7 @@
 #include <string.h>
 #include <math.h>
 #include "imgui.h"
+#include "uilayout.h"
 
 extern "C" {
 #include "rf4s.h"
@@ -42,6 +43,7 @@ extern "C" {
 #include "companions.h"
 void mp_log(const char *fmt, ...);
 int  overlay_chat_open(void);
+int  overlay_is_open(void);               /* the F9 panel: the movable pieces show frames and can be dragged */
 int  mp_status_short(char *buf, int n);   /* the status line; 0 = nothing to say */
 void overlay_note_text(const char *utf8);
 int  mp_player_index(void);
@@ -599,6 +601,104 @@ static void bar(ImDrawList *dl, float x, float y, float w, float h, float f, ImU
     if (f > 0) dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w * f, y + h), col, 2.0f);
 }
 
+/* ------------------------------------------------------------------ movable pieces
+ * While the F9 panel is open (layout mode) the status line, the player list, the chat and the messages
+ * (toasts) show a frame with their name and can be dragged with the mouse; where one is let go is kept in
+ * rf4mp.ini [ui] (options_set_ui_pos: its anchor as fractions of the game image, uilayout.h). A piece with
+ * nothing to show draws a sample while the panel is open. With the panel closed nothing here takes input.
+ * Name tags and bubbles stay on their players. */
+typedef struct { float x0, y0, x1, y1, ax, ay; int on; } Piece;
+static Piece s_piece[UIP_COUNT];      /* this frame's box and anchor of each piece */
+static int   s_layout;                /* this frame: the panel is open */
+static int   s_drag = -1, s_hover = -1;
+static float s_dragDx, s_dragDy, s_dragFx, s_dragFy;
+static float s_chatBoxX, s_chatBoxY, s_chatBoxW;   /* where overlay.cpp puts the chat box */
+static const char *const s_pieceName[UIP_COUNT] = { "Status", "Player list", "Chat", "Messages" };
+
+/* a piece's anchor in window pixels: where it is being dragged, its saved place, or (defX, defY) */
+static void piece_anchor(int which, const GameRect &r, float defX, float defY, float *ax, float *ay)
+{
+    float fx, fy;
+    if (s_drag == which) { fx = s_dragFx; fy = s_dragFy; }
+    else if (!options_ui_pos(which, &fx, &fy)) { *ax = defX; *ay = defY; return; }
+    *ax = r.x + fx * r.w;
+    *ay = r.y + fy * r.h;
+}
+
+/* a w x h piece whose pivot (px, py) sits on its anchor, kept on the image; remembered for dragging */
+static ImVec2 piece_place(int which, const GameRect &r, float ax, float ay, float w, float h, float px, float py)
+{
+    Piece *p = &s_piece[which];
+    float x, y;
+    ui_place(ax, ay, w, h, px, py, r.x, r.y, r.w, r.h, &x, &y);
+    p->x0 = x; p->y0 = y; p->x1 = x + w; p->y1 = y + h;
+    p->ax = x + px * w; p->ay = y + py * h;   /* the anchor after keeping the piece on the image */
+    p->on = 1;
+    return ImVec2(x, y);
+}
+
+/* Layout mode, before the pieces are drawn: hover, grab, drag and drop (with last frame's boxes). The
+ * panel keeps the mouse wherever ImGui wants it (over the panel, a combo open). */
+static void layout_input(const GameRect &r)
+{
+    ImGuiIO &io = ImGui::GetIO();
+    int i;
+    s_hover = -1;
+    if (s_drag >= 0 && (!s_layout || !ImGui::IsMouseDown(ImGuiMouseButton_Left))) {   /* let go (or the panel closed) */
+        options_set_ui_pos(s_drag, s_dragFx, s_dragFy);
+        s_drag = -1;
+    }
+    if (!s_layout) return;
+    if (s_drag >= 0) {
+        s_dragFx = ui_frac(io.MousePos.x - s_dragDx, r.x, r.w);
+        s_dragFy = ui_frac(io.MousePos.y - s_dragDy, r.y, r.h);
+        s_hover = s_drag;
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+        return;
+    }
+    if (io.WantCaptureMouse || !ImGui::IsMousePosValid()) return;
+    for (i = UIP_COUNT - 1; i >= 0; i--) {
+        const Piece *p = &s_piece[i];
+        if (p->on && io.MousePos.x >= p->x0 && io.MousePos.x < p->x1 && io.MousePos.y >= p->y0 && io.MousePos.y < p->y1) { s_hover = i; break; }
+    }
+    if (s_hover < 0) return;
+    ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        const Piece *p = &s_piece[s_hover];
+        s_drag = s_hover;
+        s_dragDx = io.MousePos.x - p->ax;
+        s_dragDy = io.MousePos.y - p->ay;
+        s_dragFx = ui_frac(p->ax, r.x, r.w);
+        s_dragFy = ui_frac(p->ay, r.y, r.h);
+    }
+}
+
+/* Layout mode, after the pieces: a frame and the name of each */
+static void layout_frames(ImDrawList *dl)
+{
+    float size = hud_px() * 0.7f;
+    int i;
+    for (i = 0; i < UIP_COUNT; i++) {
+        const Piece *p = &s_piece[i];
+        int hot = i == s_hover || i == s_drag;
+        ImU32 col = hot ? IM_COL32(255, 220, 90, 255) : IM_COL32(255, 220, 90, 170);
+        float ly;
+        if (!p->on) continue;
+        dl->AddRectFilled(ImVec2(p->x0 - 3, p->y0 - 3), ImVec2(p->x1 + 3, p->y1 + 3), IM_COL32(255, 220, 90, hot ? 45 : 20), 4.0f);
+        dl->AddRect(ImVec2(p->x0 - 3, p->y0 - 3), ImVec2(p->x1 + 3, p->y1 + 3), col, 4.0f, 0, hot ? 3.0f : 2.0f);
+        ly = p->y0 - 5 - size >= 0 ? p->y0 - 5 - size : p->y1 + 5;   /* above the frame, or under it at the top */
+        text_outlined(dl, size, ImVec2(floorf(p->x0), floorf(ly)), col, s_pieceName[i]);
+    }
+}
+
+/* a sample of a piece that has nothing to show (layout mode): its name in a dim box */
+static void sample_box(ImDrawList *dl, float size, ImVec2 tl, float w, float h, const char *text)
+{
+    ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
+    dl->AddRectFilled(tl, ImVec2(tl.x + w, tl.y + h), IM_COL32(0, 0, 0, 90), 4.0f);
+    text_outlined(dl, size, ImVec2(floorf(tl.x + (w - ts.x) * 0.5f), floorf(tl.y + (h - ts.y) * 0.5f)), IM_COL32(235, 235, 235, 200), text);
+}
+
 static const char *label_of(int i, char *buf, int n)
 {
     if (s_pl[i].name[0]) return s_pl[i].name;
@@ -695,15 +795,37 @@ static void draw_own_bubble(ImDrawList *dl, const float V[12], const float P[16]
     draw_bubble(dl, size, x, y, l.text, ba);
 }
 
-/* The chat log: the newest CHAT_LINES lines, lower left, ending at 80% of the height (the chat box,
- * overlay.cpp, sits right under it). A line shows for CHAT_SHOW_MS; all of them while the box is open. */
+/* Where the chat sits: its anchor is the chat box's upper-left corner (overlay.cpp draws the box there),
+ * the log grows up from just above it. Default: lower left, the box at 81% of the height. The piece is
+ * kept on the image with room for three log lines (not the log's live height: the box would jump while
+ * lines come and go). Every frame, before the box is drawn. */
+static void chat_place(const GameRect &r)
+{
+    float fs = ImGui::GetFontSize(), size = hud_px() * 0.8f, w = r.w * 0.45f, ax, ay;
+    float boxH = ImGui::GetFrameHeight() + ImGui::GetStyle().WindowPadding.y * 2.0f, logH = 3.0f * (size + 8.0f) + r.h * 0.01f;
+    ImVec2 tl;
+    if (w < fs * 20) w = fs * 20;
+    piece_anchor(UIP_CHAT, r, r.x + fs * 0.6f, r.y + r.h * 0.81f, &ax, &ay);
+    tl = piece_place(UIP_CHAT, r, ax, ay, w, logH + boxH, 0.0f, logH / (logH + boxH));
+    s_chatBoxX = tl.x; s_chatBoxY = tl.y + logH; s_chatBoxW = w;
+}
+
+extern "C" void hud_chat_box(float *x, float *y, float *w) { *x = s_chatBoxX; *y = s_chatBoxY; *w = s_chatBoxW; }
+
+/* The chat log: the newest CHAT_LINES lines, ending just above the chat box (chat_place). A line shows
+ * for CHAT_SHOW_MS; all of them while the box or the F9 panel is open. */
 static void draw_chat(ImDrawList *dl, const GameRect &r)
 {
-    float size = hud_px() * 0.8f, wrap = r.w * 0.45f, x = r.x + ImGui::GetFontSize() * 0.6f + 6.0f, y = r.y + r.h * 0.80f;
+    float size = hud_px() * 0.8f, wrap = r.w * 0.45f, x = s_chatBoxX + 6.0f, y = s_chatBoxY - r.h * 0.01f;
     ULONGLONG now = GetTickCount64();
-    int open = overlay_chat_open(), k;
+    int open = overlay_chat_open() || s_layout, k;
     ChatLine l;
     if (wrap < size * 16) wrap = size * 16;
+    if (s_layout) {   /* the box's place, and a sample when the log is empty */
+        Piece *p = &s_piece[UIP_CHAT];
+        sample_box(dl, size, ImVec2(s_chatBoxX, s_chatBoxY), s_chatBoxW, p->y1 - s_chatBoxY, "T opens the chat box here");
+        if (!chat_count()) sample_box(dl, size, ImVec2(s_chatBoxX, y - size - 8.0f), size * 12.0f, size + 8.0f, "Chat messages");
+    }
     for (k = 0; k < CHAT_LINES && chat_get(k, &l); k++) {
         char full[24 + CHAT_TEXT_BYTES + 4];
         ULONGLONG age = now - l.at;
@@ -725,23 +847,27 @@ static void draw_chat(ImDrawList *dl, const GameRect &r)
             dl->AddText(ImGui::GetFont(), size, ImVec2(floorf(x), floorf(y)), c, nm);
         }
     }
+    if (s_layout && y - 2.0f < s_piece[UIP_CHAT].y0) s_piece[UIP_CHAT].y0 = y - 2.0f;   /* the frame takes in the whole log */
 }
 
+/* the log is up: in the field, or while a scene holds this player waiting (in bed, the festival lobby; chat.c) */
 static int chat_wants_frame(void)
 {
     ChatLine l;
     if (!chat_get(0, &l) || GetTickCount64() - l.at >= CHAT_SHOW_MS) return 0;
-    return in_field();
+    return in_field() || chat_waiting();
 }
 
 extern "C" uint32_t hud_player_color(int player) { return s_color[player & 3]; }
 
-static void draw_list(ImDrawList *dl, const GameRect &r)
+/* show = the list is on and the world is visible; otherwise only the sample of layout mode */
+static void draw_list(ImDrawList *dl, const GameRect &r, int show)
 {
     /* one row per player: name and where they are, then HP with RP stacked under it; the dark box is
-     * as wide as its widest row (sizes follow the font, not the window) */
+     * as wide as its widest row (sizes follow the font, not the window). Its anchor is the box's upper-left
+     * corner; default: under the HP panel at hud_list_x / hud_list_y (logical px of the 400 x 240 image). */
     float k = r.h / 240.0f, size = hud_px() * 0.8f;
-    float x = r.x + s_listX * (r.w / 400.0f), y = r.y + s_listY * k, lineH = size + 4.0f;
+    float x, y, lineH = size + 4.0f, ax, ay;
     float bw = size * 5.0f, bh = (float)(int)(size * 0.18f + 1.0f), indent = size * 0.8f, wmax = 0.0f;
     uint16_t myRoom = RF4V(uint16_t, RVA_g_currentRoomId);
     int i, rows = 0;
@@ -754,7 +880,7 @@ static void draw_list(ImDrawList *dl, const GameRect &r)
         char fb[24];
         float wn, ww;
         names[i] = NULL;
-        if (!s_pl[i].known) continue;
+        if (!show || !s_pl[i].known) continue;
         names[i] = label_of(i, lbs[i], sizeof lbs[i]);
         if (!s_pl[i].haveVitals || now - s_pl[i].vitalsAt > 5000) snprintf(where[i], sizeof where[i], "...");
         else if (s_pl[i].v.room == 0xFFFF) snprintf(where[i], sizeof where[i], "at the title");
@@ -768,7 +894,16 @@ static void draw_list(ImDrawList *dl, const GameRect &r)
         if (s_pl[i].haveVitals && s_pl[i].v.hp_max > 0) h += bh * 2.0f + 6.0f;
         rows++;
     }
-    if (!rows) return;
+    piece_anchor(UIP_LIST, r, r.x + s_listX * (r.w / 400.0f) - 6.0f, r.y + s_listY * k - 4.0f, &ax, &ay);
+    if (!rows) {
+        if (s_layout) sample_box(dl, size, piece_place(UIP_LIST, r, ax, ay, size * 9.0f, (lineH + bh * 2.0f + 6.0f) * 2.0f, 0, 0),
+                                 size * 9.0f, (lineH + bh * 2.0f + 6.0f) * 2.0f, options_get(OPT_SHOW_PLAYER_LIST) ? "Player list" : "Player list (off)");
+        return;
+    }
+    {
+        ImVec2 tl = piece_place(UIP_LIST, r, ax, ay, wmax + 12.0f, h + 6.0f, 0, 0);
+        x = tl.x + 6.0f; y = tl.y + 4.0f;
+    }
     dl->AddRectFilled(ImVec2(x - 6, y - 4), ImVec2(x + wmax + 6, y + h + 2), IM_COL32(0, 0, 0, 90), 6.0f);
     for (i = 0; i < 4; i++) {
         if (!names[i]) continue;
@@ -790,17 +925,36 @@ static void draw_list(ImDrawList *dl, const GameRect &r)
     }
 }
 
+/* The messages: centred under their anchor (the top centre of the stack; default 18% of the height) */
 static void draw_toasts(ImDrawList *dl, const GameRect &r)
 {
-    float size = hud_px(), y = r.y + r.h * 0.18f;
+    float size = hud_px(), y, cx, ax, ay, w = 0.0f, h = 0.0f;
     ULONGLONG now = GetTickCount64();
     int i;
+    ImVec2 tl;
     lock();
+    for (i = 0; i < s_toastCount; i++) {   /* the stack's size, to keep it on the image */
+        ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, s_toast[i].text);
+        if (ts.x + 24.0f > w) w = ts.x + 24.0f;
+        h += ts.y + 12.0f;
+    }
+    piece_anchor(UIP_TOASTS, r, r.x + r.w * 0.5f, r.y + r.h * 0.18f - 4.0f, &ax, &ay);
+    if (!s_toastCount) {
+        unlock();
+        if (s_layout) {
+            w = size * 16.0f; h = size + 8.0f;
+            sample_box(dl, size, piece_place(UIP_TOASTS, r, ax, ay, w, h, 0.5f, 0.0f), w, h, "Messages (joins, leaves, notes)");
+        }
+        return;
+    }
+    tl = piece_place(UIP_TOASTS, r, ax, ay, w, h - 4.0f, 0.5f, 0.0f);
+    cx = tl.x + w * 0.5f;
+    y = tl.y + 4.0f;
     for (i = 0; i < s_toastCount; i++) {
         ULONGLONG age = now - s_toast[i].at;
         float a = age > TOAST_MS - TOAST_FADE ? (float)(TOAST_MS - age) / TOAST_FADE : 1.0f;
         ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, s_toast[i].text);
-        float x = r.x + (r.w - ts.x) * 0.5f;
+        float x = cx - ts.x * 0.5f;
         if (a <= 0) continue;
         dl->AddRectFilled(ImVec2(x - 12, y - 4), ImVec2(x + ts.x + 12, y + ts.y + 4), IM_COL32(0, 0, 0, (int)(150 * a)), 8.0f);
         text_outlined(dl, size, ImVec2(floorf(x), floorf(y)), IM_COL32(255, 255, 255, (int)(255 * a)), s_toast[i].text);
@@ -809,18 +963,24 @@ static void draw_toasts(ImDrawList *dl, const GameRect &r)
     unlock();
 }
 
-/* The connection status in the lower-left corner of the game image (mp_status_short). */
+/* The connection status (mp_status_short); its anchor is the box's lower-left corner, by default the
+ * lower-left corner of the game image. */
 static void draw_status(ImDrawList *dl, const GameRect &r)
 {
     char line[200];
-    float size = hud_px() * 0.75f, pad = size * 0.4f;
-    ImVec2 ts;
+    float size = hud_px() * 0.75f, pad = size * 0.4f, ax, ay;
+    int on = options_get(OPT_SHOW_STATUS);
+    ImVec2 ts, tl;
     float x, y;
-    if (!mp_status_short(line, sizeof line)) return;
-    overlay_note_text(line);
+    if (!on || !mp_status_short(line, sizeof line)) {
+        if (!s_layout) return;
+        snprintf(line, sizeof line, on ? "Connection status" : "Connection status (off)");
+    } else overlay_note_text(line);
     ts = ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, line);
-    x = floorf(r.x + pad * 2.0f);
-    y = floorf(r.y + r.h - ts.y - pad * 2.0f);
+    piece_anchor(UIP_STATUS, r, r.x + pad, r.y + r.h - pad * 1.5f, &ax, &ay);
+    tl = piece_place(UIP_STATUS, r, ax, ay, ts.x + pad * 2.0f, ts.y + pad, 0.0f, 1.0f);
+    x = floorf(tl.x + pad);
+    y = floorf(tl.y + pad * 0.5f);
     dl->AddRectFilled(ImVec2(x - pad, y - pad * 0.5f), ImVec2(x + ts.x + pad, y + ts.y + pad * 0.5f), IM_COL32(0, 0, 0, 110), pad);
     text_outlined(dl, size, ImVec2(x, y), IM_COL32(235, 235, 235, 230), line);
 }
@@ -912,13 +1072,20 @@ extern "C" void hud_draw(void)
     float V[12], P[16];
     int cam = camera_matrices(V, P);
     GameRect r = game_rect(cam ? P : NULL);
-    if (world_visible()) {
+    int wv = world_visible(), list = wv && options_get(OPT_SHOW_PLAYER_LIST), i;
+    s_layout = overlay_is_open();
+    layout_input(r);                             /* the panel is open: drag the pieces (last frame's boxes) */
+    for (i = 0; i < UIP_COUNT; i++) s_piece[i].on = 0;
+    chat_place(r);                               /* where the chat box goes (overlay.cpp draws it after this) */
+    s_piece[UIP_CHAT].on = s_layout;
+    if (wv) {
         if (cam && options_get(OPT_SHOW_NAMES) && options_get(OPT_SHOW_PLAYERS)) draw_tags(dl, V, P, r);
         if (cam) draw_own_bubble(dl, V, P, r);   /* what I said, over my own head */
-        if (options_get(OPT_SHOW_PLAYER_LIST)) draw_list(dl, r);
         if (cam && s_debug) draw_debug(dl, V, P, r);
     }
-    if (in_field() || overlay_chat_open()) draw_chat(dl, r);
+    if (list || s_layout) draw_list(dl, r, list);
+    if (in_field() || overlay_chat_open() || chat_waiting() || s_layout) draw_chat(dl, r);
     draw_toasts(dl, r);
-    if (options_get(OPT_SHOW_STATUS)) draw_status(dl, r);
+    draw_status(dl, r);
+    if (s_layout) layout_frames(dl);
 }

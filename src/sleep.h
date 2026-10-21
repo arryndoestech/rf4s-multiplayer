@@ -2,6 +2,7 @@
 #pragma once
 void sleep_install(void);
 void sleep_tick(void);
+int  sleep_waiting(void);   /* chat.c: in bed waiting for the others / a scene held for the host's morning */
 
 /* What op 204 SleepInBed waits for before the night (sleep.c bed_op_hook; pure, tests/events_test.c).
  * arg: the op's argument (0 = the night at once: story and town-event scenes, and one branch of the beds;

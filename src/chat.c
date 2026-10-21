@@ -1,7 +1,10 @@
 /* chat.c - text chat between the players (DESIGN.md section 15, "Chat").
  *
  * T in the field (no field menu, no menu/talk/event input lock, the F9 panel closed) opens the chat
- * box (overlay.cpp); Enter sends, Escape cancels. A message goes out as M_CHAT: a guest sends it to
+ * box (overlay.cpp); Enter sends, Escape cancels. It also opens while this player waits inside a scene
+ * that holds it: in bed for the others (sleep.c, also a guest's scene held for the host's morning) and in
+ * the festival lobby (events.c, op 559); the box swallows the keyboard and mp.c clears the pad block, so
+ * the bed's cancel (getting up) cannot fire while typing. A message goes out as M_CHAT: a guest sends it to
  * the host, the host relays it to every other synced player (like M_EMOTE). Every PC keeps the last
  * CHAT_HISTORY lines with the sender's name as it was when the line arrived; hud.cpp draws the
  * newest lines (and a bubble over the sender's name tag), the F9 panel's "Chat" tab all of them.
@@ -19,6 +22,8 @@
 int  mp_player_index(void);
 void mp_chat_send(const char *text, int len);   /* mp.c: M_CHAT to the other players */
 int  mp_chat_active(void);
+int  sleep_waiting(void);          /* sleep.c: in bed waiting for the others / a scene held for the host's morning */
+int  events_lobby_waiting(void);   /* events.c: held at op 559 in the festival lobby */
 
 #define CHAT_INPUT_LOCK  0x40108u   /* ActorInner +0x758: menu, talk, event (hud.cpp HUD_INPUT_LOCK) */
 #define CHAT_INNER_FLAGS 0x758
@@ -80,12 +85,19 @@ static void add_line(int player, const char *name, const char *text)
 
 int chat_active(void) { return mp_chat_active(); }
 
+/* a scene holds this player while it waits for the others (the scene and its input lock are up, but
+ * nothing there takes keys: the bed's cancel is read from the pad block, which mp.c clears while the box is
+ * open) */
+int chat_waiting(void) { return sleep_waiting() || events_lobby_waiting(); }
+
 int chat_input_free(void)
 {
     uint32_t f = RF4V(uint32_t, RVA_g_globalGameStateFlags);
     uint8_t *me, *in;
     if (!chat_active() || overlay_is_open()) return 0;
-    if (f & (CHAT_GSF_NO_WORLD | GSF_FADE | GSF_ARRIVING | GSF_FIELD_MENU)) return 0;
+    if (f & CHAT_GSF_NO_WORLD) return 0;
+    if (chat_waiting()) return 1;
+    if (f & (GSF_FADE | GSF_ARRIVING | GSF_FIELD_MENU)) return 0;
     if (!RF4V(void *, RVA_g_currentMapTask) || RF4V(void *, RVA_g_currentScene)) return 0;
     me = RF4V(uint8_t *, RVA_g_playerActor);
     if (!me) return 0;

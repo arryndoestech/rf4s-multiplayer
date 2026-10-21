@@ -16,13 +16,15 @@ static int g_fail;
 
 /* ---- the fake game and the stubs ---- */
 uint8_t *g_base;
-static int  s_active = 1, s_open, s_me = 2, s_sent, s_sentLen, s_toasts;
+static int  s_active = 1, s_open, s_me = 2, s_sent, s_sentLen, s_toasts, s_bedWait, s_lobbyWait;
 static char s_sentText[512], s_names[4][24] = { "Host", "", "Third", "" };
 
 int  mp_player_index(void) { return s_me; }
 int  mp_chat_active(void) { return s_active; }
 void mp_chat_send(const char *text, int len) { s_sent++; s_sentLen = len; memcpy(s_sentText, text, (size_t)len); s_sentText[len] = 0; }
 int  overlay_is_open(void) { return s_open; }
+int  sleep_waiting(void) { return s_bedWait; }
+int  events_lobby_waiting(void) { return s_lobbyWait; }
 void overlay_note_text(const char *utf8) { (void)utf8; }
 const char *hud_local_name(void) { return "Me"; }
 const char *hud_player_name(int player) { return player >= 0 && player <= 3 ? s_names[player] : ""; }
@@ -155,6 +157,28 @@ int main(void)
     CHECK(!chat_input_free(), "no player actor");
     RF4V(uint8_t *, RVA_g_playerActor) = (uint8_t *)(uintptr_t)0x10;   /* a bad pointer faults inside the guard */
     CHECK(!chat_input_free(), "faulting actor read");
+    RF4V(uint8_t *, RVA_g_playerActor) = player;
+
+    /* 11. waiting inside a scene that holds the player (in bed, the festival lobby): the scene and its
+     * input lock are up, chat still opens; not with the panel open, nobody to talk to, or no world */
+    RF4V(void *, RVA_g_currentScene) = (void *)player;
+    *(uint32_t *)(inner + 0x758) = 0x40000;
+    CHECK(!chat_input_free() && !chat_waiting(), "a scene without a wait");
+    s_bedWait = 1;
+    CHECK(chat_waiting() && chat_input_free(), "in bed waiting for the others");
+    RF4V(uint32_t, RVA_g_globalGameStateFlags) = GSF_FADE | GSF_FIELD_MENU;
+    CHECK(chat_input_free(), "in bed: the scene's own flags do not matter");
+    RF4V(uint32_t, RVA_g_globalGameStateFlags) = 0x1000;
+    CHECK(!chat_input_free(), "in bed but no world");
+    RF4V(uint32_t, RVA_g_globalGameStateFlags) = 0;
+    s_open = 1;
+    CHECK(!chat_input_free(), "in bed, F9 panel open");
+    s_open = 0; s_active = 0;
+    CHECK(!chat_input_free(), "in bed, nobody to talk to");
+    s_active = 1; s_bedWait = 0; s_lobbyWait = 1;
+    CHECK(chat_waiting() && chat_input_free(), "festival lobby");
+    s_lobbyWait = 0;
+    CHECK(!chat_input_free(), "the wait is over: the scene blocks again");
 
     if (g_fail) { printf("%d FAILURES\n", g_fail); return 1; }
     printf("all passed\n");
