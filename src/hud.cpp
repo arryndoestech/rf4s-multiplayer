@@ -39,6 +39,7 @@ extern "C" {
 #include "puppet.h"
 #include "hud.h"
 #include "chat.h"
+#include "companions.h"
 void mp_log(const char *fmt, ...);
 int  overlay_chat_open(void);
 int  mp_status_short(char *buf, int n);   /* the status line; 0 = nothing to say */
@@ -639,6 +640,15 @@ static void draw_tags(ImDrawList *dl, const float V[12], const float P[16], cons
         Shape sh;
         void *a;
         if (!s_pl[i].known || !s_pl[i].slot) continue;
+        for (int c = 0; c < COMP_MAX; c++) {   /* this player's companions (companions.c): a small HP bar over each */
+            float f, bw = 20.0f * k, bh = k > 2.0f ? 1.5f * k : 3.0f;
+            void *ca = companions_hp(s_pl[i].slot, c, &f);
+            if (!ca || !actor_shape(ca, V, P, r, &sh)) continue;
+            x = sh.fx;
+            y = sh.tagY - 2.0f * k;
+            if (x < r.x - 40 || x > r.x + r.w + 40 || y < r.y - 40 || y > r.y + r.h + 40) continue;
+            bar(dl, x - bw * 0.5f, y - bh, bw, bh, f, hp_color(f));
+        }
         a = puppet_actor(s_pl[i].slot);
         if (!a || !actor_shape(a, V, P, r, &sh)) continue;
         x = sh.fx;

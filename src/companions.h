@@ -22,11 +22,16 @@
  * back unchanged when the other player puts r away. A remote companion whose record is in THIS
  * player's own party is not shown (both took it out in the same window). Nothing is written to the
  * monster table or the save by the receiver. The host can return a leaving player's monsters to the
- * barn (companions_return_monsters). */
+ * barn (companions_return_monsters).
+ *
+ * v3: the sender's status conditions (+0xB4) are drawn as the game's status icon over the puppet, its HP
+ * goes to the HUD (companions_hp), and the sounds its actor plays (attack-timeline op 45, the villager
+ * voice functions) are replayed at the puppet. Attack effects (op 43) are not replayed: an effect spawned
+ * on a puppet would carry live hit volumes and heals on this PC. */
 #pragma once
 #include <stdint.h>
 
-#define COMP_VER        2       /* 2: CSF_KO, CompState.emote */
+#define COMP_VER        3       /* 2: CSF_KO, CompState.emote; 3: ailments, hp_q8, sounds (72-byte CompState) */
 #define COMP_MAX        3       /* party slots 1, 2 + a mount outside the party */
 #define COMP_SEND_EVERY 2       /* sender ticks between messages (30 Hz) */
 
@@ -45,6 +50,9 @@
 /* CompState.emote: the actor's speech-bubble icon (+320, written by Actor_ShowEmote +0xA52E0) */
 #define CEMO_ICON(e)    ((e) & 0x1F)    /* 0 = none / cleared, 1..28 */
 #define CEMO_SEQ(e)     ((e) >> 5)      /* +1 (mod 8) each time the sender sees a new nonzero icon */
+
+/* CompState.sfx: the newest COMP_SFX sounds the sender's actor played (v3), sfx[i] has number sfx_seq - i */
+#define COMP_SFX        3
 
 #pragma pack(push, 1)
 typedef struct {
@@ -73,21 +81,27 @@ typedef struct {
     int8_t   tile_x, tile_y;/* actor +0xCC / +0xD0 */
     uint8_t  farm_slot_p1;  /* barn monsters: g_MonsterFarmTable record (actor +486) + 1; 0 = none (villager, wild) */
     uint8_t  emote;         /* CEMO_ICON | CEMO_SEQ << 5 */
-} CompState;                /* 56 bytes */
+    uint8_t  ailments;      /* v3: actor +0xB4 & 0x7F (0x01 poison, 0x02 seal, 0x04 paralysis, 0x08 sleep, 0x10 fatigue,
+                               0x20 cold, 0x40 faint): the status-condition icon */
+    uint8_t  hp_q8;         /* v3: stats +0 / stats +8 scaled to 1..255 (0 = HP <= 0 or no stats): the HUD bar */
+    uint8_t  sfx_seq;       /* v3: number of the newest sound (+1 per sound, mod 256) */
+    uint8_t  reserved;
+    uint32_t sfx[COMP_SFX]; /* v3: sound ids (Sfx_PlayAtWorldPos), newest first; 0 = none */
+} CompState;                /* 72 bytes */
 
 typedef struct {
     uint8_t  type;          /* proto message type (M_COMPANIONS) */
     uint8_t  from;          /* sender's player index (the host rewrites it when relaying) */
     uint16_t seq;           /* sender's tick counter (advances COMP_SEND_EVERY per message) */
     uint16_t map;           /* sender's g_currentRoomId */
-    uint8_t  count;         /* entries that follow (0..COMP_MAX); length = 8 + count * 56 */
+    uint8_t  count;         /* entries that follow (0..COMP_MAX); length = 8 + count * 72 */
     uint8_t  version;       /* COMP_VER */
     CompState e[COMP_MAX];
-} MsgCompanions;            /* 8 + 3 * 56 = 176 bytes max, sent with only `count` entries */
+} MsgCompanions;            /* 8 + 3 * 72 = 224 bytes max, sent with only `count` entries */
 #pragma pack(pop)
 
-typedef char comp_state_size_check[(sizeof(CompState) == 56) ? 1 : -1];
-typedef char comp_msg_size_check[(sizeof(MsgCompanions) == 176) ? 1 : -1];
+typedef char comp_state_size_check[(sizeof(CompState) == 72) ? 1 : -1];
+typedef char comp_msg_size_check[(sizeof(MsgCompanions) == 224) ? 1 : -1];
 #define COMP_MSG_HDR 8
 
 /* Once, after puppet_install(). Verifies code bytes; 0 = companion puppets disabled. */
@@ -103,6 +117,9 @@ void companions_tick(void);
  * or NULL (none, despawned / dying, task killed, companion puppets off). NULL from the despawn on; a
  * pointer is good for the rest of the frame (companions_tick runs before monsters_tick). */
 void *companions_actor(int peer, int slot);
+/* hud.cpp (v3): the HP of the companion puppet in CSLOT_* `slot` of player-puppet `peer` as a fraction 0..1,
+ * from the sender's stats; returns the puppet (NULL = no bar: none, hidden, the sender rides it, no HP). */
+void *companions_hp(int peer, int slot, float *frac);
 /* Wherever puppet_world_unloading() is called: forget everything, touch nothing. */
 void companions_world_unloading(void);
 /* Wherever puppet_forget_peer() is called. */

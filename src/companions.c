@@ -27,7 +27,14 @@
  * with it; CSF_KO only reports it (log).
  * Emotes (v2): the speech-bubble icon (+320) of the sender's companion is streamed with a show counter
  * and replayed on the puppet with the game's Actor_ShowEmote (+0xA52E0), as emotes.c does for players.
- * No exe code is patched. companions_install() checks the first bytes of every function used. */
+ * Status icons and HP (v3): the sender's +0xB4 status conditions are drawn over the puppet as
+ * Actor_TickStatusConditionDamageAndIcon (+0xA5440) draws them (only the drawing: no poison, no faint);
+ * its HP fraction goes to hud.cpp (companions_hp).
+ * Sounds (v3): what the sender's companion plays through its attack timeline (op 45,
+ * AnimEvent_Op45_PlaySfxAtActor +0xACCB0, its g_animEventOpHandlerTable entry is replaced) and through the
+ * four villager voice functions (their Sfx_PlayAtWorldPos calls, attributed by the position they pass) is
+ * streamed as sound ids and played with Sfx_PlayAtWorldPos at the puppet.
+ * companions_install() checks the first bytes of every function used. */
 #include <windows.h>
 #include <string.h>
 #include <math.h>
@@ -60,6 +67,25 @@
 #define CMP_RVA_Actor_EquipStartingItemByNpcParam   0xD4630   /* (actor, item, 0.0f, NULL, 0.0f) */
 #define CMP_RVA_Actor_DestroyAndFreeResources       0x9EDC0   /* Actor_AllocTask's default task +0x50 */
 #define CMP_RVA_Actor_ShowEmote                     0xA52E0   /* (actor, icon): misnamed Npc_StopAnimAndClearOutfitOverride */
+/* v3: status icon (the drawing half of Actor_TickStatusConditionDamageAndIcon +0xA5440, as monsters.c's status_icon) */
+#define CMP_RVA_Sprite_SpawnFromItemId              0x2441E0  /* (parent task, u32 args[5], kind) -> widget */
+#define CMP_RVA_Widget_SetPosition                  0x2448F0  /* (widget, x, y) */
+#define CMP_RVA_Game_IsPlayerCameraTickActive       0x9CDD0   /* () -> u16 */
+#define CMP_RVA_StatusIcon_SpawnArgs                0xA54B5   /* mov [rsp+40h], 8C6h: the icon sheet id 2246 */
+#define CMP_RVA_Actor_IsKnockoutPose                0xA6BB0   /* Actor_IsKnockoutPoseOrAnimId13Or25(actor) -> u16 */
+#define CMP_RVA_g_sinCosTableQ12                    0x4D5950  /* i16 table: the icon's bob */
+/* v3: sounds */
+#define CMP_RVA_Sfx_PlayAtWorldPos                  0xA4770   /* (id, x_q12, y_q12, volume) */
+#define CMP_RVA_AnimEvent_Op45                      0xACCB0   /* AnimEvent_Op45_PlaySfxAtActor(anim task): Sfx_PlayAtWorldPos(op +4, actor x, y, 1.0) */
+#define CMP_RVA_AnimEventOp45Entry                  0x4BB958  /* g_animEventOpHandlerTable (+0x4BB7F0, .rdata, dispatched by
+                                                                 Actor_PreTickFrameCleanupAndDecay at +0xA02F3) entry 45 */
+/* the Sfx_PlayAtWorldPos call of each villager voice function (actor +0x58 / +0x5C passed as the position) */
+static const uint32_t k_voiceSites[] = {
+    0x15D1B4,   /* Actor_PlayExertionGrunt (voice slots 28/29) */
+    0x15D22B,   /* Npc_PlayVoiceCategory30_AtWorldPos (+0x15D1D0): attack / skill voice */
+    0x15D27D,   /* Npc_PlayVoiceCategory31_AtWorldPos (+0x15D240), tail jump: hit / item reaction voice */
+    0x15D2E5,   /* Npc_PlayGenericLandingGrunt (+0x15D2A0), tail jump */
+};
 
 static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; } s_sig[] = {
     { CMP_RVA_Actor_SpawnAtPos,                    12, {0x40,0x55,0x57,0x48,0x83,0xEC,0x58,0x48,0x89,0x74,0x24,0x78}, "Actor_SpawnAtPos" },
@@ -76,8 +102,19 @@ static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; 
 };
 /* checked on its own: a mismatch only turns companion emotes off */
 static const uint8_t s_sigEmote[12] = {0x48,0x89,0x5C,0x24,0x10,0x57,0x48,0x81,0xEC,0xB0,0x00,0x00};
+/* v3, checked on their own: a mismatch turns only the status icon / the sounds off */
+static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigIcon[] = {
+    { CMP_RVA_Sprite_SpawnFromItemId,        {0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xEC,0x20}, "Sprite_SpawnFromItemId" },
+    { CMP_RVA_Widget_SetPosition,            {0x48,0x85,0xC9,0x74,0x64,0x39,0x51,0x18,0x74,0x2C}, "Widget_SetPosition" },
+    { CMP_RVA_Game_IsPlayerCameraTickActive, {0xF7,0x05,0x92,0x81,0xDF,0x00,0x00,0x10,0x00,0x00}, "Game_IsPlayerCameraTickActive" },
+    { CMP_RVA_StatusIcon_SpawnArgs,          {0xC7,0x44,0x24,0x40,0xC6,0x08,0x00,0x00,0xF3,0x0F}, "Actor_TickStatusConditionDamageAndIcon icon id" },
+    { CMP_RVA_Actor_IsKnockoutPose,          {0x48,0x8B,0x01,0x48,0x8D,0x15,0xD6,0x30,0x00,0x00}, "Actor_IsKnockoutPoseOrAnimId13Or25" },
+};
+static const uint8_t s_sigSfx[10]  = {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x6C,0x24,0x18};   /* Sfx_PlayAtWorldPos */
+static const uint8_t s_sigOp45[12] = {0x48,0x83,0xEC,0x28,0x48,0x8B,0x51,0x20,0x48,0x85,0xD2,0x74};   /* AnimEvent_Op45 */
 
 /* ---------------------------------------------------------------- struct offsets */
+#define T_POOL         0x18       /* Task_t: its pool (+112 / +116 nonzero = paused) */
 #define T_FLAGS        0x20       /* Task_t: 0x100 kill */
 #define T_PRE_TICK     0x30
 #define T_TICK         0x38       /* must stay non-NULL or the scheduler skips pre/post too */
@@ -102,11 +139,16 @@ static const uint8_t s_sigEmote[12] = {0x48,0x89,0x5C,0x24,0x10,0x57,0x48,0x81,0
 #define A_FACING       0x09C
 #define A_FACING2      0x09E      /* Actor_TickHeldByCarrier copies both from the rider */
 #define A_MODEL_YAW    0x0A2
-#define A_TILE_X       0x0CC
+#define A_HEAD_H       0x0AC      /* u16 head height (the status icon sits above it) */
+#define A_AILMENTS     0x0B4      /* u32 +180: status conditions 0x01 poison .. 0x40 faint */
+#define A_TILE_X       0x0CC      /* also added to the status icon's screen x / y (+0xA576E / +0xA579B) */
 #define A_TILE_Y       0x0D0
 #define A_HELD         0x108      /* rider: the mount */
 #define A_STATS        0x130      /* stats +0 = HP (i32) */
 #define A_EMOTE        0x140      /* u32 +320: speech-bubble icon (Actor_ShowEmote); stays set after a one-shot bubble ends */
+#define A_ICON         0x150      /* +336 SpriteWidget_t*: the status-condition icon (NULL = none) */
+#define A_ICON_LIFT    0x20C      /* i32: subtracted from the status icon's screen y */
+#define A_ICON_HOLD    0x234      /* bits 8..9: frames the status icon stays hidden (counted down by its tick) */
 #define A_ACTION_STATE 0x1CC
 #define A_ANIM_ID      0x1D0
 #define A_MODEL_RES    0x1D8
@@ -124,6 +166,10 @@ static const uint8_t s_sigEmote[12] = {0x48,0x89,0x5C,0x24,0x10,0x57,0x48,0x81,0
 #define SF_RIDING      0x4000u
 
 #define N_FLAGS        0x008
+#define W_NODE         0x08       /* SpriteWidget_t */
+#define W_FRAME        0x14       /* u32 requested frame: the status icon's condition index 0..6 */
+#define W_DEPTH        0x20       /* float */
+#define W_FLAGS        0x44       /* 4 = release (the widget task removes itself) */
 #define M_RATE         384
 #define M_TIME         392
 #define M_FLAG_LOOP    0x4
@@ -155,6 +201,12 @@ typedef void  (__fastcall *ReleaseFn)(int index, int a2);
 typedef void  (__fastcall *AttachFn)(void *actor, int index, int mode);
 typedef void *(__fastcall *EquipFn)(void *actor, int16_t item, float spawnTime, void *slot, float flourish);
 typedef void  (__fastcall *EmoteFn)(void *actor, int icon);
+typedef uint8_t *(__fastcall *SpriteSpawnFn)(void *parent, uint32_t *args, uint8_t kind);
+typedef void  (__fastcall *WidgetPosFn)(void *widget, int x, int y);
+typedef uint16_t (__fastcall *U16Fn)(void);
+typedef uint16_t (__fastcall *ActorU16Fn)(void *actor);
+typedef void *(__fastcall *SfxFn)(uint32_t id, int x, int y, float vol);
+typedef int64_t (__fastcall *AnimOpFn)(void *animTask);
 
 /* ---------------------------------------------------------------- tuning */
 #define RING           16         /* messages kept per peer */
@@ -198,6 +250,12 @@ typedef struct {
     uint8_t   emo;                /* CompState.emote last applied */
     uint32_t  emoSu;              /* stream position of the message it came from */
     int       ko;                 /* CSF_KO last seen (log only) */
+    uint8_t   ail;                /* v3: CompState.ailments of the sampled message (status icon) */
+    uint8_t   hpq;                /* v3: CompState.hp_q8 */
+    uint8_t   hpOk;               /* v3: hpq is an HP (stats present), and not the ridden mount */
+    int       sfxInit;            /* v3: sound numbering taken over from the stream */
+    uint8_t   sfxSeq;             /* v3: CompState.sfx_seq last played */
+    uint32_t  sfxSu;              /* v3: stream position of the message it came from */
 } Act;
 
 typedef struct { uint32_t su; uint8_t have, count; CompState e[COMP_MAX]; uint16_t map; } Snap;
@@ -241,6 +299,11 @@ static uint8_t *s_emoActor[COMP_MAX];   /* emote watch: actor, its last +320, sh
 static uint32_t s_emoLast[COMP_MAX];
 static uint8_t  s_emoSeq[COMP_MAX];
 static Susp     s_susp[MAX_SUSP];
+static int      s_okIcon;               /* v3: status icon functions as expected */
+static int      s_okSfx;                /* v3: Sfx_PlayAtWorldPos as expected (receiver replays) */
+static int      s_capSfx;               /* v3: sender hooks in (op 45 entry and/or voice sites) */
+static uint8_t  s_sfxSeq[COMP_MAX];     /* sender: sounds seen per slot (mod 256) */
+static uint32_t s_sfxId[COMP_MAX][COMP_SFX];   /* sender: the newest sound ids per slot, newest first */
 
 static uint8_t **party(void)  { return (uint8_t **)RF4(CMP_RVA_g_playerActor); }
 static uint32_t gsf(void)     { return RF4V(uint32_t, CMP_RVA_g_globalGameStateFlags); }
@@ -305,6 +368,7 @@ static void keep_clip(Act *e, uint16_t id)
 /* ---------------------------------------------------------------- task hooks */
 
 static void __fastcall comp_noop(void *actor) { (void)actor; }
+static void status_icon(Act *e, uint8_t *a);
 
 static void __fastcall comp_posttick(void *actor)
 {
@@ -315,6 +379,7 @@ static void __fastcall comp_posttick(void *actor)
     puppet_sync_node(actor, 1);   /* = Actor_SyncSceneNodeTransformAndAnim, one shadow at most (puppet.h) */
     e = act_of(a);
     if (e && (e->hide || e->dying)) AT(uint32_t, node, N_FLAGS) |= 1;   /* the sync cleared it; drawing runs after the tick */
+    if (e && s_okIcon) __try { status_icon(e, a); } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
 static void __fastcall comp_destroy(void *actor, void *arg)
@@ -512,6 +577,161 @@ static void emote_watch(int slot, uint8_t *a)
     uint32_t v = a ? AT(uint32_t, a, A_EMOTE) : 0;
     if (a != s_emoActor[slot]) { s_emoActor[slot] = a; s_emoLast[slot] = v; return; }
     if (v != s_emoLast[slot]) { s_emoLast[slot] = v; if (v) s_emoSeq[slot]++; }
+}
+
+/* ---------------------------------------------------------------- status icon (v3) */
+
+static void icon_release(uint8_t *a)
+{
+    uint8_t *w = AT(uint8_t *, a, A_ICON), *wn;
+    if (!w) return;
+    AT(uint32_t, w, W_FLAGS) |= 4;
+    if ((wn = AT(uint8_t *, w, W_NODE)) != NULL) AT(uint32_t, wn, N_FLAGS) |= 1;
+    AT(uint8_t *, a, A_ICON) = NULL;
+}
+
+/* index of the lowest set bit (the popcount((b & -b) - 1) of the exe) */
+static uint32_t low_bit(uint32_t b) { uint32_t i = 0; if (!b) return 0; while (!(b & 1)) { b >>= 1; i++; } return i; }
+
+static int actor_paused(const uint8_t *a)
+{
+    uint8_t *task = a ? AT(uint8_t *, a, A_TASK) : NULL, *pool = task ? AT(uint8_t *, task, T_POOL) : NULL;
+    return !pool || AT(uint32_t, pool, 112) || AT(uint32_t, pool, 116);
+}
+
+/* The status-condition icon over a puppet, as Actor_TickStatusConditionDamageAndIcon (+0xA5440) draws it
+ * from Actor_PostTickEnvironmentalAndStatusDamage (+0xA0530) on the sender: icon sheet 2246
+ * (Sprite_SpawnFromItemId, a child of the actor's task, so it dies with the puppet), frame = the condition,
+ * every 64 frames the next one when several are set, bobbing above the head; hidden while the pool is
+ * paused, the actor is dying, the player camera runs or +0x234 bits 8..9 count down. The conditions are
+ * the sender's (CompState.ailments) and are not written to the puppet's +0xB4: only the drawing is copied,
+ * the poison HP loss, cold RP drain, sleep knockdown and faint of that function never run here (the same
+ * code as monsters.c's status_icon for mirrors). Called from the post-tick, after the node sync. */
+static void status_icon(Act *e, uint8_t *a)
+{
+    uint8_t *w = AT(uint8_t *, a, A_ICON), *wn, *mt, *gm = RF4V(uint8_t *, CMP_RVA_g_gameMainTask);
+    uint32_t ail = e->ail & 0x3F, frame = 0;   /* the main task's frame counter (work +0) */
+    int32_t camx = 0, camy = 0, x, y, hh;
+    if (gm && AT(uint32_t *, gm, T_WORK)) frame = *AT(uint32_t *, gm, T_WORK);
+    if (e->dying || task_killed(a) || !ail) { icon_release(a); return; }   /* the "no condition" branch */
+    if (!w) {
+        uint32_t args[5] = { 2246, 0, 0, 0, 0x50 };
+        uint8_t *sig = AT(uint8_t *, a, A_SIGNAL_SLOT);
+        if (AT(uint32_t, a, A_CONTROL) & 0x40000000) return;
+        w = ((SpriteSpawnFn)RF4(CMP_RVA_Sprite_SpawnFromItemId))(AT(void *, a, A_TASK), args, 0);
+        if (!w) return;
+        if ((wn = AT(uint8_t *, w, W_NODE)) != NULL) { AT(float, wn, 0x324) = 0.3125f; AT(float, wn, 0x328) = 1.0f / 3.0f; }
+        AT(uint8_t *, a, A_ICON) = w;
+        AT(uint32_t, w, W_FRAME) = low_bit(ail);
+        if (sig && AT(int32_t, sig, 0xD8) < 0 && (wn = AT(uint8_t *, w, W_NODE)) != NULL) { AT(float, w, W_DEPTH) = 35.0f; AT(float, wn, 0x58) = 35.0f; }
+    }
+    wn = AT(uint8_t *, w, W_NODE);
+    if (actor_paused(a) || (AT(uint32_t, a, A_CONTROL) & 0x40000000) || e->hide
+        || ((U16Fn)RF4(CMP_RVA_Game_IsPlayerCameraTickActive))() || (AT(uint32_t, a, A_ICON_HOLD) & 0x300)) {
+        uint32_t h = AT(uint32_t, a, A_ICON_HOLD);
+        if (wn) AT(uint32_t, wn, N_FLAGS) |= 1;
+        if (h & 0x300) AT(uint32_t, a, A_ICON_HOLD) = (h & ~0x300u) | ((((h >> 8) - 1) << 8) & 0x300);
+        return;
+    }
+    if (!(frame & 0x3F)) {
+        if (!(ail & (ail - 1))) AT(uint32_t, w, W_FRAME) = low_bit(ail);
+        else {
+            int n;
+            for (n = 0; n < 7; n++) {
+                uint32_t f = AT(uint32_t, w, W_FRAME) + 1;
+                AT(uint32_t, w, W_FRAME) = f > 6 ? 0 : f;
+                if (ail & (1u << AT(uint32_t, w, W_FRAME))) break;
+            }
+        }
+    }
+    if ((mt = RF4V(uint8_t *, CMP_RVA_g_currentMapTask)) != NULL && (mt = AT(uint8_t *, mt, T_WORK)) != NULL) {
+        camx = AT(int32_t, mt, 0x2C);
+        camy = AT(int32_t, mt, 0x30);
+    }
+    x = (AT(int32_t, a, A_X) >> 12) - camx + AT(int32_t, a, A_TILE_X);
+    y = ((AT(int32_t, a, A_Y) + AT(int32_t, a, A_Z)) >> 12) - AT(int32_t, a, A_ICON_LIFT) - camy - 12
+        + (*(const int16_t *)((const uint8_t *)RF4(CMP_RVA_g_sinCosTableQ12) + ((frame & 0x3F) << 8)) >> 11)
+        + AT(int32_t, a, A_TILE_Y);
+    hh = AT(uint16_t, a, A_HEAD_H);
+    y += ((ActorU16Fn)RF4(CMP_RVA_Actor_IsKnockoutPose))(a) ? (hh >> 2) - hh : -hh;
+    ((WidgetPosFn)RF4(CMP_RVA_Widget_SetPosition))(w, x, y);
+    if (wn) AT(uint32_t, wn, N_FLAGS) &= ~1u;
+}
+
+/* ---------------------------------------------------------------- sounds (v3)
+ * Sender: a sound the game plays for one of this PC's streamed actors is numbered per slot and the newest
+ * COMP_SFX ids ride in every message (a lost message loses nothing while sounds are sparse). Two sources:
+ *   - op 45 of an attack timeline (AnimEvent_Op45_PlaySfxAtActor +0xACCB0: weapon swings, monster cries),
+ *     through its g_animEventOpHandlerTable entry: the anim task names the actor (+0x20), op +4 the sound;
+ *   - the villager voice functions' Sfx_PlayAtWorldPos calls (k_voiceSites), whose position is the actor's
+ *     +0x58 / +0x5C: the streamed actor standing exactly there, unless the player stands there too (a rider
+ *     on its mount, or the player's own voice through the same functions).
+ * Receiver: each newly numbered id from a message newer than the last applied one is played once with
+ * Sfx_PlayAtWorldPos at the puppet (distance falloff to this PC's player as in the game), not while the
+ * puppet is hidden. The sounds of an emote (Actor_ShowEmote) are not streamed: the replayed emote plays
+ * them. Not covered: sounds the game plays from other functions (hit sounds in Combat_*, status damage). */
+
+static void own_actors(uint8_t *out[COMP_MAX], uint8_t **mountOut);
+
+static void sfx_push(int slot, uint32_t id)
+{
+    if (!id || slot < 0 || slot >= COMP_MAX) return;
+    memmove(&s_sfxId[slot][1], &s_sfxId[slot][0], sizeof(uint32_t) * (COMP_SFX - 1));
+    s_sfxId[slot][0] = id;
+    s_sfxSeq[slot]++;
+}
+
+static void sfx_note_actor(const uint8_t *actor, uint32_t id)
+{
+    uint8_t *own[COMP_MAX], *mount;
+    int k;
+    if (!s_ok || !actor || !id || !world_ok()) return;
+    own_actors(own, &mount);
+    for (k = 0; k < COMP_MAX; k++) if (own[k] == actor) { sfx_push(k, id); return; }
+}
+
+static int64_t __fastcall op45_hook(void *animTask)
+{
+    __try {
+        uint8_t *t = (uint8_t *)animTask, *a = t ? AT(uint8_t *, t, 0x20) : NULL, *op = t ? AT(uint8_t *, t, 0x18) : NULL;
+        if (a && op) sfx_note_actor(a, AT(uint32_t, op, 4));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return ((AnimOpFn)RF4(CMP_RVA_AnimEvent_Op45))(animTask);
+}
+
+static void *__fastcall voice_sfx_hook(uint32_t id, int x, int y, float vol)
+{
+    __try {
+        uint8_t *own[COMP_MAX], *mount, *me;
+        int k;
+        if (s_ok && id && world_ok() && (me = party()[0]) != NULL && !(AT(int32_t, me, A_X) == x && AT(int32_t, me, A_Y) == y)) {
+            own_actors(own, &mount);
+            for (k = 0; k < COMP_MAX; k++)
+                if (own[k] && AT(int32_t, own[k], A_X) == x && AT(int32_t, own[k], A_Y) == y) { sfx_push(k, id); break; }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return ((SfxFn)RF4(CMP_RVA_Sfx_PlayAtWorldPos))(id, x, y, vol);
+}
+
+/* Receiver: the sounds of a sampled message that the puppet has not played yet. */
+static void apply_sfx(Act *e, uint8_t *a, const CompState *s, uint32_t su)
+{
+    uint8_t d;
+    int i, n;
+    if (!s_okSfx) return;
+    if (!e->sfxInit) { e->sfxInit = 1; e->sfxSeq = s->sfx_seq; e->sfxSu = su; return; }   /* old sounds: not replayed */
+    if (su <= e->sfxSu) return;   /* the drift correction stepped back to an older message */
+    e->sfxSu = su;
+    d = (uint8_t)(s->sfx_seq - e->sfxSeq);
+    if (!d || d >= 128) return;
+    e->sfxSeq = s->sfx_seq;
+    if (e->hide) return;
+    n = d < COMP_SFX ? d : COMP_SFX;
+    for (i = n - 1; i >= 0; i--)   /* oldest first */
+        if (s->sfx[i]) {
+            __try { ((SfxFn)RF4(CMP_RVA_Sfx_PlayAtWorldPos))(s->sfx[i], AT(int32_t, a, A_X), AT(int32_t, a, A_Y), 1.0f); }
+            __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
 }
 
 /* ---------------------------------------------------------------- stream sampling */
@@ -764,8 +984,33 @@ int companions_install(void)
     memset(s_act, 0, sizeof s_act);
     s_okEmote = !memcmp(RF4(CMP_RVA_Actor_ShowEmote), s_sigEmote, sizeof s_sigEmote);
     if (!s_okEmote) mp_log("companions: Actor_ShowEmote at +%X has unexpected bytes; companion emotes off", CMP_RVA_Actor_ShowEmote);
+    s_okIcon = 1;
+    for (i = 0; i < (int)(sizeof s_sigIcon / sizeof s_sigIcon[0]); i++)
+        if (memcmp(RF4(s_sigIcon[i].rva), s_sigIcon[i].b, sizeof s_sigIcon[i].b)) {
+            mp_log("companions: %s at +%X has unexpected bytes; companion status icons off", s_sigIcon[i].name, s_sigIcon[i].rva);
+            s_okIcon = 0;
+            break;
+        }
+    s_okSfx = !memcmp(RF4(CMP_RVA_Sfx_PlayAtWorldPos), s_sigSfx, sizeof s_sigSfx);
+    s_capSfx = 0;
+    if (!s_okSfx) mp_log("companions: Sfx_PlayAtWorldPos at +%X has unexpected bytes; companion sounds off", CMP_RVA_Sfx_PlayAtWorldPos);
+    else {
+        /* the op 45 entry of g_animEventOpHandlerTable: an absolute pointer to AnimEvent_Op45_PlaySfxAtActor */
+        uint64_t was = (uint64_t)(uintptr_t)RF4(CMP_RVA_AnimEvent_Op45), now = (uint64_t)(uintptr_t)op45_hook;
+        int n = 0;
+        if (!memcmp(RF4(CMP_RVA_AnimEvent_Op45), s_sigOp45, sizeof s_sigOp45)
+            && patch_bytes(CMP_RVA_AnimEventOp45Entry, (const uint8_t *)&was, (const uint8_t *)&now, 8, "anim-event op 45 entry (companion sounds)"))
+            s_capSfx = 1;
+        else mp_log("companions: anim-event op 45 not hooked; companion attack sounds are not sent");
+        for (i = 0; i < (int)(sizeof k_voiceSites / sizeof k_voiceSites[0]); i++)
+            n += hook_call(k_voiceSites[i], CMP_RVA_Sfx_PlayAtWorldPos, (void *)voice_sfx_hook);
+        if (n) s_capSfx = 1;
+        if (n < (int)(sizeof k_voiceSites / sizeof k_voiceSites[0]))
+            mp_log("companions: %d of %d villager voice calls hooked", n, (int)(sizeof k_voiceSites / sizeof k_voiceSites[0]));
+    }
     s_ok = 1;
-    mp_log("companions: installed (state %u bytes, message up to %u)", (unsigned)sizeof(CompState), (unsigned)sizeof(MsgCompanions));
+    mp_log("companions: installed (state %u bytes, message up to %u; status icons %s, sounds %s)", (unsigned)sizeof(CompState),
+           (unsigned)sizeof(MsgCompanions), s_okIcon ? "on" : "off", !s_okSfx ? "off" : s_capSfx ? "on" : "played, not sent");
     return 1;
 }
 
@@ -811,6 +1056,14 @@ static void capture_one(CompState *o, uint8_t *a, int slot, int isMount)
     if (isMount) o->flags |= CSF_MOUNT;
     if (o->char_id < 48) o->flags |= CSF_VILLAGER;
     if (stats && AT(int32_t, stats, 0) <= 0) o->flags |= CSF_KO;
+    if (stats && AT(int32_t, stats, 0) > 0) {   /* v3: HP for the HUD bar, 1..255 while alive */
+        int32_t hp = AT(int32_t, stats, 0), mx = AT(int32_t, stats, 8);
+        int64_t q = mx > 0 ? (int64_t)hp * 255 / mx : 255;
+        o->hp_q8 = (uint8_t)(q < 1 ? 1 : q > 255 ? 255 : q);
+    }
+    o->ailments = (uint8_t)(AT(uint32_t, a, A_AILMENTS) & 0x7F);
+    o->sfx_seq = s_sfxSeq[slot];
+    memcpy(o->sfx, s_sfxId[slot], sizeof o->sfx);
     emote_watch(slot, a);
     {
         uint32_t ic = s_emoLast[slot];
@@ -962,6 +1215,10 @@ void companions_tick(void)
             apply_equipment(e, a, &c);
             e->hide = (c.flags & CSF_HIDDEN) || scene;
             apply_emote(e, a, &c, srcU);
+            apply_sfx(e, a, &c, srcU);
+            e->ail = c.ailments;
+            e->hpq = c.hp_q8;
+            e->hpOk = (c.hp_q8 || (c.flags & CSF_KO)) && !(c.flags & CSF_MOUNT);
             if (!(c.flags & CSF_KO) != !e->ko) {
                 e->ko = (c.flags & CSF_KO) != 0;
                 mp_log("companions: peer %d slot %d char %u %s (state %u, clip %u)", i, k, c.char_id,
@@ -984,6 +1241,15 @@ void *companions_actor(int peer, int slot)
     e = &s_act[idx];
     if (!e->actor || e->dying || task_killed(e->actor)) return NULL;
     return e->actor;
+}
+
+void *companions_hp(int peer, int slot, float *frac)
+{
+    const Act *e;
+    void *a = companions_actor(peer, slot);
+    if (!a || !(e = act_of(a)) || e->hide || !e->hpOk) return NULL;
+    if (frac) *frac = e->hpq / 255.0f;
+    return a;
 }
 
 void companions_world_unloading(void)
