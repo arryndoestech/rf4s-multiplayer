@@ -27,9 +27,17 @@
  *      (primary 48..224), whose scenes events.c gives to one PC and whose flags must all arrive.
  * The wedding, married-life and newlywed town events (banks 107..143, relations_rules.h) are the host's:
  * events.c asks relations_hosts_town_event and refuses them on a guest (as its type-62 morning scenes).
- * Children: besides the above, a guest's map entry does not run the daily child friendship bump
+ * Travellers (chars 24..47; the IDB's "Child_" / "Children_" names for them are a misnomer, the children
+ * are chars 22 / 23): a guest's map entry does not run their daily friendship bump
  * (Child_DailyRolloverBumpFriendshipIfSeen +0x23B420, called at +0x1EE96E): the host's does it once,
- * counting the "seen today" bits the guests' talks set (synced in guest_roster). */
+ * counting the "seen today" bits the guests' talks set (synced in guest_roster). Nor does a guest roll the
+ * day's travellers (Town_BuildDailyGuestNpcRoster +0x23ACD0, at its map entry +0x1EE97F and in the schedule
+ * manager's tick +0x230CF4): the list is the host's, and the guest's own traveller records are made to
+ * match it at its map entries, the game's own way (relations_rules.h rel_roster_plan).
+ * Per-player talks: a guest is never asked out on a festival eve (its villager scenes read FLG_DATE_DISABLE
+ * as set, SceneState_ReadGameFlagField's call at +0x1F4340), and the player's birthday talk and greeting
+ * are the host's (FLG_PLAYER_BIRTH_TALK_* read as clear at +0x1D6818 and +0x22F67A). The friendship-
+ * milestone talks' counters (REG_LOVE_TALK_*) are each PC's own bits of region game_flags. */
 #include <windows.h>
 #include <string.h>
 #include "rf4s.h"
@@ -52,6 +60,22 @@ int mp_guest_in_host_world(void);   /* mp.c: a guest playing the host's world (i
 #define REL_SITE_SceneFlagWrite           0x1F4363  /* SceneState_WriteGameFlagField (+0x1F4350, the scene host's write_game_flag) */
 #define REL_RVA_Child_DailyBump           0x23B420  /* Child_DailyRolloverBumpFriendshipIfSeen (void) */
 #define REL_SITE_ChildDailyBump           0x1EE96E  /* Map_OnEnter_QueueMapEvents (+0x1EE7C0): the call, under word +0xE9E3B2 bit 4 */
+/* the daily travellers (relations_rules.h, "the daily travellers") */
+#define REL_RVA_Town_BuildRoster          0x23ACD0  /* Town_BuildDailyGuestNpcRoster(a1, a2, a3): flags 1 make records, 2 built, else roll */
+#define REL_SITE_RosterMapEnter           0x1EE97F  /* Map_OnEnter_QueueMapEvents: right after +0x1EE973 cleared flags 2 and 4 */
+#define REL_SITE_RosterTick               0x230CF4  /* the rf4ScheduleMng task's tick (+0x230CF0): every frame, then Children_TickSpawnPendingChildNpcsIfAny */
+#define REL_RVA_Roster                    0xE9E3B0  /* g_currentEventParticipantNpcList_8u16 (region guest_roster) */
+#define REL_RVA_SpawnQueue                0xE9C480  /* g_NpcChildIdLookup: u16[8] ids whose record the schedule manager makes */
+#define REL_RVA_NpcRecords                0xE9C490  /* g_gameGlobalsSlotTable.entries: -> NpcRecord*[48] */
+#define REC_FLAGS20                       20        /* u16; |= 4: the schedule task removes itself (NpcSchedule_TickActorSpawnAndPlace) */
+#define REC_ACTOR                         64        /* Actor_t* on this map */
+#define ACT_STATUS                        16        /* 0x200 = in a party */
+/* per-player talks */
+#define REL_RVA_PackedFlags_ReadField     0x241210  /* (flags buf, bit offset, width) -> value, MSB first */
+#define REL_SITE_SceneFlagRead            0x1F4340  /* SceneState_ReadGameFlagField (+0x1F4330, the scene host's read_game_flag) */
+#define REL_RVA_GameFlags_ReadField       0x1D74B0  /* (int *out, char buf_sel, bit, width) -> ok */
+#define REL_SITE_BirthTalkQuery           0x1D6818  /* Script_QueryGameState (+0x1D64D0) case 72 EMQ_CURRENT_BIRTH_TALK_IS_ENABLE: FLG_PLAYER_BIRTH_TALK_<char> */
+#define REL_SITE_BirthGreeting            0x22F67A  /* Npc_PickGreetingVoiceSfx (+0x22F430): the same flag picks the birthday greeting (sfx category 9) */
 static const struct { uint16_t op; uint32_t rva; const char *what; } k_ops[] = {
     { 275, 0x205590, "dating (op 275)" },        /* ScriptVMOp275_SetNpcPresenceStateAndFlag768: record +52 0x400000, sys +0x20, flag 768 */
     { 281, 0x205810, "date state (op 281)" },    /* NpcSchedule_ApplyStateAndAwardFriendship: record +52 bits 24..26, +55 FP at 4 */
@@ -80,12 +104,19 @@ static const struct { uint16_t op; uint32_t rva; const char *what; } k_ops[] = {
 typedef char (__fastcall *CondFn)(int id, void *emf);
 typedef void (__fastcall *WriteBitsFn)(void *buf, uint32_t off, int width, int value);
 typedef void (__fastcall *VoidFn)(void);
+typedef void (__fastcall *RosterFn)(void *a1, void *a2, void *a3);
+typedef uint32_t (__fastcall *PackedReadFn)(void *buf, uint32_t off, int width);
+typedef char (__fastcall *FlagReadFn)(int *out, char sel, int bit, int width);
 typedef char (__fastcall *OpFn)(void *ctx, uint8_t *vm);
 
 static OpFn     s_opOrig[sizeof k_ops / sizeof k_ops[0]];
 static OpFn     s_op612;
 static uint32_t s_toastAt, s_logAt, s_menuAt, s_childLogAt;
 static uint32_t s_nSkipT45, s_nOp371, s_nWrites, s_nOps, s_nRows, s_nChild;
+static uint32_t s_rosterStash;       /* 0x10000 | the roster flags a guest's map entry was about to clear */
+static RelRosterSig s_built;         /* the list this guest's traveller records were last made from */
+static int      s_builtOk;
+static uint32_t s_rosterLogAt, s_birthLogAt, s_dateLogAt, s_nRoster, s_nBirth, s_nDate;
 
 static int guest(void) { return mp_guest_in_host_world(); }
 
@@ -219,16 +250,133 @@ static char __fastcall op_275(void *c, uint8_t *v) { return op_guard(0, c, v); }
 static char __fastcall op_281(void *c, uint8_t *v) { return op_guard(1, c, v); }
 static char __fastcall op_292(void *c, uint8_t *v) { return op_guard(2, c, v); }
 
-/* ---------------------------------------------------------------- children */
+/* ---------------------------------------------------------------- the travellers' daily friendship (the IDB's "child" names) */
+static uint16_t *roster_flags(void) { return (uint16_t *)((uint8_t *)RF4(REL_RVA_Roster) + REL_ROSTER_FLAGS); }
+
 static void __fastcall child_bump(void)
 {
     if (guest()) {
         uint32_t now = GetTickCount();
+        /* the map entry clears flags 2 and 4 right after this call (+0x1EE973), which on a guest would roll
+         * its own travellers and reach the host (guest_roster) before the host's own map entry rolled:
+         * roster_enter puts them back */
+        s_rosterStash = 0x10000u | *roster_flags();
         s_nChild++;
-        if (now - s_childLogAt > 60000) { s_childLogAt = now; mp_log("relations: the daily child friendship bump is the host's (skipped here)"); }
+        if (now - s_childLogAt > 60000) { s_childLogAt = now; mp_log("relations: the travellers' daily friendship bump is the host's (skipped here)"); }
         return;
     }
     ((VoidFn)RF4(REL_RVA_Child_DailyBump))();
+}
+
+/* ---------------------------------------------------------------- the daily travellers
+ * The host rolls them (its map entry after a new day, or op 474 clearing flag 2); a guest never does: its
+ * calls of Town_BuildDailyGuestNpcRoster run only to make records from the list (flag 1) or to return
+ * (flag 2). At each of its map entries the guest's traveller records are made to match the synced list:
+ * the ones the list does not keep are destroyed and the listed ids queued for the schedule manager, as
+ * the game's own build does at that moment. Before, a guest's map entry after a new day rolled its own
+ * list with its own RNG, and the host took it (guest_roster, HW) when its own map entry came later (the
+ * guest's clear of flag 4 also stopped the host's roll), while the host's records stayed its own. */
+static void roster_reconcile(void)
+{
+    uint8_t **tbl = RF4V(uint8_t **, REL_RVA_NpcRecords);
+    uint8_t have[REL_TRAV_N], keep[REL_TRAV_N], drop[REL_TRAV_N];
+    uint16_t *queue = (uint16_t *)RF4(REL_RVA_SpawnQueue);
+    RelRosterSig cur;
+    int i, n = 0;
+    if (!tbl) return;
+    for (i = 0; i < REL_TRAV_N; i++) {
+        int c = REL_TRAV_FIRST + i;
+        uint8_t *r = tbl[c], *a = r ? AT(uint8_t *, r, REC_ACTOR) : NULL;
+        have[i] = r != NULL;
+        keep[i] = (uint8_t)((a && (AT(uint32_t, a, ACT_STATUS) & 0x200)) || (r && npcs_traveller_busy(c)));
+    }
+    rel_roster_sig((const uint8_t *)RF4(REL_RVA_Roster), &cur);
+    if (!rel_roster_plan(&cur, s_builtOk ? &s_built : NULL, have, keep, drop)) { s_built = cur; s_builtOk = 1; return; }
+    for (i = 0; i < REL_TRAV_N; i++) {
+        uint8_t *r;
+        if (!drop[i] || !(r = tbl[REL_TRAV_FIRST + i])) continue;
+        AT(uint16_t, r, REC_FLAGS20) |= 4;
+        tbl[REL_TRAV_FIRST + i] = NULL;
+        npcs_traveller_gone(REL_TRAV_FIRST + i);
+        n++;
+    }
+    for (i = 0; i < cur.count; i++) queue[i] = cur.ids[i];
+    s_built = cur;
+    s_builtOk = 1;
+    s_nRoster++;
+    mp_log("relations: travellers made to match the host's list (%u: %u %u %u %u %u %u %u %u); %d record(s) removed",
+           cur.count, cur.ids[0], cur.ids[1], cur.ids[2], cur.ids[3], cur.ids[4], cur.ids[5], cur.ids[6], cur.ids[7], n);
+}
+static int roster_would_roll(void) { return (*roster_flags() & 3) == 0; }
+static void roster_skip_log(const char *where)
+{
+    uint32_t now = GetTickCount();
+    if (now - s_rosterLogAt > 60000) { s_rosterLogAt = now; mp_log("relations: the day's travellers are the host's roll (%s skipped here)", where); }
+}
+static void __fastcall roster_enter(void *a1, void *a2, void *a3)
+{
+    if (!guest()) {
+        s_builtOk = 0;
+        s_rosterStash = 0;
+        ((RosterFn)RF4(REL_RVA_Town_BuildRoster))(a1, a2, a3);
+        return;
+    }
+    if (s_rosterStash & 0x10000u) {
+        uint16_t *f = roster_flags();
+        *f = (uint16_t)((*f & ~6u) | (s_rosterStash & 6u));   /* nothing changed: the host clears them */
+        s_rosterStash = 0;
+    }
+    if (roster_would_roll()) roster_skip_log("map entry");
+    else ((RosterFn)RF4(REL_RVA_Town_BuildRoster))(a1, a2, a3);
+    roster_reconcile();
+}
+static void __fastcall roster_tick(void *a1, void *a2, void *a3)
+{
+    if (guest() && roster_would_roll()) { roster_skip_log("schedule manager"); return; }
+    ((RosterFn)RF4(REL_RVA_Town_BuildRoster))(a1, a2, a3);
+}
+
+/* ---------------------------------------------------------------- per-player and host-only talks */
+static int villager_scene(void)
+{
+    uint8_t *slot = vm_slot(scene_vm());
+    uint32_t idx;
+    if (!slot || AT(int32_t, slot, SLOT_KIND) != 1) return 0;
+    idx = AT(uint32_t, slot, SLOT_INDEX);
+    return idx >= 1 && idx <= 47;
+}
+/* The festival-eve invite (type 26) and the other date offers ask "can we date today" (dating partner or
+ * spouse, no appointment, FLG_DATE_DISABLE clear, date state 0); a guest's villager scenes read the flag as
+ * set, so the partner just talks. Before, the invite played and "Sure." set nothing (the writes are
+ * dropped, layer 3) but still sent the partner home from the guest's party. */
+static uint32_t __fastcall scene_flag_read(void *buf, uint32_t off, int width)
+{
+    uint32_t v = ((PackedReadFn)RF4(REL_RVA_PackedFlags_ReadField))(buf, off, width);
+    if (!v && off == REL_GF_DATE_DISABLE && width == 1 && guest() && villager_scene()) {
+        uint32_t now = GetTickCount();
+        s_nDate++;
+        if (now - s_dateLogAt > 10000) {
+            s_dateLogAt = now;
+            mp_log("relations: bank %u reads FLG_DATE_DISABLE as set (dates are the host's)", AT(uint32_t, vm_slot(scene_vm()), SLOT_INDEX));
+        }
+        v = 1;
+    }
+    return v;
+}
+/* The player's birthday (REG_PLAYER_BIRTH_*, the host's player) arms FLG_PLAYER_BIRTH_TALK_<char>; the
+ * query that picks the birthday talk clears it when it answers yes, so a guest's talk took the host's
+ * talk and present. On a guest the flag reads as clear: no birthday talk or greeting voice (the guest's
+ * own birthday is not in the host's world), the host's stays. */
+static char __fastcall birth_read(int *out, char sel, int bit, int width)
+{
+    char r = ((FlagReadFn)RF4(REL_RVA_GameFlags_ReadField))(out, sel, bit, width);
+    if (out && *out && !sel && rel_birth_talk_bit((uint32_t)bit, width) && guest()) {
+        uint32_t now = GetTickCount();
+        *out = 0;
+        s_nBirth++;
+        if (now - s_birthLogAt > 60000) { s_birthLogAt = now; mp_log("relations: the birthday talk is the host's (flag %d read as clear)", bit); }
+    }
+    return r;
 }
 
 /* ---------------------------------------------------------------- the host's town events (events.c asks) */
@@ -255,11 +403,16 @@ static int patch_op(uint16_t op, uint32_t rva, void *fn)
 void relations_install(void)
 {
     static void *const opFn[] = { (void *)op_275, (void *)op_281, (void *)op_292 };
-    int i, nOps = 0, t45, c371, wr, menu, child;
+    int i, nOps = 0, t45, c371, wr, menu, child, rEnter, rTick, date, birth;
     t45 = hook_call(REL_SITE_T45Cond, REL_RVA_CondScript_EvalNamedCondA, (void *)t45_cond);
     c371 = hook_call(REL_SITE_Op371Cond, REL_RVA_CondScript_EvalNamedCondA, (void *)op371_cond);
     wr = hook_call(REL_SITE_SceneFlagWrite, REL_RVA_GameFlags_WritePackedBits, (void *)flag_write);
     child = hook_call(REL_SITE_ChildDailyBump, REL_RVA_Child_DailyBump, (void *)child_bump);
+    rEnter = hook_call(REL_SITE_RosterMapEnter, REL_RVA_Town_BuildRoster, (void *)roster_enter);
+    rTick = hook_call(REL_SITE_RosterTick, REL_RVA_Town_BuildRoster, (void *)roster_tick);
+    date = hook_call(REL_SITE_SceneFlagRead, REL_RVA_PackedFlags_ReadField, (void *)scene_flag_read);
+    birth = hook_call(REL_SITE_BirthTalkQuery, REL_RVA_GameFlags_ReadField, (void *)birth_read);
+    birth += hook_call(REL_SITE_BirthGreeting, REL_RVA_GameFlags_ReadField, (void *)birth_read);
     for (i = 0; i < (int)(sizeof k_ops / sizeof k_ops[0]); i++) {
         s_opOrig[i] = (OpFn)RF4(k_ops[i].rva);
         if (patch_op(k_ops[i].op, k_ops[i].rva, opFn[i])) nOps++;
@@ -267,7 +420,9 @@ void relations_install(void)
     s_op612 = (OpFn)RF4(REL_RVA_Op612);
     menu = patch_op(REL_OP_CHOICE_BIT, REL_RVA_Op612, (void *)op_612);
     mp_log("relations: romance is the host's on a guest: type-45 talks %s, script checks %s, invite menu %s, "
-           "flag writes %s, ops 275/281/292 %d of 3, child bump %s",
-           t45 ? "on" : "OFF", c371 ? "on" : "OFF", menu ? "on" : "OFF", wr ? "on" : "OFF", nOps, child ? "on" : "OFF");
+           "flag writes %s, ops 275/281/292 %d of 3, traveller bump %s, traveller roll %s/%s, date offers %s, birthday %d of 2",
+           t45 ? "on" : "OFF", c371 ? "on" : "OFF", menu ? "on" : "OFF", wr ? "on" : "OFF", nOps, child ? "on" : "OFF",
+           rEnter ? "on" : "OFF", rTick ? "on" : "OFF", date ? "on" : "OFF", birth);
     (void)s_nSkipT45; (void)s_nOp371; (void)s_nRows; (void)s_nWrites; (void)s_nOps; (void)s_nChild;
+    (void)s_nRoster; (void)s_nBirth; (void)s_nDate;
 }

@@ -108,6 +108,15 @@ static const uint8_t k_gameFlagsOwn[832] = {
      * 1270..1271, cleared on every map entry): once per player, not once per world (DESIGN.md section 13) */
     [154] = 0xFE, [155] = 0xFF, [156] = 0xFF,                /* FLG_*_FES_PRESENT */
     [158] = 0xC0,                                            /* FLG_FES_GROUP_TALK_HERO, _HEROINE */
+    /* lefts-npc 2026-10-21: REG_LOVE_TALK_<name> x 22 (2 bits each, 1687 Viznar .. 2528 child): how many of
+     * the villager's three friendship-milestone talks (em.bin EV_LOVE_TALK_* 141..162, "LOVE_<name> >= 100 /
+     * 1000 / 10000 AND REG_LOVE_TALK_<name> == 0 / 1 / 2") this player has seen; the talk only plays lines
+     * and adds 1 (checked on all 22 type-45 entries of the shipped rf3.mc). Shared, the first talker used
+     * each milestone up for everyone; now once per player (a guest starts from the host's save) */
+    [210] = 0x80, [211] = 0x01, [216] = 0x03, [220] = 0xC0, [226] = 0x03, [230] = 0xC0, [235] = 0xC0,
+    [240] = 0xC0, [245] = 0xC0, [250] = 0xC0, [255] = 0xC0, [260] = 0xC0, [265] = 0xC0, [270] = 0xC0,
+    [275] = 0xC0, [280] = 0xC0, [285] = 0xC0, [290] = 0x0C, [296] = 0x03, [301] = 0x03, [305] = 0x80,
+    [306] = 0x01, [311] = 0x0C, [316] = 0x03,
     [524] = 0x08,                                            /* zone-2 flag 99 */
     [556] = 0xF3, [557] = 0x03,                              /* zone-2 flags 352, 353, 356..361 (worldobj: hold-down switches) */
 };

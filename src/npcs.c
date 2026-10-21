@@ -1896,6 +1896,21 @@ static void unforce_all(const char *why)
     for (c = 1; c < NPC_CHARS; c++) unforce(c, why);
 }
 
+/* relations.c (a guest's traveller records made to match the host's daily list, chars 24..47): a record
+ * held for a talk here stays; a destroyed one takes nothing of ours along (the new record is the game's) */
+int npcs_traveller_busy(int c) { return c > 0 && c < NPC_CHARS && s_chr[c].heldBy >= 0; }
+void npcs_traveller_gone(int c)
+{
+    Chr *ch;
+    if (c <= 0 || c >= NPC_CHARS) return;
+    ch = &s_chr[c];
+    if (ch->forced) mp_log("npcs: villager %d: its record was remade; the forced spot is dropped", c);
+    ch->forced = 0;
+    ch->spawnTries = 0;
+    ch->spawnAt = 0;
+    ch->mmHidden = 0;
+}
+
 /* ---------------------------------------------------------------- take-over: re-plan from the streamed spot
  * A followed villager stands where the authority's stream put it, but this PC's schedule state is its own:
  * the slice index (+22/+23), the path buffer (+120, heap: Nav_BuildPathFromAToB), the move command
