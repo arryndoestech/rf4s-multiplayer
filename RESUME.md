@@ -3,7 +3,7 @@
 Branch `state-sync` at the commit after `f355476` (committed, not pushed). All agent branches are merged and
 their worktrees removed. Build clean, all offline tests pass (`tests\build_tests.bat`,
 `tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip:
-`Documents\rf4mp-2026-10-21-f355476-7ff9dccc.zip` (NOT installed; the game folder runs `4c1eb52`).
+`Documents\rf4mp-2026-10-21-f355476-7ff9dccc.zip` (installed into the game folder 2026-10-21).
 It adds the clock-speed fix and every code-review leftover. Nothing of it is verified in game.
 
 Install: copy `rf4mp.exe` + `rf4mpdriver.dll` from the zip into `Documents\rf4s\` with RF4S closed
