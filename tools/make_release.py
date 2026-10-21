@@ -50,6 +50,12 @@ def main():
         print(r.stdout + r.stderr)
         print("build failed; nothing released")
         return 1
+    # the optional UDP relay (DESIGN.md section 4): shipped next to the game files, never installed
+    r = subprocess.run(["cmd", "/c", str(REPO / "relay" / "build_relay.bat")], capture_output=True, text=True)
+    if r.returncode or "BUILT" not in r.stdout:
+        print(r.stdout + r.stderr)
+        print("relay build failed; nothing released")
+        return 1
     commit, dirty, bid = build_id()
     name = "rf4mp-%s-%s%s-%08x.zip" % (datetime.date.today().isoformat(), commit, "-changes" if dirty else "", bid >> 32)
     RELEASES.mkdir(exist_ok=True)
@@ -57,6 +63,8 @@ def main():
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
         for f in FILES:
             z.write(REPO / "build" / f, f)
+        z.write(REPO / "build" / "rf4mp_relay.exe", "relay/rf4mp_relay.exe")
+        z.write(REPO / "relay" / "rf4mp_relay.c", "relay/rf4mp_relay.c")   # for building it on a Linux VPS
         for f in sorted((REPO / "release").iterdir()):
             if f.is_file():
                 z.write(f, f.name)
