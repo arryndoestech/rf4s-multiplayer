@@ -102,6 +102,11 @@ static const uint8_t k_gsfOwn[4] = { 0xFF, 0x3F, 0xFF, 0xFF };
 static const uint8_t k_gameFlagsOwn[832] = {
     [138] = 0xFE, [139] = 0x07,                              /* REG_FES_2ND, REG_FES_3RD */
     [150] = 0xFE, [151] = 0xFF, [152] = 0xFF, [153] = 0x7F,  /* FLG_FES_ENTRY, REG_FES_WORK, _U6, _U9, REG_FES_1ST */
+    /* festivals task: each villager's festival present (FLG_VIZNAR_FES_PRESENT .. FLG_CHILD_W_FES_PRESENT, bits
+     * 1233..1255; not REG_FES_STATUS 1231..1232) and the festival group talk (FLG_FES_GROUP_TALK_HERO/HEROINE,
+     * 1270..1271, cleared on every map entry): once per player, not once per world (DESIGN.md section 13) */
+    [154] = 0xFE, [155] = 0xFF, [156] = 0xFF,                /* FLG_*_FES_PRESENT */
+    [158] = 0xC0,                                            /* FLG_FES_GROUP_TALK_HERO, _HEROINE */
     [524] = 0x08,                                            /* zone-2 flag 99 */
 };
 
