@@ -554,6 +554,8 @@ int world_on_message(int peer, const uint8_t *msg, int len)
     return 1;
 }
 
+void chests_player_left(int peer);   /* chests.c */
+
 void world_player_left(int peer)
 {
     int p, i, n = 0;
@@ -563,6 +565,7 @@ void world_player_left(int peer)
             if (s_resv[p][i].owner == peer) { s_resv[p][i].owner = 0; n++; }
     if (n) mp_log("world: %d reservation(s) of player %d freed", n, peer + 1);
     sw_forget(peer);
+    chests_player_left(peer);   /* chests.c: the map objects it held are free again (DESIGN section 5 "Liftable map objects") */
 }
 
 /* Tilling (and the host's daily debris) take the FIRST free tile of the field

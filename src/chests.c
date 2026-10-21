@@ -30,13 +30,28 @@
  * An adopting authority sends its copies as the place's chests. Mimics (104/105) are monsters and
  * shared by monsters.c.
  *
- * Crates carried by another player: picking one up (this PC's player +0x108 = a remembered crate) tells
- * the room (kind 2, the crate's flag in c[0].chr); every other PC takes its own copy of that crate out
- * of play (its tick parked, its post-tick only syncs the scene node, so nobody can pick it up there)
- * and keeps it above the carrying player's puppet. Putting it down (kind 3, with x/y) puts it back in
- * play there; breaking it sets its flag, which removes it with the puff as before. The game's own
- * carry tick (Actor_TickHeldItem_FollowOrThrowOrDrop) is not used on a puppet: its slip and busy paths
- * call Player_DecrementItemStackAfterUse on this PC's item pages. */
+ * Liftable map objects (DESIGN.md section 5 "Liftable map objects"): every object with the carriable
+ * status bit 0x2000000 that a map spawns: crates (type 53, MapEntity_SpawnTreasure; f9 = 1 adds status
+ * 0x1000000, the "f9 crates", 30 of them, none with a flag) and the theatre tables and chairs (types
+ * 64..66, MapEntity_InitFlagGatedTreasure +0x1512B0, chars 1064..1066, 17 in MAP_DUNG_C02, no flag).
+ * WorldObject_OnBreakDropLoot lifts them (E8 Player_PickUpOrCarry at +0x1663FB); a thrown or dropped
+ * one always breaks where it lands (Projectile_TickPhysicsAndLanding: impact puff, Actor_OnLanded:
+ * Actor_TickKnockdownRecover -> Actor_OnDefeatedCleanup; an f9 crate Actor_TickWaterFloatingState, no loot).
+ * Each is known on every PC by room, place and key {char, spawn x, spawn y} (the same map record):
+ * - the lift goes through the host (lift_hook on +0x1663FB): first claim wins (lift_logic.h), a guest's
+ *   press only sends kind 5, the host answers kind 6, and the guest lifts from its tick under the
+ *   game's gates; refused: "Someone else is carrying that";
+ * - the carrier tells the room (kind 2, the key) at once and every LF_REFRESH while it carries (late
+ *   joiners, and the host's hold); every other PC takes its own copy out of play (its tick parked,
+ *   its post-tick only syncs the scene node, so nobody can pick it up there) and draws it in the
+ *   carrying player's puppet's hands; in flight (kind 4) where the thrower's PC has it;
+ * - it breaks (destroyed after the carry: kind 7) or rests whole (kind 3, with x/y): every PC removes
+ *   its copy with the puff or puts it there; a flagged crate's flag removes it as before; each PC
+ *   remembers the objects gone on its place this visit and the place authority repeats the list (kind
+ *   8), so a player who arrives later (and spawns them again) removes them too;
+ * - a carrier that goes away: its object goes back where it stood before the lift, on every other PC.
+ * The game's own carry tick (Actor_TickHeldItem_FollowOrThrowOrDrop) is not used on a puppet: its slip
+ * and busy paths call Player_DecrementItemStackAfterUse on this PC's item pages. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
@@ -44,8 +59,11 @@
 #include <stddef.h>
 #include "patch.h"
 #include "rf4s.h"
+#include "hud.h"
+#include "lift_logic.h"
 
 int mp_world_ready(void);
+int mp_player_index(void);
 int  monsters_place_role(int *stream_from);   /* 0 off, 1 authority, 2 mirror */
 uint32_t monsters_place_key(void);
 void mp_monster_send(int reliable, const void *msg, int len);
@@ -53,6 +71,13 @@ void mp_monster_send(int reliable, const void *msg, int len);
 #define RVA_g_mapObjTypeInitTable      0x4CF530
 #define RVA_InitChest                  0x14B130   /* Actor_InitFlagGatedTreasure (type 44) */
 #define RVA_InitCrate                  0x14B680   /* MapEntity_SpawnTreasure (type 53) */
+#define RVA_InitTheatre                0x1512B0   /* MapEntity_InitFlagGatedTreasure (types 64..66: theatre tables, chair) */
+#define RVA_LiftSite                   0x1663FB   /* E8 Player_PickUpOrCarry in WorldObject_OnBreakDropLoot (status 0x1000000 / 0x2000000) */
+#define RVA_Player_PickUpOrCarry       0x1720E0   /* (player, target) */
+#define RVA_Npc_IsBusyOrInaccessible   0xA6AB0    /* (actor) -> bool */
+#define RVA_Player_TickIdle            0x1701A0   /* player ticks WorldObject_OnBreakDropLoot lifts from (compared) */
+#define RVA_Player_TickMovementStep    0x171010
+#define RVA_Player_TickMounted         0x1796B0
 #define RVA_WorldObject_OnBreakDropLoot 0x1662C0  /* (player actor, ?, target) */
 #define SITE_OPEN                      0x1669DC   /* Player_TickFieldInteraction: call WorldObject_OnBreakDropLoot */
 #define RVA_Task_MarkForDestruction    0xA17A0    /* (actor) */
@@ -70,6 +95,16 @@ void mp_monster_send(int reliable, const void *msg, int len);
 #define T_DESTROY   0x50
 #define CHAR_TREASURE 143
 #define SF_CARRY    0x2000000  /* a crate (carry / throw object) */
+#define SF_F9CRATE  0x1000000  /* a crate with MOBJ f9 = 1: lifting it plays SFX_CHEST and sets +568 0x80000 */
+#define SF_AIRBORNE 0x4000     /* player status: in the air (no lift) */
+#define A_FLAGS568  568
+#define A_INNER     0x1A8
+#define IN_FLAGS16  16         /* ActorInner u32: 0x200 = the field interaction may run */
+#define IN_COOLDOWN 1859       /* u8 interaction cooldown */
+#define ST_HELD     178        /* stats u16: carried item id (1108 = a non-item object) */
+#define LIFT_RANGE  (48 << 12)
+#define LIFT_GRANT_WAIT 30     /* frames a granted lift may wait for the player to be free */
+#define LIFT_REPLY_WAIT 300    /* frames a claim waits for the host */
 #define GSF_NO_WORLD 0x401000u
 #define RVA_g_activeKillAggregateList 0xE9ABE8   /* -> gate_mng work: +0x10 = 10 x Actor_t* kill list */
 #define RVA_Actor_SyncSceneNode 0xA0F60   /* Actor_SyncSceneNodeTransformAndAnim (actor) */
@@ -90,8 +125,9 @@ typedef void (__fastcall *ActorFn)(void *actor);
 typedef void (__fastcall *DestroyFn)(void *actor, void *arg);
 
 #define MAX_OBJ 96
-static struct { uint8_t *actor; int16_t flag; DestroyFn orig; } s_obj[MAX_OBJ];
-static int s_ok, s_tick;
+/* lift: a carriable (status 0x2000000) with its key; flag -1 = none */
+static struct { uint8_t *actor; int16_t flag; DestroyFn orig; uint8_t lift; LiftKey k; } s_obj[MAX_OBJ];
+static int s_ok, s_tick, s_liftOk;
 
 #pragma pack(push, 1)
 typedef struct { uint16_t chr; int16_t x, y; } MazeChest;   /* x/y in whole units (actor Q12 >> 12) */
@@ -109,13 +145,20 @@ void *puppet_actor(int peer);
 int   puppet_slot_of_player(int player);
 /* crates another player carries here; this PC's own carried crate */
 #define CARRY_MAX 4
-static struct { uint8_t *actor; int slot; void *origTick, *origPost; int fly; int32_t fx, fy, fz, fd; } s_carry[CARRY_MAX];
-static uint8_t *s_myCrate;            /* the crate this PC's player carries (told to the room) */
-static int16_t  s_myCrateFlag;
+static struct { uint8_t *actor; int slot; void *origTick, *origPost; int fly; int32_t fx, fy, fz, fd, ox, oy; } s_carry[CARRY_MAX];
+static uint8_t *s_myCrate;            /* the object this PC's player carries (told to the room) */
+static LiftKey  s_myKey;
+static DWORD    s_myAt;               /* when "I carry it" last went out */
+static uint16_t s_myRoom;             /* the room it was lifted in */
 static uint8_t *s_flyCrate;           /* ... and after it left the hands, until it rests (or breaks) */
+static LiftKey  s_flyKey;
 static int16_t  s_flyFlag;
 static int      s_flyFrames, s_flyStill;
 static int32_t  s_flyLast[3];
+static LiftHold s_hold[LF_HOLDS];     /* host: who holds which object */
+static LiftGone s_gone;               /* the objects gone on this PC's place this visit */
+static DWORD    s_goneSentAt;
+static struct { int active, granted; uint8_t *actor; LiftKey k; uint16_t room; int sentAt, grantedAt; } s_claim;   /* guest */
 
 static int flag_set(int id)
 {
@@ -142,6 +185,10 @@ static int slot_of(const uint8_t *a)
     return -1;
 }
 
+/* this PC's carried / thrown object went away while followed: told from the tick (kind 7 gone, or kind 3
+ * back to its spawn spot when it went while still held: a room change takes it out of the carrier's world) */
+static struct { int pending, held; LiftKey k; uint16_t room; } s_lost;
+
 static void __fastcall obj_destroy(void *actor, void *arg)
 {
     int i = slot_of((uint8_t *)actor);
@@ -149,29 +196,53 @@ static void __fastcall obj_destroy(void *actor, void *arg)
     if (i >= 0) s_obj[i].actor = NULL;
     for (i = 0; i < MAZE_MAX; i++) if (s_copy[i].actor == actor) { if (!orig) orig = s_copy[i].orig; s_copy[i].actor = NULL; }
     for (i = 0; i < CARRY_MAX; i++) if (s_carry[i].actor == actor) s_carry[i].actor = NULL;
+    if (s_myCrate == actor || s_flyCrate == actor) {
+        s_lost.pending = 1;
+        s_lost.held = s_myCrate == actor && RF4V(uint8_t *, RVA_g_playerActor)
+                   && AT(void *, RF4V(uint8_t *, RVA_g_playerActor), A_CARRIED) == actor;   /* not thrown first */
+        s_lost.k = s_myCrate == actor ? s_myKey : s_flyKey;
+        s_lost.room = s_myRoom;   /* the room it was lifted in (a room change may have moved on already) */
+    }
     if (s_myCrate == actor) s_myCrate = NULL;
     if (s_flyCrate == actor) s_flyCrate = NULL;
+    if (s_claim.actor == actor) s_claim.actor = NULL;
     if (orig) orig(actor, arg);
 }
 
-static void remember(uint8_t *a)
+/* a chest or crate with a flag (char 143), or (lift = 1, from the init of types 53 / 64..66) any object
+ * with the carriable bit: its key is its char and spawn spot (MapObj_SetupActorByTypeId +0x147240 placed
+ * it at the record's x/y before the init ran) */
+static void remember(uint8_t *a, int lift)
 {
     uint8_t *t, *st;
-    int i, f = -1;
-    if (!a || AT(uint32_t, a, A_CHAR) != CHAR_TREASURE || dying(a)) return;
+    int i, f = -1, flag;
+    if (!a || dying(a)) return;
     st = AT(uint8_t *, a, A_STATS);
     t = AT(uint8_t *, a, 0);
-    if (!st || !t || AT(int16_t, st, ST_FLAG) <= 0 || slot_of(a) >= 0) return;
+    if (!st || !t || slot_of(a) >= 0) return;
+    flag = AT(int16_t, st, ST_FLAG);
+    lift = lift && (AT(uint32_t, a, A_STATUS) & SF_CARRY);
+    if (!lift && (AT(uint32_t, a, A_CHAR) != CHAR_TREASURE || flag <= 0)) return;
     for (i = 0; i < MAX_OBJ; i++) if (!s_obj[i].actor) { f = i; break; }
     if (f < 0 || AT(void *, t, T_DESTROY) == (void *)obj_destroy) return;
     s_obj[f].actor = a;
-    s_obj[f].flag = AT(int16_t, st, ST_FLAG);
+    s_obj[f].flag = (int16_t)(flag > 0 ? flag : -1);
     s_obj[f].orig = AT(DestroyFn, t, T_DESTROY);
+    s_obj[f].lift = (uint8_t)lift;
+    s_obj[f].k.chr = (uint16_t)AT(uint32_t, a, A_CHAR);
+    s_obj[f].k.sx = (int16_t)(AT(int32_t, a, 0x58) >> 12);
+    s_obj[f].k.sy = (int16_t)(AT(int32_t, a, 0x5C) >> 12);
     AT(void *, t, T_DESTROY) = (void *)obj_destroy;
+    /* gone on this place this visit for the players here: not again (a reload of the room spawned it anew) */
+    if (lift && mp_others_present() && lf_gone_has(&s_gone, RF4V(uint16_t, RVA_g_currentRoomId), monsters_place_key(), &s_obj[f].k)) {
+        mp_log("chests: object %u at %d,%d is gone on this place for the others; removed here", s_obj[f].k.chr, s_obj[f].k.sx, s_obj[f].k.sy);
+        ((ActorFn)RF4(RVA_Task_MarkForDestruction))(a);
+    }
 }
 
-static void __fastcall init_chest(void *a, void *d) { ((InitFn)RF4(RVA_InitChest))(a, d); __try { remember((uint8_t *)a); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
-static void __fastcall init_crate(void *a, void *d) { ((InitFn)RF4(RVA_InitCrate))(a, d); __try { remember((uint8_t *)a); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
+static void __fastcall init_chest(void *a, void *d) { ((InitFn)RF4(RVA_InitChest))(a, d); __try { remember((uint8_t *)a, 0); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
+static void __fastcall init_crate(void *a, void *d) { ((InitFn)RF4(RVA_InitCrate))(a, d); __try { remember((uint8_t *)a, 1); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
+static void __fastcall init_theatre(void *a, void *d) { ((InitFn)RF4(RVA_InitTheatre))(a, d); __try { remember((uint8_t *)a, 1); } __except (EXCEPTION_EXECUTE_HANDLER) {} }
 
 /* what the opener's game shows: the puff of WorldObject_OnBreakDropLoot (payload: x/y, depth, scale
  * 1.5 at +40) and the open or break sound, at the object */
@@ -395,6 +466,8 @@ static void carry_start(uint8_t *a, int slot)
     s_carry[f].actor = a;
     s_carry[f].slot = slot;
     s_carry[f].fly = 0;
+    s_carry[f].ox = AT(int32_t, a, 0x58);   /* where it stood: back there if the carrier goes away */
+    s_carry[f].oy = AT(int32_t, a, 0x5C);
     s_carry[f].origTick = AT(void *, t, T_TICK);
     s_carry[f].origPost = AT(void *, t, T_POST);
     AT(void *, t, T_TICK) = (void *)crate_noop;   /* non-NULL, or the scheduler skips pre/post too */
@@ -417,101 +490,312 @@ static void carry_end(uint8_t *a, int put, int32_t x, int32_t y)
     s_carry[i].actor = NULL;
 }
 
-static uint8_t *crate_by_flag(int16_t flag)
+static uint8_t *obj_by_key(const LiftKey *k)
 {
     int i;
     for (i = 0; i < MAX_OBJ; i++)
-        if (s_obj[i].actor && s_obj[i].flag == flag && (AT(uint32_t, s_obj[i].actor, A_STATUS) & SF_CARRY) && !dying(s_obj[i].actor))
-            return s_obj[i].actor;
+        if (s_obj[i].actor && s_obj[i].lift && lf_key_eq(&s_obj[i].k, k) && !dying(s_obj[i].actor)) return s_obj[i].actor;
     return NULL;
 }
 
-static void send_carry(int kind, int16_t flag, int32_t x, int32_t y)
+static uint8_t *me_actor(void) { return RF4V(uint8_t *, RVA_g_playerActor); }
+static uint16_t cur_room(void) { return RF4V(uint16_t, RVA_g_currentRoomId); }
+
+/* liftable-object messages (kinds 2..9): records are {chr, x, y}; c[0] is always the key */
+static void send_lift(int kind, uint16_t room, const MazeChest *c, int n, int reliable)
+{
+    MsgChests m;
+    memset(&m, 0, sizeof m);
+    m.type = M_CHESTS; m.kind = (uint8_t)kind; m.n = (uint8_t)n;
+    m.from = (uint8_t)mp_player_index();
+    m.room = room;
+    m.place = monsters_place_key();
+    memcpy(m.c, c, sizeof(MazeChest) * n);
+    mp_monster_send(reliable, &m, (int)(offsetof(MsgChests, c) + sizeof(MazeChest) * n));
+}
+
+static void rec_key(MazeChest *c, const LiftKey *k) { c->chr = k->chr; c->x = k->sx; c->y = k->sy; }
+static void key_rec(LiftKey *k, const MazeChest *c) { k->chr = c->chr; k->sx = c->x; k->sy = c->y; }
+
+/* kind 2 "I carry it", kind 7 "it broke", kind 9 "my grant is unused", kind 5 "may I lift it" */
+static void send_key(int kind, uint16_t room, const LiftKey *k, int reliable)
 {
     MazeChest c;
-    c.chr = (uint16_t)flag;
-    c.x = (int16_t)(x >> 12);
-    c.y = (int16_t)(y >> 12);
-    send_chests(kind, &c, 1, 1);
+    rec_key(&c, k);
+    send_lift(kind, room, &c, 1, reliable);
 }
 
-/* kind 4, unreliable, every 2nd frame of a throw: c[0] = {flag, x, y}, c[1] = {0, z, depth} (units) */
-static void send_flight(int16_t flag, const uint8_t *a)
+/* kind 3: it rests whole at x/y (Q12) */
+static void send_rest(uint16_t room, const LiftKey *k, int32_t x, int32_t y)
 {
     MazeChest c[2];
-    c[0].chr = (uint16_t)flag;
-    c[0].x = (int16_t)(AT(int32_t, a, 0x58) >> 12);
-    c[0].y = (int16_t)(AT(int32_t, a, 0x5C) >> 12);
-    c[1].chr = 0;
-    c[1].x = (int16_t)(AT(int32_t, a, 0x50) >> 12);
-    c[1].y = (int16_t)(AT(int32_t, a, 0x60) >> 12);
-    send_chests(4, c, 2, 0);
+    rec_key(&c[0], k);
+    c[1].chr = 0; c[1].x = (int16_t)(x >> 12); c[1].y = (int16_t)(y >> 12);
+    send_lift(3, room, c, 2, 1);
 }
 
-static void carry_message(int from, int kind, const MazeChest *c)
+/* kind 4, unreliable, every 2nd frame of a throw: c[1] = {0, x, y}, c[2] = {0, z, depth} (units) */
+static void send_flight(const LiftKey *k, const uint8_t *a)
 {
-    uint8_t *a;
+    MazeChest c[3];
+    rec_key(&c[0], k);
+    c[1].chr = 0;
+    c[1].x = (int16_t)(AT(int32_t, a, 0x58) >> 12);
+    c[1].y = (int16_t)(AT(int32_t, a, 0x5C) >> 12);
+    c[2].chr = 0;
+    c[2].x = (int16_t)(AT(int32_t, a, 0x50) >> 12);
+    c[2].y = (int16_t)(AT(int32_t, a, 0x60) >> 12);
+    send_lift(4, cur_room(), c, 3, 0);
+}
+
+/* host: what this PC's own lift / carry / release means for the hold table */
+static void host_note(int kind, uint16_t room, const LiftKey *k)
+{
+    if (!mp_is_host()) return;
+    if (kind == 2) lf_refresh(s_hold, room, monsters_place_key(), k, 0, GetTickCount());
+    else lf_release(s_hold, room, monsters_place_key(), k, 0);
+}
+
+/* gone on this place: remembered (a later visitor of this place removes it too) and removed here */
+static void gone_here(const LiftKey *k, int fx, const char *why)
+{
+    uint8_t *a, *me = me_actor();
+    lf_gone_add(&s_gone, cur_room(), monsters_place_key(), k);
+    if (!(a = obj_by_key(k)) || (me && AT(uint8_t *, me, A_CARRIED) == a)) return;
+    carry_end(a, 0, 0, 0);
+    if (fx) remove_obj(a, why);
+    else {
+        mp_log("chests: object %u at %d,%d %s; removed here", k->chr, k->sx, k->sy, why);
+        ((ActorFn)RF4(RVA_Task_MarkForDestruction))(a);
+    }
+}
+
+static void carry_message(int from, int kind, const MazeChest *c, int n)
+{
+    uint8_t *a, *me = me_actor();
+    LiftKey k;
     int slot;
-    if (!c || (int16_t)c->chr <= 0 || !(a = crate_by_flag((int16_t)c->chr))) return;
+    if (!c || n < 1) return;
+    key_rec(&k, c);
+    if (kind == 7) { gone_here(&k, 1, "broke on another player's game"); return; }
+    if (kind == 8) {
+        int i;
+        for (i = 0; i < n; i++) { key_rec(&k, &c[i]); gone_here(&k, 0, "is gone on this place for the others"); }
+        return;
+    }
+    if (!(a = obj_by_key(&k)) || (me && AT(uint8_t *, me, A_CARRIED) == a)) return;
     if (kind == 4) {   /* in flight: drawn where the thrower's PC has it (parked: it cannot be picked up here) */
         int i = carry_of(a);
         /* only an existing carry: the pickup (kind 2) is reliable and comes first, and a flight message
-         * (unreliable) that arrives after the landing (kind 3, reliable) must not park the crate again,
-         * frozen in the air for good */
-        if (i < 0) return;
+         * (unreliable) that arrives after the landing (kind 3 / 7, reliable) must not park the object
+         * again, frozen in the air for good */
+        if (i < 0 || n < 3) return;
         s_carry[i].fly = 1;
-        s_carry[i].fx = (int32_t)c[0].x << 12;
-        s_carry[i].fy = (int32_t)c[0].y << 12;
-        s_carry[i].fz = (int32_t)c[1].x << 12;
-        s_carry[i].fd = (int32_t)c[1].y << 12;
+        s_carry[i].fx = (int32_t)c[1].x << 12;
+        s_carry[i].fy = (int32_t)c[1].y << 12;
+        s_carry[i].fz = (int32_t)c[2].x << 12;
+        s_carry[i].fd = (int32_t)c[2].y << 12;
         return;
     }
     if (kind == 2) {
+        if (carry_of(a) >= 0) return;   /* the carrier's repeat */
         slot = puppet_slot_of_player(from);
         if (slot < 1 || !puppet_actor(slot)) return;
         carry_start(a, slot);
-        mp_log("chests: player %d picked up crate (flag %d); shown above its head here", from + 1, (int16_t)c->chr);
-    } else {
-        carry_end(a, 1, (int32_t)c->x << 12, (int32_t)c->y << 12);
-        mp_log("chests: player %d put crate (flag %d) down at %d,%d", from + 1, (int16_t)c->chr, c->x, c->y);
+        mp_log("chests: player %d carries object %u (spawn %d,%d); drawn in its hands here", from + 1, k.chr, k.sx, k.sy);
+    } else if (kind == 3 && n >= 2) {
+        carry_end(a, 1, (int32_t)c[1].x << 12, (int32_t)c[1].y << 12);
+        mp_log("chests: player %d put object %u (spawn %d,%d) down at %d,%d", from + 1, k.chr, k.sx, k.sy, c[1].x, c[1].y);
     }
 }
 
-/* every frame: what this PC's player carries; puppets that went away let go of their crates */
+/* host: the hold table follows every player's lift messages, on any room */
+static void host_message(int from, const MsgChests *m, int n)
+{
+    LiftKey k;
+    MazeChest r[2];
+    int ok;
+    if (!mp_is_host() || from < 1 || from > 3 || n < 1) return;
+    key_rec(&k, &m->c[0]);
+    switch (m->kind) {
+    case 2:
+        if (!lf_refresh(s_hold, m->room, m->place, &k, from, GetTickCount()))
+            mp_log("chests: player %d lifted object %u (spawn %d,%d) that player %d holds", from + 1, k.chr, k.sx, k.sy,
+                   lf_holder(s_hold, m->room, m->place, &k, GetTickCount()) + 1);
+        break;
+    case 3: case 7: case 9:
+        lf_release(s_hold, m->room, m->place, &k, from);
+        break;
+    case 5:
+        ok = lf_claim(s_hold, m->room, m->place, &k, from, GetTickCount());
+        r[0] = m->c[0];
+        r[1].chr = (uint16_t)from; r[1].x = (int16_t)(ok == 1); r[1].y = 0;
+        send_lift(6, m->room, r, 2, 1);
+        mp_log("chests: player %d may %slift object %u (spawn %d,%d)", from + 1, ok == 1 ? "" : "not ", k.chr, k.sx, k.sy);
+        break;
+    }
+}
+
+/* the press of this PC's player lifted (or would lift) a liftable object: E8 at +0x1663FB in
+ * WorldObject_OnBreakDropLoot, reached only once the game's own gates passed */
+static void __fastcall lift_hook(void *pl, void *target)
+{
+    typedef void (__fastcall *PickFn)(void *, void *);
+    PickFn orig = (PickFn)RF4(RVA_Player_PickUpOrCarry);
+    uint8_t *t = (uint8_t *)target;
+    int i = -1, r;
+    __try {
+        if (s_liftOk && mp_others_present() && mp_world_ready() && pl == (void *)me_actor() && t) i = slot_of(t);
+        if (i >= 0 && !s_obj[i].lift) i = -1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { i = -1; }
+    if (i < 0) { orig(pl, target); return; }
+    if (carry_of(t) >= 0) { hud_toast("Someone else is carrying that"); return; }
+    if (mp_is_host()) {
+        r = lf_claim(s_hold, cur_room(), monsters_place_key(), &s_obj[i].k, 0, GetTickCount());
+        if (r != 1) { hud_toast("Someone else is carrying that"); return; }
+        orig(pl, target);
+        if (AT(uint8_t *, pl, A_CARRIED) != t) lf_release(s_hold, cur_room(), monsters_place_key(), &s_obj[i].k, 0);
+        return;
+    }
+    if (s_claim.active) return;   /* one claim at a time; the press is used up */
+    memset(&s_claim, 0, sizeof s_claim);
+    s_claim.active = 1;
+    s_claim.actor = t;
+    s_claim.k = s_obj[i].k;
+    s_claim.room = cur_room();
+    s_claim.sentAt = s_tick;
+    send_key(5, s_claim.room, &s_claim.k, 1);
+}
+
+/* guest: the host's answer */
+static void grant_message(const MsgChests *m, int n)
+{
+    LiftKey k;
+    if (n < 2 || m->c[1].chr != (uint16_t)mp_player_index() || !s_claim.active || s_claim.granted) return;
+    key_rec(&k, &m->c[0]);
+    if (!lf_key_eq(&k, &s_claim.k) || m->room != s_claim.room) return;
+    if (m->c[1].x) { s_claim.granted = 1; s_claim.grantedAt = s_tick; }
+    else { s_claim.active = 0; hud_toast("Someone else is carrying that"); }
+}
+
+/* guest: a granted lift, from the tick, under the gates WorldObject_OnBreakDropLoot checks (player tick
+ * Player_TickIdle / Player_TickMovementStep / Player_TickMounted, target not busy, cooldown clear,
+ * nothing held, not in the air) and while the object still rests within reach */
+static void claim_tick(void)
+{
+    uint8_t *p = me_actor(), *a = s_claim.actor, *pt, *inner, *st;
+    void *tk;
+    int ok = 0;
+    if (!s_claim.active) return;
+    if (!s_claim.granted) {
+        if (s_tick - s_claim.sentAt > LIFT_REPLY_WAIT) { s_claim.active = 0; hud_toast("No answer from the host - try again"); }
+        return;
+    }
+    if (a && p && !dying(a) && carry_of(a) < 0 && slot_of(a) >= 0 && cur_room() == s_claim.room
+        && !RF4V(void *, RVA_g_currentScene) && !(RF4V(uint32_t, RVA_g_globalGameStateFlags) & (GSF_NO_WORLD | GSF_FADE | GSF_FIELD_MENU))
+        && (pt = AT(uint8_t *, p, 0)) != NULL && (inner = AT(uint8_t *, p, A_INNER)) != NULL && (st = AT(uint8_t *, p, A_STATS)) != NULL
+        && !AT(uint16_t, st, ST_HELD) && !inner[IN_COOLDOWN] && !(AT(uint32_t, p, A_STATUS) & SF_AIRBORNE)) {
+        int32_t dx = AT(int32_t, a, 0x58) - AT(int32_t, p, 0x58), dy = AT(int32_t, a, 0x5C) - AT(int32_t, p, 0x5C);
+        tk = AT(void *, pt, T_TICK);
+        ok = (tk == RF4(RVA_Player_TickIdle) || tk == RF4(RVA_Player_TickMovementStep) || tk == RF4(RVA_Player_TickMounted))
+            && dx >= -LIFT_RANGE && dx <= LIFT_RANGE && dy >= -LIFT_RANGE && dy <= LIFT_RANGE
+            && !((int (__fastcall *)(void *))RF4(RVA_Npc_IsBusyOrInaccessible))(a);
+    }
+    if (ok) {
+        s_claim.active = 0;
+        if (AT(uint32_t, a, A_STATUS) & SF_F9CRATE) {   /* what the game does first for an f9 crate */
+            ((void (__fastcall *)(uint32_t, int32_t, int32_t, float))RF4(RVA_Sfx_PlayAtWorldPos))(SFX_CHEST,
+                AT(int32_t, a, 0x58), AT(int32_t, a, 0x5C), 1.0f);
+            AT(uint32_t, a, A_FLAGS568) |= 0x80000;
+        }
+        ((void (__fastcall *)(void *, void *))RF4(RVA_Player_PickUpOrCarry))(p, a);
+        if (AT(uint8_t *, p, A_CARRIED) == a) mp_log("chests: lifted object %u (spawn %d,%d)", s_claim.k.chr, s_claim.k.sx, s_claim.k.sy);
+        else send_key(9, s_claim.room, &s_claim.k, 1);
+    } else if (s_tick - s_claim.grantedAt > LIFT_GRANT_WAIT) {
+        s_claim.active = 0;
+        send_key(9, s_claim.room, &s_claim.k, 1);
+        mp_log("chests: granted lift of object %u (spawn %d,%d) not possible any more; released", s_claim.k.chr, s_claim.k.sx, s_claim.k.sy);
+    }
+}
+
+/* every frame: what this PC's player carries; puppets that went away let go of their objects */
 static void carry_tick(void)
 {
-    uint8_t *me = RF4V(uint8_t *, RVA_g_playerActor), *held = me ? AT(uint8_t *, me, A_CARRIED) : NULL;
+    uint8_t *me = me_actor(), *held = me ? AT(uint8_t *, me, A_CARRIED) : NULL;
+    uint16_t room = cur_room();
     int i;
-    if (held && held != s_myCrate && AT(uint32_t, held, A_CHAR) == CHAR_TREASURE && (AT(uint32_t, held, A_STATUS) & SF_CARRY)
-        && slot_of(held) >= 0) {
+    if (s_lost.pending) {   /* destroyed while followed (its destroy wrapper said so) */
+        s_lost.pending = 0;
+        if (s_lost.held) {   /* still in the hands: out of this world (a room change), back where it stood elsewhere */
+            send_rest(s_lost.room, &s_lost.k, (int32_t)s_lost.k.sx << 12, (int32_t)s_lost.k.sy << 12);
+            mp_log("chests: carried object %u (spawn %d,%d) went with a room change; back at its spot for the others", s_lost.k.chr, s_lost.k.sx, s_lost.k.sy);
+        } else {
+            send_key(7, s_lost.room, &s_lost.k, 1);
+            if (s_lost.room == room) lf_gone_add(&s_gone, room, monsters_place_key(), &s_lost.k);
+        }
+        host_note(3, s_lost.room, &s_lost.k);
+    }
+    if (held && held != s_myCrate && (i = slot_of(held)) >= 0 && s_obj[i].lift) {
         s_myCrate = held;
-        s_myCrateFlag = AT(int16_t, AT(uint8_t *, held, A_STATS), ST_FLAG);
-        send_carry(2, s_myCrateFlag, 0, 0);
+        s_myKey = s_obj[i].k;
+        s_myRoom = room;
+        s_myAt = GetTickCount();
+        send_key(2, room, &s_myKey, 1);
+        host_note(2, room, &s_myKey);
+    } else if (s_myCrate && held == s_myCrate) {
+        if (GetTickCount() - s_myAt >= LF_REFRESH) {   /* still carrying: for late joiners and the host's hold */
+            s_myAt = GetTickCount();
+            send_key(2, room, &s_myKey, 1);   /* reliable: ordered with the end (kind 3 / 7), so a repeat never re-parks it */
+            host_note(2, room, &s_myKey);
+        }
     } else if (s_myCrate && held != s_myCrate) {
-        /* out of the hands: thrown or set down; followed until it rests */
+        /* out of the hands: thrown or set down; followed until it rests or breaks */
         s_flyCrate = s_myCrate;
-        s_flyFlag = s_myCrateFlag;
+        s_flyKey = s_myKey;
+        s_flyFlag = AT(int16_t, AT(uint8_t *, s_myCrate, A_STATS), ST_FLAG);
         s_flyFrames = s_flyStill = 0;
         memset(s_flyLast, 0, sizeof s_flyLast);
         s_myCrate = NULL;
     }
     if (s_flyCrate) {
         uint8_t *a = s_flyCrate;
-        if (held == a || dying(a) || flag_set(s_flyFlag)) s_flyCrate = NULL;   /* caught again / broken: its flag tells the others */
-        else {
+        if (held == a) s_flyCrate = NULL;   /* caught again: carry_tick follows it as carried */
+        else if (dying(a) || (s_flyFlag > 0 && flag_set(s_flyFlag))) {   /* broke where it landed */
+            send_key(7, room, &s_flyKey, 1);
+            lf_gone_add(&s_gone, room, monsters_place_key(), &s_flyKey);
+            host_note(7, room, &s_flyKey);
+            s_flyCrate = NULL;
+        } else {
             int32_t now[3];
             now[0] = AT(int32_t, a, 0x58); now[1] = AT(int32_t, a, 0x5C); now[2] = AT(int32_t, a, 0x50);
             s_flyStill = s_flyFrames && !memcmp(now, s_flyLast, sizeof now) ? s_flyStill + 1 : 0;
             memcpy(s_flyLast, now, sizeof now);
             s_flyFrames++;
             if (s_flyStill >= 6 || s_flyFrames > 300) {   /* resting whole: put it down there for the others */
-                send_carry(3, s_flyFlag, now[0], now[1]);
+                send_rest(room, &s_flyKey, now[0], now[1]);
+                host_note(3, room, &s_flyKey);
                 s_flyCrate = NULL;
-            } else if (!(s_flyFrames & 1)) send_flight(s_flyFlag, a);
+            } else if (!(s_flyFrames & 1)) send_flight(&s_flyKey, a);
         }
     }
-    for (i = 0; i < CARRY_MAX; i++)
-        if (s_carry[i].actor && !puppet_actor(s_carry[i].slot)) carry_end(s_carry[i].actor, 0, 0, 0);
+    for (i = 0; i < CARRY_MAX; i++)   /* the carrier went away: back where it stood before the lift */
+        if (s_carry[i].actor && !puppet_actor(s_carry[i].slot)) {
+            mp_log("chests: the player carrying an object is gone; it is back at its spot here");
+            carry_end(s_carry[i].actor, 1, s_carry[i].ox, s_carry[i].oy);
+        }
+}
+
+/* every 6 frames: the place's gone list to the room (the place authority; with no authority, everyone
+ * who has one), so a player who arrives later removes what it spawned again */
+static void gone_tick(void)
+{
+    MazeChest c[MAZE_MAX];
+    int from = -1, role = monsters_place_role(&from), i, n;
+    lf_gone_place(&s_gone, cur_room(), monsters_place_key());
+    if (!s_gone.n || role == 2 || GetTickCount() - s_goneSentAt < 3000) return;
+    s_goneSentAt = GetTickCount();
+    for (i = s_gone.n > MAZE_MAX ? s_gone.n - MAZE_MAX : 0, n = 0; i < s_gone.n; i++) rec_key(&c[n++], &s_gone.k[i]);
+    send_lift(8, cur_room(), c, n, 0);
 }
 
 static void carry_reset(void)
@@ -520,6 +804,17 @@ static void carry_reset(void)
     for (i = 0; i < CARRY_MAX; i++) if (s_carry[i].actor) carry_end(s_carry[i].actor, 0, 0, 0);
     s_myCrate = NULL;
     s_flyCrate = NULL;
+    s_lost.pending = 0;
+    memset(&s_claim, 0, sizeof s_claim);
+    memset(s_hold, 0, sizeof s_hold);
+    s_gone.n = 0;
+}
+
+/* host: a guest left the session (world_player_left): what it held is free */
+void chests_player_left(int peer)
+{
+    int n = lf_drop_player(s_hold, peer);
+    if (n) mp_log("chests: player %d left; %d held object(s) free again", peer + 1, n);
 }
 
 void chests_on_message(int from, const uint8_t *msg, int len)
@@ -529,8 +824,16 @@ void chests_on_message(int from, const uint8_t *msg, int len)
     if (!s_ok || len < (int)offsetof(MsgChests, c) || !mp_world_ready()) return;
     n = m->n > MAZE_MAX ? MAZE_MAX : m->n;
     if (len < (int)(offsetof(MsgChests, c) + sizeof(MazeChest) * n)) return;
-    if (m->room != RF4V(uint16_t, RVA_g_currentRoomId)) return;
-    if (m->kind == 2 || m->kind == 3 || (m->kind == 4 && n >= 2)) { __try { carry_message(from, m->kind, n ? &m->c[0] : NULL); } __except (EXCEPTION_EXECUTE_HANDLER) {} return; }
+    if (m->kind >= 2 && m->kind <= 9) {
+        __try {
+            if (mp_is_host()) host_message(from, m, n);   /* any room: the host decides every lift */
+            if (m->kind == 6 && !mp_is_host()) grant_message(m, n);
+            if (m->room == cur_room() && m->place == monsters_place_key() && m->kind != 5 && m->kind != 6 && m->kind != 9)
+                carry_message(from, m->kind, m->c, n);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        return;
+    }
+    if (m->room != cur_room()) return;
     if (!s_place || m->place != s_place) return;
     __try {
         if (m->kind == 0) {
@@ -577,6 +880,15 @@ int chests_install(void)
            & hook_call(SITE_OPEN, RVA_WorldObject_OnBreakDropLoot, (void *)open_hook);
     s_ok = ok;
     mp_log(ok ? "chests: installed" : "chests: not installed (unexpected code bytes); chests and crates are not shared live");
+    if (ok) {   /* liftable objects: the theatre tables and chairs (types 64..66 share one init) and the lift */
+        uint64_t e3 = (uint64_t)RF4(RVA_InitTheatre), w3 = (uint64_t)init_theatre;
+        int t;
+        s_liftOk = hook_call(RVA_LiftSite, RVA_Player_PickUpOrCarry, (void *)lift_hook);
+        for (t = 64; t <= 66; t++)
+            if (!patch_bytes(RVA_g_mapObjTypeInitTable + 8u * (uint32_t)t, (const uint8_t *)&e3, (const uint8_t *)&w3, 8, "map object init 64..66 (theatre furniture)"))
+                mp_log("chests: map object type %d not wrapped; those theatre pieces are not shared while carried", t);
+        if (!s_liftOk) mp_log("chests: lift site not hooked; lifting crates is not arbitrated");
+    }
     return ok;
 }
 
@@ -585,9 +897,10 @@ void chests_tick(void)
     uint8_t *me;
     int i;
     if (!s_ok || !mp_world_ready() || !mp_others_present()) { if (s_ok) carry_reset(); return; }
-    __try { carry_tick(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    __try { carry_tick(); if (!mp_is_host()) claim_tick(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     if (++s_tick % 6) return;
     maze_tick();
+    __try { gone_tick(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     me = RF4V(uint8_t *, RVA_g_playerActor);
     for (i = 0; i < MAX_OBJ; i++) {
         uint8_t *a = s_obj[i].actor;

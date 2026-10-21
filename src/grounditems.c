@@ -93,6 +93,7 @@ static const struct { uint32_t site; const char *what; } s_dropSite[] = {
     { 0x167F68, "hand overflow" }, { 0x167FAF, "hand overflow" },          /* Actor_ReconcileHeldAndEquipSlots (bag full) */
     { 0x1722AC, "hand swap" },                                              /* Player_AttachHeldItem: the old held stack */
     { 0x1E3CD6, "shearing" },               { 0x1E3F27, "shearing" },       /* Monster_ShearWoolyOnHit_111_176 */
+    { 0x21B0E1, "broken furniture" },       { 0x21B16A, "broken furniture" }, /* op 590 BreakFurniture: its Lumber and Material Stone */
 };
 
 /* ---------------------------------------------------------------- offsets */
@@ -1294,6 +1295,9 @@ static void flight_tick(void)
 #define GI_RVA_PickUpHostObjectSite 0x21AFEC   /* E8 Player_PickUpOrCarry in Script_VMOp_PlayerPickupSceneObject1Tile (op 589) */
 #define GI_RVA_str_furniture        0x4E5528   /* "furniture": the furniture actor's task name */
 #define GI_RVA_FurnitureTick        0x191A60   /* the furniture actor's resting tick (writes its record) */
+#define GI_RVA_SceneActionTable     0x4DB790   /* g_sceneActionHandlerTable: 702 x handler(ctx, vm) */
+#define GI_OP_BREAK_FURNITURE       590
+#define GI_RVA_Op_BreakFurniture    0x21B000   /* Script_VMOp_DropQuestBoxItems1022And1023AndDestroy: op 590 BreakFurniture (ctx +32 = the piece) */
 #define FURN_SLOTS      64
 #define FURN_SLOT_OFF   560        /* u16 registry slot */
 #define FURN_PARK_MAX   8
@@ -1531,6 +1535,27 @@ static void __fastcall furn_pick_hook(void *pl, void *target)
         furn_msg(&m, GI_FURN_CLAIM, k);
         mp_ground_send(0, &m, sizeof m);
     }
+}
+
+/* op 590 BreakFurniture (the furniture menu's "Break it": puff, one Lumber and one Material Stone, the
+ * registry record cleared, the actor destroyed). A piece another player carries is not broken here: its
+ * actor is parked on this PC, so only a menu opened before the lift reaches this ("Someone else is
+ * carrying that"). The two drops are shared drop sites (s_dropSite), so the materials exist once. */
+typedef char (__fastcall *ScriptOpFn)(void *ctx, void *vm);
+static char __fastcall furn_break_hook(void *ctx, void *vm)
+{
+    uint8_t *obj;
+    int k, h;
+    __try {
+        obj = ctx ? AT(uint8_t *, ctx, 32) : NULL;
+        if (s_ok && (s_active || s_paused) && obj && (k = furn_slot(obj)) >= 0
+            && (((h = s_fHolder[k]) != FURN_FREE && h != s_me) || park_of(obj) >= 0)) {
+            hud_toast("Someone else is carrying that");
+            mp_log("ground items: furniture slot %d is carried by player %d; not broken here", k, s_fHolder[k] + 1);
+            return 0;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return ((ScriptOpFn)RF4(GI_RVA_Op_BreakFurniture))(ctx, vm);
 }
 
 /* guest: a granted lift, from the tick once the menu has closed */
@@ -1883,8 +1908,15 @@ int grounditems_install(void)
     memset(s_fHolder, FURN_FREE, sizeof s_fHolder);
     s_fMine.slot = -1;
     if (!s_fOk) mp_log("ground items: furniture task name not found; carried furniture stays local");
-    else if (!hook_call(GI_RVA_PickUpHostObjectSite, GI_RVA_Player_PickUpOrCarry, (void *)furn_pick_hook))
-        mp_log("ground items: furniture lift (+%X) not hooked; lifts are told to the host after the fact", GI_RVA_PickUpHostObjectSite);
+    else {
+        static const uint8_t kBreak[10] = { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18 };
+        uint64_t want = (uint64_t)RF4(GI_RVA_Op_BreakFurniture), mine = (uint64_t)(void *)furn_break_hook;
+        if (!hook_call(GI_RVA_PickUpHostObjectSite, GI_RVA_Player_PickUpOrCarry, (void *)furn_pick_hook))
+            mp_log("ground items: furniture lift (+%X) not hooked; lifts are told to the host after the fact", GI_RVA_PickUpHostObjectSite);
+        if (memcmp(RF4(GI_RVA_Op_BreakFurniture), kBreak, sizeof kBreak)
+            || !patch_bytes(GI_RVA_SceneActionTable + 8u * GI_OP_BREAK_FURNITURE, (const uint8_t *)&want, (const uint8_t *)&mine, 8, "op 590 (break furniture guard)"))
+            mp_log("ground items: op 590 not wrapped; a piece another player carries can still be broken from a menu opened before");
+    }
     s_serial = GetTickCount() << 8;
     s_ok = 1;
     mp_log("ground items: installed (%d/%d drop sites)", n, (int)(sizeof s_dropSite / sizeof s_dropSite[0]));
