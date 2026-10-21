@@ -5,16 +5,22 @@
  *
  * It accepts the guest with RF4S.exe's identity and the mod build of build\rf4mpdriver.dll (the
  * version check of a real host; RF4MP_IGNORE_VERSION=1 lets a different build through), then sends
- * what a real host sends on connect: M_OPTIONS (BOT_OPTIONS hex, default 0x20D = gold, materials, sleep together, compost), an empty M_SHARELIST, M_SAVES (the
+ * what a real host sends on connect: M_OPTIONS (BOT_OPTIONS hex, default 0xB0B = a real host's
+ * defaults, options.c: shared gold, materials, supplies and bin, sleep together, solid players; friendly
+ * fire and killer loot off), an empty M_SHARELIST, M_SAVES (the
  * save folder packed, e.g. rf4mp\test_host\Rune Factory 4 Special) and M_HOSTSTATE {in the world,
  * slot file (default 3), that file's stamp}. It answers M_SAVESREQ with the folder and the state again,
- * logs M_LOADED (the slot the guest loaded) and the guest's player flags, and never sends a snapshot
+ * logs M_LOADED (the slot the guest loaded), the guest's player flags, a changed name, M_CHAT and
+ * M_EMOTE, and never sends a snapshot
  * (the guest stays unsynced and puts its character in place 300 frames after arriving).
  * Commands (BOT_CMD, default bot_cmd.txt in the current folder; read, then deleted), one per line:
  *   state W S      send M_HOSTSTATE in_world W, slot file S (-1 = none)
  *   touch          set the slot file's last-write time to now and send the new state, as a host save
  *                  does (the guest's copy is then older; it asks for the folder again at its title)
  *   text T         send M_TEXT T
+ *   chat T         send M_CHAT T from player 1 (the guest's chat log shows it; the guest is never synced
+ *                  here, so its own lines do not come back: mp.c sends chat only when synced)
+ *   emote N        send M_EMOTE icon N from player 1 (needs the host's puppet, so nothing shows here)
  *   quit */
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
@@ -27,6 +33,8 @@
 #include "savepack.h"
 #include "version.h"
 #include "sharedfiles.h"
+#include "chat.h"
+#include "emotes.h"
 
 static uint32_t s_stamp, s_size;
 static char     s_folder[MAX_PATH];
@@ -148,6 +156,20 @@ static int run_command(char *line, int peer)
         memcpy(msg + 1, t, n);
         msg[n + 1] = 0;
         if (peer > 0) net_send(peer, 1, msg, n + 2);
+    } else if (!strcmp(cmd, "chat")) {
+        uint8_t m[3 + CHAT_TEXT_BYTES];
+        int n;
+        const char *t = line + 4;
+        while (*t == ' ') t++;
+        n = (int)strcspn(t, "\r\n");
+        if (n > CHAT_TEXT_BYTES - 1) n = CHAT_TEXT_BYTES - 1;
+        m[0] = M_CHAT; m[1] = 0; m[2] = (uint8_t)n;
+        memcpy(m + 3, t, n);
+        if (peer > 0 && n > 0) { net_send(peer, 1, m, 3 + n); logf_("chat sent: %.*s", n, t); }
+    } else if (!strcmp(cmd, "emote") && sscanf(line, "%*s %d", &a) == 1 && a > 0 && a < 256) {
+        uint8_t m[3];
+        m[0] = M_EMOTE; m[1] = 0; m[2] = (uint8_t)a;
+        if (peer > 0) { net_send(peer, 1, m, sizeof m); logf_("emote %d sent", a); }
     } else logf_("unknown command: %s", line);
     return 1;
 }
@@ -171,7 +193,8 @@ int main(int argc, char **argv)
 {
     int port, secs, peer = -1, lastFlags = -1;
     const char *cmdPath = getenv("BOT_CMD") ? getenv("BOT_CMD") : "bot_cmd.txt";
-    uint32_t options = getenv("BOT_OPTIONS") ? (uint32_t)strtoul(getenv("BOT_OPTIONS"), NULL, 16) : 0x20D;
+    uint32_t options = getenv("BOT_OPTIONS") ? (uint32_t)strtoul(getenv("BOT_OPTIONS"), NULL, 16) : 0xB0B;   /* options.c's session defaults */
+    char lastName[24] = "";
     DWORD start;
     if (argc < 3) { printf("usage: bot_host <RF4S.exe> <save folder> [slot file] [port] [seconds]\n"); return 2; }
     if (!exe_identity(argv[1], &s_stamp, &s_size)) { printf("cannot read %s\n", argv[1]); return 2; }
@@ -228,7 +251,16 @@ int main(int argc, char **argv)
                 }
                 break;
             case M_NAME:
-                if (ev.len >= (int)sizeof(MsgName)) logf_("guest name: %.24s", ((MsgName *)ev.data)->name);
+                if (ev.len >= (int)sizeof(MsgName) && strncmp(lastName, ((MsgName *)ev.data)->name, sizeof lastName)) {
+                    memcpy(lastName, ((MsgName *)ev.data)->name, sizeof lastName);
+                    logf_("guest name: %.24s", lastName);
+                }
+                break;
+            case M_CHAT:
+                if (ev.len >= 3 && ev.len >= 3 + ev.data[2]) logf_("chat from player %d: %.*s", ev.peer + 1, ev.data[2], (const char *)ev.data + 3);
+                break;
+            case M_EMOTE:
+                if (ev.len >= 3) logf_("emote from player %d: icon %u", ev.peer + 1, ev.data[2]);
                 break;
             case M_PAYLOAD:
                 logf_("guest character upload (%d B)", ev.len);

@@ -149,6 +149,141 @@ static void join(side_t *g, int peer)
     CHECK(!ssx_need_full(g->c), "guest still needs full");
 }
 
+/* ---- per-byte own bits (ss_region_t ign_*): this PC's bits are never sent and never overwritten ----
+ * The real patterns: the difficulty word (k_gsfOwn: only 0x4000 Easy / 0x8000 Hard are shared) and
+ * game_flags (k_gameFlagsOwn: festival registers, zone-2 flag 99), plus the ign_off / ign_mask form. */
+enum { O_GSF, O_GFLAGS, O_RECS, O_N };
+static const ss_region_t TO[] = {
+    { "difficulty", 0x100, 0, SS_BITS,      0, 0, 0, 1, 0, 0,  4,   1, 0, 4,   0, 0,    k_gsfOwn },
+    { "game_flags", 0x200, 1, SS_BITS,      0, 0, 0, 1, 0, 16, 832, 1, 0, 832, 0, 0,    k_gameFlagsOwn },
+    { "recs",       0x300, 0, SS_HOST_WINS, 0, 0, 0, 1, 0, 0,  16,  1, 0, 4,   1, 0xF0, NULL },
+};
+static const uint32_t k_osize[O_N] = { 4, 832, 16 };
+
+typedef struct {
+    uint8_t img[0x400];
+    uint8_t gf[16 + 832];
+    uint8_t own[O_N][832];   /* this side's own bits as they must stay */
+    ss_ctx *c;
+} oside_t;
+
+static uint8_t *obytes(oside_t *s, int r) { return r == O_GSF ? s->img + 0x100 : r == O_GFLAGS ? s->gf + 16 : s->img + 0x300; }
+static uint8_t omask(int r, uint32_t k)
+{
+    return r == O_GSF ? k_gsfOwn[k] : r == O_GFLAGS ? k_gameFlagsOwn[k] : (k % 4 == 1 ? 0xF0 : 0);
+}
+
+static void oside_init(oside_t *s, int is_host, unsigned seed)
+{
+    int r;
+    uint32_t k;
+    memset(s, 0, sizeof *s);
+    setptr(s->img + 0x200, s->gf);
+    for (r = 0; r < O_N; r++)
+        for (k = 0; k < k_osize[r]; k++) obytes(s, r)[k] = (uint8_t)(seed * 31 + k * 7 + r);
+    s->c = ssx_create(is_host, s->img, TO, O_N, NULL, NULL);
+}
+
+static void own_save(oside_t *s)
+{
+    int r;
+    uint32_t k;
+    for (r = 0; r < O_N; r++) for (k = 0; k < k_osize[r]; k++) s->own[r][k] = obytes(s, r)[k] & omask(r, k);
+}
+
+/* g's shared bits equal h's, and both sides' own bits are what they saved */
+static int own_ok(oside_t *g, oside_t *h, const char *what)
+{
+    int r, ok = 1;
+    uint32_t k;
+    for (r = 0; r < O_N; r++)
+        for (k = 0; k < k_osize[r]; k++) {
+            uint8_t m = omask(r, k), gv = obytes(g, r)[k], hv = obytes(h, r)[k];
+            if ((gv & ~m) != (hv & ~m) || (gv & m) != g->own[r][k] || (hv & m) != h->own[r][k]) {
+                printf("  %s: %s byte %u: guest %02X host %02X own %02X\n", what, TO[r].name, k, gv, hv, m);
+                ok = 0;
+                break;
+            }
+        }
+    return ok;
+}
+
+static int opump(oside_t *h, oside_t *g1, oside_t *g2)
+{
+    int r, n, moved = 1, rounds = 0;
+    for (r = 0; r < 20 && moved; r++) {
+        moved = 0;
+        if ((n = ssx_collect_for_peer(g1->c, 0, buf, sizeof buf)) > 0) { moved++; ssx_apply_from_peer(h->c, 0, buf, n); }
+        if ((n = ssx_collect_for_peer(g2->c, 0, buf, sizeof buf)) > 0) { moved++; ssx_apply_from_peer(h->c, 1, buf, n); }
+        if ((n = ssx_collect_for_peer(h->c, 0, buf, sizeof buf)) > 0) { moved++; ssx_apply_from_peer(g1->c, 0, buf, n); }
+        if ((n = ssx_collect_for_peer(h->c, 1, buf, sizeof buf)) > 0) { moved++; ssx_apply_from_peer(g2->c, 0, buf, n); }
+        if (moved) rounds++;
+    }
+    return rounds;
+}
+
+static void ojoin(oside_t *h, oside_t *g, int peer)
+{
+    int n;
+    ssx_peer_join(h->c, peer);
+    n = ssx_full_snapshot_for_peer(h->c, peer, buf, sizeof buf);
+    CHECK(n > 0 && ssx_apply_from_peer(g->c, 0, buf, n) == 0, "own bits: full for peer %d", peer);
+}
+
+static void test_own_bits(void)
+{
+    static oside_t h, g1, g2;
+    int n;
+    CHECK(k_gameFlagsOwn[524] == 0x08 && k_gsfOwn[1] == 0x3F, "own patterns as documented (flag 99, difficulty bits)");
+    oside_init(&h, 1, 1); oside_init(&g1, 0, 2); oside_init(&g2, 0, 3);
+    CHECK(h.c && g1.c && g2.c, "own bits: create");
+    if (!h.c || !g1.c || !g2.c) return;
+    /* Easy on the host, Hard plus other state bits on the guests */
+    h.img[0x101] = 0x4C; g1.img[0x101] = 0x83; g2.img[0x101] = 0x8F;
+    own_save(&h); own_save(&g1); own_save(&g2);
+
+    /* a full snapshot carries the shared bits only */
+    ojoin(&h, &g1, 0); ojoin(&h, &g2, 1);
+    CHECK(own_ok(&g1, &h, "full") && own_ok(&g2, &h, "full"), "own bits survive the full snapshot");
+    CHECK((g1.img[0x101] & 0xC0) == 0x40 && (g1.img[0x101] & 0x3F) == 0x03, "difficulty from the host, state bits kept (%02X)", g1.img[0x101]);
+    CHECK(opump(&h, &g1, &g2) == 0, "own bits: quiet after the full");
+
+    /* own bits change on every PC: nothing is sent */
+    g1.img[0x100] ^= 0xFF; g1.img[0x101] ^= 0x3F; g1.gf[16 + 524] ^= 0x08; g1.gf[16 + 150] ^= 0xFE; g1.img[0x305] ^= 0xF0;
+    h.img[0x103] ^= 0xFF; h.gf[16 + 139] ^= 0x07; h.img[0x301] ^= 0xF0;
+    g2.gf[16 + 153] ^= 0x7F;
+    own_save(&h); own_save(&g1); own_save(&g2);
+    CHECK(ssx_collect_for_peer(g1.c, 0, buf, sizeof buf) == 0, "guest's own bits are not sent");
+    CHECK(ssx_collect_for_peer(g2.c, 0, buf, sizeof buf) == 0, "guest's own bits are not sent (g2)");
+    CHECK(ssx_collect_for_peer(h.c, 0, buf, sizeof buf) == 0 && ssx_collect_for_peer(h.c, 1, buf, sizeof buf) == 0,
+          "host's own bits are not sent");
+
+    /* shared bits in the same bytes as own ones: G1 picks Normal->Hard and sets flag bits beside flag 99 */
+    g1.img[0x101] = (uint8_t)((g1.img[0x101] & 0x3F) | 0x80);
+    g1.gf[16 + 524] ^= 0x01; g1.gf[16 + 524] ^= 0x80; g1.gf[16 + 200] ^= 0x10;
+    g1.img[0x305] ^= 0x0F;                                  /* shared low nibble beside an own high one */
+    g1.img[0x306] = 0x5A;
+    opump(&h, &g1, &g2);
+    CHECK(own_ok(&g1, &h, "guest edit") && own_ok(&g2, &h, "guest edit (g2)"), "guest's shared bits arrive, own bits untouched");
+    CHECK((h.img[0x101] & 0xC0) == 0x80 && (g2.img[0x101] & 0xC0) == 0x80, "Hard reached host and g2");
+
+    /* the host's shared change, every PC's own bits differ */
+    h.img[0x101] &= 0x3F;                                   /* Normal */
+    h.gf[16 + 138] ^= 0x01; h.gf[16 + 524] ^= 0x04;         /* bit 0 of 138 and bit 2 of 524 are shared */
+    h.img[0x301] ^= 0x0F; h.img[0x30C] = 0x77;
+    opump(&h, &g1, &g2);
+    CHECK(own_ok(&g1, &h, "host edit") && own_ok(&g2, &h, "host edit (g2)"), "host's shared bits arrive, own bits untouched");
+
+    /* a later full (a resync) still keeps the guest's own bits */
+    g2.gf[16 + 524] ^= 0x08; own_save(&g2);
+    ssx_peer_leave(h.c, 1);
+    ojoin(&h, &g2, 1);
+    CHECK(own_ok(&g2, &h, "resync"), "own bits survive a second full");
+    n = opump(&h, &g1, &g2);
+    CHECK(n == 0, "own bits: quiet at the end (%d rounds)", n);
+    ssx_destroy(h.c); ssx_destroy(g1.c); ssx_destroy(g2.c);
+}
+
 int main(void)
 {
     int n, before;
@@ -357,6 +492,61 @@ int main(void)
         CHECK(all_same("split"), "split convergence");
     }
 
+    /* 16b. rejoin: G1 leaves (its world goes back to the title) and joins again, twice. The host's
+     * message count for it keeps running across the leave, the new full restarts G1's count there,
+     * so nothing afterwards is taken for a crossing message. */
+    {
+        int cycle;
+        for (cycle = 0; cycle < 2; cycle++) {
+            int echoes, conflicts;
+            ssx_peer_leave(H.c, 0);
+            ssx_reset(G1.c);
+            CHECK(ssx_collect_for_peer(H.c, 0, buf, sizeof buf) < 0, "no deltas for a guest that left");
+            slot(&H, 8)[0] = (uint8_t)(0x70 + cycle);          /* changes while G1 is away */
+            seed_world(&G1, 55 + cycle);                       /* G1's own world in the meantime */
+            pump();
+            join(&G1, 0);
+            CHECK(all_same("rejoin"), "rejoin convergence (cycle %d)", cycle);
+            echoes = (int)ssx_stats(H.c)->echoes;
+            conflicts = (int)ssx_stats(H.c)->conflicts;
+            slot(&H, 8)[1] = (uint8_t)(0x80 + cycle);          /* host delta, applied by G1 ... */
+            pump();
+            slot(&G1, 8)[2] = (uint8_t)(0x90 + cycle);         /* ... before G1's own edit */
+            gold(&G1)[3] += 1;
+            pump();
+            CHECK((int)ssx_stats(H.c)->echoes == echoes, "rejoin: no crossing (%u echoes, had %d)", ssx_stats(H.c)->echoes, echoes);
+            CHECK((int)ssx_stats(H.c)->conflicts == conflicts, "rejoin: no conflict");
+            CHECK(slot(&H, 8)[2] == 0x90 + cycle && slot(&G2, 8)[2] == 0x90 + cycle, "rejoin: G1's edit accepted");
+            CHECK(all_same("after rejoin"), "after-rejoin convergence (cycle %d)", cycle);
+        }
+    }
+
+    /* 16c. a full snapshot while a region is paused on the guest (scene weather, mp.c): the guest keeps
+     * its own value and sends nothing for it, the rest of the full applies, and when the pause ends the
+     * guest goes back to the host's value from that full. */
+    {
+        uint32_t restored;
+        ssx_set_region_paused(G1.c, R_WEATHER, 1);
+        memset(G1.weather + 0x38, 0x5C, 4);                   /* the scene's weather on G1 */
+        memset(H.weather + 0x38, 0x24, 4);
+        pump();
+        CHECK(G1.weather[0x38] == 0x5C && G2.weather[0x38] == 0x24, "paused: G1 keeps its scene weather");
+        ssx_peer_leave(H.c, 0);
+        ssx_reset(G1.c);
+        slot(&H, 9)[0] = 0x3C;
+        join(&G1, 0);                                          /* the full arrives during the scene */
+        CHECK(G1.weather[0x38] == 0x5C, "paused: a full leaves the paused region alone");
+        CHECK(slot(&G1, 9)[0] == 0x3C, "paused: the rest of the full applies");
+        restored = ssx_stats(G1.c)->restored;
+        CHECK(ssx_collect_for_peer(G1.c, 0, buf, sizeof buf) == 0, "paused: G1 sends nothing");
+        pump();                                                /* slot 9 still goes to G2 */
+        CHECK(G1.weather[0x38] == 0x5C && ssx_stats(G1.c)->restored == restored, "paused: not restored");
+        ssx_set_region_paused(G1.c, R_WEATHER, 0);
+        pump();
+        CHECK(G1.weather[0x38] == 0x24 && ssx_stats(G1.c)->restored > restored, "unpaused: the host's weather is back");
+        CHECK(all_same("pause"), "pause convergence");
+    }
+
     /* 17. the real catalogue validates and runs on a fake image */
     {
         size_t sz = 0xEA0000;
@@ -393,6 +583,8 @@ int main(void)
         ssx_destroy(a); ssx_destroy(b);
         free(ia); free(ib);
     }
+
+    test_own_bits();
 
     /* global API smoke test */
     {
