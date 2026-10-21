@@ -86,6 +86,9 @@ void events_chain_release(void);    /* this player gives its town event up: the 
  * the inn's bed): a bed the player chose, which the player may leave again while it waits for the others */
 int  events_bed_scene(const void *vm);
 
+/* chat.c: this PC's player is held in the festival lobby (a Volkanon scene waiting at op 559) */
+int  events_lobby_waiting(void);
+
 /* mp.c: the room player i is in (-1 when unknown); the host's festival lobby counts who is on its map */
 int  mp_player_room(int i);
 

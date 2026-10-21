@@ -10,7 +10,9 @@
  * When the panel is closed, the hook draws only the HUD (hud.cpp: name tags, player list, toasts,
  * the chat log), and only when hud_wants_frame() says there is something to show; otherwise it just
  * calls the original.
- * Chat (chat.c): T in the field opens a one-line chat box. The T key-down is swallowed in the
+ * While the panel is open the HUD's status line, player list, chat and messages can be dragged with the
+ * mouse (hud.cpp layout mode; the "UI" tab resets them).
+ * Chat (chat.c): T in the field (or waiting in bed / the festival lobby) opens a one-line chat box. The T key-down is swallowed in the
  * SDL_PollEvent hook (the game never sees it); while the box is open the keyboard events go to ImGui
  * only and mp.c clears the pad block, as for the panel. Enter sends, Escape cancels; the box then
  * keeps the keyboard until Enter, Escape and T are released, so the game does not see their key-up
@@ -353,6 +355,12 @@ static void draw_ui_tab(void)
     }
     if (ImGui::Button("Reset sizes")) for (i = 0; i < UI_COUNT; i++) options_set_ui(i, 100);
     ImGui::TextDisabled("Ctrl+click a slider to type a value.");
+    ImGui::Separator();
+    /* hud.cpp: while this panel is open the pieces show frames and follow the mouse; kept in [ui] *_pos */
+    ImGui::TextUnformatted("While this window is open, drag the status line, the player list,");
+    ImGui::TextUnformatted("the chat and the messages with the mouse to move them.");
+    if (ImGui::Button("Reset positions")) options_reset_ui_pos();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Everything back to its first place.");
 }
 
 /* At most CHAT_MAX_CHARS characters: whatever is typed past that is cut again. */
@@ -375,13 +383,12 @@ static void chat_close(void)
     InterlockedExchange(&s_chat, 2);
 }
 
-/* The chat box: lower left, under the chat log (hud.cpp draws it ending at 80% of the height). */
+/* The chat box: under the chat log, where hud.cpp placed the chat this frame (lower left unless moved) */
 static void draw_chat_box(void)
 {
-    ImGuiIO &io = ImGui::GetIO();
-    float w = io.DisplaySize.x * 0.45f, fs = ImGui::GetFontSize();
-    if (w < fs * 20) w = fs * 20;
-    ImGui::SetNextWindowPos(ImVec2(fs * 0.6f, io.DisplaySize.y * 0.81f), ImGuiCond_Always);
+    float x, y, w;
+    hud_chat_box(&x, &y, &w);
+    ImGui::SetNextWindowPos(ImVec2(x, y), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(w, 0), ImGuiCond_Always);
     ImGui::SetNextWindowBgAlpha(0.75f);
     if (ImGui::Begin("##chatbox", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings
@@ -406,7 +413,7 @@ static void draw_chat_tab(void)
     float fs = ImGui::GetFontSize();
     int n = chat_count(), i;
     if (!chat_active()) ImGui::TextDisabled("Nobody to talk to yet: chat needs another player in the session.");
-    else ImGui::TextDisabled("T in the field opens the chat box. Every other player sees your messages.");
+    else ImGui::TextDisabled("T opens the chat box (in the field, in bed waiting for the others, in the festival lobby).\nEvery other player sees your messages.");
     if (ImGui::BeginChild("##chatlog", ImVec2(fs * 30, fs * 14), ImGuiChildFlags_Borders)) {
         ImGui::PushTextWrapPos(0.0f);
         for (i = n - 1; i >= 0; i--) {

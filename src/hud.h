@@ -33,7 +33,9 @@ void hud_tick(void);
 
 /* overlay.cpp */
 int  hud_wants_frame(void);   /* anything to draw this frame? (cheap; no ImGui calls) */
-void hud_draw(void);          /* inside an ImGui frame: background draw list only, no windows */
+void hud_draw(void);          /* inside an ImGui frame: background draw list only, no windows; while the
+                                 F9 panel is open it also moves the status, list, chat and messages by mouse */
+void hud_chat_box(float *x, float *y, float *w);   /* where the chat box goes (upper-left, width), set by hud_draw */
 
 /* overlay.cpp provides: text that will be drawn (names, toasts, map names, panel rows). Characters the
  * font atlas lacks are added before the next frame from the Windows fonts that have them (any thread). */

@@ -39,3 +39,11 @@ void options_set_model(int char_id);
 enum { UI_MENU_SIZE, UI_HUD_SIZE, UI_COUNT };
 int  options_ui(int which);
 void options_set_ui(int which, int percent);
+
+/* this PC's HUD positions (rf4mp.ini [ui] status_pos / list_pos / chat_pos / toast_pos = "x,y": the
+ * piece's anchor as fractions of the game image, uilayout.h), dragged with the mouse while the F9 panel
+ * is open (hud.cpp). Unset = the piece's default place. */
+enum { UIP_STATUS, UIP_LIST, UIP_CHAT, UIP_TOASTS, UIP_COUNT };
+int  options_ui_pos(int which, float *fx, float *fy);    /* 1 = set (fx, fy written), 0 = the default place */
+void options_set_ui_pos(int which, float fx, float fy);  /* kept in the ini */
+void options_reset_ui_pos(void);                         /* every piece back to its default place */

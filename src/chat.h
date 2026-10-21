@@ -20,7 +20,8 @@ typedef struct {
 } ChatLine;
 
 int  chat_active(void);           /* someone to talk to (a session with another synced player, or mode=local) */
-int  chat_input_free(void);       /* T may open the chat box: in the field, no menu, talk or event */
+int  chat_input_free(void);       /* T may open the chat box: in the field, no menu, talk or event; or chat_waiting */
+int  chat_waiting(void);          /* a scene holds this player while it waits (in bed, the festival lobby): chat works there */
 void chat_send(const char *utf8); /* this PC's message: into the log, and out to the others */
 void chat_on_message(int player, const char *text, int len);   /* another player's message (mp.c) */
 

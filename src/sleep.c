@@ -140,6 +140,14 @@ static uint64_t __fastcall sleep_hook(uint64_t a, uint64_t b, uint64_t c, uint64
     return r;
 }
 
+/* chat.c: this PC's player lies in bed waiting for the others, or a guest's scene is held after its night
+ * for the host's morning, and the op is still being called (the bed scene holds the player; the chat box
+ * may open there). */
+int sleep_waiting(void)
+{
+    return s_installed && (s_waiting || s_after.vm) && mp_tick() - s_lastCall <= 5;
+}
+
 /* Per frame: the scene was aborted under us (the handler stopped being called). */
 void sleep_tick(void)
 {

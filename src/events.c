@@ -2399,6 +2399,9 @@ void events_reset(void)
     if (s_testArmed == 1) s_testArmed = 0;   /* re-arm the pretend holder for the next world */
 }
 
+/* chat.c (uimove): this PC's player is held at op 559 in the festival lobby; chat stays open there */
+int events_lobby_waiting(void) { return s_fes.state == FS_WAIT; }
+
 int events_busy_text(char *buf, int n)
 {
     int p;

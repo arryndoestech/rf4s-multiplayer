@@ -16,6 +16,7 @@ cl /nologo /W4 worldobj_test.c /I..\src /Fo..\build\ /Fe:..\build\worldobj_test.
 cl /nologo /W4 flight_test.c /I..\src /Fo..\build\ /Fe:..\build\flight_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 portrait_test.c /I..\src /Fo..\build\ /Fe:..\build\portrait_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 castrules_test.c /I..\src /Fo..\build\ /Fe:..\build\castrules_test.exe || (echo BUILD FAILED & exit /b 1)
+cl /nologo /W4 uilayout_test.c /I..\src /Fo..\build\ /Fe:..\build\uilayout_test.exe || (echo BUILD FAILED & exit /b 1)
 echo BUILT
 set "FAILED="
 ..\build\sidecar_test.exe || set "FAILED=1"
@@ -31,5 +32,6 @@ set "FAILED="
 ..\build\flight_test.exe || set "FAILED=1"
 ..\build\portrait_test.exe || set "FAILED=1"
 ..\build\castrules_test.exe || set "FAILED=1"
+..\build\uilayout_test.exe || set "FAILED=1"
 if defined FAILED (echo TESTS FAILED & exit /b 1)
 echo TESTS PASSED
