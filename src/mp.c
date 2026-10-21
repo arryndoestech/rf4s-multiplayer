@@ -2353,6 +2353,10 @@ void mp_set_in_bed(int on)
     if (on) s_myFlags |= PF_IN_BED; else if (!s_inNight) s_myFlags &= (uint8_t)~PF_IN_BED;
 }
 
+/* sleep.c (task scenegate): this PC's night is not over yet -- on a guest, the host's morning has not been
+ * applied (s_inNight stays up until its M_FULL); a scene's sleep holds the scene until then */
+int mp_night_pending(void) { return s_inNight; }
+
 /* May this PC's bed start the night now?
  * Host: with "sleep together", once every guest sharing the world waits in bed; otherwise at once.
  * Guest: when the host's night has started (its PF_NIGHT stays up until the morning is sent). */

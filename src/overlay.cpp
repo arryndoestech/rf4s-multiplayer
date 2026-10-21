@@ -37,6 +37,9 @@ void mp_log(const char *fmt, ...);
 void *mp_hook_import(const char *dll, const char *func, void *dest);
 void mp_on_quit(void);                         /* the game is closing: leave the session now */
 int  mp_status(char *buf, int n);                 /* session summary for the panel */
+int  events_chain_line(char *buf, int n);         /* events.c: the running town event's owner (2 = this player) */
+void events_chain_release(void);                  /* events.c: this player gives its town event up */
+int  events_busy_text(char *buf, int n);          /* events.c: "Player N is in an event" / a scene waiting here */
 int  mp_player_row(int i, char *buf, int n);      /* 0 = no such player */
 int  mp_join_line(char *buf, int n);              /* host: join address */
 int  mp_forward_line(char *buf, int n);           /* host: port forwarding result */
@@ -450,6 +453,15 @@ static void draw_panel(void)
     if (mp_scripts_line(line, sizeof line)) ImGui::TextDisabled("%s", line);
     if (mp_files_line(line, sizeof line)) ImGui::TextDisabled("%s", line);
     for (i = 0; i < 4; i++) if (mp_player_row(i, line, sizeof line)) { overlay_note_text(line); ImGui::BulletText("%s", line); }
+    if (events_busy_text(line, sizeof line)) ImGui::TextDisabled("%s", line);
+    if (int own = events_chain_line(line, sizeof line)) {   /* town events belong to their starter (DESIGN.md section 13) */
+        ImGui::TextUnformatted(line);
+        if (own == 2) {
+            ImGui::SameLine();
+            if (ImGui::Button("Release my event")) events_chain_release();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("The other players may then play the next steps of your town event.");
+        }
+    }
     if (mp_reconnect_available()) {   /* guest: get the host's world again, or the whole link */
         ImGui::Spacing();
         ImGui::BeginDisabled(!mp_resync_available());
