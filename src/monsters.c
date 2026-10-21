@@ -31,6 +31,7 @@
 #include "monsters.h"
 #include "monspawn.h"
 #include "scenefight.h"
+#include "bossform.h"
 #include "charmodel.h"
 #include "adaptdelay.h"
 
@@ -155,6 +156,12 @@ void *monsters_companions_actor_fallback(int peer, int slot) { (void)peer; (void
 #define MON_RVA_Combat_ApplyAttackEntry           0xB1F30   /* (player, rf3ParamSkillData row): skill XP (+ the row's RP cost) */
 #define MON_RVA_ProcSite_ApplyDamage              0xA2465   /* E8 -> Combat_GetStatusProcMask in Combat_ApplyDamageAndEffects */
 #define MON_RVA_Op42_ActionSite                   0xAC90D   /* E8 -> Action_TriggerAttacker in AnimEvent_Op42_TriggerActionAtActorPos */
+/* v10: boss form changes on mirrors (bossform.h) */
+#define MON_RVA_Char_GetTemplate                  0x1C63B0  /* (char) -> CharTemplate_t* (rf3NpcParam row) */
+#define MON_RVA_Actor_RecomputeAllStats           0xAD440   /* (actor, template): stats, scale, body radius, model / anim ids */
+#define MON_RVA_Actor_SpawnCharChangeTask         0xA6900   /* Actor_SpawnCharacterChangeTransformTask(actor, 0): the model of actor +0x220 is
+                                                                attached 2 frames later (CharChangeTask_TickDelayedAttachAndCleanup +0xA69F0) */
+#define SE_TRANSFORM   0x1002296u /* the form-change sound of ScriptedAction00/02/11 */
 
 static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sig[] = {
     { MON_RVA_Encounter_TickMonsterSpawnSlots,  {0x40,0x56,0x41,0x56,0x48,0x83,0xEC,0x68,0x33,0xF6}, "Encounter_TickMonsterSpawnSlots" },
@@ -241,6 +248,12 @@ static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigV8[]
     { MON_RVA_Sfx_PlayById,                     {0x48,0x89,0x5C,0x24,0x18,0x57,0x48,0x83,0xEC,0x30}, "Sfx_PlayById" },
     { MON_RVA_Actor_BeginFaintOrDeathSequence,  {0x48,0x85,0xC9,0x0F,0x84,0x3A,0x02,0x00,0x00,0x48}, "Actor_BeginFaintOrDeathSequence" },
     { MON_RVA_Combat_ApplyAttackEntry,          {0x48,0x89,0x5C,0x24,0x20,0x57,0x48,0x83,0xEC,0x20}, "Combat_ApplyAttackEntry" },
+};
+/* v10: a mismatch disables form changes on mirrors (s_okForm): the mirror keeps its first form */
+static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigForm[] = {
+    { MON_RVA_Char_GetTemplate,                 {0x48,0x89,0x5C,0x24,0x10,0x56,0x48,0x83,0xEC,0x20}, "Char_GetTemplate" },
+    { MON_RVA_Actor_RecomputeAllStats,          {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C,0x24,0x10}, "Actor_RecomputeAllStats" },
+    { MON_RVA_Actor_SpawnCharChangeTask,        {0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x20}, "Actor_SpawnCharacterChangeTransformTask" },
 };
 static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigWarp[] = {
     { MON_RVA_Dungeon_BeginArea,                {0x66,0x89,0x0D,0x21,0xAE,0xD1,0x00,0x33,0xC9,0x38}, "Dungeon_BeginArea" },
@@ -449,6 +462,9 @@ typedef void   *(__fastcall *VoiceFn)(void);
 typedef void   *(__fastcall *SfxIdFn)(uint32_t id, void *voice);
 typedef void    (__fastcall *FaintFn)(void *actor, int64_t a2);
 typedef void    (__fastcall *AttackEntryFn)(void *actor, uint16_t row);
+typedef uint8_t*(__fastcall *TemplateFn)(uint32_t chr);
+typedef void    (__fastcall *RecomputeFn)(void *actor, void *tpl);
+typedef int64_t (__fastcall *CharChangeFn)(void *actor, int chr);
 
 /* ---------------------------------------------------------------- tuning */
 #define SEND_EVERY     2          /* authority ticks between state messages (30 Hz) */
@@ -538,6 +554,9 @@ typedef struct {
     float     prevTime;        /* model time last tick (wing-flap sound) */
     int32_t   prevX, prevY;    /* position last tick (motion flag) */
     uint8_t   sceneDrive;      /* bound scene copy: a scene of this PC's own drives it now (scene_drive) */
+    /* v10 */
+    uint8_t   formChanged;     /* the actor changed form here (mir_form_change): its parked AI script is the old form's */
+    uint8_t  *modelSeen;       /* actor +0x20 when the clip was last applied (a new model needs the clip again) */
 } Mir;
 
 typedef struct { MonHit h; int from; uint32_t t; } InHit;
@@ -657,6 +676,8 @@ static int       s_okEffGrab;         /* v8: bind / drain projectile hits start 
 static int       s_okHold;            /* v8: a forwarded grab holds, slams and throws the victim (grab_hold) */
 static int       s_okProcXp;          /* v8: status-skill XP for a remote player's hit (proc_mask_hook at +0xA2465) */
 static int       s_okAct;             /* v8: op 42 actions reach mirrors (action_hook at +0xAC90D) */
+static int       s_okForm;            /* v10: a mirror changes form with its authority's actor (mir_form_change) */
+static int       s_bossStory;         /* v10, mirror: a boss of this place took the story defeat on this visit (MEF_STORY) */
 enum { VISF_PHASE, VISF_BONES, VISF_TINT, VISF_FLY, VISF_MOTION, VISF_N };
 #define VIS_EVERY      10             /* authority ticks between MK_VIS */
 static int       s_testBossHp = -1;   /* RF4MP_TEST_BOSS_HP */
@@ -1367,6 +1388,16 @@ static void trk_tick(int id)
         return;
     }
     t->hp = hp_of(t->actor);
+    {   /* v10: the form the authority shows (bossform.h): actor +0x08 once no form-change cinematic holds
+         * stats +172 bit 0x100 (ScriptedAction11 +0x8F3F0 swaps the model at its end), so states, KILL and
+         * the mirrors' model change follow the model the players see */
+        uint8_t *st = AT(uint8_t *, t->actor, A_STATS);
+        uint16_t shown = bf_shown(t->chr, (uint16_t)AT(uint32_t, t->actor, A_CHAR), st ? AT(uint32_t, st, S_STATUS) : 0);
+        if (shown != t->chr) {
+            mp_log("monsters: id %d changed form here: char %u -> %u (streamed to the mirrors)", id, t->chr, shown);
+            t->chr = shown;
+        }
+    }
     if (t->boss && t->hp <= 0) {
         /* a boss's defeat sequence (explosion, event) runs for seconds: every PC starts its own now */
         int k = killer_of(t->actor);
@@ -2526,14 +2557,14 @@ static Mir *boss_bind(const MonState *s, uint32_t epoch)
     Mir *m;
     int n = s_echo ? 0 : boss_scan(cand, 8), i;   /* echo: the only own boss is the real, streamed one */
     for (i = 0; i < n && !a; i++)
-        if (AT(uint32_t, cand[i], A_CHAR) == s->char_id && hp_of(cand[i]) > 0 && trk_any_of(cand[i]) < 0) a = cand[i];
+        if (bf_bind_ok((uint16_t)AT(uint32_t, cand[i], A_CHAR), s->char_id) && hp_of(cand[i]) > 0 && trk_any_of(cand[i]) < 0) a = cand[i];
     if (!a || !(m = mir_free())) return NULL;
     task = AT(uint8_t *, a, A_TASK);
     memset(m, 0, sizeof *m);
     m->actor = a;
     m->id = s->id;
     m->gen = s->gen;
-    m->chr = s->char_id;
+    m->chr = (uint16_t)AT(uint32_t, a, A_CHAR);   /* v10: an earlier form changes with the next state (mir_form_change) */
     m->epoch = epoch;
     m->born = s_tick;
     m->boss = 1;
@@ -2559,7 +2590,7 @@ static uint8_t *event_candidate(const MonState *s)
     for (i = 0; i < n; i++) {
         uint8_t *a = own[i];
         int64_t dx, dy, d;
-        if (AT(uint32_t, a, A_CHAR) != s->char_id || hp_of(a) <= 0 || trk_any_of(a) >= 0 || mir_by_actor(a) || actor_gone(a)) continue;
+        if (!bf_bind_ok((uint16_t)AT(uint32_t, a, A_CHAR), s->char_id) || hp_of(a) <= 0 || trk_any_of(a) >= 0 || mir_by_actor(a) || actor_gone(a)) continue;
         dx = ((int64_t)AT(int32_t, a, A_X) - s->x) >> 12;
         dy = ((int64_t)AT(int32_t, a, A_Y) - s->y) >> 12;
         d = dx * dx + dy * dy;
@@ -2578,7 +2609,7 @@ static Mir *event_bind(const MonState *s, uint32_t epoch, uint8_t *a)
     m->actor = a;
     m->id = s->id;
     m->gen = s->gen;
-    m->chr = s->char_id;
+    m->chr = (uint16_t)AT(uint32_t, a, A_CHAR);   /* v10: an earlier form changes with the next state */
     m->epoch = epoch;
     m->born = s_tick;
     m->bound = 1;
@@ -2708,6 +2739,7 @@ static void on_event(const uint8_t *msg, int len)
         /* a boss of this char that this PC's event spawns later (or spawned unbound) dies at once */
         if (e->kind == ME_KILL) s_bossDone = 1;
         if (e->kind == ME_KILL && s_bossKilledN < 8) s_bossKilled[s_bossKilledN++] = e->char_id;
+        if (e->kind == ME_KILL && (e->flags & MEF_STORY)) s_bossStory = 1;   /* v10: the next phase comes from a one-PC scene */
     }
     m = mir_live(e->id);
     if (!m || m->gen != e->gen) return;
@@ -3109,6 +3141,76 @@ static void register_mirror_bodies(void)
 }
 
 /* sample mirror m at the playback clock and write it into the actor */
+/* v10: the authority's actor changed form (same id and generation, another char: ScriptedAction11
+ * +0x8F3F0 Ambrosia 228 -> 229, ScriptedAction02 +0x8CB40 / 00 +0x8C180 Raccoon 189 -> Magnuto 220 / 221;
+ * bossform.h). A mirror's AI never runs, so the mirror does what the action does to its actor, the game's
+ * way: char, template and recomputed stats (Char_GetTemplate +0x1C63B0, Actor_RecomputeAllStats +0xAD440:
+ * scale, body radius, model +0x220 and anim base +0x222 ids, drops), the stats the action keeps, and the
+ * model swap (Actor_SpawnCharacterChangeTransformTask +0xA6900 when actor +0x10 bit 8 and a scene node,
+ * as the actions test). HP, max HP, level, scale and the clip come from the stream as before; the clip is
+ * applied again to the new model (mir_apply, modelSeen). The barrage and screen effect of the cinematic
+ * are not replayed (their actions' constructors were not checked); its sound is. */
+static void mir_form_change(Mir *m, const MonState *s)
+{
+    uint8_t *a = m->actor, *st = AT(uint8_t *, a, A_STATS), *tpl;
+    uint16_t from = (uint16_t)AT(uint32_t, a, A_CHAR), to = s->char_id;
+    int r = bf_recipe(from, to), model = 0;
+    m->chr = to;
+    if (r == BF_NONE || !st) return;
+    __try {
+        if (r == BF_REFORM) {
+            /* ScriptedAction11 state 0 (+0x8F4DA..+0x8F5BB): keep max HP, +444, +218 (tame base); level
+             * the new form up to the old level by days */
+            uint16_t lvl = AT(uint16_t, st, S_LEVEL), tame = AT(uint16_t, st, 0xDA);
+            uint32_t lx = AT(uint32_t, st, S_KILL_XP);
+            int32_t hpMax = AT(int32_t, st, S_HP_MAX);
+            AT(uint32_t, a, A_CHAR) = to;
+            tpl = ((TemplateFn)RF4(MON_RVA_Char_GetTemplate))(to);
+            ((RecomputeFn)RF4(MON_RVA_Actor_RecomputeAllStats))(a, tpl);
+            st = AT(uint8_t *, a, A_STATS);
+            if (AT(uint16_t, st, S_LEVEL) < lvl)
+                ((LevelFn)RF4(MON_RVA_Actor_AdvanceLevelByDays))(a, (uint32_t)(lvl - AT(uint16_t, st, S_LEVEL)));
+            AT(int32_t, st, S_HP_MAX) = hpMax;
+            AT(uint32_t, st, S_KILL_XP) = lx;
+            AT(uint16_t, st, 0xDA) = tame;
+        } else {
+            /* ScriptedAction02 (+0x8CC7D..+0x8CE10; 00 keeps the same block): stats +0x1A0..+0x203 (level, +444,
+             * ...), +0, +8, +0x10..+0x1B kept, attack / defence / magic / magic defence (+0x1C/+0x20/+0x24/+0x28)
+             * keep their bonus over the old template (template +0x2C/+0x30 attributes, +0x34 vit, +0x3C/+0x40/+0x48/
+             * +0x4C flat values) */
+            uint8_t blk[0x64];
+            int32_t k0 = AT(int32_t, st, 0), k8 = AT(int32_t, st, 8), k10 = AT(int32_t, st, 0x10),
+                    k14 = AT(int32_t, st, 0x14), k18 = AT(int32_t, st, 0x18), vit, dAtk, dDef, dMat, dMdf;
+            uint8_t *old = ((TemplateFn)RF4(MON_RVA_Char_GetTemplate))(from);
+            memcpy(blk, st + 0x1A0, sizeof blk);
+            vit = AT(int32_t, old, 0x34) >> 1;
+            dAtk = AT(int32_t, st, 0x1C) - AT(int32_t, old, 0x3C) - AT(int32_t, old, 0x2C);
+            dMat = AT(int32_t, st, 0x24) - AT(int32_t, old, 0x40) - AT(int32_t, old, 0x30);
+            dDef = AT(int32_t, st, 0x20) - AT(int32_t, old, 0x48) - vit;
+            dMdf = AT(int32_t, st, 0x28) - AT(int32_t, old, 0x4C) - vit;
+            AT(uint32_t, a, A_CHAR) = to;
+            tpl = ((TemplateFn)RF4(MON_RVA_Char_GetTemplate))(to);
+            ((RecomputeFn)RF4(MON_RVA_Actor_RecomputeAllStats))(a, tpl);
+            st = AT(uint8_t *, a, A_STATS);
+            memcpy(st + 0x1A0, blk, sizeof blk);
+            AT(int32_t, st, 0) = k0; AT(int32_t, st, 8) = k8; AT(int32_t, st, 0x10) = k10;
+            AT(int32_t, st, 0x14) = k14; AT(int32_t, st, 0x18) = k18;
+            AT(int32_t, st, 0x1C) += dAtk; AT(int32_t, st, 0x24) += dMat;
+            AT(int32_t, st, 0x20) += dDef; AT(int32_t, st, 0x28) += dMdf;
+        }
+        if ((AT(uint32_t, a, A_FLAGS) & 8) && AT(void *, a, A_NODE)) {
+            ((CharChangeFn)RF4(MON_RVA_Actor_SpawnCharChangeTask))(a, 0);
+            model = 1;
+        }
+        ((SfxFn)RF4(MON_RVA_Sfx_PlayAtWorldPos))(SE_TRANSFORM, AT(int32_t, a, A_X), AT(int32_t, a, A_Y), 1.0f);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        mp_log("monsters: mirror id %d: the form change %u -> %u faulted", m->id, from, to);
+    }
+    m->formChanged = 1;
+    mp_log("monsters: mirror id %d (%s) changed form with the authority's: char %u -> %u%s", m->id,
+           m->bound ? "own boss" : "mirror", from, to, model ? "" : " (no model swap: actor +0x10 bit 8 or its node missing)");
+}
+
 static void mir_apply(Mir *m, double play)
 {
     const RingEnt *A = NULL, *Bn = NULL;
@@ -3145,6 +3247,7 @@ static void mir_apply(Mir *m, double play)
     }
     /* the previous position, as the game's movement leaves it: a damage number over an actor moves by
      * x/y - this each frame (its task's tick +0xC5B20); stale, numbers over a mirror flew off at once */
+    if (s_okForm && c.char_id && c.char_id != m->chr) mir_form_change(m, &c);
     memcpy(a + A_PREV, a + A_X, 8);
     AT(int32_t, a, A_X) = c.x;
     AT(int32_t, a, A_Y) = c.y;
@@ -3169,7 +3272,9 @@ static void mir_apply(Mir *m, double play)
     model = AT(uint8_t *, a, A_MODEL);
     if (!model) return;
     /* the streamed id indexes the file table unchecked in nsFileArchive_Load: only a real clip (.bfskl) file */
-    if (c.anim && c.anim < 0x8000 && c.anim != (uint16_t)AT(uint32_t, a, A_ANIM_ID) && charmodel_is_clip_file(c.anim)) {
+    /* v10: a new model (form change, CharChangeTask) has no clip yet: apply the streamed one again */
+    if (c.anim && c.anim < 0x8000 && (c.anim != (uint16_t)AT(uint32_t, a, A_ANIM_ID) || model != m->modelSeen)
+        && charmodel_is_clip_file(c.anim)) {
         uint32_t cur = AT(uint32_t, a, A_ANIM_ID);
         void *arc = ((LoadFn)RF4(MON_RVA_nsFileArchive_Load))(c.anim, 0x40, 0, 0);
         if (arc) {
@@ -3177,6 +3282,7 @@ static void mir_apply(Mir *m, double play)
             ((ApplyAnimFn)RF4(MON_RVA_Actor_ApplyAnimArchiveToWidget))(model, arc);
             if (cur) ((ReleaseFn)RF4(MON_RVA_nsFileArchive_Release))((int)cur, 0);
             keep_clip(m, c.anim);
+            m->modelSeen = model;
         }
     }
     if (m->carryHold) {                                 /* v4: a carry grab on my player (apply_monster_attack) */
@@ -3208,7 +3314,7 @@ static void boss_mirror_tick(void)
         if (!(m = boss_bind(&bp->s, bp->epoch))) {
             /* this PC's event did not spawn it (refused while another player's event runs, other story
              * state): show a plain mirror, rebound below if the own boss appears later */
-            if (s_tick - bp->since < BOSS_BIND_WAIT || !(m = mir_spawn(&bp->s, 0, bp->epoch))) continue;
+            if (s_tick - bp->since < bf_bind_wait(s_bossStory, BOSS_BIND_WAIT) || !(m = mir_spawn(&bp->s, 0, bp->epoch))) continue;
             mp_log("monsters: no own boss of char %u: showing a mirror of the authority's", bp->s.char_id);
         }
         r = &m->ring[m->ringPos++ % RING];
@@ -3225,7 +3331,7 @@ static void boss_mirror_tick(void)
         const MonState *ns;
         uint32_t ep;
         if (!m->actor || !m->boss || m->bound || m->released || m->parked || !(ns = mir_newest(m))) continue;
-        for (j = 0; j < n; j++) if (AT(uint32_t, cand[j], A_CHAR) == m->chr && hp_of(cand[j]) > 0) break;
+        for (j = 0; j < n; j++) if (bf_bind_ok((uint16_t)AT(uint32_t, cand[j], A_CHAR), m->chr) && hp_of(cand[j]) > 0) break;
         if (j == n) continue;
         {
             MonState st = *ns;
@@ -3241,7 +3347,7 @@ static void boss_mirror_tick(void)
     n = boss_scan(cand, 8);                      /* (bound ones are mirrors now, not candidates) */
     for (i = 0; i < n; i++)
         for (j = 0; j < s_bossKilledN; j++)
-            if (AT(uint32_t, cand[i], A_CHAR) == s_bossKilled[j] && hp_of(cand[i]) > 0) {
+            if (bf_same_line((uint16_t)AT(uint32_t, cand[i], A_CHAR), s_bossKilled[j]) && hp_of(cand[i]) > 0) {
                 mp_log("monsters: own boss char %u: the authority already defeated it here; defeat sequence", s_bossKilled[j]);
                 boss_defeat(cand[i], !s_killerOnly);
                 break;
@@ -3348,7 +3454,21 @@ static void promote_restore(Mir *m, uint8_t *leader)
     memset(a + A_VEL, 0, 20);
     {   /* the AI: the parked script task of a demoted monster, else a new one as Actor_SpawnFromSpawnDescriptor */
         uint8_t *ctx = AT(uint8_t *, a, A_AI_CTX);
-        if (m->scriptTask && child_task(task, NULL, ctx) == m->scriptTask) {
+        if (m->formChanged && m->scriptTask && child_task(task, NULL, ctx) == m->scriptTask) {
+            /* v10: the parked script is the old form's. As ScriptedAction11 (+0x8F839..+0x8F848): ctx flag
+             * 0x1000 makes the old runner end itself (MonsterScript_RunnerTick sets its task's 0x100), and a
+             * new one loads the new form's script (stats +84, set by Actor_RecomputeAllStats) */
+            AT(uint32_t, ctx, CTX_FLAGS) |= 0x1000;
+            AT(void *, m->scriptTask, T_TICK) = RF4(MON_RVA_MonsterScript_RunnerTick);
+            if (stats && AT(int32_t, stats, S_AI_SCRIPT) != -1) {
+                void *args[4];
+                args[0] = task;
+                args[1] = a;
+                args[2] = m->boss ? NULL : leader;
+                args[3] = (void *)(uintptr_t)1;
+                ((ScriptSpawnFn)RF4(MON_RVA_MonsterScript_SpawnTask))(args);
+            }
+        } else if (m->scriptTask && child_task(task, NULL, ctx) == m->scriptTask) {
             AT(void *, m->scriptTask, T_TICK) = RF4(MON_RVA_MonsterScript_RunnerTick);
             ((CtxFn)RF4(MON_RVA_MonsterScript_ResetContextState))(ctx);
             AT(uint8_t *, ctx, CTX_TARGET) = NULL;
@@ -4145,11 +4265,11 @@ static void role_tick(void)
             /* v9: not while this PC's scene runs or its town-event / quest / story fight lives: Yokmir
              * Forest's first visit handed the room over during the story scene, the other PC's Gen gate
              * spawned an orc at once and the scene then spawned its own (two orcs here, 2026-10-21) */
-            hold = ok && scene_hold();
+            hold = ok && sf_pause_hold(mp_local_scene(0), monspawn_scene_fight(0));
             if (sf_pause_handoff(s_away, s_tick - s_roleSince, HANDOFF_HOLD, ok, hold)) handoff_to(c, 0);
             else if (hold && s_tick - s_holdLogAt >= 600) {
                 s_holdLogAt = s_tick;
-                mp_log("monsters: paused for %u ticks on room %u, kept: a scene or its fight runs here", s_pausedTicks, room_id());
+                mp_log("monsters: paused for %u ticks on room %u, kept: this PC's scene runs and its fight lives here", s_pausedTicks, room_id());
             }
         }
         break;
@@ -4707,6 +4827,9 @@ void monsters_want_place(void)
     int to = s_streamFrom;
     if (!s_ok || s_echo || s_role != ROLE_MIRROR || to < 0 || to >= MON_PLAYERS || !field_ok()) return;
     if (s_wantAt && s_tick - s_wantAt < WANT_EVERY) return;
+    /* v10: not from a menu (away, no scene): the place was handed over because of that pause and comes back
+     * once this PC plays again (s_away clears after AWAY_OFF unpaused ticks); a scene still asks at once */
+    if (!sf_want_send(s_away, mp_local_scene(0))) return;
     if (!s_wantAt) mp_log("monsters: this PC's town-event / quest / story scene has a fight on room %u: asking player %d for the room", room_id(), to);
     s_wantAt = s_tick ? s_tick : 1;
     fill_hdr((MonMsgHdr *)buf, MK_WANT, to, me_player());
@@ -4929,6 +5052,12 @@ int monsters_install(uint8_t msg_type, int pvp_ok)
                           MON_RVA_KillAggregate_CountLiveTargets, MON_RVA_KillAggregate_CountActiveExclude);
     s_okEmote = !memcmp(RF4(MON_RVA_Actor_ShowEmote), k_sigEmote, sizeof k_sigEmote);
     if (!s_okEmote) mp_log("monsters: Actor_ShowEmote at +%X has unexpected bytes; a fed mirror shows no tame reaction", MON_RVA_Actor_ShowEmote);
+    s_okForm = 1;
+    for (i = 0; i < (int)(sizeof s_sigForm / sizeof s_sigForm[0]); i++)
+        if (memcmp(RF4(s_sigForm[i].rva), s_sigForm[i].b, sizeof s_sigForm[i].b)) {
+            mp_log("monsters: %s at +%X has unexpected bytes; mirrors keep their first form", s_sigForm[i].name, s_sigForm[i].rva);
+            s_okForm = 0;
+        }
     s_okWarp = 1;
     for (i = 0; i < (int)(sizeof s_sigWarp / sizeof s_sigWarp[0]); i++)
         if (memcmp(RF4(s_sigWarp[i].rva), s_sigWarp[i].b, sizeof s_sigWarp[i].b)) s_okWarp = 0;
@@ -4981,7 +5110,7 @@ void monsters_tick(void)
         if (s_hold.on) grab_hold_end(0);   /* v8: its grabber went with the room (the victim is let go) */
         s_inTameN = s_tameOkN = s_inItemN = 0;
         memset(s_bossPend, 0, sizeof s_bossPend);
-        s_bossKilledN = s_bossDefeatedN = 0; s_bossDone = 0;
+        s_bossKilledN = s_bossDefeatedN = 0; s_bossDone = 0; s_bossStory = 0;
         s_placeStream = 0;
         s_wantAt = 0;
         s_doorHold = 0;

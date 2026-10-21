@@ -37,6 +37,16 @@ int main(void)
     CHECK(!sf_pause_handoff(1, 359, 120, 1, 1), "not during its story scene (the 2026-10-21 Yokmir log: 359 ticks)");
     CHECK(!sf_pause_handoff(1, 119, 120, 1, 0) && !sf_pause_handoff(0, 500, 120, 1, 0) && !sf_pause_handoff(1, 500, 120, 0, 0),
           "too soon, not away, or no settled successor");
+    /* v10: what holds a paused authority's place */
+    CHECK(sf_pause_hold(1, 1), "its one-PC scene runs and that scene's fight lives (Yokmir's orc): kept");
+    CHECK(!sf_pause_hold(1, 0), "a cutscene without its own fight: the others keep fighting");
+    CHECK(!sf_pause_hold(0, 1), "the quick tool menu during a story boss fight (no scene): handed over");
+    CHECK(!sf_pause_hold(0, 0), "a menu during a field fight: handed over");
+    CHECK(sf_pause_handoff(1, 120, 120, 1, sf_pause_hold(0, 1)), "Ambrosia keeps moving while its player is in a menu");
+    /* v10: MK_WANT from a mirror whose scene's fight lives here */
+    CHECK(sf_want_send(0, 0), "playing again: asks for the place back");
+    CHECK(!sf_want_send(1, 0), "still in the menu: does not ask (no ping-pong)");
+    CHECK(sf_want_send(1, 1), "in its scene: asks at once (the v9 rule)");
 
     /* MK_WANT */
     CHECK(sf_grant_want(1, 1, 0, 0), "granted");
@@ -57,7 +67,7 @@ int main(void)
     CHECK(sf_door_hold(1, 1, 255, 0), "the authority's countdown still runs: hold");
 
     /* v9 wire */
-    CHECK(MON_VER == 9, "MON_VER %d", MON_VER);
+    CHECK(MON_VER == 10, "MON_VER %d", MON_VER);
     CHECK(MK_WANT == 16, "MK_WANT %d", (int)MK_WANT);
     CHECK(sizeof(MonPresence) == 8, "MonPresence %d bytes", (int)sizeof(MonPresence));
     CHECK(offsetof(MonPresence, busy) == 3, "MonPresence.busy at %d", (int)offsetof(MonPresence, busy));

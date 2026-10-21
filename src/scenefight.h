@@ -51,12 +51,30 @@ static __inline int sf_door_hold(int isMirror, int authFresh, uint8_t authBusy, 
     return isMirror && authFresh && authBusy != 0 && localCount == 0;
 }
 
-/* a paused authority hands its place over (pause handoff) unless a scene runs here or a fight this
- * PC's one-PC scene spawned is alive (sceneHold): that scene's monsters would become another PC's
- * while the scene still drives them (Yokmir Forest's first visit, 2026-10-21) */
+/* a paused authority hands its place over (pause handoff) unless it is held (sceneHold, sf_pause_hold):
+ * that scene's monsters would become another PC's while the scene still drives them (Yokmir Forest's
+ * first visit, 2026-10-21) */
 static __inline int sf_pause_handoff(int away, uint32_t sinceRole, uint32_t hold, int successorOk, int sceneHold)
 {
     return away && sinceRole >= hold && successorOk && !sceneHold;
+}
+
+/* v10 (user decisions 2026-10-21: "fights during a cutscene: the others keep fighting"; monsters keep
+ * moving while the authority sits in the quick tool menu): a pause holds the place only while this PC's
+ * scene runs (localScene: mp_local_scene(0), not a plain villager talk) AND a fight its one-PC scene
+ * spawned lives here (sceneFight: monspawn_scene_fight(0)). Any other scene, a menu, or a story boss
+ * fight after its intro hands the place over; this PC asks for it back with MK_WANT (sf_want_send). */
+static __inline int sf_pause_hold(int localScene, int sceneFight)
+{
+    return localScene && sceneFight;
+}
+
+/* v10: a mirror whose one-PC scene's fight lives here asks for the place (MK_WANT) while its scene runs or
+ * once it plays again, not while it sits in a menu (away without a scene): a grant then would be handed
+ * straight back by the pause handoff, every HANDOFF_HOLD ticks */
+static __inline int sf_want_send(int away, int localScene)
+{
+    return !away || localScene;
 }
 
 /* the authority answers a mirror's MK_WANT with a handoff unless its own scene or one-PC fight holds
