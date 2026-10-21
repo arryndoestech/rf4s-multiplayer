@@ -36,6 +36,7 @@ int main(void)
         { M_GROUND, "M_GROUND" }, { M_FILEREQ, "M_FILEREQ" }, { M_FILE, "M_FILE" }, { M_CHESTS, "M_CHESTS" },
         { M_EMOTE, "M_EMOTE" }, { M_SHARELIST, "M_SHARELIST" }, { M_SHAREREQ, "M_SHAREREQ" }, { M_SHAREFILE, "M_SHAREFILE" },
         { M_PVP_NUMBERS, "M_PVP_NUMBERS" }, { M_CHAT, "M_CHAT" }, { M_NPC, "M_NPC" }, { M_BARN, "M_BARN" },
+        { M_WOBJ, "M_WOBJ" },
     };
     int n = (int)(sizeof ids / sizeof ids[0]), i, j;
 
@@ -71,6 +72,7 @@ int main(void)
     SIZE(MonMazeRun, 28);
     SIZE(MsgGround, 56);
     SIZE(MsgWorldAlloc, 18);
+    SIZE(MsgWorldObj, 36);
     SIZE(MsgShareList, 3);
     SIZE(ShareEntry, 76);
     SIZE(MsgShareReq, 3);

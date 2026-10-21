@@ -1,4 +1,4 @@
-/* world.c - live refresh of the shared world. DESIGN.md section 5 has the details, section 15 every address.
+/* world.c - live refresh of the shared world. DESIGN.md section 5 has the details, section 20 every address.
  *
  * 1. Map objects. The region engine writes received bytes into memory; the game's live objects on
  *    the current map are built from those bytes only when the map loads. world_write_hook notes
@@ -33,7 +33,15 @@
  *    callback dispatch skips crop growth and the hourly farm debris roll. On
  *    the host, a day change during play (not in a bed) calls mp_host_day_advanced().
  * 4. Town events. Request word bit 0x4 ("a town event was started") must equal REG_SUBEV_NOW != 0;
- *    the host repairs a disagreement that persists for 3 s while no scene runs. */
+ *    the host repairs a disagreement that persists for 3 s while no scene runs.
+ * 5. Puzzle switches. Every dungeon puzzle keeps its lasting state in zone-2 game flags (shared), and
+ *    the doors, walls, blocks, pillars and barriers re-read their flag every frame. The floor switches
+ *    (MOBJ 46 / 63, Object_TickInteractiveFlagSyncAndScriptTrigger) are the exception: a hold-down
+ *    one (f9 = 0) is written back every frame by every PC on the room from ITS OWN touch, so one
+ *    player standing on it and the other PC releasing it fought over the flag. Each PC now tells
+ *    the others which hold-down switches its player stands on (M_WOBJ WO_TOUCH), and the wrapped tick
+ *    counts a switch another player on this place stands on as touched; the switch sprite frame and
+ *    its scene latch follow the flag. */
 #include <windows.h>
 #include <stdint.h>
 #include <string.h>
@@ -41,6 +49,7 @@
 #include "patch.h"
 #include "state_sync.h"
 #include "world.h"
+#include "wobj_logic.h"
 
 /* ---- RF4S.exe (RVAs) ---- */
 #define RVA_g_currentMapTiles          0xE95D50   /* "ffarm" task work */
@@ -522,9 +531,16 @@ static void tick_pools_host(void)
         }
 }
 
+static void on_touch(int peer, const MsgWorldObj *m);
+static void sw_forget(int peer);
+
 int world_on_message(int peer, const uint8_t *msg, int len)
 {
     const MsgWorldAlloc *m = (const MsgWorldAlloc *)msg;
+    if (len >= 2 && msg[0] == M_WOBJ && msg[1] == WO_TOUCH) {   /* the produce kinds are barnsync.c's */
+        if (len >= (int)sizeof(MsgWorldObj) && s_installed) on_touch(peer, (const MsgWorldObj *)msg);
+        return 1;
+    }
     if (len < 1 || msg[0] != M_WALLOC) return 0;
     if (len < (int)sizeof *m || !s_installed) return 1;
     if (mp_is_host() && m->op == WA_REQ) host_on_req(peer, m);
@@ -540,6 +556,7 @@ void world_player_left(int peer)
         for (i = 0; i < FIELD_TILES; i++)
             if (s_resv[p][i].owner == peer) { s_resv[p][i].owner = 0; n++; }
     if (n) mp_log("world: %d reservation(s) of player %d freed", n, peer + 1);
+    sw_forget(peer);
 }
 
 /* Tilling (and the host's daily debris) take the FIRST free tile of the field
@@ -1027,6 +1044,242 @@ static void tick_event_bit(void)
     mp_log("world: town-event bit repaired (REG_SUBEV_NOW %d, bit 0x4 now %s)", now, running ? "set" : "clear");
 }
 
+/* ------------------------------------------------------------------ 5. puzzle switches */
+
+/* MOBJ type 46 (Actor_InitFlagGatedInteractiveObject +0x14CB40, model 15218 "floor_switch") and
+ * type 63 (Actor_InitFlagGatedToggleSwitch +0x14CD40: the same, then mode +579 = 1; every shipped one
+ * is an invisible zone). Gate flag = zone-2 id stats +320 (MOBJ f13). The collision widget actor +232
+ * has the touch handler Object_OnInteractSetOrClearGameFlag (+0x14D070, widget +152: type 46 SETS a
+ * clear flag, type 63 CLEARS a set one, SFX 0x10000E7) and widget +140 bit 0x8 = touched this frame
+ * (HitTask_Tick +0x243260: Renderer_SortDrawListsAndBuildPrefixSum +0x243110 clears 0x4 | 0x8 at
+ * +0x2431E7, the pair pass sets 0x20000000, which becomes 0x8). The tick
+ * Object_TickInteractiveFlagSyncAndScriptTrigger (+0x14CE30), every frame:
+ *   touched:   fire map scene 1024 + f10 (+577) once (latch +578) and show sprite frame 1;
+ *   untouched: if f9 (+576) = 0 ("hold-down") and the flag is in its pressed state (46: set, 63:
+ *              clear), latch +578 = 0, write the flag back (46: clear, 63: set) and show frame 0.
+ * Remote puppets have no body volumes, so another player standing on a hold-down switch never
+ * touches it here: this PC wrote it back every frame and the shared flag flipped between the PCs
+ * (doors, walls 263, blocks 295 and Sechs pillars flickered). And a stay-down switch (f9 = 1) another
+ * player pressed kept frame 0 and latch 0 here (only a local touch or the init binds frame 1 and sets
+ * the latch), so touching it again ran its scene (an ambush) a second time.
+ * The two init slots of g_mapObjTypeInitTable (+0x4CF530, 8 B per MOBJ type, as chests.c wraps 44 / 53)
+ * are wrapped; each switch task tick is then sw_tick, which counts a hold-down switch another player
+ * on this place stands on (WO_TOUCH) as touched: the handler flag write here (no sound), the touch
+ * bit for the duration of the original tick (its scene latch held, the scene is the presser's), and
+ * afterwards the sprite frame and a stay-down switch latch follow the flag (wo_switch_frame). */
+#define RVA_g_mapObjTypeInitTable   0x4CF530
+#define RVA_Init_FlagSwitch         0x14CB40   /* Actor_InitFlagGatedInteractiveObject (slot 46) */
+#define RVA_Init_ToggleSwitch       0x14CD40   /* Actor_InitFlagGatedToggleSwitch (slot 63) */
+#define RVA_FlagSwitch_Tick         0x14CE30   /* Object_TickInteractiveFlagSyncAndScriptTrigger */
+#define RVA_Sprite_UseAnimFrame     0x193B0    /* IDB: BusInstance_SoLoud__vslot_002 (ICF-folded getter, xor al,al): which bind call */
+#define RVA_Sprite_BindAnimationFrame 0x1B8030 /* (sprite, 0, frame, 0) */
+#define RVA_Sprite_BindFrameTexture 0x1B7D90   /* (sprite, 0, frame, 0) */
+#define GF_ZONE2_BITS      (832 * 8)
+#define SW_SPRITE          40     /* actor +0x28 mcsprite: +0 u32 kind (2), +160 frame set, +188 u32 frame shown */
+#define SW_WIDGET          232    /* actor +0xE8: collision widget */
+#define SW_HOLD            576    /* f9: 0 = hold-down */
+#define SW_SCENE           577    /* f10 */
+#define SW_LATCH           578    /* the scene fired */
+#define SW_MODE            579    /* 0 type 46, 1 type 63 */
+#define STATS_GATE_FLAG    320
+#define WG_FLAGS           140
+#define WG_TOUCHED         0x8u
+#define SW_FORCED_MAX      16
+
+typedef uint64_t (__fastcall *ObjInitFn)(void *actor, void *desc);
+typedef void     (__fastcall *ObjTickFn)(void *actor);
+typedef char     (__fastcall *UseAnimFn)(void);
+typedef void     (__fastcall *BindFrameFn)(void *sprite, uint64_t a2, uint32_t frame, int a4);
+
+uint32_t monsters_place_key(void);   /* monsters.c: the maze place key (0 outside the maze) */
+int      mp_player_index(void);      /* mp.c */
+int      mp_peer_synced(int peer);   /* mp.c: that player shares this PC world right now */
+
+static int        s_swOk;
+static struct { int16_t flag; uint16_t room; uint32_t place, at; } s_swLocal[WO_TOUCH_MAX];   /* real touches here */
+static int        s_swLocalN;
+static int16_t    s_swSent[WO_TOUCH_MAX];
+static int        s_swSentN;
+static uint32_t   s_swSentAt;
+static WoTouchSet s_swRemote[4];     /* per player index */
+static uint8_t   *s_swForced[SW_FORCED_MAX];   /* switches whose scene latch sw_tick holds (compared only) */
+static int        s_swForcedN;
+static uint32_t   s_swHeldLog;
+
+static uint8_t *gate_byte(int16_t id, uint8_t *mask)
+{
+    uint8_t *gb = RF4V(uint8_t *, RVA_g_gameFlagsBuffer), *bits;
+    uint32_t bit;
+    if (!gb || !(bits = *(uint8_t **)(gb + 8))) return NULL;
+    bit = *(uint32_t *)gb + (uint32_t)(int32_t)id;     /* zone-2 base + id, as the game computes it */
+    if (bit >= GF_ZONE2_BITS) return NULL;
+    *mask = (uint8_t)(1u << (bit & 7));
+    return bits + (bit >> 3);
+}
+
+static int remote_touch(int16_t flag)
+{
+    uint16_t room = RF4V(uint16_t, RVA_g_currentRoomId);
+    uint32_t place = monsters_place_key(), now = mp_tick();
+    int p;
+    for (p = 0; p < 4; p++)
+        if (p != mp_player_index() && wo_touch_counts(&s_swRemote[p], room, place, now, flag)) return p + 1;
+    return 0;
+}
+
+static void note_local_touch(int16_t flag)
+{
+    uint16_t room = RF4V(uint16_t, RVA_g_currentRoomId);
+    int i;
+    for (i = 0; i < s_swLocalN; i++)
+        if (s_swLocal[i].flag == flag && s_swLocal[i].room == room) { s_swLocal[i].at = mp_tick(); s_swLocal[i].place = monsters_place_key(); return; }
+    if (s_swLocalN >= WO_TOUCH_MAX) return;
+    s_swLocal[s_swLocalN].flag = flag;
+    s_swLocal[s_swLocalN].room = room;
+    s_swLocal[s_swLocalN].place = monsters_place_key();
+    s_swLocal[s_swLocalN].at = mp_tick();
+    s_swLocalN++;
+}
+
+static int forced_index(const uint8_t *a)
+{
+    int i;
+    for (i = 0; i < s_swForcedN; i++) if (s_swForced[i] == a) return i;
+    return -1;
+}
+
+static void bind_frame(uint8_t *a, uint32_t frame)
+{
+    uint8_t *spr = *(uint8_t **)(a + SW_SPRITE);
+    if (!spr || *(uint32_t *)spr != 2 || !*(void **)(spr + 160) || *(uint32_t *)(spr + 188) == frame) return;
+    if (((UseAnimFn)RF4(RVA_Sprite_UseAnimFrame))()) ((BindFrameFn)RF4(RVA_Sprite_BindAnimationFrame))(spr, 0, frame, 0);
+    else ((BindFrameFn)RF4(RVA_Sprite_BindFrameTexture))(spr, 0, frame, 0);
+}
+
+static void __fastcall sw_tick(uint8_t *a)
+{
+    ObjTickFn orig = (ObjTickFn)RF4(RVA_FlagSwitch_Tick);
+    uint8_t *st, *w, *gb, mask = 0;
+    int16_t flag;
+    int hold, mode, real, remote = 0, k;
+    if (!s_swOk || !mp_session_running() || (RF4V(uint32_t, RVA_g_globalGameStateFlags) & GSF_NO_PLAYER)
+        || !(st = *(uint8_t **)(a + ACTOR_STATS)) || !(w = *(uint8_t **)(a + SW_WIDGET))) { orig(a); return; }
+    flag = *(int16_t *)(st + STATS_GATE_FLAG);
+    hold = !a[SW_HOLD];
+    mode = a[SW_MODE] != 0;
+    real = (*(uint32_t *)(w + WG_FLAGS) & WG_TOUCHED) != 0;
+    if (hold && real) note_local_touch(flag);
+    if (hold && !real) remote = remote_touch(flag);
+    k = forced_index(a);
+    if (remote) {
+        if ((gb = gate_byte(flag, &mask)) != NULL) {   /* what the touch handler does on the presser PC */
+            if (mode) *gb &= (uint8_t)~mask; else *gb |= mask;
+        }
+        if (!a[SW_LATCH]) {                             /* the scene is the presser's */
+            a[SW_LATCH] = 1;
+            if (k < 0 && s_swForcedN < SW_FORCED_MAX) s_swForced[s_swForcedN++] = a;
+        }
+        *(uint32_t *)(w + WG_FLAGS) |= WG_TOUCHED;
+        orig(a);
+        *(uint32_t *)(w + WG_FLAGS) &= ~WG_TOUCHED;      /* only for this call; HitTask_Tick owns the bit */
+        if (s_swHeldLog != (uint32_t)(flag + 1) * 8u + (uint32_t)remote) {
+            s_swHeldLog = (uint32_t)(flag + 1) * 8u + (uint32_t)remote;
+            mp_log("world: switch of flag %d held down by player %d here", flag, remote);
+        }
+    } else {
+        if (k >= 0 && !real) {                          /* released: the latch the game would have reset */
+            a[SW_LATCH] = 0;
+            s_swForced[k] = s_swForced[--s_swForcedN];
+        }
+        orig(a);
+    }
+    if ((gb = gate_byte(flag, &mask)) != NULL) {
+        int set = (*gb & mask) != 0;
+        if (!hold && !mode && set) a[SW_LATCH] = 1;     /* stays down, pressed: as the init sets it */
+        bind_frame(a, (uint32_t)wo_switch_frame(hold, mode, real || remote, set));
+    }
+}
+
+static void sw_adopt(uint8_t *a)
+{
+    uint8_t *t = a ? *(uint8_t **)a : NULL;
+    if (t && *(void **)(t + TASK_TICK) == RF4(RVA_FlagSwitch_Tick)) *(void **)(t + TASK_TICK) = (void *)sw_tick;
+}
+
+static uint64_t __fastcall init_switch46(void *a, void *d)
+{
+    uint64_t r = ((ObjInitFn)RF4(RVA_Init_FlagSwitch))(a, d);
+    __try { sw_adopt((uint8_t *)a); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return r;
+}
+
+static uint64_t __fastcall init_switch63(void *a, void *d)
+{
+    uint64_t r = ((ObjInitFn)RF4(RVA_Init_ToggleSwitch))(a, d);
+    __try { sw_adopt((uint8_t *)a); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return r;
+}
+
+static void send_touches(const int16_t *ids, int n, uint16_t room, uint32_t place)
+{
+    MsgWorldObj m;
+    int i;
+    memset(&m, 0, sizeof m);
+    m.type = M_WOBJ; m.kind = WO_TOUCH; m.from = (uint8_t)mp_player_index(); m.n = (uint8_t)n;
+    m.room = room; m.ver = WO_VER; m.place = place;
+    memcpy(m.ids, ids, sizeof(int16_t) * (size_t)n);
+    if (mp_is_host()) { for (i = 1; i < 4; i++) if (mp_peer_synced(i)) mp_world_send(i, &m, sizeof m); }
+    else if (mp_peer_synced(0)) mp_world_send(0, &m, sizeof m);
+}
+
+/* Once per frame: the hold-down switches this player stood on in the last game tick go out when the
+ * set changes (an empty set too) and every 30 frames while it is not empty. */
+static void tick_switches(void)
+{
+    uint16_t room = RF4V(uint16_t, RVA_g_currentRoomId);
+    uint32_t place, now = mp_tick();
+    static uint16_t lastRoom = 0xFFFF;
+    int16_t ids[WO_TOUCH_MAX];
+    int n = 0, i, j;
+    if (!s_swOk) return;
+    if (!mp_session_running() || !mp_world_ready()) {
+        s_swLocalN = s_swSentN = s_swForcedN = 0;
+        memset(s_swRemote, 0, sizeof s_swRemote);
+        return;
+    }
+    if (room != lastRoom) { s_swForcedN = 0; lastRoom = room; }   /* the switches of the old room are gone */
+    place = monsters_place_key();
+    for (i = j = 0; i < s_swLocalN; i++) {
+        if (now - s_swLocal[i].at > 2) continue;                   /* not touched in the last game tick */
+        s_swLocal[j++] = s_swLocal[i];
+        if (s_swLocal[i].room == room && s_swLocal[i].place == place) wo_add(ids, &n, s_swLocal[i].flag);
+    }
+    s_swLocalN = j;
+    if (wo_set_equal(ids, n, s_swSent, s_swSentN) && (!n || now - s_swSentAt < 30)) return;
+    send_touches(ids, n, room, place);
+    memcpy(s_swSent, ids, sizeof ids);
+    s_swSentN = n;
+    s_swSentAt = now;
+}
+
+static void on_touch(int peer, const MsgWorldObj *m)
+{
+    int from = mp_is_host() ? peer : m->from, i;
+    WoTouchSet *s;
+    if (from < 0 || from >= 4 || from == mp_player_index() || m->ver != WO_VER || m->n > WO_IDS) return;
+    if (!mp_is_host() && peer != 0) return;
+    s = &s_swRemote[from];
+    s->room = m->room; s->place = m->place; s->rx = mp_tick(); s->n = m->n;
+    memcpy(s->ids, m->ids, sizeof(int16_t) * m->n);
+    if (mp_is_host()) {                                             /* relay to the other guests */
+        MsgWorldObj r = *m;
+        r.from = (uint8_t)from;
+        for (i = 1; i < 4; i++) if (i != from && mp_peer_synced(i)) mp_world_send(i, &r, sizeof r);
+    }
+}
+
+static void sw_forget(int peer) { if (peer >= 0 && peer < 4) memset(&s_swRemote[peer], 0, sizeof s_swRemote[peer]); }
+
 /* ------------------------------------------------------------------ frame / lifecycle */
 
 void world_tick(void)
@@ -1037,6 +1290,7 @@ void world_tick(void)
     tick_records();
     tick_pools_host();
     tick_pools_guest();
+    tick_switches();
     if (!map_settled()) return;      /* map objects wait until the map is in place */
     tick_furniture();
     tick_forage_respawn();
@@ -1058,6 +1312,8 @@ void world_reset(void)
     s_eventBad = 0;
     memset(s_resv, 0, sizeof s_resv);
     memset(s_pool, 0, sizeof s_pool);
+    s_swLocalN = s_swSentN = s_swForcedN = 0;
+    memset(s_swRemote, 0, sizeof s_swRemote);
 }
 
 void world_install(void)
@@ -1085,7 +1341,18 @@ void world_install(void)
     ok += hook_call(RVA_MonsterSweep_ToolHitSite, RVA_TileObject_ApplyToolHit, (void *)monster_toolhit_hook);
     ok += hook_call(RVA_WeatherSite_TimeAndWind, RVA_Weather_TickFieldEffects, (void *)weather_field_hook);
     ok += hook_call(RVA_WeatherSite_TaskTick, RVA_Weather_TickFieldEffects, (void *)weather_field_hook);
+    {   /* 5: the two flag-switch init slots (chests.c wraps 44 and 53 the same way) */
+        static const uint8_t tickHead[] = { 0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0xB9, 0x30, 0x01, 0x00, 0x00, 0x00 };
+        uint64_t e46 = (uint64_t)RF4(RVA_Init_FlagSwitch), w46 = (uint64_t)init_switch46;
+        uint64_t e63 = (uint64_t)RF4(RVA_Init_ToggleSwitch), w63 = (uint64_t)init_switch63;
+        s_swOk = !memcmp(RF4(RVA_FlagSwitch_Tick), tickHead, sizeof tickHead)
+              && patch_bytes(RVA_g_mapObjTypeInitTable + 8 * 46, (const uint8_t *)&e46, (const uint8_t *)&w46, 8, "map object init 46 (floor switch)");
+        if (s_swOk && !patch_bytes(RVA_g_mapObjTypeInitTable + 8 * 63, (const uint8_t *)&e63, (const uint8_t *)&w63, 8, "map object init 63 (switch zone)"))
+            mp_log("world: switch zone init not wrapped; type-63 zones are not shared");
+        if (!s_swOk) mp_log("world: floor switch tick or init slot has unexpected bytes; hold-down switches are per PC");
+        ok += s_swOk;
+    }
     s_installed = 1;
-    mp_log("world: %d/15 hooks; regions crop %d objects %d furniture %d npc %d monster %d",
+    mp_log("world: %d/16 hooks; regions crop %d objects %d furniture %d npc %d monster %d",
            ok, s_rgCrop, s_rgObj, s_rgReg, s_rgNpcRec, s_rgMonRec);
 }

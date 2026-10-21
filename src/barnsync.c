@@ -1,5 +1,19 @@
-/* barnsync.c: barn and farm monsters shown where the host has them. See barnsync.h and DESIGN.md
- * ("Barn and farm monsters").
+/* barnsync.c: barn and farm monsters shown where the host has them (or, on a place the host is not
+ * on, where the lowest guest there has them), and their daily produce rolled once. See barnsync.h and
+ * DESIGN.md ("Barn and farm monsters").
+ *
+ * Produce: FarmMonsterMng_Tick (+0x1E4540) calls MonsterFarm_TickDailyProduceDrop (+0x1E2500, E8 at
+ * +0x1E4615) for every occupied record while this player is in the record home room: once per day
+ * (record +32 bit 0x1, set before the roll) it rolls the species rate and drops the produce item on the
+ * barn floor with Item_SpawnVisualTask, keeping the item actor in mng +352 + 8 * record. Each PC rolled
+ * for itself, so two players in one barn could both get the day's milk, and the item was this PC's
+ * own. In a session the host rolls as before; a guest asks the host first (WO_PROD_CLAIM), the host
+ * grants the first claim of the day and marks the record rolled in the shared table, and the roll runs
+ * on the granted PC only. The dropped item goes to grounditems.c, which shares it like a dropped item
+ * (the first player to pick it up gets it). A guest never runs MonsterFarm_DailyTick (+0x1E3670, the
+ * host does the day), which is what clears the mng +352 slots, so a guest clears a slot itself when
+ * the record says "not rolled today": before, a guest that collected produce once never rolled that
+ * record again, and its roll then set the record bit without dropping anything.
  *
  * Game structures (RF4S.exe IDB, read-only):
  *   g_farmMonsterMng (+0xE9ABE0) -> mng: +251 u8 live slot count, +256 11 x slot work* (NULL = free).
@@ -40,6 +54,10 @@
 #include "adaptdelay.h"
 #include "charmodel.h"
 #include "barnsync.h"
+#include "world.h"
+#include "wobj_logic.h"
+
+void grounditems_share_item(void *itemActor);   /* grounditems.c: share an item this PC just dropped, once it rests */
 
 int mp_peer_synced(int peer);   /* mp.c (grounditems.h): that player shares this PC's world right now */
 
@@ -62,6 +80,10 @@ int mp_peer_synced(int peer);   /* mp.c (grounditems.h): that player shares this
 #define BS_RVA_nsFileArchive_Load           0x241A50  /* (index, 0x40, -, -) */
 #define BS_RVA_nsFileArchive_Release        0x241B80  /* (index, 0) */
 #define BS_RVA_Actor_ApplyAnimArchiveToWidget 0x1B6390 /* (model, archive) */
+#define BS_RVA_MonsterFarm_TickDailyProduceDrop 0x1E2500 /* (mng, record, current room) */
+#define BS_RVA_ProduceSite                  0x1E4615  /* E8 it, in FarmMonsterMng_Tick */
+#define BS_RVA_g_MonsterFarmTable           0xE98FB0  /* 200 x 36 B */
+#define BS_RVA_g_calendarDailyRandomSeed    0xE94F98  /* the day (region daily_seed, the host's) */
 
 static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; } s_sig[] = {
     { BS_RVA_Actor_StateTick_Idle,          16, {0x40,0x53,0x48,0x83,0xEC,0x20,0x48,0x8B,0xD9,0x8B,0x49,0x10,0x84,0xC9,0x0F,0x88}, "Actor_StateTick_Idle" },
@@ -113,6 +135,12 @@ static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; 
 #define SF_RIDDEN      0x8000u
 
 #define MNG_SLOTS      0x100      /* mng +256 */
+#define MNG_PRODUCE    352        /* mng +352: 200 x the day's produce item actor (zeroed by MonsterFarm_DailyTick) */
+#define REC_SIZE       36
+#define REC_SELF       19         /* u8 record index */
+#define REC_HOME       21         /* u8 home location code (the barn room) */
+#define REC_FLAGS      32         /* u32: 0x1 produce rolled today */
+#define PROD_RETRY     120        /* guest: ask again after 2 s without a grant */
 #define SLOT_RECORD    21
 #define FARM_RECORDS   200
 
@@ -175,6 +203,12 @@ static AdaptDelay s_ad;
 static uint32_t  s_passUntil[FARM_RECORDS]; /* this player interacted with the record's actor until then */
 static uint32_t  s_scenePassUntil;
 static uint32_t  s_follows, s_logAt;
+static int       s_streamFrom = -1;     /* player index whose stream this PC follows */
+/* produce */
+static int       s_prodOk;
+static uint8_t   s_prodGranted[FARM_RECORDS];
+static uint32_t  s_prodGrantSeed[FARM_RECORDS];
+static uint32_t  s_prodAskAt[FARM_RECORDS];
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -246,6 +280,7 @@ static void release_clips(Hook *h)
 
 static void stream_reset(void)
 {
+    s_streamFrom = -1;
     memset(s_ring, 0, sizeof s_ring);
     memset(s_recSeen, 0, sizeof s_recSeen);
     s_haveNewest = 0;
@@ -566,14 +601,94 @@ static void host_send(void)
     mp_monster_send(0, buf, (int)sizeof *hd + n * (int)sizeof(BarnState));   /* to the guests on this room */
 }
 
+/* ---------------------------------------------------------------- produce */
+
+typedef void (__fastcall *ProduceFn)(void *mng, void *rec, int16_t room);
+
+static uint32_t day_seed(void) { return RF4V(uint32_t, BS_RVA_g_calendarDailyRandomSeed); }
+
+static void prod_send(int peer, int kind, int rec, int arg, uint32_t seed)
+{
+    MsgWorldObj m;
+    memset(&m, 0, sizeof m);
+    m.type = M_WOBJ; m.kind = (uint8_t)kind; m.from = (uint8_t)mp_player_index(); m.ver = WO_VER;
+    m.place = seed; m.ids[0] = (int16_t)rec; m.ids[1] = (int16_t)arg;
+    mp_world_send(peer, &m, sizeof m);
+}
+
+static void prod_share(uint8_t *m, int idx, void *before)
+{
+    void *item = AT(void *, m, MNG_PRODUCE + 8 * idx);
+    if (!item || item == before) return;
+    grounditems_share_item(item);
+    mp_log("barnsync: produce of barn monster %d dropped here (shared)", idx);
+}
+
+/* E8 at +0x1E4615 (FarmMonsterMng_Tick). Outside a session, or for a record the original would skip
+ * (not this room), the original runs unchanged. */
+static void __fastcall produce_hook(uint8_t *m, uint8_t *rec, int16_t room)
+{
+    ProduceFn orig = (ProduceFn)RF4(BS_RVA_MonsterFarm_TickDailyProduceDrop);
+    void *before;
+    uint32_t seed;
+    int idx;
+    if (!s_prodOk || !mp_session_running() || !m || !rec) { orig(m, rec, room); return; }
+    idx = AT(uint8_t, rec, REC_SELF);
+    if (idx >= FARM_RECORDS || room != AT(uint8_t, rec, REC_HOME)) { orig(m, rec, room); return; }
+    before = AT(void *, m, MNG_PRODUCE + 8 * idx);
+    if (mp_is_host()) {   /* the host table decides; a guest grant has already set the record bit */
+        orig(m, rec, room);
+        prod_share(m, idx, before);
+        return;
+    }
+    seed = day_seed();
+    if (s_prodGranted[idx] && s_prodGrantSeed[idx] == seed) {
+        /* granted: the host marked the record rolled (that bit may have arrived already); the roll is ours */
+        s_prodGranted[idx] = 0;
+        AT(uint32_t, rec, REC_FLAGS) &= ~WO_FARM_COLLECTED;
+        AT(void *, m, MNG_PRODUCE + 8 * idx) = NULL;
+        orig(m, rec, room);
+        prod_share(m, idx, NULL);
+        return;
+    }
+    if (AT(uint32_t, rec, REC_FLAGS) & WO_FARM_COLLECTED) return;   /* rolled today; the original does nothing either */
+    if (!mp_peer_synced(0)) return;                                  /* resync: wait for the host world */
+    AT(void *, m, MNG_PRODUCE + 8 * idx) = NULL;                     /* a slot of an earlier day (the host DailyTick zeroes them) */
+    if (s_prodAskAt[idx] && s_tick - s_prodAskAt[idx] < PROD_RETRY) return;
+    s_prodAskAt[idx] = s_tick | 1;
+    prod_send(0, WO_PROD_CLAIM, idx, 0, seed);
+}
+
+static void prod_on_message(int peer, const MsgWorldObj *m)
+{
+    int idx = m->ids[0], ok;
+    if (m->ver != WO_VER || idx < 0 || idx >= FARM_RECORDS) return;
+    if (mp_is_host()) {
+        uint8_t *mg = mng(), *rec = (uint8_t *)RF4(BS_RVA_g_MonsterFarmTable) + REC_SIZE * idx;
+        if (m->kind != WO_PROD_CLAIM || peer < 1 || m->from != peer || !mp_peer_synced(peer)) return;
+        ok = wo_produce_grant(AT(uint32_t, rec, REC_FLAGS), mg && AT(void *, mg, MNG_PRODUCE + 8 * idx), m->place, day_seed());
+        if (ok) AT(uint32_t, rec, REC_FLAGS) |= WO_FARM_COLLECTED;   /* nobody else rolls it today (shared table) */
+        prod_send(peer, WO_PROD_GRANT, idx, ok, m->place);
+        mp_log("barnsync: produce of barn monster %d %s player %d", idx, ok ? "granted to" : "refused to", peer + 1);
+    } else if (m->kind == WO_PROD_GRANT && peer == 0) {
+        if (m->ids[1]) { s_prodGranted[idx] = 1; s_prodGrantSeed[idx] = m->place; }
+    }
+}
+
 /* ---------------------------------------------------------------- API */
 
 int barnsync_install(void)
 {
     IMAGE_NT_HEADERS *nt;
     const char *off = getenv("RF4MP_NO_BARNSYNC");
+    static const uint8_t prodHead[] = { 0x48, 0x85, 0xD2, 0x0F, 0x84, 0x10, 0x02, 0x00, 0x00, 0x55, 0x57, 0x48, 0x83, 0xEC, 0x68, 0x48 };
     int i;
     s_ok = 0;
+    if (!s_prodOk) {   /* the produce claims do not depend on the position stream */
+        s_prodOk = !memcmp(RF4(BS_RVA_MonsterFarm_TickDailyProduceDrop), prodHead, sizeof prodHead)
+                && hook_call(BS_RVA_ProduceSite, BS_RVA_MonsterFarm_TickDailyProduceDrop, (void *)produce_hook);
+        if (!s_prodOk) mp_log("barnsync: produce hook not installed; each PC rolls barn produce itself");
+    }
     if (off && *off && *off != '0') { mp_log("barnsync: off (RF4MP_NO_BARNSYNC)"); return 0; }
     for (i = 0; i < (int)(sizeof s_sig / sizeof s_sig[0]); i++)
         if (memcmp(RF4(s_sig[i].rva), s_sig[i].b, s_sig[i].n)) {
@@ -601,9 +716,11 @@ void barnsync_tick(void)
         return;
     }
     if (!field_ok()) return;   /* an arrival rebuilds the actors: keep the state as it is */
-    if (mp_player_index() == 0) {   /* the host: it owns the world, it streams */
-        release_all("host");
-        if (mp_is_host() && mp_map_others() > 0 && s_tick % SEND_EVERY == 0) host_send();
+    /* The streamer of this place: the host, or (the host elsewhere) the lowest guest on it, the map
+     * authority of mp_map_authority. The others follow it. */
+    if (mp_player_index() == 0 || mp_map_authority()) {
+        release_all(mp_player_index() == 0 ? "host" : "this PC streams the place");
+        if (mp_map_others() > 0 && s_tick % SEND_EVERY == 0) host_send();
         return;
     }
     guest_tick();
@@ -618,14 +735,26 @@ int barnsync_on_message(int peer, const uint8_t *msg, int len)
 {
     const BarnMsgHdr *hd = (const BarnMsgHdr *)msg;
     const BarnState *st;
-    int i;
-    if (len < 1 || msg[0] != M_BARN) return 0;
-    if (!s_ok || len < (int)sizeof *hd || hd->version != BARN_VER || peer != 0 || hd->from != 0
-        || mp_player_index() == 0 || len < (int)sizeof *hd + hd->count * (int)sizeof(BarnState) || hd->count > BARN_MAX)
+    int i, me = mp_player_index();
+    if (len >= 2 && msg[0] == M_WOBJ && (msg[1] == WO_PROD_CLAIM || msg[1] == WO_PROD_GRANT)) {
+        if (s_prodOk && len >= (int)sizeof(MsgWorldObj)) prod_on_message(peer, (const MsgWorldObj *)msg);
         return 1;
+    }
+    if (len < 1 || msg[0] != M_BARN) return 0;
+    if (!s_ok || len < (int)sizeof *hd || hd->version != BARN_VER
+        || len < (int)sizeof *hd + hd->count * (int)sizeof(BarnState) || hd->count > BARN_MAX)
+        return 1;
+    if (me == 0) {   /* a guest streams a place the host is not on: relay it to the other guests there */
+        if (peer >= 1 && hd->from == peer && mp_peer_synced(peer)) mp_monster_send(0, msg, len);
+        return 1;
+    }
+    if (peer != 0 || hd->from >= 4 || hd->from == me) return 1;
     if (!mp_world_ready() || hd->room != room_id() || hd->place != monsters_place_key()) return 1;
-    if (hd->room != s_streamRoom || hd->place != s_streamPlace || (s_haveNewest && (int32_t)(hd->tick - s_newest) < -600)) {
-        stream_reset();   /* another place (or the host restarted): old samples are not about these actors */
+    if (!wo_take_source(hd->from, me, s_streamFrom, s_streamFrom >= 0 && s_tick - s_lastRx < STREAM_STALE)) return 1;
+    if (hd->from != s_streamFrom || hd->room != s_streamRoom || hd->place != s_streamPlace
+        || (s_haveNewest && (int32_t)(hd->tick - s_newest) < -600)) {
+        stream_reset();   /* another source or place (or the source restarted): old samples are not about these actors */
+        s_streamFrom = hd->from;
         s_streamRoom = hd->room;
         s_streamPlace = hd->place;
     }

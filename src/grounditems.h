@@ -92,6 +92,9 @@ void grounditems_on_full_applied(void);
 void grounditems_session_end(void);
 /* The world was unloaded (title, reload): forget everything, touch nothing. */
 void grounditems_reset(void);
+/* barnsync.c: share an item actor this PC just dropped (a barn produce roll that ran on this PC only)
+ * once it rests, like a maze floor item. Does nothing while nobody shares the world. */
+void grounditems_share_item(void *itemActor);
 
 /* ---- provided by mp.c ---- */
 void mp_ground_send(int peer, const void *msg, int len);   /* reliable, ordered (guest: peer 0 = host) */

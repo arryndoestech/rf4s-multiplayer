@@ -57,11 +57,41 @@ typedef struct {
 #pragma pack(pop)
 typedef char world_alloc_size_check[(sizeof(MsgWorldAlloc) == 18) ? 1 : -1];
 
-/* mp.c handle_msg: feed every message here first; returns 1 if it was an M_WALLOC (consumed). The
- * host passes the guest's peer index (1..3), a guest passes 0. */
+/* ---- puzzle switches and barn produce (DESIGN.md section 5 "Puzzle switches", section 8b) ----
+ *
+ * One message type, M_WOBJ, reliable, through mp_world_send:
+ *   WO_TOUCH       every player -> host -> every other synced player: the zone-2 flag ids of the
+ *                  hold-down floor switches (MOBJ 46 / 63 with f9 = 0) this PC's player stands on, on
+ *                  (room, place); sent when the set changes and every 30 frames while it is not empty.
+ *                  Each PC counts a switch another player stands on as touched (world.c).
+ *   WO_PROD_CLAIM  guest -> host: may I roll the produce of farm record ids[0] today (place = my
+ *                  g_calendarDailyRandomSeed)?
+ *   WO_PROD_GRANT  host -> guest: ids[0] record, ids[1] 1 granted (the host marked it rolled), 0 not.
+ * world_on_message consumes WO_TOUCH; the produce kinds fall through to barnsync_on_message. */
+#define M_WOBJ    47        /* message type; clear of every other module's ids (barnsync.h lists them) */
+#define WO_VER    1
+enum { WO_TOUCH = 1, WO_PROD_CLAIM = 2, WO_PROD_GRANT = 3 };
+#define WO_IDS    12        /* = WO_TOUCH_MAX (wobj_logic.h) */
+
+#pragma pack(push, 1)
+typedef struct {
+    uint8_t  type;          /* M_WOBJ */
+    uint8_t  kind;          /* WO_* */
+    uint8_t  from;          /* sender's player index (the host checks it against the peer and relays it) */
+    uint8_t  n;             /* WO_TOUCH: ids in use */
+    uint16_t room;          /* WO_TOUCH: g_currentRoomId of the sender */
+    uint16_t ver;           /* WO_VER */
+    uint32_t place;         /* WO_TOUCH: monsters_place_key(); produce: g_calendarDailyRandomSeed */
+    int16_t  ids[WO_IDS];   /* WO_TOUCH: zone-2 flag ids (MOBJ f13); produce: see above */
+} MsgWorldObj;              /* 36 bytes */
+#pragma pack(pop)
+typedef char world_obj_size_check[(sizeof(MsgWorldObj) == 36) ? 1 : -1];
+
+/* mp.c handle_msg: feed every message here first; returns 1 if it was an M_WALLOC or a WO_TOUCH
+ * (consumed). The host passes the guest's peer index (1..3), a guest passes 0. */
 int  world_on_message(int peer, const uint8_t *msg, int len);
 /* Host: a guest disconnected or sent M_LOADED (call where locks_player_left is called). Frees its
- * reservations. */
+ * reservations and forgets the switches it stood on. */
 void world_player_left(int peer);
 /* Implemented in mp.c: queue a reliable, ordered message (guest: peer 0 = host). */
 void mp_world_send(int peer, const void *msg, int len);
