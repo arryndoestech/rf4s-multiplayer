@@ -2455,6 +2455,18 @@ int events_bed_scene(const void *vm)
     return bank_has(sl, 2, (uint32_t)s_started.pc, NULL);   /* type 2 ActorInteractScene: the bed itself */
 }
 
+/* barrierkeep (monsters.c's pause hold): the running scene's reachable code spawns event actors (SC_SPAWN) */
+int events_scene_spawns(void)
+{
+    const uint8_t *vm = *(uint8_t *const *)(ctx_block() + CTX_VM), *sl = s_started.slot;
+    uint32_t st;
+    if (!s_installed || !vm || vm != s_started.vm || !sl || !sl[SLOT_LOADED]) return 0;
+    st = vm_state(vm);
+    if (st < 2 || st > 4) return 0;
+    if (*(const int32_t *)(sl + SLOT_KIND) != s_started.kind || *(const int32_t *)(sl + SLOT_INDEX) != s_started.bank) return 0;
+    return (scene_flags(sl, EV_SCENE_ID(s_started.kind, s_started.bank, s_started.pc), (uint32_t)s_started.pc) & SC_SPAWN) != 0;
+}
+
 /* ------------------------------------------------------------------ install */
 
 static void read_test_knobs(void)

@@ -69,6 +69,26 @@ int main(void)
     CHECK(!sf_door_hold(0, 1, 3, 0), "only mirrors hold");
     CHECK(sf_door_hold(1, 1, 255, 0), "the authority's countdown still runs: hold");
 
+    /* barrierkeep: a fainted authority hands its room over before the warp */
+    CHECK(sf_leaving(1, 0, 1, 0), "fainted in the field, the fade started: leaving");
+    CHECK(!sf_leaving(1, 0, 0, 0), "down, the fade not started yet: not yet");
+    CHECK(!sf_leaving(1, 0x2, 1, 0) && !sf_leaving(1, 0x1000, 1, 0), "game states 0x401002: knocked down and up again, no warp");
+    CHECK(sf_leaving(0, 0, 0, 1), "the death sequence (warp) runs: leaving");
+    CHECK(!sf_leaving(0, 0, 1, 0), "another state tick: not fainted");
+    CHECK(sf_leave_handoff(1, 1, 1, 0), "the authority (player 0) fainted, player 1 stays: handed to 1");
+    CHECK(!sf_leave_handoff(1, 1, 0, 0) && !sf_leave_handoff(1, 1, -1, 0), "alone on the place: nothing to hand over");
+    CHECK(!sf_leave_handoff(0, 1, 1, 0), "a mirror has nothing to hand over");
+    CHECK(!sf_leave_handoff(1, 0, 1, 0), "alive: kept");
+    /* the hold now also covers a running scene that spawns (sf_pause_hold's second argument) */
+    CHECK(!sf_pause_handoff(1, 500, 120, 1, sf_pause_hold(1, 0 || 1)), "trap chest's ambush scene runs: kept");
+
+    /* barrierkeep: a mirror's own scene fight that no stream took (the Water Ruins trap chest) */
+    CHECK(sf_orphan_want(4, 0, 60, 30), "four own Minotaurs, none bound, settled, its scene over: ask");
+    CHECK(!sf_orphan_want(4, 0, 59, 30), "too young");
+    CHECK(!sf_orphan_want(4, 0, 600, 29), "its scene just ended (copies bind in that time)");
+    CHECK(!sf_orphan_want(1, 3, 600, 600), "the map scene ran on every PC (copies bound): never asks");
+    CHECK(!sf_orphan_want(0, 0, 600, 600), "no own scene monster");
+
     /* v9 wire */
     CHECK(MON_VER >= 10, "MON_VER %d", MON_VER);
     CHECK(MK_WANT == 16, "MK_WANT %d", (int)MK_WANT);

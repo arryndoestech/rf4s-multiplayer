@@ -83,3 +83,35 @@ static __inline int sf_grant_want(int isAuth, int askerOnPlace, int sceneHold, i
 {
     return isAuth && askerOnPlace && !sceneHold && !yielding;
 }
+
+/* barrierkeep (user report 2026-10-21: "when the player that initiated a barrier room dies, all monsters
+ * despawn"): this PC's player has fainted for good and is about to be warped away (to the clinic, map 132, or
+ * back to the title in story 190..208). Player_DeathTickCallback (+0x17A440) is its player's state tick; outside
+ * the game states 0x401002 (where that tick only knocks the player down and gets it up again) its faint state
+ * byte (player actor +576) becomes 1 when the 90-frame fade starts and the warp always follows; the death
+ * sequence flag (g_deathSequenceActive +0xE94FD6, set by Cutscene_StartDeathSequence +0x13FCF0) is the warp. */
+static __inline int sf_leaving(int deathTick, uint32_t gameState, uint8_t faintState, int deathSeq)
+{
+    if (deathSeq) return 1;
+    return deathTick && !(gameState & 0x401002u) && faintState != 0;
+}
+
+/* ... and an authority that is leaving hands the place to the successor at once (final states and gates,
+ * MK_HANDOFF; its monsters become mirrors in place), while every monster still stands where it is: the
+ * players left adopt them with their HP, position and AI, scene monsters and bosses included */
+static __inline int sf_leave_handoff(int isAuth, int leaving, int successor, int me)
+{
+    return isAuth && leaving && successor >= 0 && successor != me;
+}
+
+/* barrierkeep (Water Ruins trap chest, 2026-10-21): a mirror whose own scene spawned hostile monsters that no
+ * stream took (none of its scene monsters is bound to a streamed one: the scene ran only here, e.g. the event
+ * 27 ambush of a chest this player opened) asks for the place (MK_WANT), so its monsters are streamed and
+ * every PC fights the same ones. It waits SF_ORPHAN_AGE ticks after the first appeared and SF_ORPHAN_QUIET
+ * ticks after its last scene ended (a map scene that ran on every PC binds its copies in that time). */
+#define SF_ORPHAN_AGE   60
+#define SF_ORPHAN_QUIET 30
+static __inline int sf_orphan_want(int unbound, int bound, uint32_t oldestAge, uint32_t sinceScene)
+{
+    return unbound > 0 && bound == 0 && oldestAge >= SF_ORPHAN_AGE && sinceScene >= SF_ORPHAN_QUIET;
+}

@@ -1754,6 +1754,25 @@ static const uint8_t k_sigCountKill[10] = { 0x48,0x83,0xEC,0x28,0x4C,0x8B,0x05,0
 static int s_okDoor;
 static int s_doorHold;
 
+/* barrierkeep: an authority whose player fainted hands the place over before its warp (sf_leaving,
+ * sf_leave_handoff). Player_DeathTickCallback (+0x17A440) is the fainted player's state tick: after a 90-frame
+ * fade it calls Cutscene_StartDeathSequence (+0x13FCF0: g_deathSequenceActive +0xE94FD6 = 1, map task work +20
+ * = the warp to map 132, or a game over in story 190..208); player actor +576 is its faint state (1 = fading,
+ * 2 = warp started). The bytes below are its first 10; a mismatch leaves only the death-sequence flag. */
+#define MON_RVA_Player_DeathTickCallback   0x17A440
+#define MON_RVA_g_deathSequenceActive      0xE94FD6   /* u8 */
+#define P_FAINT_STATE                      576        /* u8, player actor (Player_DeathTickCallback) */
+static const uint8_t k_sigDeathTick[10] = { 0x48,0x89,0x5C,0x24,0x18,0x56,0x48,0x83,0xEC,0x50 };
+static int s_okLeave;
+int events_scene_spawns(void);   /* events.c (events.h): the scene running here spawns event actors */
+
+static int leaving_now(void)
+{
+    uint8_t *p = party(0);
+    int tick = s_okLeave && p && tick_of(p) == RF4(MON_RVA_Player_DeathTickCallback);
+    return sf_leaving(tick, gsf(), tick ? AT(uint8_t, p, P_FAINT_STATE) : 0, RF4V(uint8_t, MON_RVA_g_deathSequenceActive) != 0);
+}
+
 /* this PC's room-clear count without the countdown rule (the game's own two counts + mng +1284) */
 static int room_count_raw(void)
 {
@@ -4233,6 +4252,7 @@ static void role_tick(void)
     switch (s_role) {
     case ROLE_OFF:
         if (s_settle < SETTLE_TICKS) return;
+        if (leaving_now()) return;               /* barrierkeep: fainted here; never takes the place now */
         /* someone already simulates this room: mirror it (sticky authority, no respawn) */
         for (p = 0; p < MON_PLAYERS; p++)
             if (p != me && peer_on_room(p) && (s_peers[p].flags & MPF_AUTH)) { go_mirror(p, "the room is simulated already"); return; }
@@ -4256,6 +4276,22 @@ static void role_tick(void)
             return;
         }
         s_yieldTo = -1;
+        /* barrierkeep (user report 2026-10-21: the player who started a barrier room fainted and every
+         * monster vanished for the others): a fainted authority is warped away within seconds and its game
+         * destroys its monsters with the room. Hand the place over now, while they still stand: final
+         * states and gates, MK_HANDOFF, its monsters become mirrors in place (so nothing can report them
+         * as despawned afterwards), and the successor adopts each one with its HP, position and AI, the
+         * scene's monsters and bosses included; its own doors and flag 99 keep the room sealed until the
+         * kill, which then clears the room there as in single player. Not held by a scene or a scene fight
+         * of this PC (the fainting player's scene is over with the warp). */
+        {
+            int c = successor(me);
+            if (sf_leave_handoff(1, leaving_now(), c, me)) {
+                mp_log("monsters: this player fainted on room %u: handing the room to player %d before the warp", room_id(), c);
+                handoff_to(c, 0);
+                return;
+            }
+        }
         if (s_away && s_tick - s_roleSince >= HANDOFF_HOLD) {
             int c = successor(me), ok, hold;
             /* not to a player who just arrived: its entry scene is deciding right now whether a fight
@@ -4265,7 +4301,11 @@ static void role_tick(void)
             /* v9: not while this PC's scene runs or its town-event / quest / story fight lives: Yokmir
              * Forest's first visit handed the room over during the story scene, the other PC's Gen gate
              * spawned an orc at once and the scene then spawned its own (two orcs here, 2026-10-21) */
-            hold = ok && sf_pause_hold(mp_local_scene(0), monspawn_scene_fight(0));
+            /* barrierkeep: also while this PC's running scene can spawn event actors (a trap chest's ambush,
+             * a boss intro; events_scene_spawns): handed over in the middle (the world pauses for the scene,
+             * so the player counts as away after 60 ticks), the Water Ruins chest's later Minotaurs stayed
+             * on the opener's PC alone and the others saw only the first (2026-10-21) */
+            hold = ok && sf_pause_hold(mp_local_scene(0), monspawn_scene_fight(0) || events_scene_spawns());
             if (sf_pause_handoff(s_away, s_tick - s_roleSince, HANDOFF_HOLD, ok, hold)) handoff_to(c, 0);
             else if (hold && s_tick - s_holdLogAt >= 600) {
                 s_holdLogAt = s_tick;
@@ -4274,6 +4314,7 @@ static void role_tick(void)
         }
         break;
     case ROLE_MIRROR:
+        if (leaving_now()) return;               /* barrierkeep: fainted here: the others adopt, not this PC */
         if (s_askAdopt) {                        /* v9: handed to us on our MK_WANT: adopt at once */
             int from = s_streamFrom;
             int spawned = from >= 0 && from < MON_PLAYERS
@@ -4834,7 +4875,7 @@ void monsters_want_place(void)
     /* v10: not from a menu (away, no scene): the place was handed over because of that pause and comes back
      * once this PC plays again (s_away clears after AWAY_OFF unpaused ticks); a scene still asks at once */
     if (!sf_want_send(s_away, mp_local_scene(0))) return;
-    if (!s_wantAt) mp_log("monsters: this PC's town-event / quest / story scene has a fight on room %u: asking player %d for the room", room_id(), to);
+    if (!s_wantAt) mp_log("monsters: this PC's scene has a fight on room %u that only this PC has: asking player %d for the room", room_id(), to);
     s_wantAt = s_tick ? s_tick : 1;
     fill_hdr((MonMsgHdr *)buf, MK_WANT, to, me_player());
     send_msg(buf, sizeof buf, 1, 0);
@@ -5077,6 +5118,9 @@ int monsters_install(uint8_t msg_type, int pvp_ok)
             && !memcmp(RF4(MON_RVA_KillAggregate_CountActiveExclude), k_sigCountKill, sizeof k_sigCountKill);
     if (!s_okDoor) mp_log("monsters: the KillAggregate counts (+%X, +%X) have unexpected bytes; a mirror's doors count only its own monsters",
                           MON_RVA_KillAggregate_CountLiveTargets, MON_RVA_KillAggregate_CountActiveExclude);
+    s_okLeave = !memcmp(RF4(MON_RVA_Player_DeathTickCallback), k_sigDeathTick, sizeof k_sigDeathTick);
+    if (!s_okLeave) mp_log("monsters: Player_DeathTickCallback at +%X has unexpected bytes; a fainted authority hands its room over only once its warp starts",
+                           MON_RVA_Player_DeathTickCallback);
     s_okEmote = !memcmp(RF4(MON_RVA_Actor_ShowEmote), k_sigEmote, sizeof k_sigEmote);
     if (!s_okEmote) mp_log("monsters: Actor_ShowEmote at +%X has unexpected bytes; a fed mirror shows no tame reaction", MON_RVA_Actor_ShowEmote);
     s_okForm = 1;

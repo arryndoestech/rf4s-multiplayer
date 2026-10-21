@@ -86,6 +86,12 @@ void events_chain_release(void);    /* this player gives its town event up: the 
  * the inn's bed): a bed the player chose, which the player may leave again while it waits for the others */
 int  events_bed_scene(const void *vm);
 
+/* monsters.c (barrierkeep): the scene running on this PC now (any bank) can spawn event actors (its reachable
+ * code has op 153..155 SpawnEventActor: a boss intro, a trap chest's ambush, a walk-in fight). Its PC keeps the
+ * place while it runs, so the monsters it spawns are this PC's to stream (a pause handoff in the middle left the
+ * later spawns on this PC only). 0 when no scene runs or its bank slot is gone. */
+int  events_scene_spawns(void);
+
 /* chat.c: this PC's player is held in the festival lobby (a Volkanon scene waiting at op 559) */
 int  events_lobby_waiting(void);
 

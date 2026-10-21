@@ -121,6 +121,7 @@ static struct { uint8_t *actor; uint32_t since; uint8_t cls; } s_seen[EM_MAX];
 #define SC_TALK SF_SC_TALK        /* another primary bank (villager talk banks): never shared */
 static uint32_t  s_lastCls[3] = { 0, 0x80000000u, 0x80000000u };   /* frame a scene of that class last ran here */
 #define SEEN_SETTLE 10            /* frames a scene monster exists before it is shared (props get op 181 at once) */
+static uint32_t  s_sceneAt;       /* barrierkeep: the last frame a scene of this PC's own ran (mp_local_scene(1)) */
 
 static uint8_t *event_mng(void) { return RF4V(uint8_t *, MS_RVA_g_eventActorMng); }
 static uint8_t *gate_mng(void)  { return RF4V(uint8_t *, MS_RVA_g_activeKillAggregateList); }
@@ -268,6 +269,29 @@ int monspawn_scene_drives(const uint8_t *actor, int *turn)
             return 1;
         }
     return 0;
+}
+
+/* barrierkeep (Water Ruins trap chest, 2026-10-21): a mirror's own scene spawned hostile monsters that no
+ * stream took. Opening a chest whose MOBJ f10 is set queues game event 27 with key 1024 + f10
+ * (WorldObject_OnBreakDropLoot +0x1662C0 -> GameEventQueue_PushKind27TwoArg) on the opener's PC only; that
+ * map-bank type 2 scene (e.g. tail bank 299 key 1025: four Minotaurs 173, keys 100..103, then two seal doors
+ * with flag 164) spawns its monsters there alone. On a mirror they stayed this PC's ("own copy without a
+ * streamed counterpart"), so the other players saw none of them. While none of this PC's scene monsters is
+ * bound to a streamed one (sf_orphan_want), this PC asks for the place (monsters_want_place, MK_WANT): the
+ * authority hands it over, this PC adopts the other monsters and streams its own like any authority. A map
+ * scene that ran on every PC binds its copies within SF_ORPHAN_QUIET ticks after it ends, so it never asks. */
+static int orphan_fight(uint8_t *mng)
+{
+    uint32_t now = mp_tick(), oldest = 0;
+    int i, n, unbound = 0, bound = 0;
+    for (i = 0, n = rec_count(mng); i < n; i++) {
+        uint8_t *a = rec_actor(mng, i, 0);
+        if (!a || !hostile(a)) continue;
+        if (monsters_is_mirror_actor(a)) { bound++; continue; }
+        unbound++;
+        if (now - s_seen[i].since > oldest) oldest = now - s_seen[i].since;
+    }
+    return sf_orphan_want(unbound, bound, oldest, now - s_sceneAt);
 }
 
 static int kill_slot_of(uint8_t *gm, const uint8_t *a)
@@ -941,12 +965,14 @@ void monspawn_tick(void)
     }
     if (!mp_world_ready() || !gm || !mng) { memset(s_seen, 0, sizeof s_seen); return; }
     classify(mng);
+    if (mp_local_scene(1)) s_sceneAt = mp_tick();
     if (role == R_AUTH) {
         auth_keep(gm);
         if (mp_map_others() > 0) auth_insert(gm, mng);
     } else if (role == R_MIRROR) {
         monsters_event_tick();
         /* this PC's town-event / quest / story scene spawned a fight here: its PC must simulate it */
-        if (mp_map_others() > 0 && monspawn_scene_fight(1)) monsters_want_place();
+        /* barrierkeep: or its own scene's fight that only this PC has (a trap chest it opened) */
+        if (mp_map_others() > 0 && (monspawn_scene_fight(1) || orphan_fight(mng))) monsters_want_place();
     }
 }
