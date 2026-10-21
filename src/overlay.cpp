@@ -7,9 +7,14 @@
  * window's WNDPROC is subclassed to feed ImGui (Win32 backend); while the panel is open, the
  * game's keyboard and mouse events are dropped in a hooked SDL_PollEvent and mp.c clears the pad
  * block, so the player does not move while you click. F9 opens and closes it (mp.c).
- * When the panel is closed, the hook draws only the HUD (hud.cpp: name tags, player list, toasts),
- * and only when hud_wants_frame() says there is something to show; otherwise it just calls the
- * original. */
+ * When the panel is closed, the hook draws only the HUD (hud.cpp: name tags, player list, toasts,
+ * the chat log), and only when hud_wants_frame() says there is something to show; otherwise it just
+ * calls the original.
+ * Chat (chat.c): T in the field opens a one-line chat box. The T key-down is swallowed in the
+ * SDL_PollEvent hook (the game never sees it); while the box is open the keyboard events go to ImGui
+ * only and mp.c clears the pad block, as for the panel. Enter sends, Escape cancels; the box then
+ * keeps the keyboard until Enter, Escape and T are released, so the game does not see their key-up
+ * (or a held key) as a press. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
@@ -24,6 +29,7 @@
 extern "C" {
 #include "options.h"
 #include "emotes.h"
+#include "chat.h"
 #include "overlay.h"
 #include "hud.h"
 #include "charmodel.h"
@@ -49,10 +55,14 @@ static WNDPROC s_origWndProc;
 static HWND    s_hwnd;
 static int     s_ready, s_failed;
 static volatile LONG s_open;
+static volatile LONG s_chat;              /* 0 closed, 1 typing, 2 closed but Enter / Escape / T still down */
+static char    s_chatBuf[CHAT_TEXT_BYTES];
+static int     s_chatFocus;               /* frames to (re)focus the chat box's text field */
+static int     s_chatUp;                  /* frames with the closing keys up (s_chat 2) */
 
 static LRESULT CALLBACK overlay_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    if (s_ready && s_open && ImGui_ImplWin32_WndProcHandler(h, m, wp, lp)) return 1;
+    if (s_ready && (s_open || s_chat) && ImGui_ImplWin32_WndProcHandler(h, m, wp, lp)) return 1;
     return CallWindowProcW(s_origWndProc, h, m, wp, lp);
 }
 
@@ -334,6 +344,83 @@ static void draw_ui_tab(void)
     ImGui::TextDisabled("Ctrl+click a slider to type a value.");
 }
 
+/* At most CHAT_MAX_CHARS characters: whatever is typed past that is cut again. */
+static int chat_limit_cb(ImGuiInputTextCallbackData *d)
+{
+    int chars = 0, i = 0;
+    while (i < d->BufTextLen) {
+        unsigned char c = (unsigned char)d->Buf[i];
+        int n = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : 4;
+        if (chars == CHAT_MAX_CHARS) { d->DeleteChars(i, d->BufTextLen - i); break; }
+        i += n; chars++;
+    }
+    return 0;
+}
+
+static void chat_close(void)
+{
+    s_chatBuf[0] = 0;
+    s_chatUp = 0;
+    InterlockedExchange(&s_chat, 2);
+}
+
+/* The chat box: lower left, under the chat log (hud.cpp draws it ending at 80% of the height). */
+static void draw_chat_box(void)
+{
+    ImGuiIO &io = ImGui::GetIO();
+    float w = io.DisplaySize.x * 0.45f, fs = ImGui::GetFontSize();
+    if (w < fs * 20) w = fs * 20;
+    ImGui::SetNextWindowPos(ImVec2(fs * 0.6f, io.DisplaySize.y * 0.81f), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(w, 0), ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(0.75f);
+    if (ImGui::Begin("##chatbox", NULL, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings
+                     | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav)) {
+        int send;
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) { chat_close(); ImGui::End(); return; }
+        if (s_chatFocus > 0 || !ImGui::IsAnyItemActive()) { ImGui::SetWindowFocus(); ImGui::SetKeyboardFocusHere(); if (s_chatFocus > 0) s_chatFocus--; }
+        ImGui::SetNextItemWidth(-1);
+        send = ImGui::InputTextWithHint("##chatline", "Say something (Enter sends, Escape cancels)", s_chatBuf, sizeof s_chatBuf,
+                                        ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackEdit, chat_limit_cb);
+        overlay_note_text(s_chatBuf);
+        if (send) { chat_send(s_chatBuf); chat_close(); }
+    }
+    ImGui::End();
+}
+
+/* "Chat" tab: the whole history (CHAT_HISTORY lines), oldest first, and a line to send from */
+static void draw_chat_tab(void)
+{
+    static char buf[CHAT_TEXT_BYTES];
+    static uint32_t seen;
+    float fs = ImGui::GetFontSize();
+    int n = chat_count(), i;
+    if (!chat_active()) ImGui::TextDisabled("Nobody to talk to yet: chat needs another player in the session.");
+    else ImGui::TextDisabled("T in the field opens the chat box. Every other player sees your messages.");
+    if (ImGui::BeginChild("##chatlog", ImVec2(fs * 30, fs * 14), ImGuiChildFlags_Borders)) {
+        ImGui::PushTextWrapPos(0.0f);
+        for (i = n - 1; i >= 0; i--) {
+            ChatLine l;
+            if (!chat_get(i, &l)) continue;
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(hud_player_color(l.player)), "%s:", l.name);
+            ImGui::SameLine();
+            ImGui::TextUnformatted(l.text);
+        }
+        ImGui::PopTextWrapPos();
+        if (seen != chat_serial()) { seen = chat_serial(); ImGui::SetScrollHereY(1.0f); }
+    }
+    ImGui::EndChild();
+    ImGui::BeginDisabled(!chat_active());
+    ImGui::SetNextItemWidth(fs * 24);
+    if (ImGui::InputText("##chatpanel", buf, sizeof buf, ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackEdit, chat_limit_cb)) {
+        chat_send(buf); buf[0] = 0;
+        ImGui::SetKeyboardFocusHere(-1);
+    }
+    overlay_note_text(buf);
+    ImGui::SameLine();
+    if (ImGui::Button("Send")) { chat_send(buf); buf[0] = 0; }
+    ImGui::EndDisabled();
+}
+
 static void draw_panel(void)
 {
     ImGuiIO &io = ImGui::GetIO();
@@ -386,6 +473,10 @@ static void draw_panel(void)
         }
         ImGui::EndTabItem();
     }
+    if (ImGui::BeginTabItem("Chat")) {
+        draw_chat_tab();
+        ImGui::EndTabItem();
+    }
     if (ImGui::BeginTabItem("UI")) {
         draw_ui_tab();
         ImGui::EndTabItem();
@@ -400,8 +491,14 @@ static void swap_hook(void *window)
 {
     /* the panel, or the HUD (name tags, player list, toasts; hud.cpp). hud_wants_frame() is a few
      * memory reads, so with nothing to show the hook still does nothing but call the original. */
-    int panel = s_open != 0;
-    if ((panel || (!s_failed && hud_wants_frame())) && init_once()) {
+    int panel = s_open != 0, chat;
+    if (s_chat == 2) {   /* closed: keep the keyboard until Enter, Escape and T are up for a few frames */
+        int down = (GetAsyncKeyState(VK_RETURN) | GetAsyncKeyState(VK_ESCAPE) | GetAsyncKeyState('T')) & 0x8000;
+        s_chatUp = down ? 0 : s_chatUp + 1;
+        if (s_chatUp >= 3) InterlockedExchange(&s_chat, 0);
+    }
+    chat = s_chat == 1 && !panel;
+    if ((panel || chat || (!s_failed && hud_wants_frame())) && init_once()) {
         if (s_fontFreePending && --s_fontFreePending == 0) {   /* the previous frame uploaded the first atlas */
             free_font_inputs();
             s_fontFreePending = 0;
@@ -415,6 +512,7 @@ static void swap_hook(void *window)
         ImGui::GetIO().MouseDrawCursor = panel;  /* the game hides the OS cursor; only the panel needs one */
         ImGui::NewFrame();
         hud_draw();                              /* background draw list: under the panel */
+        if (chat) draw_chat_box();
         if (panel) draw_panel();
 
         ImGui::Render();
@@ -423,15 +521,31 @@ static void swap_hook(void *window)
     s_origSwap(window);
 }
 
-/* SDL_Event.type: keyboard 0x300..0x303 (down, up, editing, text), mouse 0x400..0x403 */
+/* SDL_Event.type: keyboard 0x300..0x303 (down, up, editing, text), mouse 0x400..0x403.
+ * SDL_KeyboardEvent: u8 repeat +13, keysym.scancode +16 (SDL_SCANCODE_T = 23), keysym.mod u16 +24
+ * (Ctrl 0xC0, Alt 0x300, GUI 0xC00). */
 static int poll_hook(void *event)
 {
     for (;;) {
         int r = s_origPoll(event);
         uint32_t type;
-        if (!r || !event || !s_open) return r;
+        if (!r || !event) return r;
         type = *(uint32_t *)event;
-        if ((type >= 0x300 && type <= 0x303) || (type >= 0x400 && type <= 0x403)) continue;   /* the panel has them */
+        if (s_open) {
+            if ((type >= 0x300 && type <= 0x303) || (type >= 0x400 && type <= 0x403)) continue;   /* the panel has them */
+            return r;
+        }
+        if (s_chat) {
+            if (type >= 0x300 && type <= 0x303) continue;   /* the chat box has the keyboard (the mouse stays the game's) */
+            return r;
+        }
+        if (type == 0x300 && !s_failed && !((uint8_t *)event)[13] && *(int32_t *)((uint8_t *)event + 16) == 23
+            && !(*(uint16_t *)((uint8_t *)event + 24) & 0xFC0) && chat_input_free()) {
+            s_chatBuf[0] = 0;
+            s_chatFocus = 2;
+            InterlockedExchange(&s_chat, 1);   /* T opens the chat box; the game never sees this key-down */
+            continue;
+        }
         return r;
     }
 }
@@ -447,6 +561,9 @@ extern "C" void overlay_toggle(void)
 {
     if (!s_origSwap || s_failed) return;
     s_open = !s_open;
+    if (s_open && s_chat == 1) chat_close();   /* the panel takes over (its "Chat" tab has a line too) */
 }
 
 extern "C" int overlay_is_open(void) { return s_open != 0; }
+extern "C" int overlay_chat_open(void) { return s_chat == 1; }
+extern "C" int overlay_wants_input(void) { return s_open || s_chat; }

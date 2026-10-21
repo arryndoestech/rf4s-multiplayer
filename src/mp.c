@@ -42,6 +42,7 @@
 #include "scriptsync.h"
 #include "sharedfiles.h"
 #include "emotes.h"
+#include "chat.h"
 #include "grounditems.h"
 int  chests_install(void);   /* chests.c */
 void chests_tick(void);
@@ -1297,6 +1298,21 @@ void mp_emote_send(int icon)
     for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_to(i, 1, m, sizeof m);
 }
 
+/* chat.c: this player's chat line to everyone else (like mp_emote_send); mode=local: the echo says it back */
+void mp_chat_send(const char *text, int len)
+{
+    uint8_t m[3 + CHAT_TEXT_BYTES];
+    int i;
+    if (len <= 0) return;
+    if (len > CHAT_TEXT_BYTES - 1) len = CHAT_TEXT_BYTES - 1;
+    if (cfg.mode == MODE_LOCAL) { chat_on_message(1, text, len); return; }
+    m[0] = M_CHAT; m[1] = (uint8_t)s_me; m[2] = (uint8_t)len;
+    memcpy(m + 3, text, len);
+    if (cfg.mode == MODE_GUEST) { if (s_guestSynced) send_to(0, 1, m, 3 + len); return; }
+    for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_to(i, 1, m, 3 + len);
+}
+int mp_chat_active(void) { return cfg.mode == MODE_LOCAL || (cfg.mode != MODE_OFF && s_netUp && mp_others_present()); }
+
 /* Names (on change and every 5 s; the host also forwards the other guests' names, so a late joiner
  * learns everyone) and vitals (every 30 frames) for the name tags and the player list. */
 static void hud_frame(void)
@@ -1517,6 +1533,17 @@ static void handle_msg(int peer, uint8_t *msg, int len)
                 for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 1, msg, len);
             }
             emotes_on_message(puppet_slot(from), msg[2]);
+        }
+        break;
+    case M_CHAT:
+        if (len >= 3 && len >= 3 + msg[2]) {
+            int from = cfg.mode == MODE_HOST ? peer : msg[1], i;
+            if (from < 0 || from >= MAX_PEERS || from == s_me) break;
+            if (cfg.mode == MODE_HOST) {
+                msg[1] = (uint8_t)peer;
+                for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 1, msg, len);
+            }
+            chat_on_message(from, (const char *)msg + 3, msg[2]);
         }
         break;
     case M_PLACE:
@@ -2235,7 +2262,7 @@ static void __fastcall tick_hook(void *block)
     static int firstFrame = 1;
     s_origInputTick(block);
     if (block || cfg.mode == MODE_OFF) return;   /* explicit-block calls are not the frame poll */
-    if (overlay_is_open()) {   /* the panel has the keyboard and mouse: the game sees no input */
+    if (overlay_wants_input()) {   /* the panel or the chat box has the keyboard: the game sees no input */
         uint8_t *pad = (uint8_t *)RF4(RVA_PadBlock);
         memset(pad, 0, 0x0C);          /* released / pressed / held edges */
         memset(pad + 0x28, 0, 4);      /* high bits */
