@@ -85,7 +85,9 @@ static struct {
     uint64_t guest_id;       /* this PC's player identity in sidecar records (generated once) */
     int  sync_every;         /* ticks between region-delta messages */
     int  upnp;               /* host: ask the router to forward the port */
+    int  guest_slot;         /* guest: 1, or 2..4 for more guest games on the same PC (own identity, folder, log) */
 } cfg;
+static char s_guestSub[16] = "guest";    /* <game>\rf4mp\<this>: the guest's copy of the host's files */
 
 /* RF4MP_<KEY> environment variables override the ini. */
 static void cfg_str(const char *key, const char *def, char *out, DWORD n, const char *ini)
@@ -125,15 +127,25 @@ static void load_config(void)
         net_set_nat(stun, relay);
     }
     if (cfg.sync_every < 1) cfg.sync_every = 1;
-    cfg_str("guest_id", "", id, sizeof id, ini);
-    cfg.guest_id = _strtoui64(id, NULL, 16);
+    /* guest_slot 2..4 (RF4MP_GUEST_SLOT, set by "Start guest N (same PC).bat"): another guest game on this
+     * PC. It keeps its own identity (guest_id_N: one ini is shared by every game here, and the host drops an
+     * older link of the same id), its own copy of the host's files (rf4mp\guestN) and its own log. */
+    cfg.guest_slot = cfg_int("guest_slot", 1, ini);
+    if (cfg.guest_slot < 1 || cfg.guest_slot > 4) cfg.guest_slot = 1;
+    if (cfg.guest_slot > 1) snprintf(s_guestSub, sizeof s_guestSub, "guest%d", cfg.guest_slot);
+    {
+        char key[16];
+        snprintf(key, sizeof key, cfg.guest_slot > 1 ? "guest_id_%d" : "guest_id", cfg.guest_slot);
+        cfg_str(key, "", id, sizeof id, ini);
+        cfg.guest_id = _strtoui64(id, NULL, 16);
     if (!cfg.guest_id) {   /* first run: make one and keep it */
         LARGE_INTEGER q;
         QueryPerformanceCounter(&q);
         cfg.guest_id = ((uint64_t)GetTickCount() << 32) ^ (uint64_t)q.QuadPart ^ ((uint64_t)GetCurrentProcessId() << 16);
         cfg.guest_id |= 1;
         snprintf(id, sizeof id, "%016llX", (unsigned long long)cfg.guest_id);
-        WritePrivateProfileStringA("mp", "guest_id", id, ini);
+        WritePrivateProfileStringA("mp", key, id, ini);
+    }
     }
 }
 
@@ -840,7 +852,7 @@ static void storage_settle(uint8_t *engine, void *out)
     if (cfg.mode == MODE_GUEST) {
         snprintf(base, sizeof base, "%s\\rf4mp", s_dir);
         CreateDirectoryA(base, NULL);
-        snprintf(base, sizeof base, "%s\\rf4mp\\guest", s_dir);
+        snprintf(base, sizeof base, "%s\\rf4mp\\%s", s_dir, s_guestSub);
         CreateDirectoryA(base, NULL);
         snprintf(folder, sizeof folder, "%s\\%s", base, STORAGE_PRODUCT);
         CreateDirectoryA(folder, NULL);
@@ -2739,7 +2751,7 @@ void mp_init(void)
     {
         char path[MAX_PATH];
         snprintf(path, sizeof path, "%s\\rf4mp_%s.log", s_dir,
-                 cfg.mode == MODE_HOST ? "host" : cfg.mode == MODE_GUEST ? "guest" : cfg.mode == MODE_LOCAL ? "local" : "solo");
+                 cfg.mode == MODE_HOST ? "host" : cfg.mode == MODE_GUEST ? s_guestSub : cfg.mode == MODE_LOCAL ? "local" : "solo");
         s_log = fopen(path, "w");
         snprintf(path, sizeof path, "%s\\rf4mp.ini", s_dir);
         version_init(path, NULL);
@@ -2769,6 +2781,7 @@ void mp_init(void)
         return;
     }
     if (!storage_install()) mp_log("the guest may load its own saves (save folder hooks incomplete)");
+    sharedfiles_set_guest_subdir(s_guestSub);
     sharedfiles_init(s_dir, cfg.share_folders, cfg.mode == MODE_GUEST);
     if (cfg.mode == MODE_GUEST) sharedfiles_install();
     {
@@ -2794,7 +2807,7 @@ void mp_init(void)
     if (cfg.mode == MODE_GUEST && !quickjoin_install()) mp_log("quick join unavailable: Story Mode opens its submenu as usual");
     if (cfg.mode == MODE_GUEST) {   /* the host's rf3.mc, text and em.bin at boot */
         char gd[MAX_PATH];
-        snprintf(gd, sizeof gd, "%s\\rf4mp\\guest", s_dir);
+        snprintf(gd, sizeof gd, "%s\\rf4mp\\%s", s_dir, s_guestSub);
         scriptsync_install(gd);
     }
     overlay_install();

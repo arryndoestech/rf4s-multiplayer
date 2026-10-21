@@ -20,6 +20,7 @@ typedef struct { uint8_t type; uint16_t index; uint8_t comp; uint32_t size, pack
 #pragma pack(pop)
 
 /* gameDir: the game folder; folders: ';'-separated folders under Bundle (host: what it shares) */
+void sharedfiles_set_guest_subdir(const char *sub);   /* "guest" (default) or "guestN" (mp.c guest_slot); before init */
 void sharedfiles_init(const char *gameDir, const char *folders, int guest);
 int  sharedfiles_install(void);                                      /* guest: hooks the loose-file index */
 

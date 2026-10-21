@@ -73,6 +73,13 @@ Only the window in front receives the keyboard; click a window to control it.
 The guest plays on a copy of the host's saves, so your own saves are only ever
 written by the host window.
 
+Up to 4 games on one PC (a 4-player test): after the first guest has joined,
+double-click "Start guest 2 (same PC).bat", press STORY MODE in that window, then
+the same with "Start guest 3 (same PC).bat". Each extra guest has its own player
+(guest_id_2 / guest_id_3 in rf4mp.ini, made on its first start), its own copy of
+the host's files (rf4mp\guest2, rf4mp\guest3) and its own log (rf4mp_guest2.log,
+rf4mp_guest3.log). Four games need a lot of memory and graphics power.
+
 
 IF NOTHING CONNECTS: THE RELAY
 ------------------------------

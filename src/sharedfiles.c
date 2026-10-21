@@ -117,11 +117,14 @@ static void clear_list(void)
     memset(s_asked, 0, sizeof s_asked);
 }
 
+static char s_sub[16] = "guest";            /* guest: <game>\rf4mp\<s_sub> (mp.c guest_slot) */
+void sharedfiles_set_guest_subdir(const char *sub) { if (sub && sub[0]) snprintf(s_sub, sizeof s_sub, "%s", sub); }
+
 void sharedfiles_init(const char *gameDir, const char *folders, int guest)
 {
     snprintf(s_game, sizeof s_game, "%s", gameDir);
     snprintf(s_folders, sizeof s_folders, "%s", folders ? folders : "");
-    if (guest) snprintf(s_cache, sizeof s_cache, "%s\\rf4mp\\guest\\shared", gameDir);
+    if (guest) snprintf(s_cache, sizeof s_cache, "%s\\rf4mp\\%s\\shared", gameDir, s_sub);
 }
 
 /* ------------------------------------------------------------------ host */
@@ -315,7 +318,7 @@ void sharedfiles_guest_list(const uint8_t *msg, int len)
     clear_list();
     s_listed = 1;
     snprintf(base, sizeof base, "%s\\rf4mp", s_game);  CreateDirectoryA(base, NULL);
-    snprintf(base, sizeof base, "%s\\rf4mp\\guest", s_game);  CreateDirectoryA(base, NULL);
+    snprintf(base, sizeof base, "%s\\rf4mp\\%s", s_game, s_sub);  CreateDirectoryA(base, NULL);
     CreateDirectoryA(s_cache, NULL);
     if (!(q = (MsgShareReq *)malloc(sizeof *q + 2 * (size_t)m->count))) return;
     idx = (uint16_t *)(q + 1);
