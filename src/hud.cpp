@@ -43,6 +43,7 @@ void mp_log(const char *fmt, ...);
 int  overlay_chat_open(void);
 int  mp_status_short(char *buf, int n);   /* the status line; 0 = nothing to say */
 void overlay_note_text(const char *utf8);
+int  mp_player_index(void);
 }
 
 /* ---- RF4S.exe (RVAs; not in rf4s.h yet - see DESIGN.md "rf4s.h additions") ---- */
@@ -660,6 +661,20 @@ static void draw_tags(ImDrawList *dl, const float V[12], const float P[16], cons
     }
 }
 
+/* What this player said last, over its own head (it has no name tag): where a tag would sit. */
+static void draw_own_bubble(ImDrawList *dl, const float V[12], const float P[16], const GameRect &r)
+{
+    float size = hud_px() * 0.85f, k = r.h / 240.0f, ba, x, y;
+    uint8_t *a = player0();
+    ChatLine l;
+    Shape sh;
+    if (!a || !chat_bubble(mp_player_index(), &l, &ba) || !actor_shape(a, V, P, r, &sh)) return;
+    x = sh.fx;
+    y = sh.tagY - 2.0f * k;
+    if (x < r.x - 40 || x > r.x + r.w + 40 || y < r.y - 40 || y > r.y + r.h + 40) return;
+    draw_bubble(dl, size, x, y, l.text, ba);
+}
+
 /* The chat log: the newest CHAT_LINES lines, lower left, ending at 80% of the height (the chat box,
  * overlay.cpp, sits right under it). A line shows for CHAT_SHOW_MS; all of them while the box is open. */
 static void draw_chat(ImDrawList *dl, const GameRect &r)
@@ -876,6 +891,7 @@ extern "C" void hud_draw(void)
     GameRect r = game_rect(cam ? P : NULL);
     if (world_visible()) {
         if (cam && options_get(OPT_SHOW_NAMES) && options_get(OPT_SHOW_PLAYERS)) draw_tags(dl, V, P, r);
+        if (cam) draw_own_bubble(dl, V, P, r);   /* what I said, over my own head */
         if (options_get(OPT_SHOW_PLAYER_LIST)) draw_list(dl, r);
         if (cam && s_debug) draw_debug(dl, V, P, r);
     }
