@@ -13,7 +13,11 @@
  *   - items this player's actions put on the ground are watched until they rest, then shared:
  *     the carried item of g_playerActor[0] (thrown or put down), and what the hooked
  *     ItemDrop_SpawnInWorld (+0xE9840) call sites drop (crop harvest, tool hits on rocks / stumps /
- *     weeds, chests and breakables, a held item that no longer fits, shearing);
+ *     weeds, chests and breakables, a held item that no longer fits, shearing), a maze cell's floor
+ *     items (spawned on the cell's authority only) and, with killer_loot, a kill's drops (rolled on
+ *     the killer's PC only);
+ *   - search-spot items (each PC's own, same spots) are host-arbitrated too and removed everywhere
+ *     once picked up;
  *   - the host keeps the table of live shared items, relays them to the players on the same place
  *     and arbitrates every pickup (first claim wins);
  *   - copies are spawned with ItemDrop_SpawnInWorld(record, x, y, exact = 1): no position jitter, no
@@ -38,6 +42,7 @@
 #include "patch.h"
 #include "grounditems.h"
 #include "monsters.h"
+#include "options.h"
 #include "hud.h"
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs */
@@ -57,6 +62,9 @@
 #define GI_RVA_SearchItem_RollSpots      0x231FF0  /* SearchItem_RollSpotsAndSpawnFromArchive(mng work, spots, archive) */
 #define GI_RVA_SearchSpawnSite           0x231F33  /* E8 of it in SearchItemMng_TickRollAndSpawnDailySpots */
 #define GI_RVA_g_calendarDailyRandomSeed 0xE94F98  /* u32, rolled at the day change (host-only synced region) */
+#define GI_RVA_Item_SpawnVisualTask      0xE9A20   /* (parent task, u16 *record) -> item task (tick Actor_ReleaseHeldEntityAsProjectile -> resting) */
+#define GI_RVA_KillDropSite              0xA93E2   /* E8 ItemDrop_SpawnInWorld in Actor_OnDefeatedCleanup: the kill's drop-table roll (stats +288) */
+#define GI_RVA_FloorItemSite             0x17AD76  /* E8 Item_SpawnVisualTask in ProcDungeon_ScatterRandomFloorItems (maze cells) */
 
 static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; } s_sig[] = {
     { GI_RVA_ItemDrop_SpawnInWorld,    16, {0x40,0x53,0x55,0x56,0x48,0x83,0xEC,0x30,0x41,0x0F,0xB6,0xD9,0x41,0x8B,0xF0,0x8B}, "ItemDrop_SpawnInWorld" },
@@ -122,6 +130,7 @@ static const struct { uint32_t site; const char *what; } s_dropSite[] = {
 #define REMOVED_RING    512        /* host: ids taken or gone (a late re-announce of one is answered with a despawn) */
 
 typedef void *(__fastcall *DropFn)(void *record, int x, int y, char exact);
+typedef void *(__fastcall *VisualFn)(void *parent, void *record);
 typedef void  (__fastcall *PickFn)(void *player, void *target);
 typedef void  (__fastcall *ActorFn)(void *actor);
 typedef void  (__fastcall *DestroyFn)(void *actor, void *arg);
@@ -165,7 +174,16 @@ static uint32_t s_pPlace[4];
 static uint64_t s_removed[REMOVED_RING];
 static uint32_t s_removedPos;
 
-static struct { int active, granted; uint64_t id; uint16_t held; uint32_t sentAt, grantedAt; } s_claim;   /* guest: one pickup at a time */
+/* guest: one pickup at a time; spot = a search-spot item (actor = this PC's own item, map / seed / x / y
+ * name the spot as in GI_SPOT) */
+static struct {
+    int active, granted, spot;
+    uint64_t id;
+    uint16_t held, map;
+    uint32_t sentAt, grantedAt, seed;
+    int32_t x, y;
+    uint8_t *actor;
+} s_claim;
 
 static uint32_t tick(void)         { return mp_tick(); }
 static uint8_t *player(void)       { return RF4V(uint8_t *, RVA_g_playerActor); }
@@ -541,14 +559,17 @@ static int live(void) { return s_ok && s_active && tick() - s_lastTick <= 2; }
  * +224 / +232 = the two item actors (Item_SpawnVisualTask, x/y at actor +0x58 / +0x5C, flag +568 bit 4
  * until picked up). Only the per-map "taken today" bit is saved, and it is a synced region; the item
  * actors are each PC's own, so an item one player picked up still lay on the other player's map and
- * could be taken again. Now a pickup of one of them (the pickup site above) is sent to every player
- * (GI_SPOT: map, x, y, the day's seed), and every PC removes the item at that spot from its manager's
- * slots, now and whenever it spawns one there later that day. Two players picking up the same item
- * in the same moment both get it (no arbitration for these). */
-#define SPOT_MAX 64
+ * could be taken again. A pickup of one of them (the pickup site above) is arbitrated by the host like
+ * a shared item (first claim wins: GI_SPOT_CLAIM / GI_SPOT_GRANT, the host's own press is decided at
+ * once), then sent to every player (GI_SPOT: map, x, y, the day's seed), and every PC removes the item
+ * at that spot from its manager's slots, now and whenever it spawns one there later that day. */
+#define SPOT_MAX    64
+#define SPOT_CLAIMS 8
 static uint8_t *s_spotMng;
 static struct { uint32_t seed; uint16_t map; int32_t x, y; } s_spot[SPOT_MAX];
 static int s_spotN, s_spotNext;
+/* host: spots a player holds a grant for (by = player index; freed after CLAIM_TIMEOUT) */
+static struct { uint32_t seed, at; uint16_t map; int32_t x, y; int by; uint8_t used; } s_spotClaim[SPOT_CLAIMS];
 typedef void *(__fastcall *RollSpotsFn)(void *mng, void *spots, void *archive);
 
 static uint32_t day_seed(void) { return RF4V(uint32_t, GI_RVA_g_calendarDailyRandomSeed); }
@@ -578,6 +599,15 @@ static uint8_t *spot_item(int k)
     a = AT(uint8_t *, s_spotMng, 224 + 8 * k);
     if (!a || dying(a) || !(AT(uint32_t, a, 568) & 4)) return NULL;
     return a;
+}
+
+/* `a` is one of the manager's live search-spot items */
+static int is_spot_item(const void *a)
+{
+    int k;
+    if (!a) return 0;
+    for (k = 0; k < 2; k++) if (spot_item(k) == (const uint8_t *)a) return 1;
+    return 0;
 }
 
 /* remove this PC's items on spots taken elsewhere today */
@@ -611,38 +641,117 @@ static void *__fastcall spot_roll_hook(void *mng, void *spots, void *archive)
     return r;
 }
 
-/* my player is picking up `target`: a search-spot item goes out to everyone */
-static void spot_pickup(const void *target)
+/* the spot message for this PC's search-spot item `a` (built before the pickup clears +568 bit 4) */
+static void spot_msg(MsgGround *m, int kind, const uint8_t *a)
 {
-    MsgGround m;
-    int k;
-    if (!s_spotMng || !target) return;
-    for (k = 0; k < 2; k++) {
-        uint8_t *a = spot_item(k);
-        if (a != (const uint8_t *)target) continue;
-        msg_init(&m, GI_SPOT, 0);
-        m.room = AT(uint16_t, s_spotMng, 220);
-        m.place = day_seed();
-        m.x = AT(int32_t, a, A_X);
-        m.y = AT(int32_t, a, A_Y);
-        memcpy(m.item, a + A_RECORD, sizeof m.item);
-        spot_note(m.place, m.room, m.x, m.y);
-        if (mp_is_host()) { int p; for (p = 1; p < 4; p++) if (mp_peer_synced(p)) mp_ground_send(p, &m, sizeof m); }
-        else mp_ground_send(0, &m, sizeof m);
-        mp_log("ground items: picked up the search spot item %u on map %u (%d, %d); sent to everyone",
-               AT(uint16_t, a, A_RECORD) & 0x7FF, m.room, m.x >> 12, m.y >> 12);
-        return;
-    }
+    msg_init(m, kind, 0);
+    m->room = AT(uint16_t, s_spotMng, 220);
+    m->place = day_seed();
+    m->x = AT(int32_t, a, A_X);
+    m->y = AT(int32_t, a, A_Y);
+    memcpy(m->item, a + A_RECORD, sizeof m->item);
 }
 
-/* E8 at +0x1673BB: the game decided to pick up `target`. A shared item asks the host first. */
+/* the pickup of the spot in `m` happened here: every player removes the item at that spot */
+static void spot_send(const MsgGround *m)
+{
+    spot_note(m->place, m->room, m->x, m->y);
+    if (mp_is_host()) { int p; for (p = 1; p < 4; p++) if (mp_peer_synced(p)) mp_ground_send(p, m, sizeof *m); }
+    else mp_ground_send(0, m, sizeof *m);
+    mp_log("ground items: picked up the search spot item %u on map %u (%d, %d); sent to everyone",
+           *(const uint16_t *)m->item & 0x7FF, m->room, m->x >> 12, m->y >> 12);
+}
+
+static int spot_same(int i, uint32_t seed, uint16_t map, int32_t x, int32_t y)
+{
+    return s_spotClaim[i].used && s_spotClaim[i].seed == seed && s_spotClaim[i].map == map && s_spotClaim[i].x == x && s_spotClaim[i].y == y;
+}
+
+/* host: player p asks to pick up the spot item at (map, x, y) of day `seed`. First claim wins. */
+static int host_spot_claim(int p, uint32_t seed, uint16_t map, int32_t x, int32_t y)
+{
+    int i, fr = -1;
+    if (seed != day_seed() || spot_taken(map, x, y)) return GIG_GONE;
+    for (i = 0; i < SPOT_CLAIMS; i++) {
+        if (s_spotClaim[i].used && tick() - s_spotClaim[i].at > CLAIM_TIMEOUT) s_spotClaim[i].used = 0;
+        if (!s_spotClaim[i].used) { if (fr < 0) fr = i; continue; }
+        if (spot_same(i, seed, map, x, y)) {
+            if (s_spotClaim[i].by != p) return GIG_CLAIMED;
+            s_spotClaim[i].at = tick();
+            return GIG_GRANTED;
+        }
+    }
+    if (fr < 0) return GIG_CLAIMED;   /* eight pickups in flight at once: try again */
+    s_spotClaim[fr].used = 1; s_spotClaim[fr].seed = seed; s_spotClaim[fr].map = map;
+    s_spotClaim[fr].x = x; s_spotClaim[fr].y = y; s_spotClaim[fr].by = p; s_spotClaim[fr].at = tick();
+    return GIG_GRANTED;
+}
+
+/* host: the grant for that spot ends (taken: any holder; released: only player p's own, p >= 0) */
+static void host_spot_clear(int p, uint32_t seed, uint16_t map, int32_t x, int32_t y)
+{
+    int i;
+    for (i = 0; i < SPOT_CLAIMS; i++)
+        if (spot_same(i, seed, map, x, y) && (p < 0 || s_spotClaim[i].by == p)) s_spotClaim[i].used = 0;
+}
+
+static void spot_refused(uint32_t seed, uint16_t map, int32_t x, int32_t y, int why)
+{
+    if (why == GIG_GONE) {   /* taken already: it goes here too */
+        spot_note(seed, map, x, y);
+        spot_sweep();
+        hud_toast("Someone else picked that up");
+    } else hud_toast("Someone else is picking that up");
+}
+
+static void spot_release(void)
+{
+    MsgGround m;
+    msg_init(&m, GI_SPOT_RELEASE, 0);
+    m.room = s_claim.map; m.place = s_claim.seed; m.x = s_claim.x; m.y = s_claim.y;
+    mp_ground_send(0, &m, sizeof m);
+}
+
+/* my player pressed pickup on this PC's search-spot item `a` (sharing runs) */
+static void spot_press(void *pl, uint8_t *a)
+{
+    PickFn orig = (PickFn)RF4(GI_RVA_Player_PickUpOrCarry);
+    MsgGround m;
+    uint8_t *stats;
+    spot_msg(&m, GI_SPOT, a);
+    if (mp_is_host()) {
+        int r = host_spot_claim(0, m.place, m.room, m.x, m.y);
+        if (r != GIG_GRANTED) { spot_refused(m.place, m.room, m.x, m.y, r); return; }
+        orig(pl, a);
+        host_spot_clear(-1, m.place, m.room, m.x, m.y);
+        spot_send(&m);
+        return;
+    }
+    if (s_claim.active) return;   /* one request at a time; this press is dropped */
+    stats = AT(uint8_t *, pl, ACTOR_STATS);
+    memset(&s_claim, 0, sizeof s_claim);
+    s_claim.active = 1;
+    s_claim.spot = 1;
+    s_claim.actor = a;
+    s_claim.map = m.room; s_claim.seed = m.place; s_claim.x = m.x; s_claim.y = m.y;
+    s_claim.held = stats ? AT(uint16_t, stats, STATS_HELD) : 0;
+    s_claim.sentAt = tick();
+    m.kind = GI_SPOT_CLAIM;
+    mp_ground_send(0, &m, sizeof m);
+}
+
+/* E8 at +0x1673BB: the game decided to pick up `target`. A shared item or a search-spot item asks the
+ * host first. */
 static void __fastcall pickup_hook(void *pl, void *target)
 {
     PickFn orig = (PickFn)RF4(GI_RVA_Player_PickUpOrCarry);
     Copy *c;
     uint8_t *stats;
-    if (s_ok && s_active && tick() - s_lastTick <= 2 && pl == (void *)player()) __try { spot_pickup(target); } __except (EXCEPTION_EXECUTE_HANDLER) {}
-    if (!s_ok || tick() - s_lastTick > 2 || pl != (void *)player() || !(c = copy_by_actor((uint8_t *)target))) { orig(pl, target); return; }
+    int spot = 0;
+    if (!s_ok || tick() - s_lastTick > 2 || pl != (void *)player()) { orig(pl, target); return; }
+    if (s_active) __try { spot = is_spot_item(target); } __except (EXCEPTION_EXECUTE_HANDLER) { s_spotMng = NULL; spot = 0; }
+    if (spot) { spot_press(pl, (uint8_t *)target); return; }
+    if (!(c = copy_by_actor((uint8_t *)target))) { orig(pl, target); return; }
     if (!s_active) { hud_toast("Reconnecting to the host - try again in a moment"); return; }   /* paused: no arbitration */
     if (mp_is_host()) {
         uint64_t id = c->id;
@@ -661,19 +770,49 @@ static void __fastcall pickup_hook(void *pl, void *target)
     send_host(GI_CLAIM, c->id, 0);
 }
 
-/* E8 at the drop sites: the original, then watch the item until it rests. */
-static void *__fastcall drop_hook(void *rec, int x, int y, char exact)
+/* the item actor of an item task the game just made: watched until it rests, then shared */
+static void watch_task(uint8_t *task)
 {
-    uint8_t *task = (uint8_t *)((DropFn)RF4(GI_RVA_ItemDrop_SpawnInWorld))(rec, x, y, exact);
     if (task && live()) {
         uint8_t *a = AT(uint8_t *, task, TASK_WORK_BUFFER);
         if (a && (AT(uint32_t, a, A_STATUS) & SF_ITEM)) watch_add(a);
     }
+}
+
+/* E8 at the drop sites: the original, then watch the item until it rests. */
+static void *__fastcall drop_hook(void *rec, int x, int y, char exact)
+{
+    uint8_t *task = (uint8_t *)((DropFn)RF4(GI_RVA_ItemDrop_SpawnInWorld))(rec, x, y, exact);
+    watch_task(task);
     return task;
 }
 
-/* The granted pickup runs only from the states the game's own press accepts. */
-static int pickup_gates(uint8_t *a)
+/* E8 at +0xA93E2 (Actor_OnDefeatedCleanup, the kill's drop-table roll): shared only with killer_loot,
+ * where only the killer's PC rolls a shared monster's drops (monsters.c zeroes the drop table, stats
+ * +288, on every other PC), so the one roll becomes one item for everyone. In the default rule every
+ * PC on the map rolls its own drops for the same kill; those stay each PC's own. The boss crystal and
+ * orb drops (+0xA94EA, +0xA95DA) are rolled on every PC under both rules and stay local. */
+static void *__fastcall kill_drop_hook(void *rec, int x, int y, char exact)
+{
+    uint8_t *task = (uint8_t *)((DropFn)RF4(GI_RVA_ItemDrop_SpawnInWorld))(rec, x, y, exact);
+    if (options_get(OPT_KILLER_LOOT)) watch_task(task);
+    return task;
+}
+
+/* E8 at +0x17AD76 (ProcDungeon_ScatterRandomFloorItems, maze cells 442..453): the cell's floor items.
+ * A maze cell's contents spawn on the place's authority only (monsters.c withholds the spawn selector
+ * elsewhere and copies the populated cell type), so they exist once and are shared from there. The
+ * caller places the item (+0x58 / +0x5C) after this returns; it is shared once it rests. */
+static void *__fastcall floor_item_hook(void *parent, void *rec)
+{
+    uint8_t *task = (uint8_t *)((VisualFn)RF4(GI_RVA_Item_SpawnVisualTask))(parent, rec);
+    watch_task(task);
+    return task;
+}
+
+/* The granted pickup runs only from the states the game's own press accepts. A search-spot item is
+ * this PC's own item where the spawner put it (not necessarily on the resting tick). */
+static int pickup_gates(uint8_t *a, int spot)
 {
     uint8_t *p = player(), *pt, *stats, *inner;
     void *tk;
@@ -687,10 +826,33 @@ static int pickup_gates(uint8_t *a)
     inner = AT(uint8_t *, p, ACTOR_INNER);
     if (!stats || !inner || AT(uint16_t, stats, STATS_HELD) != s_claim.held) return 0;
     if ((AT(uint32_t, inner, INNER_ACTION) & 0x108) || inner[INNER_COOLDOWN]) return 0;
-    if (!resting(a) || dying(a)) return 0;
+    if (dying(a) || (spot ? AT(void *, a, A_CARRIER) != NULL : !resting(a))) return 0;
     dx = AT(int32_t, a, A_X) - AT(int32_t, p, A_X);
     dy = AT(int32_t, a, A_Y) - AT(int32_t, p, A_Y);
     return dx >= -PICK_RANGE && dx <= PICK_RANGE && dy >= -PICK_RANGE && dy <= PICK_RANGE;
+}
+
+/* guest: a granted search-spot pickup */
+static void spot_claim_tick(void)
+{
+    uint8_t *a = NULL;
+    int ok = 0;
+    __try {
+        if (is_spot_item(s_claim.actor) && s_claim.seed == day_seed() && AT(uint16_t, s_spotMng, 220) == s_claim.map) a = s_claim.actor;
+        ok = a && pickup_gates(a, 1);
+    } __except (EXCEPTION_EXECUTE_HANDLER) { s_spotMng = NULL; a = NULL; ok = 0; }
+    if (!a) { spot_release(); s_claim.active = 0; return; }
+    if (ok) {
+        MsgGround m;
+        spot_msg(&m, GI_SPOT, a);
+        s_claim.active = 0;
+        ((PickFn)RF4(GI_RVA_Player_PickUpOrCarry))(player(), a);
+        spot_send(&m);   /* the host ends the grant and relays it */
+    } else if (tick() - s_claim.grantedAt > GRANT_WAIT) {
+        spot_release();
+        s_claim.active = 0;
+        mp_log("ground items: granted search spot pickup on map %u not possible any more; released", s_claim.map);
+    }
 }
 
 static void claim_tick(void)
@@ -701,9 +863,10 @@ static void claim_tick(void)
         if (tick() - s_claim.sentAt > REPLY_WAIT) s_claim.active = 0;
         return;
     }
+    if (s_claim.spot) { spot_claim_tick(); return; }
     c = copy_live(s_claim.id, 0);
     if (!c || c->gone || !c->actor) { send_host(GI_RELEASE, s_claim.id, 0); s_claim.active = 0; return; }
-    if (pickup_gates(c->actor)) {
+    if (pickup_gates(c->actor, 0)) {
         uint8_t *a = c->actor;
         uint64_t id = s_claim.id;
         s_claim.active = 0;
@@ -838,10 +1001,13 @@ static void place_changed(void)
     int i;
     uint8_t *p = player(), *h = p ? AT(uint8_t *, p, A_CARRIER) : NULL;
     if (s_claim.active) {
-        if (s_claim.granted) report_release(s_claim.id);
+        if (s_claim.granted) { if (s_claim.spot) spot_release(); else report_release(s_claim.id); }
         s_claim.active = 0;
     }
-    for (i = 0; i < MAX_WATCH; i++) if (s_watch[i].used && s_watch[i].actor != h) s_watch[i].used = 0;
+    /* an item made this tick or the last stays watched: it belongs to the new place (a maze cell's
+     * floor items spawn as the cell is entered) */
+    for (i = 0; i < MAX_WATCH; i++)
+        if (s_watch[i].used && s_watch[i].actor != h && tick() - s_watch[i].since > 1) s_watch[i].used = 0;
 }
 
 static void arrived(void)
@@ -918,6 +1084,7 @@ static void end_sharing(int destroyCopies)
 {
     clear_local(destroyCopies);
     s_spotMng = NULL;   /* the manager is found again at its next spawn */
+    memset(s_spotClaim, 0, sizeof s_spotClaim);
     memset(s_ent, 0, sizeof s_ent);
     memset(s_pOn, 0, sizeof s_pOn);
     memset(&s_claim, 0, sizeof s_claim);
@@ -945,6 +1112,10 @@ int grounditems_install(void)
     }
     if (!hook_call(GI_RVA_SearchSpawnSite, GI_RVA_SearchItem_RollSpots, (void *)spot_roll_hook))
         mp_log("ground items: search spot hook failed; a search spot item can be picked up on every PC");
+    if (!hook_call(GI_RVA_KillDropSite, GI_RVA_ItemDrop_SpawnInWorld, (void *)kill_drop_hook))
+        mp_log("ground items: kill drop site +%X not hooked; monster drops stay local", GI_RVA_KillDropSite);
+    if (!hook_call(GI_RVA_FloorItemSite, GI_RVA_Item_SpawnVisualTask, (void *)floor_item_hook))
+        mp_log("ground items: maze floor item site +%X not hooked; those items stay on the cell authority's PC", GI_RVA_FloorItemSite);
     s_serial = GetTickCount() << 8;
     s_ok = 1;
     mp_log("ground items: installed (%d/%d drop sites)", n, (int)(sizeof s_dropSite / sizeof s_dropSite[0]));
@@ -1031,17 +1202,38 @@ int grounditems_on_message(int peer, const uint8_t *msg, int len)
         case GI_SPOT: {  /* a search-spot pickup: for me and every other guest */
             int p;
             spot_note(m->place, m->room, m->x, m->y);
+            host_spot_clear(-1, m->place, m->room, m->x, m->y);
             spot_sweep();
             r = *m;
             r.from = (uint8_t)peer;
             for (p = 1; p < 4; p++) if (p != peer && mp_peer_synced(p)) mp_ground_send(p, &r, sizeof r);
             break;
         }
+        case GI_SPOT_CLAIM:   /* a search-spot pickup: the first claim wins */
+            r = *m;
+            r.kind = GI_SPOT_GRANT;
+            r.from = 0;
+            r.arg = (uint8_t)host_spot_claim(peer, m->place, m->room, m->x, m->y);
+            mp_ground_send(peer, &r, sizeof r);
+            if (r.arg != GIG_GRANTED)
+                mp_log("ground items: player %d's search spot pickup on map %u (%d, %d) refused (%s)", peer + 1, m->room,
+                       m->x >> 12, m->y >> 12, r.arg == GIG_GONE ? "taken" : "someone else is picking it up");
+            break;
+        case GI_SPOT_RELEASE:
+            host_spot_clear(peer, m->place, m->room, m->x, m->y);
+            break;
         }
         return 1;
     }
     if (peer != 0) return 1;
     if (m->kind == GI_SPOT) { spot_note(m->place, m->room, m->x, m->y); spot_sweep(); return 1; }   /* also while paused */
+    if (m->kind == GI_SPOT_GRANT) {   /* the answer to my search-spot claim */
+        if (!s_claim.active || !s_claim.spot || s_claim.granted || s_claim.seed != m->place || s_claim.map != m->room
+            || s_claim.x != m->x || s_claim.y != m->y) return 1;
+        if (m->arg == GIG_GRANTED) { s_claim.granted = 1; s_claim.grantedAt = tick(); }
+        else { s_claim.active = 0; spot_refused(m->place, m->room, m->x, m->y, m->arg); }
+        return 1;
+    }
     if (!s_active) return 1;
     switch (m->kind) {
     case GI_SPAWN: {   /* a copy I have is still live; a new one is spawned when it lies on my place */
@@ -1083,6 +1275,7 @@ void grounditems_player_left(int peer, int disconnected)
                 remove_entry(&s_ent[i], peer, GID_OWNER_LEFT, 1);
     s_pOn[peer] = 0;
     for (i = 0; i < MAX_ENTRIES; i++) if (s_ent[i].used && s_ent[i].claimBy == peer) s_ent[i].claimBy = -1;
+    for (i = 0; i < SPOT_CLAIMS; i++) if (s_spotClaim[i].used && s_spotClaim[i].by == peer) s_spotClaim[i].used = 0;
 }
 
 void grounditems_session_end(void)

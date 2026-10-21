@@ -15,14 +15,17 @@
  * own press is answered at once); the first claim wins, the winner's PC runs the game's pickup, and
  * every other copy is removed. Expiry or any other loss of a copy on the PC that has it removes it
  * everywhere. Search spots (the daily items SearchItemMng puts on a map) are each PC's own items at the
- * same spots; one picked up anywhere is removed on every PC (GI_SPOT). Other map-load items, monster
- * drops and scripted drops are not shared (each PC keeps its own).
+ * same spots; the host decides who picks one up (first claim wins) and the pickup removes it on every
+ * PC (GI_SPOT). Maze floor items (spawned on the cell's authority only) and, with killer_loot, monster
+ * kill drops (rolled on the killer's PC only) are shared like dropped items. Scripted drops, the
+ * barn's items and the other monster drops are not shared (each PC keeps its own).
  * All entry points run on the game thread. */
 #pragma once
 #include <stdint.h>
 
 #define M_GROUND   27      /* message type; clear of proto.h (1..15, 23, 25, 26), locks.h (16..19), events.h (20..22), world.h (24) */
-#define GI_VER     2       /* 2: entries outlive map changes (no purge), GI_ENTER carries GIE_ALL and a serial */
+#define GI_VER     3       /* 2: entries outlive map changes (no purge), GI_ENTER carries GIE_ALL and a serial;
+                              3: search-spot pickups are host-arbitrated (GI_SPOT_CLAIM / _GRANT / _RELEASE) */
 
 /* MsgGround.kind */
 enum {
@@ -36,8 +39,11 @@ enum {
     GI_RELEASE,     /* guest -> host: granted but not picked up (the player moved on); the item is free again */
     GI_GONE,        /* guest -> host: my copy vanished on its own (expiry, water, eaten); remove it everywhere */
     GI_DESPAWN,     /* host -> guests: remove your copy (arg = GID_*) */
-    GI_SPOT         /* player -> host -> every other player: I picked up today's search-spot item at (x, y) on map
+    GI_SPOT,        /* player -> host -> every other player: I picked up today's search-spot item at (x, y) on map
                        `room` (SearchItemMng's map id); place = the day's g_calendarDailyRandomSeed */
+    GI_SPOT_CLAIM,  /* guest -> host: may I pick up the search-spot item at (room, place, x, y) as in GI_SPOT? */
+    GI_SPOT_GRANT,  /* host -> guest: the answer (arg = GIG_*), same fields */
+    GI_SPOT_RELEASE /* guest -> host: granted but not picked up; the spot is free again */
 };
 enum { GIG_GONE = 0, GIG_GRANTED = 1, GIG_CLAIMED = 2 };          /* GI_GRANT.arg */
 enum { GIE_PLACE = 0, GIE_ALL = 1 };                               /* GI_ENTER.arg */
