@@ -677,18 +677,22 @@ static int accept_guest(int peer, const void *blob, int len, void *reply, int *r
         }
         return 0;
     }
-    if (peer <= 0 || peer >= MAX_PEERS) { strcpy(r->why, "the session is full"); return 0; }
     {   /* the same guest again from another address (its game restarted, a new port): the old link is
          * dead or soon will be. Dropped now, its DISCONNECT is handled ahead of this CONNECT, so the
          * old player leaves cleanly instead of standing as a ghost until its 30 s timeout. A different
-         * address only: net.c already replaces a reconnect from the same one. */
+         * address only: net.c already replaces a reconnect from the same one. With every slot taken
+         * net.c asks with peer -1 first: the dropped link's slot is then this guest's (with 3 guests a
+         * restarted one was refused as "full" until its old link timed out). */
         static uint64_t s_linkId[MAX_PEERS];   /* network thread only: the guest id of each accepted link */
         int j;
         for (j = 1; j < MAX_PEERS; j++)
-            if (j != peer && s_linkId[j] == b->guestId && net_drop(j, NET_BYE_REPLACED))
-                mp_log("player %d connected again as player %d; the old link was dropped", j + 1, peer + 1);
-        s_linkId[peer] = b->guestId;
+            if (j != peer && s_linkId[j] == b->guestId && net_drop(j, NET_BYE_REPLACED)) {
+                if (peer > 0) mp_log("player %d connected again as player %d; the old link was dropped", j + 1, peer + 1);
+                else mp_log("player %d connected again (session full); the old link was dropped", j + 1);
+            }
+        if (peer > 0 && peer < MAX_PEERS) s_linkId[peer] = b->guestId;
     }
+    if (peer <= 0 || peer >= MAX_PEERS) { strcpy(r->why, "the session is full"); return 0; }
     r->accepted = 1;
     r->you = (uint8_t)peer;
     return 1;   /* the guest id is taken from the CONNECT event's blob on the game thread */
@@ -698,6 +702,15 @@ void mp_defer_event(const NetEvent *ev);
 
 /* Guest, after the first MageEngine_GetStoragePath: connect, then receive the host's save folder and
  * the files it shares (sharedfiles.c). */
+static void build_join_blob(JoinBlob *b)   /* the CONNECT blob: at boot and when joining again (rejoin_start) */
+{
+    memset(b, 0, sizeof *b);
+    b->proto = PROTO; b->exeStamp = s_exeStamp; b->exeSize = s_exeSize; b->guestId = cfg.guest_id;
+    b->build = version_id(); memcpy(b->label, version_label(), sizeof b->label);
+    b->flags = version_ignore() ? JF_IGNORE_VERSION : 0;
+    snprintf(b->name, sizeof b->name, "%s", hud_local_name());
+}
+
 static int guest_join(const char *folder)
 {
     JoinBlob b;
@@ -705,11 +718,7 @@ static int guest_join(const char *folder)
     NetEvent ev;
     int rl = sizeof r, res, savesOk = -1;
     DWORD start = GetTickCount();
-    memset(&b, 0, sizeof b);
-    b.proto = PROTO; b.exeStamp = s_exeStamp; b.exeSize = s_exeSize; b.guestId = cfg.guest_id;
-    b.build = version_id(); memcpy(b.label, version_label(), sizeof b.label);
-    b.flags = version_ignore() ? JF_IGNORE_VERSION : 0;
-    snprintf(b.name, sizeof b.name, "%s", hud_local_name());
+    build_join_blob(&b);
     memset(&r, 0, sizeof r);
     mp_log("guest: connecting to %s:%d", cfg.host, cfg.port);
     {
@@ -1228,6 +1237,7 @@ static int      s_savesAsked;          /* guest: M_SAVESREQ out, no M_SAVES yet 
 static DWORD    s_savesAskedAt;
 static uint8_t *s_pendingPack;         /* guest: an M_SAVES that came while a world was loaded */
 static int      s_pendingPackLen;
+static int      s_rejoinCheck;         /* guest joined again: checks still running (defined with rejoin_start below) */
 
 static void host_state_build(MsgHostState *m)
 {
@@ -1309,6 +1319,7 @@ int mp_quickjoin_state(int *slotFile)
     if (cfg.mode != MODE_GUEST || !guest_plays_host_world()) return QJ_OFF;
     if (!s_netUp || !s_peer[0].connected) return QJ_NOT_CONNECTED;
     if (slotFile) *slotFile = s_haveHostState ? s_hostState.slot_file : -1;
+    if (s_rejoinCheck) return QJ_FETCHING;   /* joined again: the scripts and files are being checked (rejoin_on_message) */
     if (!s_haveHostState || !s_hostState.in_world) return QJ_HOST_AT_TITLE;
     if (s_hostState.slot_file < 1) return QJ_HOST_UNSAVED;
     if (s_pendingPack || !guest_copy_current()) return QJ_FETCHING;
@@ -1336,6 +1347,150 @@ int mp_quickjoin_line(char *buf, int n)
     default:               snprintf(buf, n, "Story Mode: getting %s's save...", host); break;
     }
     return 1;
+}
+
+/* ------------------------------------------------------------------ joining again from the title
+ *
+ * A guest that left (Shift+F10, or its host left and it went back to the title) joins again with
+ * Shift+F10 at the title, without restarting the game: the host and port are read again from
+ * rf4mp.ini (so another host can be joined), the connect runs on its own thread (the title keeps
+ * running), and the host then sends what it sends every new guest (M_OPTIONS, M_SHARELIST, M_SAVES,
+ * M_HOSTSTATE): the save folder is written at the title as for a quick-join refresh, and Story Mode
+ * joins. What cannot change without a restart is checked first: the scripts (resident since boot,
+ * scriptsync.c) and the shared files (the game's file index, sharedfiles.c) must be the ones this game
+ * started with; otherwise the guest leaves again and says to restart. Only a guest whose save folder
+ * is the redirected copy can do this (one that could not join at boot plays its own saves). */
+#define RJ_SCRIPTS 1
+#define RJ_FILES   2
+static volatile LONG s_rejoinState;    /* 0 idle, 1 connecting (thread), 2 the connect returned */
+static HANDLE   s_rejoinThread;
+static int      s_rejoinRes;
+static JoinBlob s_rejoinBlob;
+static JoinReply s_rejoinReply;
+static int      s_rejoinCheck;         /* RJ_*: answers still awaited after the connect (tentative definition above) */
+static uint32_t s_rejoinAt;
+
+static DWORD WINAPI rejoin_thread(LPVOID arg)
+{
+    int rl = sizeof s_rejoinReply;
+    (void)arg;
+    memset(&s_rejoinReply, 0, sizeof s_rejoinReply);
+    s_rejoinRes = net_connect(cfg.host, (uint16_t)cfg.port, &s_rejoinBlob, sizeof s_rejoinBlob, 30000, &s_rejoinReply, &rl);
+    InterlockedExchange(&s_rejoinState, 2);
+    return 0;
+}
+
+static int rejoin_possible(void)
+{
+    return cfg.mode == MODE_GUEST && !s_netUp && !s_rejoinState && guest_plays_host_world() && !s_worldLoaded && !s_toTitle;
+}
+
+static void rejoin_start(void)
+{
+    char ini[MAX_PATH], host[sizeof cfg.host];
+    snprintf(ini, sizeof ini, "%s\\rf4mp.ini", s_dir);   /* the host may have changed since boot */
+    cfg_str("host", "127.0.0.1", host, sizeof host, ini);
+    snprintf(cfg.host, sizeof cfg.host, "%s", host);
+    cfg.port = cfg_int("port", 47774, ini);
+    net_shutdown();   /* a host that left leaves the context running with no peer; net_connect needs it stopped */
+    build_join_blob(&s_rejoinBlob);
+    s_joinFailed[0] = 0;
+    s_rejoinState = 1;
+    if (!(s_rejoinThread = CreateThread(NULL, 0, rejoin_thread, NULL, 0, NULL))) { s_rejoinState = 0; hud_toast("Could not start joining"); return; }
+    mp_log("joining again: connecting to %s:%d", cfg.host, cfg.port);
+    hud_toastf("Joining %s:%d ...", cfg.host, cfg.port);
+}
+
+/* Leave a session that was just joined again and cannot be played (at the title: nothing to unload). */
+static void rejoin_refuse(const char *why)
+{
+    int j;
+    mp_log("joining again: %s; left the session", why);
+    net_shutdown();
+    s_netUp = 0;
+    memset(s_peer, 0, sizeof s_peer);
+    s_rejoinCheck = 0;
+    s_haveHostState = 0;
+    free(s_pendingPack); s_pendingPack = NULL;
+    for (j = 0; j < MAX_PEERS; j++) hud_player_left(j);
+    snprintf(s_joinFailed, sizeof s_joinFailed, "%s", why);
+    hud_toastf("Could not join: %s", why);
+}
+
+/* Game thread, every frame: take the connect's result; give up on answers that never come. */
+static void rejoin_tick(void)
+{
+    if (s_rejoinCheck && s_tick - s_rejoinAt > 3 * 60 * 60) rejoin_refuse("the host did not answer the file check");
+    if (s_rejoinState != 2) return;
+    WaitForSingleObject(s_rejoinThread, INFINITE);
+    CloseHandle(s_rejoinThread);
+    s_rejoinThread = NULL;
+    s_rejoinState = 0;
+    if (s_rejoinRes != NET_OK) {
+        s_rejoinReply.why[63] = 0;
+        snprintf(s_joinFailed, sizeof s_joinFailed, "%s", s_rejoinRes == NET_REJECTED ? (s_rejoinReply.why[0] ? s_rejoinReply.why : "the host refused")
+                 : s_rejoinRes == NET_FULL ? "the session is full" : "the host did not answer");
+        mp_log("joining again: %s", s_joinFailed);
+        hud_toastf("Could not join: %s", s_joinFailed);
+        return;
+    }
+    if (s_rejoinReply.you < 1 || s_rejoinReply.you >= MAX_PEERS) { rejoin_refuse("the host's reply was not understood"); return; }
+    if (s_rejoinReply.build != version_id()) {
+        char w[160];
+        version_warning(w, sizeof w, s_rejoinReply.build, s_rejoinReply.label, "you", version_id(), version_label());
+        mp_log("%s", w);
+        hud_toast(w);
+    }
+    memset(s_peer, 0, sizeof s_peer);
+    s_me = s_rejoinReply.you;
+    s_peer[0].connected = 1;
+    s_netUp = 1;
+    s_hostLeft = 0;
+    s_haveHostState = 0;
+    s_savesAsked = 0;
+    free(s_pendingPack); s_pendingPack = NULL;
+    s_rejoinAt = s_tick;
+    s_rejoinCheck = RJ_FILES | (scriptsync_rejoin_check() ? RJ_SCRIPTS : 0);
+    mp_log("joining again: connected as player %d; checking the host's scripts and shared files", s_me + 1);
+    hud_toast("Connected - checking the host's files ...");
+}
+
+/* M_SHARELIST / M_FILE while the checks run (handle_msg) */
+static void rejoin_on_message(const uint8_t *msg, int len)
+{
+    char what[40];
+    int r;
+    if (msg[0] == M_SHARELIST && (s_rejoinCheck & RJ_FILES)) {
+        if (!sharedfiles_guest_same_list(msg, len)) { rejoin_refuse("the host shares other files than this game started with - restart the game to join it"); return; }
+        s_rejoinCheck &= ~RJ_FILES;
+    } else if (msg[0] == M_FILE && (s_rejoinCheck & RJ_SCRIPTS)) {
+        if ((r = scriptsync_rejoin_answer(msg, len, what, sizeof what)) == 0) {
+            char why[96];
+            snprintf(why, sizeof why, "the host plays another %s - restart the game to join it", what);
+            rejoin_refuse(why);
+            return;
+        }
+        if (r > 0 && !scriptsync_rejoin_pending()) s_rejoinCheck &= ~RJ_SCRIPTS;
+    } else return;
+    if (!s_rejoinCheck) { mp_log("joining again: the host's scripts and shared files are this game's"); hud_toast("Joined again - Story Mode enters the host's world"); }
+}
+
+static int puppet_slot(int player);
+
+/* Guest: another guest left the session (M_PEERLEFT from the host). Without it the other guests kept
+ * the player in their list, and its mirrors waited for its stale presence before adopting. */
+static void guest_other_left(int p, int reason)
+{
+    if (p < 1 || p >= MAX_PEERS || p == s_me) return;
+    puppet_forget_peer(puppet_slot(p));
+    companions_forget_peer(puppet_slot(p));
+    monsters_forget_player(p);   /* a room it streamed is adopted here at once, as on the host */
+    npcs_forget_player(p);
+    world_player_left(p);        /* its switch touches */
+    mp_log("player %d left (reason %d)", p + 1, reason);
+    if (hud_player_name(p)[0]) hud_toastf("%s left", hud_player_name(p)); else hud_toastf("Player %d left", p + 1);
+    hud_player_left(p);
+    memset(&s_peer[p], 0, sizeof s_peer[p]);
 }
 
 static void handle_msg(int peer, uint8_t *msg, int len);
@@ -1516,6 +1671,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             MsgPlayer *m = (MsgPlayer *)msg;
             int from = cfg.mode == MODE_HOST ? peer : m->from, i;
             if (from < 0 || from >= MAX_PEERS || from == s_me) break;
+            if (cfg.mode == MODE_GUEST) s_peer[from].connected = 1;   /* another guest, relayed: until its M_PEERLEFT (F9 rows) */
             s_peer[from].flags = m->flags;
             s_peer[from].room = m->st.map;
             s_peer[from].lastState = GetTickCount();
@@ -1801,6 +1957,14 @@ static void handle_msg(int peer, uint8_t *msg, int len)
         mp_log("host: %.*s", len - 1, (const char *)msg + 1);
         if (cfg.mode == MODE_GUEST) s_guestSynced = 0;
         break;
+    case M_PEERLEFT:   /* another guest left: forget it here as the host did */
+        if (cfg.mode == MODE_GUEST && peer == 0 && len >= (int)sizeof(MsgPeerLeft))
+            guest_other_left(((MsgPeerLeft *)msg)->player, ((MsgPeerLeft *)msg)->reason);
+        break;
+    case M_SHARELIST:  /* at boot these arrive inside guest_join; later only when joining again */
+    case M_FILE:
+        if (cfg.mode == MODE_GUEST && peer == 0) rejoin_on_message(msg, len);
+        break;
     }
 }
 
@@ -1888,6 +2052,12 @@ static void pump_network(void)
             s_peer[i].connected = 0;
             s_peer[i].synced = 0;
             if (cfg.mode == MODE_HOST && i > 0) { ss_peer_leave(i - 1); locks_player_left(i); events_player_left(i); world_player_left(i); grounditems_player_left(i, 1); sharedfiles_peer_left(i); }
+            if (cfg.mode == MODE_HOST && i > 0) {   /* the other guests forget it too (guest_other_left) */
+                MsgPeerLeft pl;
+                int j;
+                pl.type = M_PEERLEFT; pl.player = (uint8_t)i; pl.reason = (uint8_t)ev.code;
+                for (j = 1; j < MAX_PEERS; j++) if (j != i && s_peer[j].connected) send_to(j, 1, &pl, sizeof pl);
+            }
             if (i == 0) { locks_reset(); events_reset(); grounditems_session_end(); }
             puppet_forget_peer(puppet_slot(i));
             if (cfg.mode == MODE_HOST && i > 0) companions_return_monsters(puppet_slot(i));
@@ -1898,7 +2068,14 @@ static void pump_network(void)
             if (hud_player_name(i)[0]) hud_toastf("%s left", hud_player_name(i)); else hud_toastf("Player %d left", i + 1);
             hud_player_left(i);
             if (i == 0 && cfg.mode == MODE_GUEST) { s_guestSynced = 0; s_netUp = 0; s_hostLeft = 1;
-                {   int j; for (j = 0; j < MAX_PEERS; j++) hud_player_left(j); }
+                {   int j;
+                    for (j = 1; j < MAX_PEERS; j++) if (j != s_me && s_peer[j].connected) {   /* the other guests went with the host */
+                        puppet_forget_peer(puppet_slot(j)); companions_forget_peer(puppet_slot(j));
+                        monsters_forget_player(j); npcs_forget_player(j);
+                    }
+                    memset(s_peer, 0, sizeof s_peer);
+                    s_rejoinCheck = 0;
+                    for (j = 0; j < MAX_PEERS; j++) hud_player_left(j); }
                 if (s_worldLoaded) { s_toTitle = 1; mp_log("the host left; back to the title (the world was the host's)"); }
                 else mp_log("the host left");
                 hud_toast("The host left the session"); }
@@ -2004,6 +2181,7 @@ static void session_frame(void)
     static int wasReady;
     int ready = world_ready();
 
+    rejoin_tick();
     pump_network();
     guest_leave_world_tick();
     GUARDED("scene weather", scene_weather_tick());
@@ -2333,10 +2511,17 @@ int mp_status_short(char *buf, int n)
 {
     const char *host = hud_player_name(0)[0] ? hud_player_name(0) : "the host";
     int i, slot = -1, joining = -1, players = 0, ping = 0;
+    if (cfg.mode == MODE_GUEST && s_rejoinState) { snprintf(buf, n, "Joining %s:%d ...", cfg.host, cfg.port); return 1; }
+    if (cfg.mode == MODE_GUEST && !s_netUp && guest_plays_host_world() && !s_worldLoaded) {   /* left, at the title: it can join again */
+        if (s_joinFailed[0]) snprintf(buf, n, "Could not join (%s) - Shift+F10 tries again", s_joinFailed);
+        else snprintf(buf, n, "%s - Shift+F10 joins %s again", s_hostLeft ? "The host left" : "You left the session", cfg.host);
+        return 1;
+    }
     if (s_joinFailed[0]) { snprintf(buf, n, "Could not join (%s) - playing alone", s_joinFailed); return 1; }
     if (cfg.mode == MODE_GUEST) {
         if (s_hostLeft) { snprintf(buf, n, "The host left - disconnected"); return 1; }
         if (!s_netUp) return 0;
+        if (s_rejoinCheck) { snprintf(buf, n, "Connected - checking %s's files ...", host); return 1; }
         if (s_guestSynced) { snprintf(buf, n, "In %s's world - ping %d ms", host, net_rtt_ms(0)); return 1; }
         if (s_worldLoaded) { snprintf(buf, n, "Joining %s's world ...", host); return 1; }
         switch (mp_quickjoin_state(&slot)) {
@@ -2374,6 +2559,11 @@ int mp_forward_line(char *buf, int n) { if (cfg.mode != MODE_HOST || !s_netUp) r
 int mp_player_row(int i, char *buf, int n)
 {
     if (i < 0 || i >= MAX_PEERS || i == s_me || !s_peer[i].connected) return 0;
+    if (cfg.mode == MODE_GUEST && i != 0) {   /* another guest (relayed): no link of ours to measure */
+        int in = s_guestSynced && s_peer[i].lastState && GetTickCount() - s_peer[i].lastState < 2000 && (s_peer[i].flags & PF_IN_WORLD);
+        snprintf(buf, n, "Player %d: %s%s", i + 1, in ? "in the world" : "not in the world", (s_peer[i].flags & PF_IN_BED) && in ? ", in bed" : "");
+        return 1;
+    }
     snprintf(buf, n, "Player %d%s: %s, ping %d ms%s", i + 1, i == 0 ? " (host)" : "",
              (cfg.mode == MODE_HOST ? s_peer[i].synced : s_guestSynced) ? "in the world" : "joining",
              s_netUp ? net_rtt_ms(i) : -1, (s_peer[i].flags & PF_IN_BED) ? ", in bed" : "");
@@ -2462,6 +2652,15 @@ static void __fastcall tick_hook(void *block)
     if (cfg.mode == MODE_LOCAL) local_frame();
     else session_frame();
     sleep_tick();
+    {   /* Shift+F10 in a session leaves it; pressed again at a guest's title it joins again */
+        static int wasKey;
+        int key = key_down(VK_F10) && key_down(VK_SHIFT);
+        if (key && !wasKey && !s_netUp && cfg.mode == MODE_GUEST) {
+            if (rejoin_possible()) rejoin_start();
+            else if (!s_rejoinState && guest_plays_host_world()) hud_toast("Back at the title, Shift+F10 joins the host again");
+        }
+        wasKey = key;
+    }
     if (s_netUp && key_down(VK_F10) && key_down(VK_SHIFT)) {
         mp_log("Shift+F10: leaving the session");
         upload_and_drain();   /* a guest's character up to the moment it leaves */
@@ -2486,6 +2685,7 @@ static void __fastcall tick_hook(void *block)
         {   int j; for (j = 0; j < MAX_PEERS; j++) hud_player_left(j); }
         hud_toast("You left the session");
         memset(s_peer, 0, sizeof s_peer);
+        s_rejoinCheck = 0;
         s_guestSynced = 0;
         set_title("Rune Factory 4 Special");
         /* a guest's world is the host's (its copy cannot be saved here): back to the title, as when the

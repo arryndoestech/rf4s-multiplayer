@@ -39,6 +39,7 @@ int main(void)
         { M_PVP_NUMBERS, "M_PVP_NUMBERS" }, { M_CHAT, "M_CHAT" }, { M_NPC, "M_NPC" }, { M_BARN, "M_BARN" },
         { M_ORDER, "M_ORDER" },
         { M_WOBJ, "M_WOBJ" },
+        { M_PEERLEFT, "M_PEERLEFT" },
     };
     int n = (int)(sizeof ids / sizeof ids[0]), i, j;
 
@@ -60,6 +61,7 @@ int main(void)
     SIZE(MsgPlayer, 5 + 64);
     SIZE(PuppetState, 64);
     SIZE(MsgLoaded, 3);
+    SIZE(MsgPeerLeft, 3);
     SIZE(MsgFull, 6);
     SIZE(MsgOptions, 5);
     SIZE(MsgHostState, 17);

@@ -1,14 +1,20 @@
 /* Headless test guest: joins a real host game without a second game instance (two RF4S instances
  * crash some VMs' graphics drivers).
  *
- *   bot_guest.exe <RF4S.exe path> <slot file> [host] [port] [seconds]
+ *   bot_guest.exe <RF4S.exe path> <slot file> [host] [port] [seconds] [guest id]
  *
+ * guest id: 16 hex digits, or "random" (the default): the player identity (mp.c guest_id). Two bots with
+ * one id are one player to the host: the second replaces the first (duplicate-connection drop).
  * It joins with RF4S.exe's identity and the mod build of build\rf4mpdriver.dll (build\buildid.h;
  * BOT_BUILD=<hex id> joins as a different build, RF4MP_IGNORE_VERSION=1 sets the override flag),
  * receives the save folder, reports the slot as loaded, applies the host's full snapshot to a fake
  * memory image, and then:
- *   - echoes the host's player state back as its own, 48 units to the left (the host sees a puppet);
- *   - after 15 s adds 500 G through a wallet delta (the host's gold must rise by 500);
+ *   - echoes the host's player state back as its own, 48 units to the left times its player index
+ *     (the host sees a puppet); other guests' states (relayed by the host) are logged once per player
+ *     with the player number they carry, not echoed;
+ *   - logs M_PEERLEFT (another guest left) and the host's disconnect reason;
+ *   - after BOT_GOLD_AT seconds (default 15, 0 = never) adds 500 G through a wallet delta (the host's
+ *     gold must rise by 500); a received delta that changes the gold logs "gold now N";
  *   - after BOT_BED_AT seconds (default 25, 0 = never) reports "in bed" (a host that is waiting in
  *     bed then sleeps); once the host's PF_NIGHT shows while it is in bed it runs its "night"
  *     (PF_NIGHT up) until the host's morning snapshot arrives, as a real guest does (mp.c nights);
@@ -195,8 +201,8 @@ static int run_command(char *line, int *bed, int wallet, uint8_t *image)
         MsgPvpHit m;
         if (sscanf(line, "%*s %d", &a) != 1) a = 40;
         memset(&m, 0, sizeof m);
-        m.type = M_PVP_HIT; m.from = 1; m.to = 0;
-        m.h.victim = 1; m.h.version = PVP_VER; m.h.room = s_hostSt.map;
+        m.type = M_PVP_HIT; m.from = (uint8_t)s_me; m.to = 0;
+        m.h.victim = (uint8_t)s_me;   /* the host's puppet slot on a guest is the guest's own index (mp.c puppet_slot) */ m.h.version = PVP_VER; m.h.room = s_hostSt.map;
         m.h.att_x = s_hostSt.x - (48 << 12); m.h.att_y = s_hostSt.y;
         m.h.base_atk = a; m.h.kb_speed = 20480; m.h.kb_strength = 1; m.h.serial = ++serial;
         net_send(0, 1, &m, sizeof m);
@@ -323,18 +329,27 @@ int main(int argc, char **argv)
     JoinBlob b;
     JoinReply r;
     int rl = sizeof r, me, slot, port, secs, wallet = -1, i, sentGold = 0;
-    int bed = 0, bedAt, night = 0, hostFlags = 0;
+    int bed = 0, bedAt, night = 0, hostFlags = 0, goldAt;
+    uint32_t lastGold = 0;
+    DWORD seen[4] = { 0 };   /* when each player's state last arrived (0 = not yet, or gone) */
     const char *host, *cmdPath = getenv("BOT_CMD") ? getenv("BOT_CMD") : "bot_cmd.txt";
     uint8_t *image;
     DWORD start;
     MsgLoaded ml;
-    if (argc < 3) { printf("usage: bot_guest <RF4S.exe> <slot file> [host] [port] [seconds]\n"); return 2; }
+    if (argc < 3) { printf("usage: bot_guest <RF4S.exe> <slot file> [host] [port] [seconds] [guest id hex | random]\n"); return 2; }
     slot = atoi(argv[2]);
     host = argc > 3 ? argv[3] : "127.0.0.1";
     port = argc > 4 ? atoi(argv[4]) : 47774;
     secs = argc > 5 ? atoi(argv[5]) : 60;
     memset(&b, 0, sizeof b);
-    b.proto = PROTO; b.guestId = 0xB07B07B07ull;
+    b.proto = PROTO;
+    if (argc > 6 && _stricmp(argv[6], "random")) b.guestId = _strtoui64(argv[6], NULL, 16);
+    if (!b.guestId) {   /* random, like a first run of mp.c's load_config */
+        LARGE_INTEGER q;
+        QueryPerformanceCounter(&q);
+        b.guestId = (((uint64_t)GetTickCount() << 32) ^ (uint64_t)q.QuadPart ^ ((uint64_t)GetCurrentProcessId() << 16)) | 1;
+    }
+    goldAt = getenv("BOT_GOLD_AT") ? atoi(getenv("BOT_GOLD_AT")) : 15;
     bot_version_init();
     b.build = getenv("BOT_BUILD") ? _strtoui64(getenv("BOT_BUILD"), NULL, 16) : version_id();
     memcpy(b.label, version_label(), sizeof b.label);
@@ -358,7 +373,8 @@ int main(int argc, char **argv)
     i = net_connect(host, (uint16_t)port, &b, sizeof b, 20000, &r, &rl);
     if (i != NET_OK || !r.accepted) { logf_("join failed (%d): %.64s", i, r.why); return 1; }
     s_me = me = r.you;
-    logf_("joined as player %d (host build %.16s, id %016llX; mine %016llX)", me + 1, r.label, (unsigned long long)r.build, (unsigned long long)b.build);
+    logf_("joined as player %d (host build %.16s, id %016llX; mine %016llX; guest id %016llX)", me + 1, r.label,
+          (unsigned long long)r.build, (unsigned long long)b.build, (unsigned long long)b.guestId);
     send_name();
     ml.type = M_LOADED; ml.slotFile = (int16_t)slot;
     start = GetTickCount();
@@ -367,7 +383,9 @@ int main(int argc, char **argv)
         DWORD t = GetTickCount() - start;
         if (t > (DWORD)secs * 1000) break;
         if (!net_poll(&ev)) {
-            if (!sentGold && t > 15000 && wallet >= 0) {
+            for (i = 0; i < 4; i++)   /* a player whose states stopped (the host relays only synced players) */
+                if (seen[i] && GetTickCount() - seen[i] > 3000) { seen[i] = 0; logf_("states from player %d stopped", i + 1); }
+            if (!sentGold && goldAt > 0 && t > (DWORD)goldAt * 1000 && wallet >= 0) {
                 *(uint32_t *)(image + g_state_regions[wallet].base_rva) += 500;
                 sentGold = 1;
                 send_delta("+500 G; host gold should rise");
@@ -384,7 +402,7 @@ int main(int argc, char **argv)
             Sleep(2);
             continue;
         }
-        if (ev.type == NET_EV_DISCONNECT) { logf_("host left"); break; }
+        if (ev.type == NET_EV_DISCONNECT) { logf_("host left (reason %d)", ev.code); break; }
         if (ev.type != NET_EV_MSG || ev.len < 1) { net_free(ev.data); continue; }
         switch (ev.data[0]) {
         case M_SAVES:
@@ -395,11 +413,20 @@ int main(int argc, char **argv)
             i = ss_apply_full(ev.data + sizeof(MsgFull), ev.len - (int)sizeof(MsgFull));
             logf_("full snapshot %d bytes (apply %d), night %u; host gold %u", ev.len, i,
                   ((MsgFull *)ev.data)->night, wallet >= 0 ? *(uint32_t *)(image + g_state_regions[wallet].base_rva) : 0);
+            if (wallet >= 0) lastGold = *(uint32_t *)(image + g_state_regions[wallet].base_rva);
             if (night) { night = 0; bed = 0; logf_("the host's morning arrived (night %u); out of bed", ((MsgFull *)ev.data)->night); }
             break;
         case M_DELTA:
             describe_delta(ev.data + 1, ev.len - 1);
             ss_apply(ev.data + 1, ev.len - 1, 1);
+            if (wallet >= 0 && *(uint32_t *)(image + g_state_regions[wallet].base_rva) != lastGold) {
+                lastGold = *(uint32_t *)(image + g_state_regions[wallet].base_rva);
+                logf_("gold now %u", lastGold);
+            }
+            break;
+        case M_PEERLEFT:
+            if (ev.len >= (int)sizeof(MsgPeerLeft))
+                logf_("player %d left the session (reason %d)", ((MsgPeerLeft *)ev.data)->player + 1, ((MsgPeerLeft *)ev.data)->reason);
             break;
         case M_PVP_RESULT:
             if (ev.len >= (int)sizeof(MsgPvpResult)) {
@@ -410,13 +437,17 @@ int main(int argc, char **argv)
         case M_PLAYER:
             if (ev.len >= (int)sizeof(MsgPlayer)) {
                 MsgPlayer *m = (MsgPlayer *)ev.data;
+                if (m->from >= 4 || m->from == me) { logf_("state with player number %d (mine is %d): bad relay", m->from + 1, me + 1); break; }
+                if (!seen[m->from]) logf_("states from player %d (room %u, x %d)", m->from + 1, m->st.map, m->st.x >> 12);
+                seen[m->from] = GetTickCount();
+                if (m->from != 0) break;   /* another guest, relayed: shown, not echoed */
                 if ((m->flags ^ hostFlags) & (PF_IN_BED | PF_NIGHT))
                     logf_("host flags %02X -> %02X", hostFlags, m->flags);
                 hostFlags = m->flags;
                 s_hostSt = m->st; s_haveHostSt = 1;
                 if (bed && !night && (hostFlags & PF_NIGHT)) { night = 1; logf_("the host's night started; sleeping (PF_NIGHT)"); }
                 m->from = (uint8_t)me;
-                m->st.x -= 48 << 12;
+                m->st.x -= (48 << 12) * me;   /* each bot its own spot */
                 m->flags = (uint8_t)(PF_IN_WORLD | (bed ? PF_IN_BED : 0) | (night ? PF_NIGHT : 0));
                 net_send(0, 0, m, sizeof *m);
             }

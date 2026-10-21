@@ -36,3 +36,7 @@ void sharedfiles_guest_file(const uint8_t *msg, int len);           /* M_SHAREFI
 int  sharedfiles_guest_pending(void);                               /* requested files not here yet */
 void sharedfiles_guest_abort(void);                                 /* join failed: use none of them */
 int  sharedfiles_status(char *buf, int n);                          /* guest: "Files: ..." (F9 panel), 0 = none */
+
+/* guest, joining again from the title (mp.c rejoin): 1 = this M_SHARELIST names the files this game
+ * started with (the game's file index was built from those), 0 = it differs */
+int  sharedfiles_guest_same_list(const uint8_t *msg, int len);

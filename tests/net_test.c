@@ -30,6 +30,31 @@ static int test_accept(int peer, const void *blob, int len, void *reply, int *re
     return 0;
 }
 
+/* Section 11: a host that keeps each link's player id ("ID x") and drops an older link of the same
+ * player, as mp.c's accept_guest does (also when called with peer -1: every slot taken). */
+static NetCtx  *s_dupHost;
+static char     s_dupId[NET_MAX_PEERS];
+static int dup_accept(int peer, const void *blob, int len, void *reply, int *replyLen)
+{
+    const char *b = (const char *)blob;
+    int j;
+    if (len < 4 || memcmp(b, "ID ", 3)) return 0;
+    for (j = 1; j < NET_MAX_PEERS; j++)
+        if (j != peer && s_dupId[j] == b[3] && netc_drop(s_dupHost, j, NET_BYE_REPLACED)) s_dupId[j] = 0;
+    if (peer < 1) return 0;
+    s_dupId[peer] = b[3];
+    *replyLen = sprintf((char *)reply, "SLOT %d", peer);
+    return 1;
+}
+
+static int dup_connect(NetCtx *g, const char *blob)   /* the slot it got, 0 = refused */
+{
+    char reply[NET_MAX_BLOB];
+    int rlen = sizeof reply;
+    if (netc_connect(g, "127.0.0.1", PORT + 1, blob, (int)strlen(blob), 3000, reply, &rlen) != NET_OK) return 0;
+    return netc_my_id(g);
+}
+
 /* Next event of any type within ms; 0 on timeout. */
 static int wait_ev(NetCtx *c, NetEvent *ev, int ms)
 {
@@ -338,6 +363,49 @@ int main(void)
         netc_destroy(g[i]);
     }
     netc_destroy(h);
+
+    printf("11. netc_drop; a restarted player replaces its old link, also in a full session\n");
+    {   /* blob "ID x": the player's identity, as mp.c's accept_guest keeps the guest id of each link */
+        NetCtx *d = netc_create(tlog), *gg[5];
+        for (i = 0; i < 5; i++) gg[i] = netc_create(tlog);
+        s_dupHost = d;
+        memset(s_dupId, 0, sizeof s_dupId);
+        CHECK(netc_host(d, PORT + 1, dup_accept));
+        CHECK(!netc_drop(d, 1, NET_BYE_REPLACED));                 /* nobody there */
+        CHECK(dup_connect(gg[0], "ID A") == 1);
+        CHECK(dup_connect(gg[1], "ID B") == 2);
+        for (i = 1; i <= 2; i++) { CHECK(wait_ev(d, &ev, 1000) && ev.type == NET_EV_CONNECT && ev.peer == i); net_free(ev.data); }
+        /* the host drops player 2 itself: both sides get the DISCONNECT, the host's with its reason */
+        CHECK(netc_drop(d, 2, NET_BYE_REPLACED));
+        CHECK(!netc_peer_connected(d, 2));
+        CHECK(!netc_drop(d, 2, NET_BYE_REPLACED));                 /* already gone */
+        CHECK(wait_ev(d, &ev, 1000) && ev.type == NET_EV_DISCONNECT && ev.peer == 2 && ev.code == NET_BYE_REPLACED);
+        CHECK(wait_ev(gg[1], &ev, 1000) && ev.type == NET_EV_CONNECT); net_free(ev.data);
+        CHECK(wait_ev(gg[1], &ev, 2000) && ev.type == NET_EV_DISCONNECT && ev.peer == 0);
+        netc_stop(gg[1]);
+        CHECK(!netc_drop(gg[0], 0, NET_BYE_REPLACED));              /* a guest cannot drop */
+        /* a restarted A (new context, new port) while its old link lives: the old one is dropped first */
+        CHECK(dup_connect(gg[2], "ID A") == 2);
+        CHECK(wait_ev(d, &ev, 1000) && ev.type == NET_EV_DISCONNECT && ev.peer == 1 && ev.code == NET_BYE_REPLACED);
+        CHECK(wait_ev(d, &ev, 1000) && ev.type == NET_EV_CONNECT && ev.peer == 2); net_free(ev.data);
+        CHECK(!netc_peer_connected(d, 1) && netc_peer_connected(d, 2));
+        /* full session (B, C, D): a restarted C still gets in, in its old slot's place */
+        CHECK(dup_connect(gg[1], "ID B") == 1);
+        CHECK(dup_connect(gg[3], "ID C") == 3);
+        CHECK(wait_ev(d, &ev, 1000) && ev.type == NET_EV_CONNECT && ev.peer == 1); net_free(ev.data);
+        CHECK(wait_ev(d, &ev, 1000) && ev.type == NET_EV_CONNECT && ev.peer == 3); net_free(ev.data);
+        rlen = sizeof reply;
+        CHECK(netc_connect(gg[4], "127.0.0.1", PORT + 1, "ID E", 4, 3000, reply, &rlen) == NET_FULL);   /* a new player: full */
+        CHECK(dup_connect(gg[4], "ID C") == 3);
+        CHECK(wait_ev(d, &ev, 1000) && ev.type == NET_EV_DISCONNECT && ev.peer == 3 && ev.code == NET_BYE_REPLACED);
+        CHECK(wait_ev(d, &ev, 1000) && ev.type == NET_EV_CONNECT && ev.peer == 3); net_free(ev.data);
+        CHECK(wait_ev(gg[3], &ev, 1000) && ev.type == NET_EV_CONNECT); net_free(ev.data);
+        CHECK(wait_ev(gg[3], &ev, 2000) && ev.type == NET_EV_DISCONNECT && ev.peer == 0);
+        CHECK(netc_peer_connected(d, 1) && netc_peer_connected(d, 2) && netc_peer_connected(d, 3));
+        netc_stop(d);
+        for (i = 0; i < 5; i++) netc_destroy(gg[i]);
+        netc_destroy(d);
+    }
 
     printf(fails ? "\n%d CHECK(S) FAILED\n" : "\nALL PASSED\n", fails);
     return fails ? 1 : 0;
