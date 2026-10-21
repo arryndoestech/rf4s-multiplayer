@@ -4402,6 +4402,10 @@ static void handle(int from, const uint8_t *msg, int len, int echoSide)
     case MK_WANT:
         if (!echoSide && from >= 0 && from < MON_PLAYERS && from != me) on_want(from);
         break;
+    case MK_EACTORS:   /* v11: another PC's event actors (monspawn.c; any role) */
+        if (echoSide) monspawn_on_actors(1, msg, len, 1);
+        else if (from >= 0 && from < MON_PLAYERS && from != me) monspawn_on_actors(from, msg, len, 0);
+        break;
     case MK_TAME:
         if (len >= (int)(sizeof *h + sizeof(MonTame)) && s_inTameN < IN_Q) {
             InTame *e = &s_inTame[s_inTameN++];
@@ -4836,6 +4840,29 @@ void monsters_want_place(void)
     send_msg(buf, sizeof buf, 1, 0);
 }
 
+/* v11 (monspawn.c, the event-actor stream) */
+int monsters_actor_shared(const void *actor)
+{
+    return s_ok && actor && (trk_any_of((const uint8_t *)actor) >= 0 || mir_by_actor((const uint8_t *)actor) != NULL);
+}
+
+int monsters_send_actors(const void *payload, int len, uint8_t count)
+{
+    uint8_t buf[1200];
+    if (!s_ok || !mp_world_ready() || len < 0 || len > (int)sizeof buf - (int)sizeof(MonMsgHdr)) return 0;
+    fill_hdr((MonMsgHdr *)buf, MK_EACTORS, MON_NOBODY, me_player());
+    ((MonMsgHdr *)buf)->count = count;
+    memcpy(buf + sizeof(MonMsgHdr), payload, len);
+    send_msg(buf, (int)sizeof(MonMsgHdr) + len, 0, 0);
+    return 1;
+}
+
+int monsters_echo(int32_t *dx)
+{
+    if (dx) *dx = s_echoDx;
+    return s_ok && s_echo;
+}
+
 uint32_t monsters_place_key(void)
 {
     return (s_ok && mp_world_ready()) ? place_now() : 0;
@@ -5234,6 +5261,7 @@ void monsters_world_unloading(void)
     s_inHitN = s_inAtkN = s_outN = s_inTameN = s_tameOkN = s_inItemN = 0;
     s_fxN = s_numN = 0;
     tame_reaction_reset();
+    monspawn_world_unloading();   /* v11: the event-actor copies go with the world */
 }
 
 void monsters_forget_player(int player)
@@ -5245,6 +5273,7 @@ void monsters_forget_player(int player)
     }
     if (player == s_streamFrom) { s_lastRx = s_tick - PEER_FRESH; s_roleSince = s_tick - SUCCESSION_GRACE; }   /* adopt now */
     for (i = 0; i < IN_Q; i++) if (s_inHit[i].from == player) s_inHit[i].h.version = 0;   /* dropped when applied */
+    monspawn_forget_player(player);   /* v11: that player's event-actor copies go */
 }
 
 void monsters_set_loot_rule(int killer_only)

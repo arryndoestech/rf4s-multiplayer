@@ -1,11 +1,14 @@
 /* The v9 scene-fight and seal-door rules (src/scenefight.h, DESIGN.md section 10): which scene
  * monsters are shared from which side, when a paused authority keeps its place, when it grants a
- * mirror's MK_WANT, and when a mirror holds its doors shut. Also the v9 wire layouts.
+ * mirror's MK_WANT, and when a mirror holds its doors shut. Also the v9 wire layouts, and (v11) the
+ * event-actor stream's rules and wire layout (src/sceneactors.h, "Event actors for everyone").
  * Build + run: cmd //c "C:\abs\path\tests\build_tests.bat" */
 #include <stdio.h>
 #include <stddef.h>
+#include <string.h>
 #include "monsters.h"
 #include "scenefight.h"
+#include "sceneactors.h"
 
 static int g_fail;
 #define CHECK(cond, ...) do { if (!(cond)) { g_fail++; printf("FAIL %s:%d: ", __FILE__, __LINE__); \
@@ -67,12 +70,98 @@ int main(void)
     CHECK(sf_door_hold(1, 1, 255, 0), "the authority's countdown still runs: hold");
 
     /* v9 wire */
-    CHECK(MON_VER == 10, "MON_VER %d", MON_VER);
+    CHECK(MON_VER >= 10, "MON_VER %d", MON_VER);
     CHECK(MK_WANT == 16, "MK_WANT %d", (int)MK_WANT);
     CHECK(sizeof(MonPresence) == 8, "MonPresence %d bytes", (int)sizeof(MonPresence));
     CHECK(offsetof(MonPresence, busy) == 3, "MonPresence.busy at %d", (int)offsetof(MonPresence, busy));
     CHECK(sizeof(MonHandoff) == 8, "MonHandoff %d bytes", (int)sizeof(MonHandoff));
     CHECK((MHOF_ASKED & (MPF_PAUSED | MPF_AWAY | MPF_AUTH | MPF_SPAWNED | MPF_BOSS | MPF_BOSSDONE)) == 0, "MHOF_ASKED is a free bit");
+
+    /* ---------------- v11: event actors for everyone (sceneactors.h) */
+    CHECK(MON_VER == 11 && MK_EACTORS == 17, "v11 wire: MON_VER %d, MK_EACTORS %d", MON_VER, (int)MK_EACTORS);
+    CHECK(sizeof(EaState) == 44 && sizeof(EaHdr) == 8, "EaState %d, EaHdr %d", (int)sizeof(EaState), (int)sizeof(EaHdr));
+    CHECK(offsetof(EaState, x) == 8 && offsetof(EaState, anim_time) == 32 && offsetof(EaState, scale) == 40, "EaState layout");
+    CHECK(sizeof(MonMsgHdr) + sizeof(EaHdr) + EA_PER_MSG * sizeof(EaState) <= 1188, "a full message fits NET_MAX_UNREL");
+    CHECK(EA_PER_MSG <= 255, "count fits MonMsgHdr.count");
+    /* chars a copy can be made of (Actor_SpawnAtPos's branches) */
+    CHECK(ea_char_ok(27) && ea_char_ok(41) && ea_char_ok(1), "villager chars as event actors (Traveler 27, Soldier 41)");
+    CHECK(ea_char_ok(309) && ea_char_ok(269) && ea_char_ok(272) && ea_char_ok(348), "char_event actors (Pico, Search, Save Point)");
+    CHECK(ea_char_ok(149) && ea_char_ok(235) && ea_char_ok(376), "monster-range figures (Soldier 149, Ventuswill 235, 376)");
+    CHECK(!ea_char_ok(0) && !ea_char_ok(349) && !ea_char_ok(358) && !ea_char_ok(392), "player, companion-type specials, unknown");
+    CHECK(ea_copy_char_ok(235) && !ea_copy_char_ok(240) && !ea_copy_char_ok(242) && !ea_copy_char_ok(245) && !ea_copy_char_ok(225)
+          && !ea_copy_char_ok(298) && ea_copy_char_ok(296) && ea_copy_char_ok(300), "chars whose spawn starts effects / actions: no copy");
+    CHECK(!ea_stream_ok(240, 4 | 0x800, 0x80, 1, 500, 0, 0, 1), "not even under script control");
+    /* what a PC streams */
+    CHECK(ea_stream_ok(309, 108, 0, 1, 100, 0, 0, 1), "Pico (char_event) is streamed");
+    CHECK(ea_stream_ok(27, 10, 0, 1, 100, 0, 0, 1), "a Traveler figure (char_npc) is streamed");
+    CHECK(!ea_stream_ok(56, 4, 0, 1, 500, 0, 0, 1), "a live Minotaur not under script control is a fight: scene-fight rules");
+    CHECK(!ea_stream_ok(228, 4 | 0x800, 0, 1, 500, 0, 0, 1), "a live boss in its fight: the boss path");
+    CHECK(ea_stream_ok(235, 4 | 0x800, 0x80, 1, 500, 0, 0, 1), "Ventuswill under script control (a cutscene figure)");
+    CHECK(ea_stream_ok(56, 4 | 2, 0, 1, 500, 0, 0, 1), "op 181 made it a talkable prop: streamed");
+    CHECK(ea_stream_ok(149, 4, 0x80, 1, 500, 0, 0, 1), "a scripted soldier (op 173): streamed");
+    CHECK(!ea_stream_ok(149, 4, 0x80, 1, 0, 0, 0, 1), "a dead monster-range actor: not shown");
+    CHECK(ea_stream_ok(142, 4, 0, 1, 0, 0, 0, 1), "a chest prop (141..143 is no fight)");
+    CHECK(!ea_stream_ok(149, 4, 0x80, 1, 500, 1, 0, 1), "monsters.c streams / mirrors it: left out");
+    CHECK(!ea_stream_ok(309, 108, 0, 1, 100, 0, 1, 1), "marked for destruction / fading");
+    CHECK(!ea_stream_ok(309, 108, 0, 1, 100, 0, 0, 0), "no scene node: nothing to see");
+    CHECK(!ea_stream_ok(27, 0x200, 0, 1, 100, 0, 0, 1) && !ea_stream_ok(27, 1, 0, 1, 100, 0, 0, 1), "companion / player class");
+    CHECK(ea_stream_ok(309, 108, 0, 0, 0, 0, 0, 1), "no stats: streamed");
+    /* change detection and rate */
+    {
+        EaState a, b;
+        memset(&a, 0, sizeof a); a.key = 100; a.char_id = 309; a.x = 4096 * 50; a.anim = 14763; a.anim_time = 3.0f;
+        b = a; b.anim_time = 9.0f;
+        CHECK(!ea_changed(&a, &b), "the clip time alone is no change (keepalives carry it)");
+        b = a; b.x += 1; CHECK(ea_changed(&a, &b), "position");
+        b = a; b.flags ^= EAF_HIDDEN; CHECK(ea_changed(&a, &b), "hidden");
+        b = a; b.anim = 14764; CHECK(ea_changed(&a, &b), "a new clip");
+        b = a; b.scale = 8192; CHECK(ea_changed(&a, &b), "scale (op 176)");
+        b = a; b.alpha = 128; CHECK(ea_changed(&a, &b), "alpha (op 171)");
+        b = a; b.facing = 0x4000; CHECK(ea_changed(&a, &b), "facing (op 163)");
+    }
+    CHECK(ea_send_due(1, 2) && !ea_send_due(1, 1), "a change goes out every 2 ticks");
+    CHECK(!ea_send_due(0, 14) && ea_send_due(0, 15), "keepalive every 15 ticks: a late joiner has the set within 15");
+    /* sources: no flicker between two PCs that both stream the same actor */
+    CHECK(ea_take_source(-1, 0, 2), "no copy yet: take it");
+    CHECK(ea_take_source(1, 1, 1), "the same source");
+    CHECK(!ea_take_source(1, 1, 0) && !ea_take_source(0, 1, 2), "a fresh source is kept, whatever the index");
+    CHECK(ea_take_source(1, 0, 2), "a stale source gives way");
+    /* spawning and removal */
+    CHECK(ea_spawn_ok(0, 1, 0), "shown");
+    CHECK(!ea_spawn_ok(1, 1, 0), "never a second copy: this PC's own scene has the key and char");
+    CHECK(!ea_spawn_ok(0, 0, 0), "not before settling on the place (its own map-enter scene first)");
+    CHECK(!ea_spawn_ok(0, 1, 1), "not during this PC's own scene");
+    CHECK(ea_full_drops(1, 0) && !ea_full_drops(1, 1) && !ea_full_drops(0, 0), "a whole set without it removes it; a split set does not");
+    /* playback clock */
+    {
+        double p = ea_play_step(0, 0, 1000);
+        CHECK(p == 1000 - EA_DELAY, "starts EA_DELAY behind (%f)", p);
+        p = ea_play_step(p, 1, 1002);
+        CHECK(p > 994.0 && p <= 1002.0, "advances towards newest - delay (%f)", p);
+        CHECK(ea_play_step(5000, 1, 1000) == 1000 - EA_DELAY, "far off: snaps");
+        CHECK(ea_play_step(999.5, 1, 1000) <= 1000.0, "never ahead of the newest state");
+    }
+    /* sampling */
+    {
+        EaRingEnt r[EA_RING];
+        EaState o;
+        uint32_t sa = 0;
+        int br = 0;
+        memset(r, 0, sizeof r);
+        CHECK(!ea_sample(r, EA_RING, 100, &o, &sa, &br), "no state");
+        r[0].have = 1; r[0].stamp = 100; r[0].s.x = 0; r[0].s.y = 0; r[0].s.facing = 0xFF00; r[0].s.anim = 5; r[0].s.anim_time = 1.0f;
+        r[1].have = 1; r[1].stamp = 110; r[1].s.x = 4096 * 10; r[1].s.y = 4096 * 20; r[1].s.facing = 0x0100; r[1].s.anim = 5; r[1].s.anim_time = 11.0f;
+        CHECK(ea_sample(r, EA_RING, 105, &o, &sa, &br) && sa == 100 && br, "bracketed");
+        CHECK(o.x == 4096 * 5 && o.y == 4096 * 10, "halfway position (%d, %d)", o.x, o.y);
+        CHECK(o.facing == 0, "facing wraps the short way (%04X)", o.facing);
+        CHECK(o.anim_time > 5.9f && o.anim_time < 6.1f, "clip time interpolated (%f)", o.anim_time);
+        CHECK(ea_sample(r, EA_RING, 120, &o, &sa, &br) && sa == 110 && !br && o.x == 4096 * 10, "after the newest: held");
+        CHECK(ea_sample(r, EA_RING, 50, &o, &sa, &br) && sa == 100 && o.x == 0, "before the oldest: the oldest");
+        r[1].s.x = 4096 * 200; r[1].s.anim = 6; r[1].s.anim_time = 0.5f;
+        CHECK(ea_sample(r, EA_RING, 108, &o, &sa, &br) && o.x == 0, "a jump of 64 units or more is not blended");
+        CHECK(o.anim == 6 && o.anim_time == 0.5f, "a new clip from B once halfway, with its own time");
+        CHECK(ea_sample(r, EA_RING, 102, &o, &sa, &br) && o.anim == 5 && o.anim_time == 1.0f, "before halfway: A's clip");
+    }
 
     if (g_fail) { printf("scenefight_test: %d failure(s)\n", g_fail); return 1; }
     printf("scenefight_test: all checks passed\n");

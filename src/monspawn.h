@@ -25,3 +25,13 @@ int  monspawn_scene_drives(const uint8_t *actor, int *turn);
  * banks 48..224, run on one PC only, events.c) spawned on this PC. Its PC must simulate the place:
  * an authority keeps it (no pause handoff), a mirror asks for it (monsters_want_place). */
 int  monspawn_scene_fight(int strict);   /* strict 1: a hostile monster or a boss (not a scripted extra) */
+
+/* v11, event actors for everyone (DESIGN.md section 10, "Event actors for everyone"; sceneactors.h):
+ * monspawn_tick also streams this PC's event actors (MK_EACTORS) while another player is on the place and
+ * shows the other PCs' as visual-only copies. monsters.c: an MK_EACTORS message from player `from` for this
+ * place (echo 1: this PC's own stream looped back by the mode=local echo, shown shifted) */
+void monspawn_on_actors(int from, const uint8_t *msg, int len, int echo);
+/* monsters.c (monsters_world_unloading): forget every copy, touch nothing (the teardown destroys them) */
+void monspawn_world_unloading(void);
+/* monsters.c (monsters_forget_player): that player's copies go */
+void monspawn_forget_player(int player);

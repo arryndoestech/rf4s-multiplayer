@@ -41,7 +41,7 @@ int main(void)
     CHECK(bf_bind_wait(0, 120) == 120, "normally the own event boss gets 120 ticks");
     CHECK(bf_bind_wait(1, 120) == 0, "after a story defeat here the next phase is shown at once");
 
-    CHECK(MON_VER == 10, "MON_VER %d", MON_VER);
+    CHECK(MON_VER >= 10, "MON_VER %d", MON_VER);
 
     if (g_fail) { printf("bossform_test: %d failure(s)\n", g_fail); return 1; }
     printf("bossform_test: all checks passed\n");
