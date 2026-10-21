@@ -1116,7 +1116,10 @@ static void mm_tick(void)
         }
         wx = a ? AT(int32_t, a, A_X) : nw->x;
         wy = a ? AT(int32_t, a, A_Y) : nw->y;
-        icon = (nw->flags & PST_LEST) ? MM_ICON_LEST : MM_ICON_FREY;
+        /* the character the other player chose (charmodel.c, DESIGN section 9): its face_s icon, as this PC's own icon shows it;
+         * no costume, or one without a face: Lest/Frey */
+        icon = (uint16_t)charmodel_map_icon_of_model(nw->model_base);
+        if (!icon) icon = (nw->flags & PST_LEST) ? MM_ICON_LEST : MM_ICON_FREY;
         if (!s_mark[i].w) {
             if (s_mmFails > 3) continue;
             s_mark[i].w = mm_create(work, icon);
