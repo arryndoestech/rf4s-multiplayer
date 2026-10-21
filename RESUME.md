@@ -1,10 +1,11 @@
 # Where to pick up (2026-10-21)
 
-Branch `state-sync` at the commit after `f355476` (committed, not pushed). All agent branches are merged and
+Branch `state-sync` (committed, not pushed; see `git log`). All agent branches are merged and
 their worktrees removed. Build clean, all offline tests pass (`tests\build_tests.bat`,
 `tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip:
-`Documents\rf4mp-2026-10-21-f355476-7ff9dccc.zip` (installed into the game folder 2026-10-21).
-It adds the clock-speed fix and every code-review leftover. Nothing of it is verified in game.
+`Documents\rf4mp-2026-10-21-0a30f17-81dda8f3.zip` (NOT installed; the game folder runs `f355476`,
+which has the clock-speed fix and every code-review leftover; 0a30f17 adds the box kept through a
+resync). Nothing of it is verified in game.
 
 Install: copy `rf4mp.exe` + `rf4mpdriver.dll` from the zip into `Documents\rf4s\` with RF4S closed
 (`python tools/make_release.py --no-install` builds a new zip; never auto-install).
@@ -13,13 +14,11 @@ Install: copy `rf4mp.exe` + `rf4mpdriver.dll` from the zip into `Documents\rf4s\
 - `tests/bot_guest.c`: the guest id is fixed (`0xB07B07B07`), so two bot guests on one host now replace
   each other (duplicate-connection drop). Make it configurable or random.
 - `tests/`: no `net_test` case for `netc_drop` yet.
-- docs: DESIGN §9 (~line 1015) and the events section (~1115) still say M_LOADED always frees boxes
-  and tokens; a resync (`ML_RESYNC`) no longer does. §20 lacks ~50 minor RVAs.
 
 ## In-game checks for the new release
 - Two-player clock: about one game minute per real minute; the hour rolls promptly.
 - Resync with a box open keeps the box locked to that guest, and its edits during the resync stay
-  (built after the f355476 zip: locks.c pause_tick; RF4MP_LOCKTEST or a forced ss_need_full).
+  (0a30f17: locks.c pause_tick; RF4MP_LOCKTEST or a forced ss_need_full).
 - A guest at the title: nobody sees its puppet, monsters or chests.
 - Restart the guest's game and rejoin: the old player leaves at once (not after 30 s).
 - Drop an item, go straight to the title and reload: no duplicate.

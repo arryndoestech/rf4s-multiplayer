@@ -638,8 +638,8 @@ void locks_player_left(int peer)
     /* its queued deposits stay: the items already left that player's hand */
 }
 
-/* M_LOADED from a guest. At the title (atTitle) its world is gone: everything it held is free. With a
- * world loaded it is a resync (data dropped, a lone night) or a fresh load. A fresh load holds nothing
+/* M_LOADED from a guest (not a resync: mp.c skips this for ML_RESYNC). At the title (atTitle) its world
+ * is gone: everything it held is free. With a world loaded it is a fresh load, which holds nothing
  * here (its M_LOADED -1 at the unload freed it, and the guest's locks_reset forgot it), so what the
  * table still gives that player is a box open on its PC right now, or an acquire whose reply is still
  * queued. Both stay its: freed, another player could open a box the guest still has open (the guest

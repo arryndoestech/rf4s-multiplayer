@@ -1112,7 +1112,7 @@ The clock stays shared: a scene that moves the time (`SetTime` / `SkipToTime` / 
 - *Test knob.* `RF4MP_EVENTTEST=busy=festlobby` (host): player 4 "stands on the lobby's map and never joins", so a solo host sees the lobby wait its 60 s.
 - Not verified in game.
 
-**Dropped sessions.** Host: `events_player_left(peer)` (disconnect, `M_LOADED`) frees every token that player held and sends FREE notes, and takes it out of the festival lobby. Guest: `events_reset` drops its tokens, any parked scene and any deferred scene; a scene held in the festival lobby starts its contest at its next step.
+**Dropped sessions.** Host: `events_player_left(peer)` (disconnect, `M_LOADED` for a load or the title; not a resync, `ML_RESYNC` §3, where the guest is still in its scene) frees every token that player held and sends FREE notes, and takes it out of the festival lobby. Guest: `events_reset` drops its tokens, any parked scene and any deferred scene; a scene held in the festival lobby starts its contest at its next step.
 
 **Open.** Which request kinds load a primary bank in 48..210 was not traced (they are gated per bank like town events). Map-bank type 2 scenes with keys below 1025 that only set a flag can play on two PCs (harmless). Scenes started by any path other than the 9 + 28 sites are not seen (none is known; every code xref to the two start functions is hooked). The bank ranges 48..210 and 211..224 come from the bank index space and the chapter table; a mod that adds banks outside them is classified by the scan only. A parked, later refused scene may flash the letterbox while parked.
 
@@ -1317,6 +1317,8 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | system buffer (`rf4_sys.sav` in memory) | +0xE704A0 | u32 magic `RF4D` (0 = not read yet), u32 crc, 0x2450 bytes; re-read with `rf3BackupLoadJustInit(0)` after a refresh | quickjoin.c |
 | `g_saveTaskHandle` | +0xE70478 | `Task_t*`; quick join waits while a save task runs | mp.c, quickjoin.c |
 | `g_currentTask` | +0xE159A0 | `Task_t*` whose init/tick runs (+0x20 flags, +0x38 tick) | quickjoin.c |
+| `g_appLaunchMode` | +0xE70484 | u16; 2 = relaunch into the title (with `g_gameMainTask` work +8 \|= 2, as op 697 `Script_VMOp_BeginReturnToTitleViaAppRelaunch` +0x2201A0 does): a guest whose host left goes back to the title | mp.c |
+| `g_currentPlayerTaskForCamera` | +0xE12D68 | `Task_t*`; work +40 / +48 = the kill aggregate's attacker slots, saved and put back around a boss companion's spawn (`KillAggregate_SetOrClearAttacker` +0x9CCD0) | companions.c |
 | `g_fadeTask` | +0xE9E530 | `Task_t*` → work +0x3C bit 2 = the fade has finished | quickjoin.c |
 | `g_npcStreamingController` | +0xE12D70 | `Task_t*` → work +0x30 flags (`|= 8` as the load menu) | quickjoin.c |
 | title work (`MiniMap_Tick` task work, docs/43 §2) | via the hook's rbx | +0x380 pending screen (qword, 1 = Story submenu), +0x388 re-init byte | quickjoin.c |
@@ -1496,6 +1498,7 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | `WorldObject_OnBreakDropLoot` / `Actor_SpawnFromSpawnDescriptor` | +0x1662C0 / +0x1E9360 | chest opening (hooked call); a mirror's own maze chests | chests.c |
 | `SearchItem_RollSpotsAndSpawnFromArchive` | +0x231FF0 | search-spot items (hooked call) | grounditems.c |
 | `Effect_ApplyByKindAndSpawn(task, kind, level)` / `AnimEvent_Op43_TriggerEffectKind` | +0xECEC0 / +0xAC940 | casts forwarded (monsters) and replayed (mirrors, companion puppets) | monsters.c, companions.c |
+| `Actor_OnGrabbedByMount(victim, carrier)` | +0xAA020 | the grab hold: attaches this PC's player to the grabber's puppet (carrier +272), returns ok | pvp.c (pvp_grab.inc) |
 | `Item_UseOnActor` | +0xB4150 | thrown and hand-fed items on the authority's monster; thrown items on a player | monsters.c, pvp.c |
 | `Npc_IsBusyOrInaccessible` / `Actor_IsInBusyOrStunnedState` | +0xA6AB0 / +0xA6CE0 | busy and knocked-down tests (thrown items, glove grab, the grab hold) | monsters.c, pvp.c |
 | `Combat_GetStatusProcMask` / `Combat_ApplyAttackEntry` | +0x961B0 / +0xB1F30 | status-skill XP (v8) | monsters.c |
@@ -1520,7 +1523,7 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | sys save | +0x1580EA (E8 `rf3BackupSaveInit` +0x80630) | a guest skips the `rf4_sys.sav` write | mp.c |
 | shipping | +0x85710 (E8 in `Calendar_TimeAdvance`), +0x1EF780 (E8 in `Player_SleepInBed`) → `ShippingBin_ProcessOvernight` +0x5F000 | guest returns 0 | mp.c |
 | villager voice calls | +0x15D1B4 E8, +0x15D22B E8, +0x15D27D E9, +0x15D2E5 E9 (→ `Sfx_PlayAtWorldPos` +0xA4770) | `voice_sfx_hook`: a companion's voice noted, then the original | companions.c |
-| save folder | the 16 E8 calls of `MageEngine_GetStoragePath` +0x254D90 (§3 Join); engine +0x1F8 cached folder | storage redirect / `storage` | mp.c |
+| save folder | the 16 E8 calls of `MageEngine_GetStoragePath` +0x254D90 (§3 Join): +0x24957D, +0x255AAC, +0x25641F, +0x2564ED, +0x25705F, +0x257152, +0x257A97, +0x257B5F, +0x258174, +0x25823D, +0x25AD5E, +0x25B23C, +0x25B4C3, +0x3C0FFD, +0x3E5D99, +0x3EBD0B; engine +0x1F8 cached folder | storage redirect / `storage` | mp.c |
 | loose-file index | +0x26E999 (E8 `MFFileSystemExtension_Standard` vslot 78 +0x279C30), vtable slot +0x453C10 (8-byte pointer, expected +0x279C30), guest only | host's shared files in the index | sharedfiles.c |
 | `SDL2!SDL_GL_SwapWindow`, `SDL2!SDL_PollEvent` | import table | panel and HUD draw / input swallow | overlay.cpp |
 | op 204 slot | +0x4DBDF0 (8-byte pointer, expected `Bed_TickSleepSequence` +0x205CC0) | bed waits | sleep.c |
@@ -1565,7 +1568,7 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | story check | +0x1EEC01, +0x1F2E72, +0x1F3080, +0x1F336F, +0x1F3506, +0x1F37A9, +0x1F740C (E8 → `NpcAi_CheckSpecialEventCondition` +0x1FEAB0) | `story_check_hook` | events.c |
 | festival phase | +0x1F0561 (E8 → `NpcActionEntry_ResolveForFestivalPhase` +0x221400), +0x1F0592 (E8 → `GameFlags_ReadField` +0x1D74B0) in `NpcAi_PerFrameTick` | the contest's own phase | events.c |
 | op 559 slot | action table +0x4DB790 + 8 · 559 (8-byte pointer, expected `Script_VMOp_SpawnFestivalSceneEvent` +0x2191E0) | festival lobby | events.c |
-| monster effects | +0xACC14 (E8 → `Effect_ApplyByKindAndSpawn` +0xECEC0 in `AnimEvent_Op43_TriggerEffectKind`, `hook_call`); 26 more E8 calls of it (25 in the boss scripted actions +0x8D9A0..+0x94AF0, +0x162B35 the 241 spike flash; each checked to call it) pointed at the same thunk (`patch_bytes`) | `effect_hook`: `MK_EFFECT` | monsters.c |
+| monster effects | +0xACC14 (E8 → `Effect_ApplyByKindAndSpawn` +0xECEC0 in `AnimEvent_Op43_TriggerEffectKind`, `hook_call`); 26 more E8 calls of it (25 in the boss scripted actions of `g_npcScriptedActionTable` +0x4D9EC0: +0x8D9A0 (action 09), +0x8E5DB / +0x8E632 (04), +0x8E943 (05), +0x8F0BE / +0x8F249 (06), +0x90A68 (33), +0x91B11 (14), +0x92020 (18), +0x92353 / +0x92367 / +0x9237B / +0x923A4 / +0x923E7 (`Monster_TickWarpDashToTarget`), +0x92D44 / +0x92DB5 / +0x92DE7 (21), +0x934BC (22), +0x93C46 / +0x93C7B / +0x93CAD (23), +0x93FD5 (24), +0x94378 (25/26), +0x9476D (27), +0x94AF0 (28); +0x162B35 the 241 spike flash; each checked to call it) pointed at the same thunk (`patch_bytes`) | `effect_hook`: `MK_EFFECT` | monsters.c |
 | op 42 action | +0xAC90D (E8 → `Action_TriggerAttacker` +0xB55B0 in `AnimEvent_Op42_TriggerActionAtActorPos`) | `action_hook`: `MK_ACTION` | monsters.c |
 | give in hand | +0x166DCE (E8 → `Item_UseOnActor` +0xB4150 in `Player_TickFieldInteraction`) | `give_use_hook`: a hand-fed mirror's item goes to the authority | monsters.c |
 | status procs | +0xA2465 (E8 → `Combat_GetStatusProcMask` +0x961B0 in `Combat_ApplyDamageAndEffects`) | `proc_mask_hook`: status-skill XP for a remote attacker | monsters.c |
