@@ -139,6 +139,19 @@ void *monsters_companions_actor_fallback(int peer, int slot) { (void)peer; (void
 #define MON_RVA_MonsterTame_TickReaction          0x15E8A0  /* MonsterTame_TickReactionAndFinalize (a tame reaction running) */
 #define MON_RVA_Actor_TickFallingDeathAnim        0xA9F60
 #define MON_RVA_GiveSite_UseItem                  0x166DCE  /* v7: E8 -> Item_UseOnActor in Player_TickFieldInteraction (give in hand) */
+/* v8 */
+#define MON_RVA_Action_TriggerActor               0xB5520   /* (task, kind, x, y): Action_TriggerAttacker with payload {x, y, 0...} */
+#define MON_RVA_Actor_IsInBusyOrStunnedState      0xA6CE0   /* (actor) -> bool: knockdown, airborne, carried, thrown ... ticks */
+#define MON_RVA_Combat_ComputeDamage              0x95A70   /* (actor, AttackInfo, weapon 0, reverse 0) -> Q12 damage */
+#define MON_RVA_Actor_DecrementHP                 0xB1C60   /* (actor, amount) */
+#define MON_RVA_DamageNumber_SpawnWithStyle       0xB5790   /* (actor, value, x, y, style) */
+#define MON_RVA_Combat_GetStatusProcMask          0x961B0   /* (victim, AttackInfo) -> u16 rolled conditions (bits 0..6) */
+#define MON_RVA_Sfx_FindOrPreemptVoice            0x3BEB20  /* () -> voice */
+#define MON_RVA_Sfx_PlayById                      0x19B6F0  /* (id, voice) */
+#define MON_RVA_Actor_BeginFaintOrDeathSequence   0xA71E0   /* (actor, 0): the grab tick's throw */
+#define MON_RVA_Combat_ApplyAttackEntry           0xB1F30   /* (player, rf3ParamSkillData row): skill XP (+ the row's RP cost) */
+#define MON_RVA_ProcSite_ApplyDamage              0xA2465   /* E8 -> Combat_GetStatusProcMask in Combat_ApplyDamageAndEffects */
+#define MON_RVA_Op42_ActionSite                   0xAC90D   /* E8 -> Action_TriggerAttacker in AnimEvent_Op42_TriggerActionAtActorPos */
 
 static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sig[] = {
     { MON_RVA_Encounter_TickMonsterSpawnSlots,  {0x40,0x56,0x41,0x56,0x48,0x83,0xEC,0x68,0x33,0xF6}, "Encounter_TickMonsterSpawnSlots" },
@@ -212,6 +225,19 @@ static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigV5[]
     { MON_RVA_Npc_IsBusyOrInaccessible,         {0x48,0x8B,0x01,0x48,0x8B,0x48,0x38,0x48,0x8D,0x05}, "Npc_IsBusyOrInaccessible" },
     { MON_RVA_MonsterTame_TickReaction,         {0x40,0x53,0x48,0x83,0xEC,0x20,0x8B,0x91,0x58,0x01}, "MonsterTame_TickReactionAndFinalize" },
     { MON_RVA_Actor_TickFallingDeathAnim,       {0x40,0x53,0x48,0x83,0xEC,0x20,0x8B,0x91,0x58,0x01}, "Actor_TickFallingDeathAnim" },
+};
+/* v8: [0] effect grabs (s_okEffGrab), [0..8] the grab hold (s_okHold, also needs s_okGrab), [5, 9] status-skill XP */
+static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigV8[] = {
+    { MON_RVA_Action_TriggerActor,              {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x6C,0x24,0x18}, "Action_TriggerActor" },
+    { MON_RVA_Actor_IsInBusyOrStunnedState,     {0x40,0x53,0x48,0x83,0xEC,0x20,0x48,0x8B,0x01,0x48}, "Actor_IsInBusyOrStunnedState" },
+    { MON_RVA_Combat_ComputeDamage,             {0x44,0x88,0x4C,0x24,0x20,0x53,0x55,0x56,0x57,0x41}, "Combat_ComputeDamage" },
+    { MON_RVA_Actor_DecrementHP,                {0x48,0x8B,0x81,0x30,0x01,0x00,0x00,0x48,0x85,0xC0}, "Actor_DecrementHP" },
+    { MON_RVA_DamageNumber_SpawnWithStyle,      {0x48,0x83,0xEC,0x48,0x45,0x33,0xD2,0x4C,0x8B,0xD9}, "DamageNumber_SpawnWithStyle" },
+    { MON_RVA_Combat_GetStatusProcMask,         {0x4C,0x8B,0xDC,0x53,0x56,0x57,0x48,0x83,0xEC,0x50}, "Combat_GetStatusProcMask" },
+    { MON_RVA_Sfx_FindOrPreemptVoice,           {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C,0x24,0x10}, "Sfx_FindOrPreemptVoice" },
+    { MON_RVA_Sfx_PlayById,                     {0x48,0x89,0x5C,0x24,0x18,0x57,0x48,0x83,0xEC,0x30}, "Sfx_PlayById" },
+    { MON_RVA_Actor_BeginFaintOrDeathSequence,  {0x48,0x85,0xC9,0x0F,0x84,0x3A,0x02,0x00,0x00,0x48}, "Actor_BeginFaintOrDeathSequence" },
+    { MON_RVA_Combat_ApplyAttackEntry,          {0x48,0x89,0x5C,0x24,0x20,0x57,0x48,0x83,0xEC,0x20}, "Combat_ApplyAttackEntry" },
 };
 static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigWarp[] = {
     { MON_RVA_Dungeon_BeginArea,                {0x66,0x89,0x0D,0x21,0xAE,0xD1,0x00,0x33,0xC9,0x38}, "Dungeon_BeginArea" },
@@ -410,6 +436,16 @@ typedef void    (__fastcall *WidgetPosFn)(void *widget, int x, int y);
 typedef uint16_t(__fastcall *U16Fn)(void);
 typedef uint16_t(__fastcall *ActorU16Fn)(void *actor);
 typedef uint16_t(__fastcall *ItemUseFn)(void *victim, void *item);
+typedef int64_t (__fastcall *TriggerActorFn)(void *task, uint16_t kind, int x, int y);
+typedef int64_t (__fastcall *BoolActorFn)(void *actor);
+typedef int     (__fastcall *ComputeDmgFn)(void *actor, void *ai, int weapon, char reverse);
+typedef void    (__fastcall *DecHpFn)(void *actor, int amount);
+typedef void    (__fastcall *DmgNumStyleFn)(void *actor, int value, int x, int y, int16_t style);
+typedef int64_t (__fastcall *ProcMaskFn)(void *victim, void *ai);
+typedef void   *(__fastcall *VoiceFn)(void);
+typedef void   *(__fastcall *SfxIdFn)(uint32_t id, void *voice);
+typedef void    (__fastcall *FaintFn)(void *actor, int64_t a2);
+typedef void    (__fastcall *AttackEntryFn)(void *actor, uint16_t row);
 
 /* ---------------------------------------------------------------- tuning */
 #define SEND_EVERY     2          /* authority ticks between state messages (30 Hz) */
@@ -604,6 +640,10 @@ static uint8_t   s_okVisFn[8];        /* per species post-tick (VISF_*) */
 static int       s_okIcon;            /* v5: status-condition icons on mirrors */
 static int       s_okItem;            /* v5: thrown items' own effect applied on the authority */
 static int       s_okGive;            /* v7: hand-fed items too (give_use_hook at +0x166DCE) */
+static int       s_okEffGrab;         /* v8: bind / drain projectile hits start their action on the victim's PC */
+static int       s_okHold;            /* v8: a forwarded grab holds, slams and throws the victim (grab_hold) */
+static int       s_okProcXp;          /* v8: status-skill XP for a remote player's hit (proc_mask_hook at +0xA2465) */
+static int       s_okAct;             /* v8: op 42 actions reach mirrors (action_hook at +0xAC90D) */
 enum { VISF_PHASE, VISF_BONES, VISF_TINT, VISF_FLY, VISF_MOTION, VISF_N };
 #define VIS_EVERY      10             /* authority ticks between MK_VIS */
 static int       s_testBossHp = -1;   /* RF4MP_TEST_BOSS_HP */
@@ -786,6 +826,22 @@ static void send_event(int id, const Trk *t, uint8_t kind)
     send_event_ex(id, t->gen, t->chr, t->killer, t->x, t->y, kind, kind == ME_KILL ? t->evFlags : 0, 0);
 }
 
+/* v8: status-skill XP. Combat_ApplyDamageAndEffects (+0xA2040) rolls a damaging hit's status conditions
+ * with Combat_GetStatusProcMask (called at +0xA2465) and, when the attacker (a projectile resolved to its
+ * caster) is a player, credits Combat_ApplyAttackEntry(attacker, 0x5B + 2 * bit) for each one (skill XP
+ * rows of rf3ParamSkillData). A remote player's hit runs there with its puppet as the attacker (flags 8),
+ * so nobody got it. The call is wrapped: while apply_player_hit runs Combat_ResolveHit the rolled mask is
+ * kept and goes back in MonResult.procs; the attacker's PC calls the same function on its own player. */
+static int     s_procCap;            /* apply_player_hit is inside its Combat_ResolveHit call */
+static uint8_t s_procMask;           /* conditions rolled meanwhile */
+static uint8_t s_resultProcs;        /* MonResult.procs of the next send_result */
+static int64_t __fastcall proc_mask_hook(void *victim, void *ai)
+{
+    int64_t r = ((ProcMaskFn)RF4(MON_RVA_Combat_GetStatusProcMask))(victim, ai);
+    if (s_procCap) s_procMask |= (uint8_t)(r & 0x7F);
+    return r;
+}
+
 static void send_result(int to, const MonHit *h, uint8_t flags, int damage, int queue)
 {
     uint8_t buf[sizeof(MonMsgHdr) + sizeof(MonResult)];
@@ -797,6 +853,7 @@ static void send_result(int to, const MonHit *h, uint8_t flags, int damage, int 
     r->flags = flags;
     r->damage = damage;
     r->serial = h->serial;
+    r->procs = s_resultProcs;
     send_msg(buf, sizeof buf, 1, queue);
 }
 
@@ -915,8 +972,43 @@ static void tame_reaction_tick(void);
 #define FX_DELAY  ((uint32_t)(s_ad.d + 0.5))   /* the mirrors' playback delay */
 #define FX_Q      16
 typedef void (__fastcall *EffectFn)(void *task, uint16_t kind, int16_t level);
-static struct { MonEffect e; uint32_t at; } s_fxq[FX_Q];
+static struct { MonEffect e; uint32_t at; uint8_t act; } s_fxq[FX_Q];   /* act: v8 MK_ACTION */
 static int s_fxN, s_okFx;
+
+/* v8: the other direct callers of Effect_ApplyByKindAndSpawn on a monster's own task (rcx = [actor] at each
+ * site, checked in IDA): the boss scripted actions of g_npcScriptedActionTable (+0x4D9EC0), which run as the
+ * boss's state tick and spawn their projectiles, barrages and trails themselves, and 241's spike-armour
+ * flash in Actor_PostTickFaceTargetWithAngleEaseAndSpikeArmorFlash (+0x162920: kind 0x154 every 16 frames
+ * while moving with control 0x80000). Each E8 is pointed at effect_hook's thunk, so they reach mirrors as
+ * MK_EFFECT like op 43; other casters pass straight through. */
+static const uint32_t k_fxSites[] = {
+    0x8D9A0,                                   /* ScriptedAction09_MultiWarpAttackThenReturnCenter, kind 0x100 */
+    0x8E5DB, 0x8E632,                          /* ScriptedAction04_SpellCastFromAvailablePool, 0x88 / 0x96 */
+    0x8E943,                                   /* ScriptedAction05_BossTransformWithBoneShake14, 0x99 */
+    0x8F0BE, 0x8F249,                          /* ScriptedAction06_BossMultiPhaseUltimateAttack, 0xA7 / from its table */
+    0x90A68,                                   /* ScriptedAction33_TeleportToMapCenterCinematic, 0x131 */
+    0x91B11,                                   /* ScriptedAction14_MoveToArenaCornerBarrageAndSpellAttack, 0x137 */
+    0x92020,                                   /* ScriptedAction18_MoveToArenaSinglePositionBarrageAttack, 0x138 */
+    0x92353, 0x92367, 0x9237B, 0x923A4, 0x923E7,   /* Monster_TickWarpDashToTarget, 0x19F / 0x1A0 / 0x1A5 / 0x1A7 / 0x135 */
+    0x92D44, 0x92DB5, 0x92DE7,                 /* ScriptedAction21_RiseThenLateralDashWithVfxTrail, 0x15A / 0x15B */
+    0x934BC,                                   /* ScriptedAction22_AerialDiveToArenaPositionWithFollowupTeleport, 0x156 */
+    0x93C46, 0x93C7B, 0x93CAD,                 /* ScriptedAction23_AerialAttackTripleHit, 0x157..0x159 */
+    0x93FD5,                                   /* ScriptedAction24_AerialDiveBombingAttackVariantB, 0x15C */
+    0x94378,                                   /* ScriptedAction25_26_AerialDiveBombingAttack, 0x15D */
+    0x9476D,                                   /* ScriptedAction27_RiseChargeDiveTeleport, 0x15E */
+    0x94AF0,                                   /* ScriptedAction28_AerialAttackVariantNorth, 0x15F */
+    0x162B35,                                  /* 241's spike-armour flash, 0x154 */
+};
+
+/* v8: AnimEvent_Op42_TriggerActionAtActorPos (+0xAC8C0) spawns action `arg` on the actor's task with the
+ * actor's position as payload; a mirror binds no timeline, so it never showed. The action ids the shipped
+ * monster timelines use (as_atk_m_* / mb_*: 59, 74, 95, 97..101, 112, 127, 128) were checked in IDA: these
+ * are sprite tasks that only read their parent (position, busy state); 97..99 end at once unless the parent
+ * is in an attack tick (never on a mirror) and write its control bits, so they are left out. */
+static int act_replayable(uint16_t k)
+{
+    return k == 59 || k == 74 || k == 95 || k == 100 || k == 101 || k == 112 || k == 127 || k == 128;
+}
 
 static int trk_id_of(const uint8_t *a)      /* live (not yet reported) tracked actor */
 {
@@ -949,12 +1041,33 @@ static void __fastcall effect_hook(void *task, uint16_t kind, int16_t level)
     ((EffectFn)RF4(MON_RVA_Effect_ApplyByKindAndSpawn))(task, kind, level);
 }
 
+/* v8, authority: op 42's action call (inside the tick chain: queued) */
+static int64_t __fastcall action_hook(void *task, uint16_t kind, void *payload)
+{
+    __try {
+        uint8_t *caster = task ? AT(uint8_t *, task, T_WORK) : NULL;
+        int id;
+        if (s_ok && s_okAct && s_role == ROLE_AUTH && caster && act_replayable(kind) && (id = trk_id_of(caster)) >= 0) {
+            uint8_t buf[sizeof(MonMsgHdr) + sizeof(MonEffect)];
+            MonEffect *e = (MonEffect *)(buf + sizeof(MonMsgHdr));
+            fill_hdr((MonMsgHdr *)buf, MK_ACTION, MON_NOBODY, me_player());
+            e->id = (uint8_t)id; e->gen = s_trk[id].gen; e->kind = kind; e->level = 0;
+            e->face9c = AT(uint16_t, caster, 0x9C); e->face9e = AT(uint16_t, caster, 0x9E);
+            e->rng = RF4V(uint64_t, MON_RVA_g_mmixRandomState);
+            send_msg(buf, sizeof buf, 1, 1);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return ((TriggerFn)RF4(MON_RVA_Action_TriggerAttacker))(task, kind, payload);
+}
+
 /* mirror: queue it; fx_tick casts it on the mirror when its playback reaches the moment */
-static void on_effect(const uint8_t *msg, int len)
+static void on_effect(const uint8_t *msg, int len, int act)
 {
     if (len < (int)(sizeof(MonMsgHdr) + sizeof(MonEffect)) || s_fxN >= FX_Q) return;
+    if (act && !act_replayable(((const MonEffect *)(msg + sizeof(MonMsgHdr)))->kind)) return;
     s_fxq[s_fxN].e = *(const MonEffect *)(msg + sizeof(MonMsgHdr));
     s_fxq[s_fxN].at = s_tick + FX_DELAY;
+    s_fxq[s_fxN].act = (uint8_t)act;
     s_fxN++;
 }
 
@@ -1031,7 +1144,16 @@ static void fx_tick(void)
             AT(uint16_t, a, 0x9C) = e->face9c;
             AT(uint16_t, a, 0x9E) = e->face9e;
             RF4V(uint64_t, MON_RVA_g_mmixRandomState) = e->rng;
-            ((EffectFn)RF4(MON_RVA_Effect_ApplyByKindAndSpawn))(task, e->kind, e->level);
+            if (s_fxq[i].act) {
+                /* v8: op 42's payload: the actor's x, y (+0x58), height +0x60, byte +20 bit 0 */
+                uint8_t payload[112];
+                memset(payload, 0, sizeof payload);
+                memcpy(payload, a + A_X, 8);
+                memcpy(payload + 8, a + A_DEPTH, 4);
+                payload[20] |= 1;
+                ((TriggerFn)RF4(MON_RVA_Action_TriggerAttacker))(task, e->kind, payload);
+            } else
+                ((EffectFn)RF4(MON_RVA_Effect_ApplyByKindAndSpawn))(task, e->kind, e->level);
             RF4V(uint64_t, MON_RVA_g_mmixRandomState) = rng;
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
@@ -1657,7 +1779,15 @@ static int auth_puppet_hit(uint8_t *a, uint8_t *b, int i)
     MonHit *h = (MonHit *)(buf + sizeof(MonMsgHdr));
     uint8_t *src = AT(uint8_t *, a, HV_OWNER), *owner, *puppet = AT(uint8_t *, b, HV_OWNER);
     int proj, id, victim;
-    if (s_role != ROLE_AUTH) return 2;
+    if (s_role != ROLE_AUTH) {
+        /* v8, mirror PC: the puppets' volumes are registered here too, so a mirror's homing projectile
+         * (Combat_FindNearestEnemyTo +0x138720 scans the frame's volumes) picks among the same players as
+         * on the authority. A mirror's attack that reaches one ends there as it does on the authority
+         * (counted, nothing applied: the real hit is the authority's); everything else is rejected. */
+        if (AT(void *, a, HV_CB_ATTACKER) != RF4(MON_RVA_Combat_ResolveHit)) return 2;
+        owner = resolve_owner(src, &proj);
+        return (owner && mir_by_actor(owner)) ? 1 : 2;
+    }
     /* a tracked monster's BODY: the game's own push apart (the monster gives way like before a player) */
     if (s_okPush && AT(void *, a, HV_CB_ATTACKER) == RF4(MON_RVA_Actor_CollideAndPushPairApart))
         return (src && a == AT(uint8_t *, src, A_BODY_VOL) && trk_id_of(src) >= 0) ? 0 : 2;
@@ -1673,6 +1803,14 @@ static int auth_puppet_hit(uint8_t *a, uint8_t *b, int i)
     h->crit_q12 = 0;                     /* the victim uses its mirror's own crit chance */
     h->target = (uint8_t)rb_target(i);
     if (h->target) h->target_char = (uint16_t)AT(uint32_t, puppet, A_CHAR);
+    /* v8: effect grabs. Combat_ResolveHit (+0xA2A50, after Combat_ApplyDamageAndEffects, +0xA3850..+0xA38A0)
+     * starts an action on the victim when the attack volume's owner is a projectile (flag 0x100) of char
+     * 127 (bind: Action 93 twice), 270 (drain: Action 153) or 271 (drain: Action 154 with the caster).
+     * The victim's PC replays the hit with the mirror as a non-projectile owner, so the char goes along. */
+    if (src && (AT(uint32_t, src, A_FLAGS) & 0x100)) {
+        uint32_t pc = AT(uint32_t, src, A_CHAR);
+        if (pc == 127 || pc == 270 || pc == 271) h->proj_char = (uint16_t)pc;
+    }
     fill_hdr((MonMsgHdr *)buf, MK_ATTACK, victim, me_player());
     send_msg(buf, sizeof buf, 1, 1);
     hit_feedback(src, a, b, puppet);
@@ -1730,6 +1868,12 @@ static void grab_scan(void)
             h->proc[0] = h->proc[1] = h->proc[2] = pr;
             h->proc[4] = h->proc[5] = (uint16_t)(pr >> 1);
             h->serial = ++s_serial;
+            /* v8: what the victim's PC needs to run the slam itself (grab_hold) */
+            if (st) {
+                uint32_t rg = (uint32_t)(AT(int32_t, st, 16) + AT(int32_t, st, 28));
+                h->crit_q12 = (uint16_t)(rg > 0xFFFF ? 0xFFFF : rg);
+            }
+            if (AT(int32_t, a, A_SCALE) < 0) h->aux |= MHA_THROW_NEG;
             h->target = (uint8_t)rb_target(k);
             if (h->target) h->target_char = (uint16_t)AT(uint32_t, pup, A_CHAR);
             fill_hdr((MonMsgHdr *)buf, MK_ATTACK, player_of_slot(rb_peer(k)), me_player());
@@ -1857,7 +2001,10 @@ static int apply_player_hit(const InHit *e)
         AT(void *, pstats, S_ACCESSORY) = s_acc;
     }
     hp0 = hp_of(m);
+    s_procMask = 0;
+    s_procCap = s_okProcXp;
     rc = ((ResolveFn)RF4(MON_RVA_Combat_ResolveHit))(s_atk, body);
+    s_procCap = 0;
     hp1 = hp_of(m);
     {
         const char *why = rc ? hit_reject_reason(s_atk, m, p) : NULL;   /* before the puppet is restored */
@@ -1865,7 +2012,10 @@ static int apply_player_hit(const InHit *e)
         if (pstats) memcpy(pstats, snapS, sizeof snapS);
         /* m +288 (last attacker) now points at the puppet: killer_of() reads it, puppets_update() scrubs it */
         if (hp1 <= 0 && hp0 > 0) t->killer = (uint8_t)e->from;
+        /* v8: a companion's hit credits nobody (the game credits only a player attacker) */
+        s_resultProcs = (h->flags & MHF_COMPANION) ? 0 : s_procMask;
         send_result(e->from, h, (uint8_t)(MRF_APPLIED | (hp1 <= 0 ? MRF_KILLED : 0)), hp0 - hp1, 0);
+        s_resultProcs = 0;
         mp_log("monsters: player %d hit id %d (char %u%s): %s%s%s, HP %d -> %d (base %d)", e->from, h->id, t->chr,
                t->boss ? ", boss" : "", rc ? "rejected" : "applied", why ? ": " : "", why ? why : "", hp0, hp1, h->base_atk);
     }
@@ -2397,6 +2547,16 @@ static void on_result(const uint8_t *msg, int len)
     const MonResult *r = (const MonResult *)(msg + sizeof(MonMsgHdr));
     Mir *m;
     if (len < (int)(sizeof(MonMsgHdr) + sizeof(MonResult)) || r->id >= MON_IDS) return;
+    /* v8: the status conditions my hit inflicted on the authority: Combat_ApplyDamageAndEffects' player
+     * branch (+0xA24A7..+0xA2519), Combat_ApplyAttackEntry(me, 0x5B + 2 * bit) per condition */
+    if (s_okProcXp && (r->flags & MRF_APPLIED) && (r->procs & 0x7F) && party(0) && field_ok()) {
+        int i;
+        __try {
+            for (i = 0; i < 7; i++)
+                if (r->procs & (1u << i)) ((AttackEntryFn)RF4(MON_RVA_Combat_ApplyAttackEntry))(party(0), (uint16_t)(0x5B + 2 * i));
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        mp_log("monsters: my hit on id %d inflicted conditions %02X: status-skill XP", r->id, r->procs);
+    }
     if (!(r->flags & MRF_APPLIED) || r->damage <= 0 || !field_ok()) return;
     m = mir_live(r->id);
     if (!m) {   /* killed meanwhile: the actor may still be fading */
@@ -2468,6 +2628,147 @@ static void vis_apply(Mir *m)
     m->prevY = AT(int32_t, a, A_Y);
 }
 
+/* v8, victim side: the action Combat_ResolveHit starts on its victim for a bind / drain projectile
+ * (+0xA3850..+0xA38A0, after the damage, on the defender's task): char 127 -> Action_TriggerActor(93) twice
+ * (ActionConstructor_Action93_Archive2107 +0xC0A10: holds the victim's velocity at 0, button presses
+ * shorten it), 270 -> Action_TriggerActor(153) (+0xC0DE0), 271 -> Action_TriggerAttacker(154, payload +32 =
+ * the caster) (+0xC0F50): ActionTask_TickHpDrainBindAndStruggleEscape (+0xC10C0) drains the victim every
+ * 32 frames (128 for a boss) and heals the caster, stick movement shortens it. The caster here is the
+ * mirror: its heal is local (the stream overwrites its HP); the drain tick drops it once its task dies. */
+static void effect_grab(uint8_t *tgt, uint8_t *caster, uint16_t pc)
+{
+    void *task = AT(void *, tgt, A_TASK);
+    if (!task) return;
+    __try {
+        if (pc == 127) {
+            ((TriggerActorFn)RF4(MON_RVA_Action_TriggerActor))(task, 0x5D, 0, 0);
+            ((TriggerActorFn)RF4(MON_RVA_Action_TriggerActor))(task, 0x5D, 0, 0);
+        } else if (pc == 270) {
+            ((TriggerActorFn)RF4(MON_RVA_Action_TriggerActor))(task, 0x99, 0, 0);
+        } else if (pc == 271) {
+            int64_t payload[14];
+            memset(payload, 0, sizeof payload);
+            payload[4] = (int64_t)caster;
+            ((TriggerFn)RF4(MON_RVA_Action_TriggerAttacker))(task, 0x9A, payload);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+/* v8, victim side: a forwarded grab (MHF_GRAB), done to my real player (or companion) the way
+ * Actor_TickGrabSlamAndThrow (+0x161E10) does it to its +264 victim. That tick keeps the grab only while
+ * the victim is knocked down / airborne (Actor_IsInBusyOrStunnedState +0xA6CE0); every frame it holds the
+ * victim (+0x32 = 4: the hit-stun word, the victim's pose stays frozen; control |= 0x20 untouchable, | 4
+ * in the slam); every 32 slam frames it hits (rand(stats+16 + stats+28) + 1 through Combat_ComputeDamage
+ * +0x95A70, Actor_DecrementHP +0xB1C60, DamageNumber_SpawnWithStyle +0xB5790, sound 0x1002221, spark and
+ * flash on the grabber); after 180 frames it throws (+0x32 = 1, control & ~0x24, velocity +-40960 by the
+ * grabber's +0x88 sign, +120 = -2048, height -8192, Actor_BeginFaintOrDeathSequence +0xA71E0, +180 =
+ * Combat_GetStatusProcMask +0x961B0 of the throw's procs, sound 0x10022BC). The grabber here is the
+ * mirror (sparks at it); its own pull and slam animation are not shown (the authority ended its grab at
+ * once: grab_scan). A victim that stops being knocked down, a mirror that goes away, or leaving the field
+ * releases it early (control & ~0x24, +0x32 = 1). */
+#define GRAB_SLAM_FRAMES 180
+static struct {
+    int on;
+    uint8_t id, gen, aux;
+    uint8_t *victim;
+    uint16_t victimChar;
+    uint32_t frame;
+    uint32_t range;
+    uint16_t proc[7];
+} s_hold;
+
+static void grab_hold_end(int thrown)
+{
+    uint8_t *v = s_hold.victim;
+    s_hold.on = 0;
+    if (!v || thrown) return;
+    __try {
+        AT(uint16_t, v, A_HITSTOP + 2) = 1;
+        AT(uint32_t, v, A_CONTROL) &= ~0x24u;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    mp_log("monsters: grab of id %d released early", s_hold.id);
+}
+
+static void grab_hold_tick(void)
+{
+    uint8_t *v = s_hold.victim, *a;
+    Mir *m;
+    if (!s_hold.on) return;
+    m = mir_live(s_hold.id);
+    if (!v || !field_ok() || (v != party(0) && v != party(1) && v != party(2)) || task_dying(v)
+        || (uint16_t)AT(uint32_t, v, A_CHAR) != s_hold.victimChar
+        || !m || m->gen != s_hold.gen || !(a = m->actor) || actor_gone(a)) { grab_hold_end(0); return; }
+    if (actor_paused(v)) return;
+    if (!((BoolActorFn)RF4(MON_RVA_Actor_IsInBusyOrStunnedState))(v)) { grab_hold_end(0); return; }
+    __try {
+        AT(uint16_t, v, A_HITSTOP + 2) = 4;
+        AT(uint32_t, v, A_CONTROL) |= 0x24u;
+        if ((s_hold.frame & 0x1F) == 0) {
+            uint8_t ai[0x168];
+            uint64_t r;
+            int32_t x, y;
+            int dmg;
+            /* the slam's spark + flash: rand jitter on the grabber's position, as the tick */
+            r = RF4V(uint64_t, MON_RVA_g_mmixRandomState) * 0x5D588B656C078965ull + 2531011;
+            x = AT(int32_t, a, A_X) - (int32_t)(((r >> 32) & 0x1F) << 12) + 0x10000;
+            r = r * 0x5D588B656C078965ull + 2531011;
+            RF4V(uint64_t, MON_RVA_g_mmixRandomState) = r;
+            y = AT(int32_t, a, A_Y) + (int32_t)(((r >> 32) & 0xF) << 12);
+            if (AT(void *, a, A_TASK)) {
+                ((TriggerActorFn)RF4(MON_RVA_Action_TriggerActor))(AT(void *, a, A_TASK), 2, x, y);
+                ((TriggerActorFn)RF4(MON_RVA_Action_TriggerActor))(AT(void *, a, A_TASK), 3, x, y);
+            }
+            ((SfxIdFn)RF4(MON_RVA_Sfx_PlayById))(0x1002221u, ((VoiceFn)RF4(MON_RVA_Sfx_FindOrPreemptVoice))());
+            memset(ai, 0, sizeof ai);
+            r = RF4V(uint64_t, MON_RVA_g_mmixRandomState) * 0x5D588B656C078965ull + 2531011;
+            RF4V(uint64_t, MON_RVA_g_mmixRandomState) = r;
+            AT(int32_t, ai, 324) = (int32_t)(((r >> 32) * (uint64_t)s_hold.range) >> 32) + 1;
+            dmg = ((ComputeDmgFn)RF4(MON_RVA_Combat_ComputeDamage))(v, ai, 0, 0) >> 12;
+            ((DecHpFn)RF4(MON_RVA_Actor_DecrementHP))(v, dmg);
+            ((DmgNumStyleFn)RF4(MON_RVA_DamageNumber_SpawnWithStyle))(v, dmg, AT(int32_t, v, A_X), AT(int32_t, v, A_Y), 0);
+        }
+        if (++s_hold.frame > GRAB_SLAM_FRAMES) {
+            uint8_t ai[0x168];
+            int i;
+            AT(uint16_t, v, A_HITSTOP + 2) = 1;
+            AT(uint32_t, v, A_CONTROL) &= ~0x24u;
+            AT(int32_t, v, A_VEL) = (s_hold.aux & MHA_THROW_NEG) ? -40960 : 40960;
+            AT(int32_t, v, A_VEL + 4) = 0;
+            AT(int32_t, v, A_VEL + 8) = -2048;
+            AT(int32_t, v, A_Z) = -8192;
+            ((FaintFn)RF4(MON_RVA_Actor_BeginFaintOrDeathSequence))(v, 0);
+            memset(ai, 0, sizeof ai);
+            for (i = 0; i < 7; i++) AT(uint16_t, ai, AI_PROC + 2 * i) = s_hold.proc[i];
+            AT(uint32_t, v, A_AILMENTS) = (uint16_t)((ProcMaskFn)RF4(MON_RVA_Combat_GetStatusProcMask))(v, ai);
+            ((SfxIdFn)RF4(MON_RVA_Sfx_PlayById))(0x10022BCu, ((VoiceFn)RF4(MON_RVA_Sfx_FindOrPreemptVoice))());
+            mp_log("monsters: grab of id %d: thrown", s_hold.id);
+            grab_hold_end(1);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { grab_hold_end(0); }
+}
+
+/* a forwarded grab: hold the victim when it is knocked down (the grab tick's own condition). The hit
+ * that knocked it down arrives first (same queue); 0 = wait a few ticks for it, -1 = fall back. */
+static int grab_hold_begin(const InHit *e, uint8_t *tgt)
+{
+    const MonHit *h = &e->h;
+    int i;
+    if (!s_okHold || !h->crit_q12) return -1;
+    if (s_hold.on) return s_hold.victim == tgt ? 1 : -1;   /* already held: the game ignores a second grab */
+    if (!((BoolActorFn)RF4(MON_RVA_Actor_IsInBusyOrStunnedState))(tgt)) return (s_tick - e->t < 20) ? 0 : -1;
+    memset(&s_hold, 0, sizeof s_hold);
+    s_hold.on = 1;
+    s_hold.id = h->id;
+    s_hold.gen = h->gen;
+    s_hold.aux = h->aux;
+    s_hold.victim = tgt;
+    s_hold.victimChar = (uint16_t)AT(uint32_t, tgt, A_CHAR);
+    s_hold.range = h->crit_q12;
+    for (i = 0; i < 7; i++) s_hold.proc[i] = h->proc[i];
+    mp_log("monsters: id %d grabbed %s: held (slam range %u)", h->id, h->target ? "my companion" : "me", s_hold.range);
+    return 1;
+}
+
 /* victim side: mirror h->id's attack lands on my slot 0 through Combat_ResolveHit. 1 = finished. */
 /* v7: h->target 1 / 2 = the authority's monster hit this player's companion g_playerActor[1] / [2]
  * through its companion puppet there: the same call on that companion's body (its own defence, faint
@@ -2502,6 +2803,10 @@ static int apply_monster_attack(const InHit *e)
     dx = (AT(int32_t, a, A_X) - AT(int32_t, tgt, A_X)) >> 12;
     dy = (AT(int32_t, a, A_Y) - AT(int32_t, tgt, A_Y)) >> 12;
     if (dx < -400 || dx > 400 || dy < -400 || dy > 400) return 1;
+    if (h->flags & MHF_GRAB) {   /* v8: the grab tick's hold when the victim is down, else the old one-hit form */
+        int g = grab_hold_begin(e, tgt);
+        if (g >= 0) return g;
+    }
 
     volume_from_hit(h, a);
     astats = AT(uint8_t *, a, A_STATS);
@@ -2516,6 +2821,13 @@ static int apply_monster_attack(const InHit *e)
     hp1 = AT(int32_t, mystats, S_HP);
     memcpy(a, snapA, sizeof snapA);
     if (astats) memcpy(astats, snapS, sizeof snapS);
+    /* v8: a bind / drain projectile: Combat_ResolveHit reached its damage part (it wrote the victim's +288
+     * just before) and the victim is no projectile, so the game would start the action now */
+    if (s_okEffGrab && h->proj_char && !rc && AT(uint8_t *, tgt, A_LAST_ATTACKER) == a && !(AT(uint32_t, tgt, A_FLAGS) & 0x100)) {
+        effect_grab(tgt, a, h->proj_char);
+        mp_log("monsters: id %d's projectile (char %u) %s %s", h->id, h->proj_char, h->proj_char == 127 ? "binds" : "drains",
+               h->target ? "my companion" : "me");
+    }
     AT(void *, tgt, A_LAST_ATTACKER) = myLast;          /* no pointer to a mirror left in the victim */
     /* v4: a carry grab (attack flag 0x8000 of Marionetta, char 231: Combat_ResolveHit ran
      * Actor_OnGrabbedByMount, so my player now follows the mirror while the mirror's action state
@@ -3672,7 +3984,10 @@ static void handle(int from, const uint8_t *msg, int len, int echoSide)
         if (s_role == ROLE_MIRROR || echoSide) on_vis(msg, len);
         break;
     case MK_EFFECT:
-        if (s_role == ROLE_MIRROR || echoSide) on_effect(msg, len);
+        if (s_role == ROLE_MIRROR || echoSide) on_effect(msg, len, 0);
+        break;
+    case MK_ACTION:
+        if (s_role == ROLE_MIRROR || echoSide) on_effect(msg, len, 1);
         break;
     case MK_NUMBER:
         if (s_role == ROLE_MIRROR || echoSide) on_number(msg, len);
@@ -4260,6 +4575,35 @@ int monsters_install(uint8_t msg_type, int pvp_ok)
         s_okGive = s_okItem && hook_call(MON_RVA_GiveSite_UseItem, MON_RVA_Item_UseOnActor, (void *)give_use_hook);
         if (s_okItem && !s_okGive) mp_log("monsters: give-in-hand call site not hooked; a hand-fed item still acts on the mirror");
     }
+    {   /* v8 */
+        int ok8[sizeof s_sigV8 / sizeof s_sigV8[0]], all = 1, n = 0;
+        for (i = 0; i < (int)(sizeof s_sigV8 / sizeof s_sigV8[0]); i++) {
+            ok8[i] = !memcmp(RF4(s_sigV8[i].rva), s_sigV8[i].b, sizeof s_sigV8[i].b);
+            if (!ok8[i]) mp_log("monsters: %s at +%X has unexpected bytes; its v8 feature is off", s_sigV8[i].name, s_sigV8[i].rva);
+        }
+        s_okEffGrab = ok8[0];
+        for (i = 0; i <= 8; i++) all &= ok8[i];
+        s_okHold = s_okGrab && all;
+        s_okProcXp = ok8[5] && ok8[9] && hook_call(MON_RVA_ProcSite_ApplyDamage, MON_RVA_Combat_GetStatusProcMask, (void *)proc_mask_hook);
+        s_okAct = hook_call(MON_RVA_Op42_ActionSite, MON_RVA_Action_TriggerAttacker, (void *)action_hook);
+        /* the other effect call sites share op 43's thunk (one thunk, many E8s; patch_bytes checks each target) */
+        if (s_okFx) {
+            const uint8_t *s43 = (const uint8_t *)RF4(MON_SITE_Op43_Effect);
+            const uint8_t *thunk = s43 + 5 + *(const int32_t *)(s43 + 1);
+            for (i = 0; i < (int)(sizeof k_fxSites / sizeof k_fxSites[0]); i++) {
+                uint8_t *site = (uint8_t *)RF4(k_fxSites[i]), expect[5], with[5];
+                int32_t relOrig = (int32_t)((uint8_t *)RF4(MON_RVA_Effect_ApplyByKindAndSpawn) - (site + 5));
+                int32_t relNew = (int32_t)(thunk - (site + 5));
+                expect[0] = with[0] = 0xE8;
+                memcpy(expect + 1, &relOrig, 4);
+                memcpy(with + 1, &relNew, 4);
+                n += patch_bytes(k_fxSites[i], expect, with, 5, "monster effect call");
+            }
+        }
+        mp_log("monsters: v8 effect grabs %s, grab hold %s, status-skill XP %s, op 42 actions %s, %d/%d other effect sites",
+               s_okEffGrab ? "on" : "off", s_okHold ? "on" : "off", s_okProcXp ? "on" : "off", s_okAct ? "on" : "off",
+               n, (int)(sizeof k_fxSites / sizeof k_fxSites[0]));
+    }
     s_okWarp = 1;
     for (i = 0; i < (int)(sizeof s_sigWarp / sizeof s_sigWarp[0]); i++)
         if (memcmp(RF4(s_sigWarp[i].rva), s_sigWarp[i].b, sizeof s_sigWarp[i].b)) s_okWarp = 0;
@@ -4381,9 +4725,13 @@ void monsters_tick(void)
     } else if (s_role == ROLE_MIRROR || s_echo) {
         mirrors_tick();
         run_queue(s_inAtk, &s_inAtkHead, &s_inAtkN, apply_monster_attack, 0);
+        grab_hold_tick();
         if (s_tameOkN) finish_tames();
         register_mirror_bodies();
+        /* v8: the puppets' ch0 volumes here too (homing replays aim at the same players; auth_puppet_hit) */
+        if (s_okFx && !s_echo) register_hurt_volumes();
     } else {
+        if (s_hold.on) grab_hold_end(0);
         s_inAtkN = 0;
         for (i = 0; i < MAX_MIR; i++) if (s_mir[i].actor && !s_mir[i].released) mir_remove(&s_mir[i], "not mirroring");
     }
@@ -4405,6 +4753,7 @@ void monsters_world_unloading(void)
     /* s_bwrap stays: the teardown still runs the wrapped bosses' destroys, which need their originals */
     memset(s_pup, 0, sizeof s_pup);
     memset(s_hurtOf, 0, sizeof s_hurtOf);
+    s_hold.on = 0;            /* v8: the victim goes with the world (nothing touched) */
     memset(s_gateRec, 0, sizeof s_gateRec);
     s_role = ROLE_OFF;
     s_streamFrom = -1;

@@ -45,12 +45,15 @@
 #pragma once
 #include <stdint.h>
 
-#define MON_VER        7       /* 3: MonMsgHdr.place, bosses (ids 12..15), maze floors, MonPresence.cell;
+#define MON_VER        8       /* 3: MonMsgHdr.place, bosses (ids 12..15), maze floors, MonPresence.cell;
                                   4: MK_VIS, MonEvent.flags, MHF_GRAB, maze run numbers (MonMazeRun.run, MsgPlace.in_*);
                                   5: MonState.ailments (status conditions), MK_ITEM (thrown items' own effect);
                                   6: MK_NUMBER (damage numbers over shared monsters);
                                   7: MonHit.target / target_char (monster attacks on a remote companion),
-                                     MonItem.flags (MIF_GIVEN: hand-fed items) */
+                                     MonItem.flags (MIF_GIVEN: hand-fed items);
+                                  8: MonHit.proj_char (bind / drain projectiles), the MHF_GRAB hold (MonHit.crit_q12 =
+                                     the slam pulse range, MonHit.aux), MonResult.procs (status-skill XP), MK_ACTION
+                                     (op 42 actions), more MK_EFFECT sources (boss scripted actions, 241's spikes) */
 #define MON_IDS        16      /* 0..9 = kill-list monsters, 10..11 = gates, 12..15 = bosses */
 #define MON_GATE_ID0   10
 #define MON_BOSS_ID0   12
@@ -62,7 +65,9 @@ enum { MK_STATES = 1, MK_EVENT, MK_HIT, MK_ATTACK, MK_RESULT,
        MK_VIS,                     /* v4: species visual state of tracked monsters (MonVis) */
        MK_EFFECT,                  /* a tracked monster cast an effect (MonEffect): projectiles on mirrors */
        MK_ITEM,                    /* v5: this player's thrown item hit a mirror (MonItem): used on the real monster */
-       MK_NUMBER };                /* v6: a damage number over a tracked monster on the authority (MonNumber) */
+       MK_NUMBER,                  /* v6: a damage number over a tracked monster on the authority (MonNumber) */
+       MK_ACTION };                /* v8: a tracked monster's attack timeline spawned an action (op 42): MonEffect,
+                                      kind = the action id, level 0 */
 
 #pragma pack(push, 1)
 /* MK_EFFECT: Effect_ApplyByKindAndSpawn(monster, kind, level) on the authority, replayed on the mirror */
@@ -85,7 +90,9 @@ typedef struct { uint8_t id, gen, kind, a6, a7, pad[3]; int32_t value, dx, dy; }
 #define MHF_OWNER_BOOST 0x02   /* attacker misc_combat_flags 0x10000 */
 #define MHF_COMPANION   0x04   /* the sender's companion landed it (credited to the sender's puppet) */
 #define MHF_GRAB        0x08   /* v4, MK_ATTACK: the monster grabbed the victim's puppet on the authority
-                                  (grab-slam-throw): replayed as damage + knockdown + release */
+                                  (grab-slam-throw): v8: held, slammed and thrown on the victim's PC as the grab
+                                  tick does it (grab_hold); before v8 / not knocked down: damage + knockdown */
+#define MHA_THROW_NEG   0x01   /* v8, MonHit.aux with MHF_GRAB: the grabber's +0x88 is negative (the throw goes to -x) */
 
 /* MonEvent.kind */
 #define ME_KILL         1      /* died on the authority: run the defeat cleanup on the mirror */
@@ -160,11 +167,12 @@ typedef struct {         /* an AttackInfo, both directions: player -> monster (M
     uint8_t  id, gen;    /* the monster: the victim (MK_HIT) or the attacker (MK_ATTACK) */
     uint8_t  version;    /* MON_VER */
     uint8_t  flags;      /* MHF_* */
-    uint16_t crit_q12;   /* attacker stats+72 (0 for projectiles); MK_ATTACK: unused (the mirror's own) */
+    uint16_t crit_q12;   /* attacker stats+72 (0 for projectiles); MK_ATTACK: unused (the mirror's own), v8 with
+                            MHF_GRAB: the grabber's stats+16 + stats+28 (each slam pulse is rand(that) + 1) */
     int16_t  anchor_x, anchor_y;   /* attack volume +0xB0 / +0xB2 (whole units) */
     uint8_t  target;     /* v7, MK_ATTACK: the victim's actor: 0 = its player, 1 / 2 = its companion
                             g_playerActor[1] / [2] (the authority hit that companion's puppet); MK_HIT: 0 */
-    uint8_t  reserved1;
+    uint8_t  aux;        /* v8, MK_ATTACK with MHF_GRAB: MHA_* */
     int32_t  att_x, att_y;         /* attacker world position Q12 (sanity check only) */
     uint32_t atk_flags;  /* AttackInfo +320 */
     int32_t  base_atk;   /* +324 */
@@ -180,7 +188,8 @@ typedef struct {         /* an AttackInfo, both directions: player -> monster (M
     uint32_t acc_bits;   /* attacker accessory bits (MK_HIT only) */
     uint32_t serial;     /* attack volume serial */
     uint16_t target_char;/* v7, MK_ATTACK with target 1 / 2: that companion's char id (actor +0x08) */
-    uint8_t  reserved2[2];
+    uint16_t proj_char;  /* v8, MK_ATTACK: the attack volume's owner was a projectile of char 127 (bind), 270 or 271
+                            (drain): the victim's PC starts the action Combat_ResolveHit starts for it; else 0 */
 } MonHit;                /* 80 bytes */
 
 typedef struct {
@@ -195,7 +204,9 @@ typedef struct {
 typedef struct {
     uint8_t  id, gen;
     uint8_t  flags;      /* MRF_* */
-    uint8_t  reserved;
+    uint8_t  procs;      /* v8: the status conditions the hit inflicted (Combat_GetStatusProcMask in
+                            Combat_ApplyDamageAndEffects, bits 0..6), for the attacker's own hits (not
+                            MHF_COMPANION): its PC credits the status-skill XP */
     int32_t  damage;     /* HP the monster lost */
     uint32_t serial;     /* MonHit.serial */
 } MonResult;             /* 12 bytes */
