@@ -530,17 +530,25 @@ static void host_apply_deposit(int c, int from, const uint8_t *item)
     }
 }
 
+/* Someone else has the box open: the item is not put in (before, it was queued and added when the box
+ * closed; the user asked for it to be blocked, 2026-10-21). It goes back to the thrower's bag. */
+static void deposit_refused(int c, int from, const uint8_t *item)
+{
+    uint8_t slot[28];
+    memcpy(slot, item, sizeof slot);
+    mp_log("locks: player %d threw an item into box %d while player %d has it open; back to the bag", from + 1, c, s_owner[c] + 1);
+    if (from == 0) { toast("Someone else is using this."); into_own_bag(slot, "box in use"); }
+    else {
+        MsgDeposit m;
+        m.type = M_DEPOSITBACK; m.container = (uint8_t)(c | DEPOSIT_BUSY);
+        memcpy(m.item, slot, sizeof m.item);
+        mp_lock_send(from, &m, sizeof m);
+    }
+}
+
 static void host_deposit(int c, int from, const uint8_t *item)
 {
-    if (s_owner[c] < 0) { host_apply_deposit(c, from, item); return; }
-    if (s_depN < MAX_DEPOSITS) {   /* someone has the box open: apply when they close it */
-        s_dep[s_depN].c = (uint8_t)c;
-        s_dep[s_depN].from = (uint8_t)from;
-        memcpy(s_dep[s_depN].item, item, 28);
-        s_depN++;
-        return;
-    }
-    mp_log("locks: deposit queue full; box %d gets the item now", c);
+    if (s_owner[c] >= 0 && s_owner[c] != from) { deposit_refused(c, from, item); return; }
     host_apply_deposit(c, from, item);
 }
 
@@ -627,8 +635,10 @@ int locks_on_message(int peer, const uint8_t *msg, int len)
         if (!mp_is_host() && len >= (int)sizeof(MsgDeposit)) {
             uint8_t slot[28];
             memcpy(slot, ((const MsgDeposit *)msg)->item, sizeof slot);
-            mp_log("locks: box %d was full; %d item(s) back to the bag", msg[1], item_count(slot));
-            into_own_bag(slot, "box full");
+            if (msg[1] & DEPOSIT_BUSY) toast("Someone else is using this.");
+            mp_log("locks: box %d %s; %d item(s) back to the bag", msg[1] & 0x7F, (msg[1] & DEPOSIT_BUSY) ? "is open on another player's screen" : "was full",
+                   item_count(slot));
+            into_own_bag(slot, (msg[1] & DEPOSIT_BUSY) ? "box in use" : "box full");
         }
         return 1;
     }

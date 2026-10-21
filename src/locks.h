@@ -34,8 +34,10 @@ typedef struct { uint8_t type; uint8_t seq; uint8_t op; uint16_t mask; } MsgLock
 /* host -> guest, reliable: the answer to one acquire (seq echoes MsgLock.seq; granted = 0 means refused) */
 typedef struct { uint8_t type; uint8_t seq; uint16_t mask; uint16_t granted; } MsgLockReply;
 /* M_DEPOSIT guest -> host: put this item into container `container` (the host runs
- * Inventory_AddItemToPage). M_DEPOSITBACK host -> guest: the part that did not fit; the guest puts
- * it back into its bag. item = Save_Item_t (28 bytes; count = bits 11..15 of the first u16). */
+ * Inventory_AddItemToPage). M_DEPOSITBACK host -> guest: the part that did not fit (container), or the
+ * whole item because another player has that box open (container | DEPOSIT_BUSY); the guest puts it back
+ * into its bag. item = Save_Item_t (28 bytes; count = bits 11..15 of the first u16). */
+#define DEPOSIT_BUSY 0x80
 typedef struct { uint8_t type; uint8_t container; uint8_t item[28]; } MsgDeposit;
 #pragma pack(pop)
 
