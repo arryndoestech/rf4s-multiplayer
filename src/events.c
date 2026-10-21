@@ -38,6 +38,9 @@ void events_toast_fallback(const char *utf8);
 #define CTX_SCENE          0x00    /* SceneState_t* */
 #define CTX_VM             0x08    /* g_currentSceneNpcAiState: the scene VM */
 #define CTX_PENDING_PC     0x10    /* g_scenePendingEventPc: pc game event 14 runs in the map bank */
+#define CTX_POST_FLAGS     0x38    /* +56 bit 0x40: a post-cutscene follow-up is pending (game event 28 clears it) */
+#define CTX_POST_MODE      0x39    /* +57 bits 0..1: game event 28's mode (0 map bank, 1 thrown item, 2 story) */
+#define CTX_PREV_EVENT     0x42    /* +66 u16: the warp / cutscene event id game event 28 looks its follow-up up by */
 #define CTX_CONTROL        0x74    /* g_sceneControlFlags; 0x300200 = no game event is popped */
 #define CTX_AUX            0x78    /* g_sceneAuxControlFlags; bit 0 = "box fired" (event 14 clears it) */
 /* SceneState_t */
@@ -109,7 +112,18 @@ typedef void *(__fastcall *ToastFn)(void *parent, char altVtbl, float x, float y
 #define RECENT_RELEASE   120      /* ... "just" = within this many frames */
 #define NOTE_AFTER       60       /* host: a token held this long is announced to the others */
 #define DEFER_RETRY      60       /* a deferred map scene asks again this often */
-#define DEFER_GIVEUP     (60 * 60)
+#define DEFER_GIVEUP     (60 * 600) /* ... for at most 10 min while another player holds it */
+#define DEF_MAX          4        /* deferred map scenes waiting at once (a refused type 6 and type 15 of one arrival) */
+#define ONE_MAX          4        /* kept one-shot game events */
+#define ONE_RETRY        60       /* a kept one-shot event asks for its token again this often */
+#define ONE_AGE          (60 * 600) /* ... and is dropped 10 min after it was first lost */
+#define HOLD_RETRY       60       /* a parked scene whose trigger used something up asks again this often */
+#define HOLD_MAX         (60 * 600) /* ... and runs anyway after 10 min (never ended unrun: its item is gone) */
+#define CHAIN_POLL       30       /* host: REG_SUBEV_NOW is looked at this often */
+#define CHAIN_RECENT     1800     /* host: a release this recent names the town event's starter */
+#define CHAIN_NOTE       600      /* host: the owner note is sent again this often (late joiners) */
+#define PAY_WINDOW       3600     /* host: an every-PC scene's op paid within this window is not paid again */
+#define PAY_WAIT         180      /* a PC waits this long for the host's pay-once answer, then pays (fail open) */
 #define GRANT_UNUSED     120      /* a deferred grant whose scene never started is handed back */
 #define PARK_WAIT        0x7FFFFFF0u
 #define TOAST_GAP        300
@@ -128,9 +142,23 @@ typedef struct {
     int      policy, hostOnly, box;   /* box: a type 3 walk-in box scene */
     int      lobby;                   /* an NPC scene whose only gated op is 559 (Volkanon's festival talk) */
     int      leave;                   /* a type 7 MapLeaveScene whose only action op is 443 SetFlagBit */
+    int      morning;                 /* a type 62 SubEventMorningScene: runs on the town event's owner (else the host) */
+    int      consume;                 /* gated primary scene of type 4 / 38 / 50: game event 5 used the item up first */
+    int      every;                   /* map-bank defeat / area-cleared scene: runs on every PC, pays once */
     int      kind, bank, pc;
     const char *why;
 } EvClass;
+
+/* a one-shot game event whose scene could not run here (kept, queued again later) */
+typedef struct {
+    int      used, kind;              /* game event kind 18 / 26 / 27 / 28 */
+    uint64_t ev;                      /* its 8-byte queue entry */
+    uint8_t  c56, c57; uint16_t c66;  /* kind 28: the scene context's follow-up state (CTX_POST_*, CTX_PREV_EVENT) */
+    uint32_t key; int holder;         /* the token its scene needs; who had it */
+    int      chapter, room;           /* REG_MAIN_SCENARIO and the room when it was lost */
+    uint32_t first, next, grantAt;
+    int      granted, tries;
+} OneKept;
 
 /* ------------------------------------------------------------------ state */
 
@@ -143,8 +171,19 @@ static StartFn    s_origStart;
 static struct { uint32_t key; uint32_t relAt; int used; } s_held[MAX_HELD];
 static struct { uint8_t *vm; uint32_t key; int used; } s_run[MAX_RUN];
 static struct { int state; uint8_t seq; uint32_t key, id; uint8_t granted, holder; uint32_t t; } s_req;
-static struct { int on; uint8_t *vm; uint8_t *slot; uint32_t pc; EvClass c; uint32_t t; int k18; uint64_t ev; } s_park;
-static struct { int on; EvClass c; int room; uint32_t t, next, grantAt; int granted; } s_def;
+/* a parked scene. hold: its trigger used something up, so a refusal keeps it parked (asked again every
+ * HOLD_RETRY frames from holdSince on) instead of ending it. one: the one-shot game event that started it. */
+static struct { int on; uint8_t *vm; uint8_t *slot; uint32_t pc; EvClass c; uint32_t t; int hold, holder; uint32_t holdSince, next; OneKept one; } s_park;
+typedef struct { int on; EvClass c; int room; uint32_t t, next, grantAt; int granted; } DefScene;
+static DefScene s_def[DEF_MAX];
+static OneKept  s_one[ONE_MAX];
+/* the running town event's owner (DESIGN.md section 13, "Town events belong to their starter").
+ * s_chain: the host's table; s_chainView: what this PC was told (on the host the same). */
+static struct { int bank, owner; uint32_t pollAt, noteAt; } s_chain;
+static struct { int bank, owner; } s_chainView;
+static struct { int due; uint32_t at; } s_morning;   /* a guest owner's type 62 morning step to queue */
+static struct { const void *vm; const uint8_t *slot; int kind, bank, pc; } s_started;   /* the last scene start */
+static struct { uint8_t *vm; uint32_t id; } s_every;   /* the every-PC (defeat / area-cleared) scene running here */
 static uint8_t  s_busyMask;      /* players noted busy (from notes / the host's table) */
 /* boss rooms (v4): a late joiner's intro scene runs without its cutscene part */
 static struct { int on; uint8_t *vm; uint32_t id; uint32_t pc, pcAt, kicks; } s_skip;
@@ -276,13 +315,33 @@ static int bank_has(const uint8_t *slot, int type, uint32_t pc, int32_t *maxKey)
 #define SC_SETFLAG  0x20 /* op 443 SetFlagBit (Script_VMOp_SetGameFlagBitDirect +0x20AEE0) */
 #define SC_OTHEROP  0x40 /* any other action op */
 #define SC_OPS      (SC_SETFLAG | SC_OTHEROP)   /* what scene_ops() reports; scene_flags() leaves them out */
-#define SC_DONE     0x80
+#define SC_HAND     0x100 /* op 208 / 209 HandOrDropItem with the player (a constant 0) as the holder: an item into
+                             this PC's bag (Script_Action_HandOrDropItem +0x1FF420), like the reward ops */
+#define SC_DONE     0x8000
 #define SCAN_MAX_STMTS 4096
 #define SCAN_STACK     96
 #define SCAN_CACHE     512
 
 static uint8_t s_seen[0x10000 / 8];
-static struct { uint32_t id; uint8_t flags; } s_scanCache[SCAN_CACHE];
+static struct { uint32_t id; uint16_t flags; } s_scanCache[SCAN_CACHE];
+
+/* An action argument (a u16 offset of an expression in the bank) that is the constant 0: the leaf forms of
+ * Script_EvalExpressionOrVar (+0x23EA10: tag 3 / 4 typed constant, tag 5 u16, 0x12 "0") and the one-token
+ * postfix streams (0x14 / 0x17 / 0x18 / 0x19 / 0x1A / 0x01 pushes, then END 0x00). actor(player) = tag3(0). */
+static int expr_is_zero(const uint8_t *buf, uint32_t size, uint32_t off)
+{
+    if (off >= size) return 0;
+    switch (buf[off]) {
+    case 0x03: case 0x04: return off + 5 <= size && rd32(buf + off + 1) == 0;
+    case 0x05: return off + 3 <= size && rd16(buf + off + 1) == 0;
+    case 0x12: return 1;
+    case 0x14: return off + 2 <= size && buf[off + 1] == 0;
+    case 0x17: case 0x18: return off + 3 <= size && buf[off + 1] == 0 && buf[off + 2] == 0;
+    case 0x19: case 0x1A: return off + 4 <= size && rd16(buf + off + 1) == 0 && buf[off + 3] == 0;
+    case 0x01: return off + 6 <= size && rd32(buf + off + 1) == 0 && buf[off + 5] == 0;
+    }
+    return 0;
+}
 
 static int scan_scene(const uint8_t *buf, uint32_t size, uint32_t entry)
 {
@@ -307,6 +366,9 @@ static int scan_scene(const uint8_t *buf, uint32_t size, uint32_t entry)
                     flags |= SC_REWARD;
                 else if (op >= 153 && op <= 155) flags |= SC_SPAWN;
                 else if (op == 569) flags |= SC_FESRANK;
+                else if ((op == 208 || op == 209) && rd16(buf + pc + 2) >= 1 && pc + 6 <= size
+                         && expr_is_zero(buf, size, rd16(buf + pc + 4)))
+                    flags |= SC_HAND;
                 flags |= op == 443 ? SC_SETFLAG : SC_OTHEROP;
                 pc += 2 * (rd16(buf + pc + 2) + 2);
                 continue;
@@ -351,7 +413,7 @@ static int scene_scan_cached(const uint8_t *slot, uint32_t id, uint32_t pc)
     if (s_scanCache[h].id == id && (s_scanCache[h].flags & SC_DONE)) return s_scanCache[h].flags & ~SC_DONE;
     f = scan_scene(*(uint8_t *const *)(slot + SLOT_BUF), *(const uint32_t *)(slot + SLOT_SIZE), pc);
     s_scanCache[h].id = id;
-    s_scanCache[h].flags = (uint8_t)(f | SC_DONE);
+    s_scanCache[h].flags = (uint16_t)(f | SC_DONE);
     return f;
 }
 static int scene_flags(const uint8_t *slot, uint32_t id, uint32_t pc) { return scene_scan_cached(slot, id, pc) & ~SC_OPS; }
@@ -383,8 +445,8 @@ static int classify(const uint8_t *vm, EvClass *c)
             c->key = EVK_STORY; c->policy = POL_REFUSE; c->why = "story bank";
         } else if (c->bank >= 48 && c->bank <= 210) {   /* town event / quest bank */
             c->key = EVK_SUBEV(c->bank); c->policy = POL_REFUSE; c->why = "town-event bank";
-            if (bank_has(slot, 62, (uint32_t)c->pc, NULL)) { c->hostOnly = 1; c->why = "town-event morning scene"; }
-            else if (relations_hosts_town_event(c->bank)) { c->hostOnly = 1; c->why = "the host's marriage / family town event"; }
+            if (relations_hosts_town_event(c->bank)) { c->hostOnly = 1; c->why = "the host's marriage / family town event"; }
+            else if (bank_has(slot, 62, (uint32_t)c->pc, NULL)) { c->morning = 1; c->why = "town-event morning scene"; }
         } else if (bank_has(slot, 50, (uint32_t)c->pc, NULL)) {   /* NPC bank: special thrown item (ring) */
             c->key = EVK_STORY; c->policy = POL_REFUSE; c->why = "special-item reaction";
         }
@@ -421,6 +483,7 @@ static int classify(const uint8_t *vm, EvClass *c)
         else if (bank_has(slot, 17, (uint32_t)c->pc, NULL) || bank_has(slot, 68, (uint32_t)c->pc, NULL)
                  || (bank_has(slot, 2, (uint32_t)c->pc, &mk) && mk >= 1025)) {
             c->why = "defeat / cleared scene";
+            c->every = 1;   /* its prince points and tourists are paid once (pay_op) */
             return 0;
         }
     }
@@ -432,14 +495,22 @@ static int classify(const uint8_t *vm, EvClass *c)
             /* Volkanon's FestivalTalkDuring scenes (primary bank 3, type 24, festivals 1..7): no token at the
              * start, the festival lobby holds them at op 559 instead. The map-bank ones (trophy-room replays
              * in bank 70, the debug menus in 4 / 44) fade the screen before op 559 and keep the token. */
-            c->lobby = s_fesOk && c->kind == 1 && f == SC_FESTIVAL;
+            c->lobby = s_fesOk && c->kind == 1 && (f & ~SC_HAND) == SC_FESTIVAL;
         }
         else if (f & SC_SUBEV) {
             int b = read_flag(GF_REG_SUBEV_NOW, 9);
             if (!b) b = read_flag(GF_REG_SUBEV_RSV, 9);
             c->key = b ? EVK_SUBEV(b) : c->id; c->policy = POL_REFUSE; c->why = "town-event start/finish";
         } else if (f & SC_REWARD) { c->key = c->id; c->policy = POL_REFUSE; c->why = "gives items"; }
+        else if (f & SC_HAND) { c->key = c->id; c->policy = POL_REFUSE; c->why = "hands the player an item"; }
     }
+    /* game event 5 (NpcAi_OnReceivedThrownItem_AdvanceProgressAndDispatchReaction +0x1F1730) takes the item from
+     * the bag (Player_DecrementItemStackAfterUse) before it starts the reaction (start sites +0x1F1C7F /
+     * +0x1F1F82, step 0): a gift (type 4), a hand-in (type 38 ItemReceiptReaction) or the ring (type 50) */
+    if (c->policy != POL_NONE && c->kind == 1
+        && (bank_has(slot, 4, (uint32_t)c->pc, NULL) || bank_has(slot, 38, (uint32_t)c->pc, NULL)
+            || bank_has(slot, 50, (uint32_t)c->pc, NULL)))
+        c->consume = 1;
     return c->policy != POL_NONE;
 }
 
@@ -484,12 +555,18 @@ static int tok_find(uint32_t key, int create)
     return freeI;
 }
 
-/* Returns 1 = granted (owner = player), 0 = refused (*holder = owner). *delay: frames to hold the grant. */
-static int host_acquire(int player, uint32_t key, uint32_t id, int *holder, uint32_t *delay)
+/* Returns 1 = granted (owner = player), 0 = refused (*holder = owner). *delay: frames to hold the grant.
+ * oneshot: the scene's trigger already used something up; the town event's owner does not refuse it. */
+static int host_acquire(int player, uint32_t key, uint32_t id, int oneshot, int *holder, uint32_t *delay)
 {
     int i;
     *holder = -1; *delay = 0;
     if (test_holds(key)) { *holder = 3; return 0; }
+    /* a step of another player's running town event (DESIGN.md section 13, "Town events belong to their starter") */
+    if (!oneshot && s_chain.bank && key == EVK_SUBEV(s_chain.bank) && s_chain.owner >= 0 && s_chain.owner != player) {
+        *holder = s_chain.owner | EV_HOLDER_CHAIN;
+        return 0;
+    }
     if (key == EVK_FESTIVAL && s_lob.state != LB_IDLE) {   /* a replay or debug contest while the lobby's contest is on */
         uint8_t m = s_lob.state == LB_RUN ? s_lob.run : s_lob.joined;
         for (i = 0; i < 4 && !(m & (1u << i)); i++) {}
@@ -512,6 +589,112 @@ static void host_release(int player, uint32_t key)
     if (i < 0 || s_tok[i].owner != player) return;
     if (s_tok[i].noted) host_broadcast_note(EVN_FREE, player, key, s_tok[i].id);
     s_tok[i].owner = -1; s_tok[i].relBy = player; s_tok[i].relAt = now(); s_tok[i].noted = 0;
+}
+
+/* ---- host: town events belong to their starter
+ *
+ * Op 536 StartReservedSubEvent (Script +0x2188D0) moves REG_SUBEV_RSV into REG_SUBEV_NOW (game-flag bits 153 /
+ * 162, 9 bits) and op 549 FinishCurrentSubEvent (+0x218A40) clears NOW: a town event runs from one to the other,
+ * over days, in steps (map scenes type 39 / 63..67, reactions type 27, the morning step type 62), each a scene of
+ * its bank under EVK_SUBEV(bank). The token alone is released 12 frames after each step, so any player could
+ * play the next step of an event another player started (29 banks recruit a villager into the starter's party
+ * and 30 ask for it later). The host watches NOW: when it becomes a bank, the player that holds (or released in
+ * the last 30 s) that bank's token is its owner; the others' scenes of that bank are refused until NOW changes
+ * (the event finished, wherever op 549 ran), the owner leaves, or gives it up (the panel). Its morning step runs
+ * on the owner (gate). The marriage / family events (relations.c, banks 107..143) stay the host's. */
+static void chain_view(int bank, int owner);
+
+static void chain_note(void)
+{
+    int i;
+    MsgEventNote m;
+    m.type = M_EVENTNOTE; m.op = EVN_CHAIN; m.player = (uint8_t)(s_chain.owner < 0 ? 0xFF : s_chain.owner);
+    m.key = EVK_SUBEV(s_chain.bank); m.id = (uint32_t)s_chain.bank;
+    for (i = 1; i < 4; i++) mp_lock_send(i, &m, sizeof m);
+    s_chain.noteAt = now() | 1;
+    chain_view(s_chain.bank, s_chain.owner);   /* the host's own player */
+}
+
+static void chain_set(int bank, int owner, const char *why)
+{
+    if (bank == s_chain.bank && owner == s_chain.owner) return;
+    if (bank && owner >= 0) mp_log("events: town event bank %d is player %d's (%s)", bank, owner + 1, why);
+    else if (bank) mp_log("events: town event bank %d has no owner (%s)", bank, why);
+    else mp_log("events: town event bank %d over (%s)", s_chain.bank, why);
+    s_chain.bank = bank; s_chain.owner = owner;
+    chain_note();
+}
+
+/* the town event's owner from the token table: who holds EVK_SUBEV(bank), else who released it lately */
+static int chain_starter(int bank)
+{
+    int i = tok_find(EVK_SUBEV(bank), 0);
+    if (i < 0) return -1;
+    if (s_tok[i].owner >= 0) return s_tok[i].owner;
+    if (s_tok[i].relBy >= 0 && !elapsed(s_tok[i].relAt, CHAIN_RECENT)) return s_tok[i].relBy;
+    return -1;
+}
+
+static void tick_chain(void)
+{
+    int b;
+    if (s_chain.pollAt && !elapsed(s_chain.pollAt, CHAIN_POLL)) return;
+    s_chain.pollAt = now() | 1;
+    if (!RF4V(void *, RVA_g_gameFlagsBuffer)) return;
+    b = read_flag(GF_REG_SUBEV_NOW, 9);
+    if (b == s_chain.bank) {
+        if (b && s_chain.owner >= 0 && others() && elapsed(s_chain.noteAt, CHAIN_NOTE)) chain_note();   /* late joiners */
+        return;
+    }
+    if (!b) chain_set(0, -1, "REG_SUBEV_NOW cleared: op 549 ran");
+    else if (b < 48 || b > 210 || relations_hosts_town_event(b)) chain_set(b, -1, "the host's own event");
+    else { int o = chain_starter(b); chain_set(b, o, o >= 0 ? "started by that player" : "its starter is not known"); }
+}
+
+/* the owner gives the event up (panel), or leaves */
+static void host_chain_release(int player, const char *why)
+{
+    if (s_chain.bank && s_chain.owner == player) chain_set(s_chain.bank, -1, why);
+}
+
+/* every PC: the owner note (on the host from chain_note). Told once when it changes. */
+static void chain_view(int bank, int owner)
+{
+    int me = mp_player_index();
+    char b[128];
+    if (bank == s_chainView.bank && owner == s_chainView.owner) return;
+    s_chainView.bank = bank; s_chainView.owner = owner;
+    if (!bank || owner < 0 || !others()) return;
+    if (owner == me) snprintf(b, sizeof b, "You started a town event: its steps are yours until it ends (F9 panel: give it up).");
+    else snprintf(b, sizeof b, "Player %d started a town event: its steps are theirs.", owner + 1);
+    toast(b);
+}
+
+/* the PC that runs a town event's type 62 morning step: its owner, else the host */
+static int morning_runner(int bank)
+{
+    return s_chainView.bank == bank && s_chainView.owner > 0 && s_chainView.owner < 4 ? s_chainView.owner : 0;
+}
+
+/* ---- host: every-PC scenes pay once (DESIGN.md section 13, "Rewards applied once")
+ * The map-bank defeat / area-cleared scenes run on every PC on the map (they open its barriers), and three of
+ * them add prince points and tourists (tail 300 pc 0x0ECE +300 / +20, tail 347 pc 0x22FE and 0x34FC +2500 /
+ * +150): SUM regions, so each PC's copy added them again. The first PC that asks pays; an op of the same scene
+ * asked again within PAY_WINDOW is skipped. */
+static struct { uint32_t id; int op; uint32_t at; int used; } s_paid[16];
+
+static int host_pay_once(uint32_t id, int op)
+{
+    int i, freeI = -1, oldI = 0;
+    for (i = 0; i < 16; i++) {
+        if (s_paid[i].used && !elapsed(s_paid[i].at, PAY_WINDOW)) {
+            if (s_paid[i].id == id && s_paid[i].op == op) return 0;
+        } else if (freeI < 0) freeI = i;
+        if ((int32_t)(s_paid[i].at - s_paid[oldI].at) < 0) oldI = i;
+    }
+    i = freeI >= 0 ? freeI : oldI;
+    s_paid[i].used = 1; s_paid[i].id = id; s_paid[i].op = op; s_paid[i].at = now();
+    return 1;
 }
 
 static void host_send_reply(int peer, uint8_t seq, uint32_t key, int granted, int holder, uint32_t delay)
@@ -585,6 +768,12 @@ static void run_end(int i)
 
 /* ------------------------------------------------------------------ requests */
 
+/* a request of another waiter is in flight, or its answer has not been picked up yet: wait (one s_req) */
+static int req_busy(uint32_t key)
+{
+    return (s_req.state == RQ_WAIT || s_req.state == RQ_DONE) && s_req.key != key;
+}
+
 static void on_reply(uint8_t seq, uint32_t key, int granted, int holder)
 {
     if (s_req.state == RQ_WAIT && seq == s_req.seq && key == s_req.key) {
@@ -596,8 +785,9 @@ static void on_reply(uint8_t seq, uint32_t key, int granted, int holder)
     if (granted && !is_held(key)) { hold(key); release_now(key); }
 }
 
-/* One step of "get token `key`". Called every frame by its waiter until it is not AQ_WAIT. */
-static int acquire_step(uint32_t key, uint32_t id, int *holder)
+/* One step of "get token `key`". Called every frame by its waiter until it is not AQ_WAIT.
+ * oneshot: EV_ACQUIRE_ONESHOT (the town event's owner does not refuse it). */
+static int acquire_step(uint32_t key, uint32_t id, int *holder, int oneshot)
 {
     *holder = -1;
     if (s_req.state == RQ_DONE && s_req.key != key) {   /* somebody else's result: drop it */
@@ -612,14 +802,14 @@ static int acquire_step(uint32_t key, uint32_t id, int *holder)
         s_req.state = RQ_WAIT; s_req.seq++; s_req.key = key; s_req.id = id; s_req.t = now();
         if (mp_is_host()) {
             int h; uint32_t d;
-            int g = host_acquire(0, key, id, &h, &d);
+            int g = host_acquire(0, key, id, oneshot, &h, &d);
             if (s_testDelay) {   /* pretend to be a guest: the answer arrives later */
                 s_selfReply.used = 1; s_selfReply.seq = s_req.seq; s_selfReply.key = key;
                 s_selfReply.granted = (uint8_t)g; s_selfReply.holder = (uint8_t)h; s_selfReply.at = now() + s_testDelay;
             } else on_reply(s_req.seq, key, g, h);
         } else {
             MsgEvent m;
-            m.type = M_EVENT; m.seq = s_req.seq; m.op = EV_ACQUIRE; m.key = key; m.id = id;
+            m.type = M_EVENT; m.seq = s_req.seq; m.op = (uint8_t)(oneshot ? EV_ACQUIRE_ONESHOT : EV_ACQUIRE); m.key = key; m.id = id;
             mp_lock_send(0, &m, sizeof m);
         }
     }
@@ -672,6 +862,13 @@ static const struct { uint16_t op; uint32_t rva; uint8_t wait; } k_skipOps[] = {
 static OpFn s_skipOrig[N_SKIP];
 static int  s_skipOk;
 
+/* a deferred map scene that starts (or was replaced) is no longer waited for */
+static void def_drop(uint32_t id)
+{
+    int i;
+    for (i = 0; i < DEF_MAX; i++) if (s_def[i].on && s_def[i].c.id == id) s_def[i].on = 0;
+}
+
 static char skip_op(int i, void *ctx, uint8_t *vm)
 {
     char r;
@@ -707,7 +904,7 @@ static void skip_begin(uint8_t *vm, const EvClass *c, int state)
     char k[64];
     s_skip.on = 1; s_skip.vm = vm; s_skip.id = c->id;
     s_skip.pc = *(uint32_t *)(vm + VM_PC); s_skip.pcAt = now(); s_skip.kicks = 0;
-    if (s_def.on && s_def.c.id == c->id) s_def.on = 0;   /* it runs now */
+    def_drop(c->id);   /* it runs now */
     mp_log("events: %s: %s; its intro runs without the cutscene", key_name(c->id, k, sizeof k),
            state == 2 ? "the boss was already defeated here" : "another player's boss fight is running here");
     if (state != 2) toast("Boss fight in progress: joining it.");
@@ -1119,7 +1316,11 @@ static void tick_guest_morning(void)
     key = fes_day_key(w[3], w[4], w[5], w[2]);
     if (!s_gm.seen) { s_gm.seen = 1; s_gm.key = key; fes_own_morning("joined the host's world"); }
     else if (key != s_gm.key) {
-        if (key > s_gm.key) fes_own_morning("new day");
+        if (key > s_gm.key) {
+            fes_own_morning("new day");
+            /* this player's town event: its morning step runs here (tick_morning) */
+            if (s_chainView.bank && s_chainView.owner == mp_player_index()) { s_morning.due = 1; s_morning.at = now(); }
+        }
         s_gm.key = key;
     }
 }
@@ -1321,65 +1522,131 @@ static void tick_leave(void)
 
 /* ------------------------------------------------------------------ the gate */
 
+/* A refused map setup scene (types 6 / 15) waits in s_def (up to DEF_MAX at once: a refused type 6 and a
+ * refused type 15 of one arrival both run later) and asks again while another player holds it. */
 static void defer_scene(const EvClass *c)
 {
+    int i, freeI = -1, oldI = -1;
+    char k[64];
     if (c->policy != POL_DEFER) return;
-    if (s_def.on && s_def.granted) release_now(s_def.c.key);
-    memset(&s_def, 0, sizeof s_def);
-    s_def.on = 1; s_def.c = *c; s_def.room = RF4V(uint16_t, RVA_g_currentRoomId);
-    s_def.t = now(); s_def.next = now() + DEFER_RETRY;
-}
-
-/* ------------------------------------------------------------------ one-shot story prompts (game event 18)
- * Game event 18 (slot 18 of g_npcAiEventKindDispatchTable_34 +0x4DB680, slot at +0x4DB710:
- * NpcAi_ProbeMovementFromEventKindByPredicate +0x1F73F0) starts the story bank's type 56 + entry byte 2
- * scene (PrologueTutorialPrompt 56 / 57) once NpcAi_CheckSpecialEventCondition (+0x1FEAB0, called at
- * +0x1F740C) allows it. Player_TickConsumeHeldItemAndApplyEffect (+0x173360) queues it ONCE, value
- * 0x10012 (kind 18, byte 2 = 1: type 57), when the player finishes eating anything in chapter 9 (the
- * apple pie Clorica serves on the second morning, bank 211 pc 0x1E50 SetNextItemAttributes(.., 1083)):
- * its scene (bank 211 pc 0x26A4) walks Clorica off and runs AdvanceStoryProgress(10). Nothing queues it
- * again. When that start was refused (another player held EVK_STORY, e.g. the other player walking into
- * the room's door boxes, bank 211 type 71, "please eat first", which hold the story for a moment) or
- * blocked by story_check_hook, the pie was eaten and the chapter stayed 9 for good: the door boxes sent
- * everyone back forever (2026-10-21). Now such an event is kept and queued again (game event queue head,
- * as tick_defer does) once the story is free and the game is idle, while REG_MAIN_SCENARIO (game-flag
- * bits 0..8) is still what it was; given up after K18_MAX frames or on a world reset. */
-#define RVA_EventKindSlot18        0x4DB710   /* &g_npcAiEventKindDispatchTable_34[18] */
-#define RVA_NpcAi_ProbeKind18      0x1F73F0   /* NpcAi_ProbeMovementFromEventKindByPredicate(ctx, event entry) */
-#define K18_GAP                    60         /* frames between a loss and the next try */
-#define K18_MAX                    (60 * 300) /* a kept event older than 5 min is dropped */
-typedef char (__fastcall *Kind18Fn)(void *ctx, const uint8_t *entry);
-static Kind18Fn s_origK18;
-static int      s_inK18, s_k18Lost;   /* inside the original; the start in it was refused or blocked */
-static uint64_t s_k18Ev;              /* the event being dispatched (8 B queue entry) */
-static struct { int on; uint64_t ev; int chapter; uint32_t first, next; int tries; } s_k18;
-
-static void k18_arm(uint64_t ev, const char *why)
-{
-    int ch = read_flag(0, 9);   /* REG_MAIN_SCENARIO */
-    if (!(s_k18.ev == ev && s_k18.first && s_k18.chapter == ch && !elapsed(s_k18.first, K18_MAX))) {
-        s_k18.first = now() ? now() : 1;   /* not now() | 1: one frame ahead, elapsed() would read it as ancient */
-        s_k18.tries = 0;
+    for (i = 0; i < DEF_MAX; i++) {
+        if (s_def[i].on && s_def[i].c.id == c->id) { s_def[i].next = now() + DEFER_RETRY; return; }   /* already waiting */
+        if (!s_def[i].on) { if (freeI < 0) freeI = i; }
+        else if (oldI < 0 || (int32_t)(s_def[i].t - s_def[oldI].t) < 0) oldI = i;
     }
-    s_k18.on = 1;
-    s_k18.ev = ev;
-    s_k18.chapter = ch;
-    s_k18.next = now() + K18_GAP;
-    mp_log("events: story prompt (game event %08X%08X, chapter %d) %s; kept and queued again once the story is free",
-           (unsigned)(ev >> 32), (unsigned)ev, ch, why);
+    if (freeI < 0) {
+        i = oldI;
+        mp_log("events: deferred scene list full; %s no longer waits", key_name(s_def[i].c.id, k, sizeof k));
+        if (s_def[i].granted) release_now(s_def[i].c.key);
+    } else i = freeI;
+    memset(&s_def[i], 0, sizeof s_def[i]);
+    s_def[i].on = 1; s_def[i].c = *c; s_def[i].room = RF4V(uint16_t, RVA_g_currentRoomId);
+    s_def[i].t = now(); s_def[i].next = now() + DEFER_RETRY;
 }
 
-static char __fastcall kind18_hook(void *ctx, const uint8_t *entry)
+/* ------------------------------------------------------------------ one-shot game events
+ * (DESIGN.md section 13, "One-shot triggers"). Four game events start a scene once and never come back by
+ * themselves (g_npcAiEventKindDispatchTable_34 +0x4DB680, 8 B per kind, handler(ctx = g_currentSceneContext,
+ * entry = the queue head); NpcAi_TickOneActor calls it at +0x1F3F15 and pops the entry):
+ *   18 NpcAi_ProbeMovementFromEventKindByPredicate (+0x1F73F0): the story bank's type 56 + entry byte 2 scene,
+ *      queued ONCE by Player_TickConsumeHeldItemAndApplyEffect (+0x173360, the test at +0x173692) as 0x10012
+ *      when the player finishes eating in chapter 9 (Clorica's apple pie: bank 211 pc 0x26A4 walks her off and
+ *      runs AdvanceStoryProgress(10)); the food is gone before the scene asks;
+ *   26 NpcAi_TickEventPriorityCascade (+0x1F2E60): type 68 AreaClearedScene of the story bank (priority 1) or of
+ *      the running town event's bank, else the map bank's; queued once by Quest_TickDailyTimersAndQueueEvents
+ *      (+0x1FA588) when no monster is left (an edge: g_sceneAuxControlFlags bit 0x800 is cleared with it);
+ *   27 NpcAi_TickEventMovementOrFinalize (+0x1F3070): the type 2 scene of a key in the story bank, else the map
+ *      bank's; queued once by a defeat (Boss_BeginDefeatSequence +0xA8400; GameEventQueue_PushKind27TwoArg
+ *      +0x1EF330) or a crystal (world.c);
+ *   28 NpcAi_OnPostCutsceneFade_DispatchFollowupEvent (+0x1F31F0): the warp arrival (type 15) of the event id at
+ *      context +66 (mode +57 & 3: 2 story, 1 thrown item, both from the primary bank; 0 the map bank), queued by
+ *      Map_OnEnter_QueueMapEvents (+0x1EEB17) while that id is set; it clears +66 and +56 bit 0x40.
+ * Their story starts pass NpcAi_CheckSpecialEventCondition at +0x1F740C / +0x1F2E72 / +0x1F3080 / +0x1F336F
+ * (story_check_hook). A start refused there (another player's story or town-event token) or blocked by
+ * story_check_hook was gone for good: a warp into the intro landed with no scene, an eaten pie left chapter 9
+ * stuck (2026-10-21), a story area-cleared scene never ran. one_hook wraps the four slots: an event whose scene
+ * was lost is kept (with kind 28's three context fields); this PC asks for the token every ONE_RETRY frames
+ * without starting anything (the player plays on), and once it holds the token and the game is idle, puts the
+ * event back at the queue head (as tick_defer does): the game starts the scene again, with the synced flags.
+ * Dropped after ONE_AGE, when this PC left that room (kinds 26..28), when the chapter moved on (kind 18: a type
+ * 57 start in chapter 10 runs Vishnal's scene out of order), when its town event is over, or on a world reset.
+ * A refusal because the scene is a step of another player's town event drops it (that is the rule, not a
+ * wait). A refused map-bank warp arrival (mode 0) is a deferred map scene (s_def), not kept here. */
+#define RVA_EventKindTable  0x4DB680   /* g_npcAiEventKindDispatchTable_34: 34 x handler(ctx, entry) */
+typedef char (__fastcall *KindFn)(void *ctx, const uint8_t *entry);
+static const struct { int kind; uint32_t rva; } k_oneKinds[] = {
+    { 18, 0x1F73F0 },   /* NpcAi_ProbeMovementFromEventKindByPredicate */
+    { 26, 0x1F2E60 },   /* NpcAi_TickEventPriorityCascade */
+    { 27, 0x1F3070 },   /* NpcAi_TickEventMovementOrFinalize */
+    { 28, 0x1F31F0 },   /* NpcAi_OnPostCutsceneFade_DispatchFollowupEvent */
+};
+#define N_ONEK ((int)(sizeof k_oneKinds / sizeof k_oneKinds[0]))
+static KindFn   s_oneOrig[N_ONEK];
+static int      s_oneSlots;              /* how many of the four slots are ours */
+static int      s_inOne;                 /* the kind being dispatched by one_hook (0 = none) */
+static int      s_oneLost, s_oneHolder;  /* ... its scene start was refused or blocked; by whom */
+static uint32_t s_oneKey;
+static OneKept  s_oneCur;                /* ... the event and its context */
+
+static void one_keep(const OneKept *k, uint32_t key, int holder, const char *why)
 {
-    uint64_t ev = 0, prevEv = s_k18Ev;
-    int prevIn = s_inK18, prevLost = s_k18Lost;
+    int i, freeI = -1, oldI = -1, ch = read_flag(0, 9);   /* REG_MAIN_SCENARIO */
+    for (i = 0; i < ONE_MAX; i++)   /* the same event (kept, or queued again and lost again: its age counts on) */
+        if (s_one[i].first && s_one[i].kind == k->kind && s_one[i].ev == k->ev) break;
+    if (i == ONE_MAX) {
+        for (i = 0; i < ONE_MAX; i++) {
+            if (!s_one[i].used) { if (freeI < 0 || (s_one[freeI].first && !s_one[i].first)) freeI = i; }
+            else if (oldI < 0 || (int32_t)(s_one[i].first - s_one[oldI].first) < 0) oldI = i;
+        }
+        i = freeI >= 0 ? freeI : oldI;
+        if (s_one[i].used && s_one[i].granted) release_now(s_one[i].key);
+        memset(&s_one[i], 0, sizeof s_one[i]);
+    }
+    if (!s_one[i].first || s_one[i].chapter != ch || elapsed(s_one[i].first, ONE_AGE)) {
+        s_one[i].first = now() ? now() : 1;   /* not now() | 1: one frame ahead, elapsed() would read it as ancient */
+        s_one[i].tries = 0;
+    }
+    s_one[i].used = 1; s_one[i].kind = k->kind; s_one[i].ev = k->ev;
+    s_one[i].c56 = k->c56; s_one[i].c57 = k->c57; s_one[i].c66 = k->c66;
+    s_one[i].key = key; s_one[i].holder = holder; s_one[i].chapter = ch;
+    s_one[i].room = RF4V(uint16_t, RVA_g_currentRoomId);
+    s_one[i].granted = 0; s_one[i].next = now() + ONE_RETRY;
+    mp_log("events: game event %d (%08X%08X, chapter %d) %s; kept and queued again once this player holds its token",
+           k->kind, (unsigned)(k->ev >> 32), (unsigned)k->ev, ch, why);
+}
+
+static char one_hook(int i, void *ctx, const uint8_t *entry)
+{
+    OneKept prevCur = s_oneCur;
+    int prevIn = s_inOne, prevLost = s_oneLost, prevHolder = s_oneHolder;
+    uint32_t prevKey = s_oneKey;
+    const uint8_t *c = (const uint8_t *)ctx;
     char r;
-    if (entry) memcpy(&ev, entry, sizeof ev);
-    s_inK18 = 1; s_k18Lost = 0; s_k18Ev = ev;
-    r = s_origK18(ctx, entry);
-    if (s_k18Lost && ev) k18_arm(ev, "was refused here");
-    s_inK18 = prevIn; s_k18Lost = prevLost; s_k18Ev = prevEv;
+    memset(&s_oneCur, 0, sizeof s_oneCur);
+    s_oneCur.kind = k_oneKinds[i].kind;
+    if (entry) memcpy(&s_oneCur.ev, entry, sizeof s_oneCur.ev);
+    if (c && s_oneCur.kind == 28) {   /* read before the handler clears them */
+        s_oneCur.c56 = c[CTX_POST_FLAGS]; s_oneCur.c57 = c[CTX_POST_MODE];
+        memcpy(&s_oneCur.c66, c + CTX_PREV_EVENT, sizeof s_oneCur.c66);
+    }
+    s_inOne = s_oneCur.kind; s_oneLost = 0; s_oneHolder = -1; s_oneKey = 0;
+    r = s_oneOrig[i](ctx, entry);
+    if (s_oneLost && s_oneCur.ev) one_keep(&s_oneCur, s_oneKey, s_oneHolder, "lost its scene here");
+    s_oneCur = prevCur; s_inOne = prevIn; s_oneLost = prevLost; s_oneHolder = prevHolder; s_oneKey = prevKey;
     return r;
+}
+static char __fastcall one_w0(void *c, const uint8_t *e) { return one_hook(0, c, e); }
+static char __fastcall one_w1(void *c, const uint8_t *e) { return one_hook(1, c, e); }
+static char __fastcall one_w2(void *c, const uint8_t *e) { return one_hook(2, c, e); }
+static char __fastcall one_w3(void *c, const uint8_t *e) { return one_hook(3, c, e); }
+static KindFn const k_oneW[] = { one_w0, one_w1, one_w2, one_w3 };
+typedef char onew_count_check[(sizeof k_oneW / sizeof k_oneW[0] == N_ONEK) ? 1 : -1];
+
+/* the scene of a one-shot event was lost here (refused, or blocked by story_check_hook): keep the event */
+static void one_lost(uint32_t key, int holder)
+{
+    if (!s_inOne) return;
+    s_oneLost = 1; s_oneKey = key; s_oneHolder = holder;
 }
 
 /* ------------------------------------------------------------------ story held by another player
@@ -1422,20 +1689,43 @@ static char __fastcall story_check_hook(void)
     static uint32_t lastLog;
     if (story_blocked()) {
         if (!lastLog || elapsed(lastLog, 600)) { lastLog = now(); mp_log("events: the story is another player's right now; no story event starts here"); }
-        if (s_inK18) s_k18Lost = 1;   /* a one-shot prompt: kept (tick_k18) */
+        one_lost(EVK_STORY, -1);   /* inside a one-shot game event: kept (tick_one) */
         return 0;
     }
     return ((StoryCheckFn)RF4(RVA_NpcAi_CheckSpecialEventCondition))();
 }
 
+/* holder: the player that has the key, | EV_HOLDER_CHAIN when the scene is a step of that player's town event */
+static int holder_chain(int holder) { return holder >= 0 && (holder & EV_HOLDER_CHAIN) != 0; }
+static int holder_player(int holder) { return holder >= 0 ? (holder & ~EV_HOLDER_CHAIN) : holder; }
+
+static void toast_chain(int owner)
+{
+    char b[96];
+    snprintf(b, sizeof b, "This is Player %d's town event: only they can play its steps.", owner + 1);
+    toast(b);
+}
+
 static void refused(const EvClass *c, int holder)
 {
     char k[64];
-    mp_log("events: %s (%s) refused: held by player %d", key_name(c->key, k, sizeof k), c->why, holder + 1);
-    toast_busy(holder);
+    int chain = holder_chain(holder);
+    holder = holder_player(holder);
+    mp_log("events: %s (%s) refused: %s player %d", key_name(c->key, k, sizeof k), c->why,
+           chain ? "a step of the town event of" : "held by", holder + 1);
+    if (chain) toast_chain(holder); else toast_busy(holder);
     defer_scene(c);
     if (c->key == EVK_STORY) s_storyRefusedAt = now() ? now() : 1;
-    if (s_inK18) s_k18Lost = 1;   /* a one-shot prompt: kept (tick_k18) */
+    if (!chain && c->policy != POL_DEFER) one_lost(c->key, holder);   /* inside a one-shot game event: kept (tick_one) */
+}
+
+/* a parked scene whose trigger used an item up, refused: it stays parked (tick_park asks again) */
+static void hold_toast(int holder)
+{
+    char b[96];
+    if (holder < 0 || holder > 3) snprintf(b, sizeof b, "Waiting for another player's event to finish (your item is kept).");
+    else snprintf(b, sizeof b, "Waiting for Player %d's event to finish (your item is kept).", holder + 1);
+    toast(b);
 }
 
 /* A fresh scene on vm (state 4, nothing executed yet). Decides run / park / deny. */
@@ -1449,6 +1739,13 @@ static int gate(uint8_t *vm, int site)
         int i;
         for (i = 0; i < MAX_RUN; i++) if (s_run[i].used && s_run[i].vm == vm) run_end(i);
     }
+    {   /* what started here (events_bed_scene) */
+        const uint8_t *sl = *(uint8_t *const *)(vm + VM_BANK);
+        s_started.vm = vm; s_started.slot = sl; s_started.pc = (int)(*(const uint32_t *)(vm + VM_PC) & 0xFFFF);
+        s_started.kind = sl ? *(const int32_t *)(sl + SLOT_KIND) : -1;
+        s_started.bank = sl ? *(const int32_t *)(sl + SLOT_INDEX) : -1;
+    }
+    if (s_every.vm == vm) s_every.vm = NULL;           /* the every-PC scene there is over */
     if (s_park.on && s_park.vm == vm) s_park.on = 0;   /* the parked scene was replaced */
     if (s_bhold.on && s_bhold.vm == vm) s_bhold.on = 0;
     if (s_skip.on && s_skip.vm == vm) s_skip.on = 0;   /* the skipped scene is over: a new one starts */
@@ -1458,6 +1755,7 @@ static int gate(uint8_t *vm, int site)
     if (!others() && !s_trace && !s_skipTest) return V_RUN;
     if (!classify(vm, &c)) {
         if (c.leave && others_on_room(c.bank)) { s_lvArm.vm = vm; s_lvArm.room = c.bank; }
+        if (c.every) { s_every.vm = vm; s_every.id = c.id; }   /* pay_op: its prince points once */
         if (s_trace) mp_log("events: %s scene kind %d bank %d pc 0x%04X: ungated", site ? "start" : "kick", c.kind, c.bank, c.pc);
         return V_RUN;
     }
@@ -1491,15 +1789,30 @@ static int gate(uint8_t *vm, int site)
         if (c.kind == 1 && relations_hosts_town_event(c.bank)) relations_town_event_refused(c.bank);
         return V_DENY;
     }
-    if (s_def.on && s_def.c.id == c.id) {   /* the deferred scene itself (or its natural retrigger) */
-        s_def.on = 0;
+    /* a town event's morning step (type 62, game event 23 at 6:00) runs on the PC of the player who owns that
+     * event (town events belong to their starter), else on the host as before */
+    if (c.morning) {
+        int runner = morning_runner(c.bank);
+        if (runner != mp_player_index()) {
+            mp_log("events: %s (%s) runs on player %d's PC; skipped here", key_name(c.id, k, sizeof k), c.why, runner + 1);
+            return V_DENY;
+        }
     }
-    res = acquire_step(c.key, c.id, &holder);
+    def_drop(c.id);   /* the deferred scene itself (or its natural retrigger) */
+    res = acquire_step(c.key, c.id, &holder, c.consume);
     if (res == AQ_GRANTED) { run_add(vm, c.key); return V_RUN; }
-    if (res == AQ_DENIED) { refused(&c, holder); return V_DENY; }
+    if (res == AQ_DENIED && !c.consume) { refused(&c, holder); return V_DENY; }
+    memset(&s_park, 0, sizeof s_park);
     s_park.on = 1; s_park.vm = vm; s_park.slot = *(uint8_t **)(vm + VM_BANK);
     s_park.pc = *(uint32_t *)(vm + VM_PC); s_park.c = c; s_park.t = now();
-    s_park.k18 = s_inK18; s_park.ev = s_k18Ev;   /* a one-shot prompt refused after the wait is kept (tick_park) */
+    s_park.hold = c.consume;   /* its item is gone: refusals keep it parked */
+    if (res == AQ_DENIED) {    /* refused at once (the host's own table): waits from now on */
+        s_park.holdSince = now() ? now() : 1; s_park.holder = holder_player(holder); s_park.next = now() + HOLD_RETRY;
+        mp_log("events: %s (%s) refused (player %d); its trigger used an item up, so it waits", key_name(c.key, k, sizeof k),
+               c.why, s_park.holder + 1);
+        hold_toast(s_park.holder);
+    }
+    if (s_inOne) { s_park.one = s_oneCur; s_park.one.used = 1; }   /* refused after the wait: kept (tick_park) */
     return V_PARK;
 }
 
@@ -1554,14 +1867,40 @@ static void tick_park(void)
         return;
     }
     *(uint32_t *)(vm + VM_WAIT) = PARK_WAIT;
-    res = acquire_step(s_park.c.key, s_park.c.id, &holder);
+    if (s_park.holdSince) {   /* a scene whose trigger used an item up, refused before: asks again now and then */
+        if (!others() || elapsed(s_park.holdSince, HOLD_MAX)) {
+            /* never ended unrun (its item is gone): after 10 min it runs (fail open, as without a host) */
+            mp_log("events: parked scene %08X %s; it runs now", s_park.c.id,
+                   others() ? "waited 10 min for its token" : "waited for a session that ended");
+            s_park.on = 0;
+            *(uint32_t *)(vm + VM_WAIT) = 0;
+            return;
+        }
+        if (s_lastToast && !elapsed(s_lastToast, TOAST_GAP)) {} else hold_toast(s_park.holder);
+        if (!due(s_park.next) || req_busy(s_park.c.key)) return;
+    }
+    res = acquire_step(s_park.c.key, s_park.c.id, &holder, s_park.c.consume);
     if (res == AQ_WAIT) return;
+    if (res == AQ_DENIED && s_park.hold) {
+        if (!s_park.holdSince) {
+            s_park.holdSince = now() ? now() : 1;
+            mp_log("events: parked scene %08X (%s) refused (player %d); its trigger used an item up, so it waits",
+                   s_park.c.id, s_park.c.why, holder_player(holder) + 1);
+        }
+        s_park.holder = holder_player(holder);
+        s_park.next = now() + HOLD_RETRY;
+        return;
+    }
     s_park.on = 0;
-    if (res == AQ_GRANTED) run_add(vm, s_park.c.key);
-    else {
+    if (res == AQ_GRANTED) {
+        if (s_park.holdSince) mp_log("events: parked scene %08X got its token; it runs now", s_park.c.id);
+        run_add(vm, s_park.c.key);
+    } else {
         refused(&s_park.c, holder);
         vm[VM_REPLAY] = 1;
-        if (s_park.k18 && s_park.ev) k18_arm(s_park.ev, "was refused after waiting for the host");
+        /* a one-shot game event's scene, refused after waiting for the host: the event is kept */
+        if (s_park.one.used && !holder_chain(holder) && s_park.c.policy != POL_DEFER)
+            one_keep(&s_park.one, s_park.c.key, holder_player(holder), "lost its scene after waiting for the host");
     }
     *(uint32_t *)(vm + VM_WAIT) = 0;   /* next per-frame step: state 2 -> 4, runs (or ENDs) */
 }
@@ -1596,6 +1935,7 @@ static void tick_bhold(void)
     /* nobody fights here: the scene is gated as before (the token decides, parked meanwhile) */
     s_bhold.on = 0;
     if (!others()) { *(uint32_t *)(vm + VM_WAIT) = 0; return; }
+    memset(&s_park, 0, sizeof s_park);
     s_park.on = 1; s_park.vm = vm; s_park.slot = s_bhold.slot; s_park.pc = s_bhold.pc; s_park.c = s_bhold.c; s_park.t = now();
 }
 
@@ -1651,56 +1991,182 @@ static int scene_idle(void)
  * and this PC is still on that map, run it through game event 14 (as a walk-in box does). */
 static void tick_defer(void)
 {
-    int res, holder;
+    int i, res, holder;
     uint8_t *ctx, *scene, *tail;
-    if (!s_def.on) return;
-    if (RF4V(uint16_t, RVA_g_currentRoomId) != s_def.room || elapsed(s_def.t, DEFER_GIVEUP) || !others()) {
-        if (s_def.granted) release_now(s_def.c.key);
-        s_def.on = 0;
-        return;
-    }
-    if (!s_def.granted) {
-        if (s_park.on || !due(s_def.next)) return;      /* a parked scene owns the request slot */
-        res = acquire_step(s_def.c.key, s_def.c.id, &holder);
-        if (res == AQ_WAIT) return;
-        if (res == AQ_DENIED) { s_def.next = now() + DEFER_RETRY; return; }
-        s_def.granted = 1; s_def.grantAt = now();
-    }
-    if (elapsed(s_def.grantAt, GRANT_UNUSED + DEFER_RETRY)) {   /* could not start it: hand the token back */
-        release_now(s_def.c.key);
-        s_def.on = 0;
-        return;
-    }
-    if (!scene_idle()) return;
-    ctx = ctx_block();
-    if (!(scene = *(uint8_t **)(ctx + CTX_SCENE)) || !(tail = *(uint8_t **)(scene + SCENE_TAIL_SLOT))) return;
-    if (*(int32_t *)(tail + SLOT_INDEX) != s_def.c.bank || !tail[SLOT_LOADED])
-        if (!((LoadBankFn)RF4(RVA_MycfBankSlot_LoadBank))(tail, (unsigned)s_def.c.bank)) { s_def.on = 0; release_now(s_def.c.key); return; }
-    *(uint32_t *)(ctx + CTX_PENDING_PC) = (uint32_t)s_def.c.pc;
-    *(uint32_t *)(ctx + CTX_AUX) |= 1;
-    *(uint64_t *)RF4(RVA_g_gameEventQueue) = GE_RUN_PENDING_PC;
-    mp_log("events: deferred scene %08X restarted", s_def.c.id);
-    s_def.on = 0;   /* the kick-off at +0x1F512D finds the token held and runs it */
-    {               /* handed back unless the scene starts (run_add clears relAt) */
-        int h = held_find(s_def.c.key);
-        if (h >= 0) s_held[h].relAt = (now() + GRANT_UNUSED) | 1;
+    for (i = 0; i < DEF_MAX; i++) {
+        DefScene *d = &s_def[i];
+        if (!d->on) continue;
+        if (RF4V(uint16_t, RVA_g_currentRoomId) != d->room || elapsed(d->t, DEFER_GIVEUP) || !others()) {
+            if (elapsed(d->t, DEFER_GIVEUP)) mp_log("events: deferred scene %08X waited 10 min; dropped", d->c.id);
+            if (d->granted) release_now(d->c.key);
+            d->on = 0;
+            continue;
+        }
+        if (!d->granted) {
+            /* a parked scene (or another waiter's request) owns the request slot */
+            if (s_park.on || !due(d->next) || req_busy(d->c.key)) continue;
+            res = acquire_step(d->c.key, d->c.id, &holder, 0);
+            if (res == AQ_WAIT) continue;
+            if (res == AQ_DENIED) { d->next = now() + DEFER_RETRY; continue; }   /* still held: ask again */
+            d->granted = 1; d->grantAt = now();
+        }
+        if (elapsed(d->grantAt, GRANT_UNUSED + DEFER_RETRY)) {   /* could not start it: hand the token back */
+            release_now(d->c.key);
+            d->on = 0;
+            continue;
+        }
+        if (!scene_idle()) continue;
+        ctx = ctx_block();
+        if (!(scene = *(uint8_t **)(ctx + CTX_SCENE)) || !(tail = *(uint8_t **)(scene + SCENE_TAIL_SLOT))) continue;
+        if (*(int32_t *)(tail + SLOT_INDEX) != d->c.bank || !tail[SLOT_LOADED])
+            if (!((LoadBankFn)RF4(RVA_MycfBankSlot_LoadBank))(tail, (unsigned)d->c.bank)) { d->on = 0; release_now(d->c.key); continue; }
+        *(uint32_t *)(ctx + CTX_PENDING_PC) = (uint32_t)d->c.pc;
+        *(uint32_t *)(ctx + CTX_AUX) |= 1;
+        *(uint64_t *)RF4(RVA_g_gameEventQueue) = GE_RUN_PENDING_PC;
+        mp_log("events: deferred scene %08X restarted", d->c.id);
+        d->on = 0;   /* the kick-off at +0x1F512D finds the token held and runs it */
+        {            /* handed back unless the scene starts (run_add clears relAt) */
+            int h = held_find(d->c.key);
+            if (h >= 0) s_held[h].relAt = (now() + GRANT_UNUSED) | 1;
+        }
+        return;      /* one restart per frame: game event 14 runs one pending pc */
     }
 }
 
-/* a kept one-shot story prompt (kind18_hook): queued again when the story is free and the game idle */
-static void tick_k18(void)
+/* the town event of bank b is still reserved or running here */
+static int subev_current(int b)
 {
-    if (!s_k18.on) return;
-    if (elapsed(s_k18.first, K18_MAX) || read_flag(0, 9) != s_k18.chapter) {
-        mp_log("events: kept story prompt dropped (%s)", elapsed(s_k18.first, K18_MAX) ? "too old" : "the chapter moved on");
-        s_k18.on = 0;
+    return read_flag(GF_REG_SUBEV_NOW, 9) == b || read_flag(GF_REG_SUBEV_RSV, 9) == b;
+}
+
+/* kept one-shot game events (one_hook): ask for the token, then queue the event again when the game is idle */
+static void tick_one(void)
+{
+    int i, res, holder;
+    for (i = 0; i < ONE_MAX; i++) {
+        OneKept *k = &s_one[i];
+        const char *drop = NULL;
+        if (!k->used) continue;
+        if (elapsed(k->first, ONE_AGE)) drop = "waited 10 min";
+        else if (k->kind == 18 && read_flag(0, 9) != k->chapter) drop = "the chapter moved on";
+        else if (k->kind != 18 && RF4V(uint16_t, RVA_g_currentRoomId) != k->room) drop = "this player left that room";
+        else if ((k->key & 0xF0000000u) == 0x60000000u && !subev_current((int)(k->key & 0xFFF))) drop = "its town event is over";
+        if (drop) {
+            mp_log("events: kept game event %d dropped (%s)", k->kind, drop);
+            if (k->granted && others()) release_now(k->key);
+            k->used = 0;
+            continue;
+        }
+        if (!due(k->next)) continue;
+        if (!k->granted) {
+            if (others()) {
+                if (s_park.on || req_busy(k->key)) continue;
+                res = acquire_step(k->key, 0, &holder, 0);
+                if (res == AQ_WAIT) continue;
+                if (res == AQ_DENIED) {
+                    if (holder_chain(holder)) {   /* a step of another player's town event: by rule, not a wait */
+                        mp_log("events: kept game event %d dropped (a step of player %d's town event)", k->kind, holder_player(holder) + 1);
+                        k->used = 0;
+                        continue;
+                    }
+                    k->holder = holder_player(holder);
+                    k->next = now() + ONE_RETRY;
+                    continue;
+                }
+            }
+            k->granted = 1; k->grantAt = now();   /* alone: nothing to wait for */
+        }
+        if (elapsed(k->grantAt, GRANT_UNUSED + ONE_RETRY)) {   /* the game never got idle: hand it back, ask again */
+            if (others()) release_now(k->key);
+            k->granted = 0; k->next = now() + ONE_RETRY;
+            continue;
+        }
+        if (!scene_idle()) continue;
+        if (k->kind == 28) {   /* game event 28 reads its follow-up from the scene context, not from its entry */
+            uint8_t *ctx = ctx_block();
+            ctx[CTX_POST_FLAGS] |= (uint8_t)(k->c56 & 0x40);
+            ctx[CTX_POST_MODE] = (uint8_t)((ctx[CTX_POST_MODE] & ~3) | (k->c57 & 3));
+            memcpy(ctx + CTX_PREV_EVENT, &k->c66, sizeof k->c66);
+        }
+        *(uint64_t *)RF4(RVA_g_gameEventQueue) = k->ev;
+        k->tries++;
+        mp_log("events: kept game event %d queued again (try %d)", k->kind, k->tries);
+        if (others()) {   /* handed back unless its scene starts (run_add clears relAt) */
+            int h = held_find(k->key);
+            if (h >= 0) s_held[h].relAt = (now() + GRANT_UNUSED) | 1;
+        }
+        k->used = 0;   /* one_hook keeps it again if this start is lost too */
+        return;        /* one per frame: the queue head is taken now */
+    }
+}
+
+/* A guest that owns the running town event runs its morning step (type 62): the game queues game event 23
+ * (NpcAi_ProbeMovementFromEventKind62_GatedByCurrentRequestor +0x1F2B50, {u16 23}) only from the host's
+ * Day_OnAdvance work (NpcAi_PerFrameTick +0x1F04F7, while FLG_EVERY_MORNING_EXEC is set), so the owner queues
+ * it itself on its new day (tick_guest_morning); the host skips its own (gate, morning_runner). */
+#define GE_SUBEV_MORNING 23
+static void tick_morning(void)
+{
+    if (!s_morning.due) return;
+    if (elapsed(s_morning.at, 60 * 300) || !others() || !s_chainView.bank || s_chainView.owner != mp_player_index()) {
+        s_morning.due = 0;
         return;
     }
-    if (!due(s_k18.next) || story_blocked() || s_park.on || !scene_idle()) return;
-    s_k18.on = 0;   /* armed again by kind18_hook if this start is refused too */
-    s_k18.tries++;
-    *(uint64_t *)RF4(RVA_g_gameEventQueue) = s_k18.ev;
-    mp_log("events: kept story prompt queued again (try %d)", s_k18.tries);
+    if (!scene_idle()) return;
+    s_morning.due = 0;
+    *(uint64_t *)RF4(RVA_g_gameEventQueue) = GE_SUBEV_MORNING;
+    mp_log("events: this player's town event (bank %d): its morning step queued here", s_chainView.bank);
+}
+
+/* ---- every-PC scenes pay once (host_pay_once): ops 640 AddPrincePoints (Script_AddPrincePoints +0x21DFD0) and
+ * 642 AddTourists (Script_AddTourists +0x21E070) in the defeat / area-cleared scene running here (s_every).
+ * The first call asks the host and answers "not done" (1: Script_VMStep calls the op again next frame);
+ * the answer runs the op or skips it (0: done, the VM pops its argument as for any op). */
+#define OP_ADD_PP   640
+#define OP_ADD_TOUR 642
+static const struct { uint16_t op; uint32_t rva; } k_payOps[] = { { OP_ADD_PP, 0x21DFD0 }, { OP_ADD_TOUR, 0x21E070 } };
+static OpFn s_payOrig[2];
+enum { PS_IDLE, PS_WAIT, PS_DONE };
+static struct { int state; uint8_t seq; uint32_t id; int op; uint32_t t; int pay; } s_pay;
+
+static char pay_op(int i, void *ctx, uint8_t *vm)
+{
+    int op = k_payOps[i].op;
+    if (!vm || vm != s_every.vm || !others()) return s_payOrig[i](ctx, vm);
+    if (s_pay.state != PS_IDLE && (s_pay.id != s_every.id || s_pay.op != op)) s_pay.state = PS_IDLE;   /* an old question */
+    if (s_pay.state == PS_DONE) {
+        s_pay.state = PS_IDLE;
+        if (s_pay.pay) return s_payOrig[i](ctx, vm);
+        mp_log("events: scene %08X op %d skipped here (another player's copy paid it)", s_every.id, op);
+        return 0;
+    }
+    if (s_pay.state == PS_WAIT) {
+        if (!elapsed(s_pay.t, PAY_WAIT)) return 1;
+        s_pay.state = PS_IDLE;
+        mp_log("events: scene %08X op %d: no answer from the host; paid here", s_every.id, op);
+        return s_payOrig[i](ctx, vm);
+    }
+    if (mp_is_host()) {
+        if (host_pay_once(s_every.id, op)) return s_payOrig[i](ctx, vm);
+        mp_log("events: scene %08X op %d skipped here (another player's copy paid it)", s_every.id, op);
+        return 0;
+    }
+    {
+        MsgEvent m;
+        s_pay.state = PS_WAIT; s_pay.seq++; s_pay.id = s_every.id; s_pay.op = op; s_pay.t = now();
+        m.type = M_EVENT; m.seq = s_pay.seq; m.op = EV_PAYONCE; m.key = s_every.id; m.id = (uint32_t)s_pay.seq << 16 | (uint32_t)op;
+        mp_lock_send(0, &m, sizeof m);
+    }
+    return 1;
+}
+static char __fastcall pay_w0(void *c, uint8_t *v) { return pay_op(0, c, v); }
+static char __fastcall pay_w1(void *c, uint8_t *v) { return pay_op(1, c, v); }
+
+static void pay_on_answer(uint32_t id, uint32_t seqOp, int pay)
+{
+    if (s_pay.state == PS_WAIT && s_pay.id == id && ((uint32_t)s_pay.seq << 16 | (uint32_t)s_pay.op) == seqOp) {
+        s_pay.state = PS_DONE; s_pay.pay = pay;
+    }
 }
 
 static void tick_running(void)
@@ -1734,6 +2200,7 @@ static void tick_host(void)
             s_tok[i].noted = 1;
             host_broadcast_note(EVN_BUSY, s_tok[i].owner, s_tok[i].key, s_tok[i].id);
         }
+    tick_chain();
 }
 
 static void tick_test(void)
@@ -1770,9 +2237,17 @@ int events_on_message(int peer, const uint8_t *msg, int len)
                 }
             } else if (m->op == EV_FES_LEAVE || m->op == EV_FES_DONE) {
                 if (peer < 4) host_fes_leave(peer);
-            } else {
+            } else if (m->op == EV_CHAIN_RELEASE) {
+                if (peer < 4 && m->key == EVK_SUBEV(s_chain.bank)) host_chain_release(peer, "its owner gave it up");
+            } else if (m->op == EV_PAYONCE) {
+                MsgEventNote n;
+                n.type = M_EVENTNOTE; n.op = EVN_PAYONCE; n.player = (uint8_t)host_pay_once(m->key, (int)(m->id & 0xFFFF));
+                n.key = m->key; n.id = m->id;
+                if (!n.player) mp_log("events: player %d's copy of scene %08X: op %u already paid", peer + 1, m->key, m->id & 0xFFFF);
+                mp_lock_send(peer, &n, sizeof n);
+            } else if (m->op == EV_ACQUIRE || m->op == EV_ACQUIRE_ONESHOT) {
                 int h; uint32_t d;
-                int g = host_acquire(peer, m->key, m->id, &h, &d);
+                int g = host_acquire(peer, m->key, m->id, m->op == EV_ACQUIRE_ONESHOT, &h, &d);
                 host_send_reply(peer, m->seq, m->key, g, h, g ? d : 0);
             }
         }
@@ -1791,6 +2266,8 @@ int events_on_message(int peer, const uint8_t *msg, int len)
                 fes_on_note(n->op, n->player, n->id);
                 return 1;
             }
+            if (n->op == EVN_CHAIN) { chain_view((int)(n->id & 0x1FF), n->player < 4 ? n->player : -1); return 1; }
+            if (n->op == EVN_PAYONCE) { pay_on_answer(n->key, n->id, n->player != 0); return 1; }
             if (n->player < 4) {
                 if (n->key == EVK_STORY && n->player != (uint8_t)mp_player_index()) story_note(n->op == EVN_BUSY);
                 if (n->op == EVN_BUSY) {
@@ -1822,7 +2299,8 @@ void events_tick(void)
     tick_park();
     tick_running();
     tick_defer();
-    tick_k18();
+    tick_one();
+    tick_morning();
     tick_fes();
     tick_guest_morning();
     tick_fish_read();
@@ -1842,6 +2320,7 @@ void events_player_left(int peer)
         }
     for (i = 0; i < 8; i++) if (s_replies[i].used && s_replies[i].peer == peer) s_replies[i].used = 0;
     if (peer < 4) host_fes_leave(peer);   /* the lobby no longer waits for it (nor its contest) */
+    host_chain_release(peer, "its owner left");   /* its town event is anyone's now */
     s_busyMask &= (uint8_t)~(1u << peer);
 }
 
@@ -1860,8 +2339,15 @@ void events_reset(void)
     memset(s_run, 0, sizeof s_run);
     memset(&s_req, 0, sizeof s_req);
     memset(&s_park, 0, sizeof s_park);
-    memset(&s_def, 0, sizeof s_def);
-    memset(&s_k18, 0, sizeof s_k18);
+    memset(s_def, 0, sizeof s_def);
+    memset(s_one, 0, sizeof s_one);
+    memset(&s_chain, 0, sizeof s_chain);
+    memset(&s_chainView, 0, sizeof s_chainView);
+    memset(&s_morning, 0, sizeof s_morning);
+    memset(&s_started, 0, sizeof s_started);
+    memset(&s_every, 0, sizeof s_every);
+    memset(&s_pay, 0, sizeof s_pay);
+    memset(s_paid, 0, sizeof s_paid);
     memset(&s_skip, 0, sizeof s_skip);
     memset(&s_bhold, 0, sizeof s_bhold);
     memset(&s_bossRun, 0, sizeof s_bossRun);   /* its vm may not outlive the world: tick_skip would write into it */
@@ -1884,11 +2370,49 @@ int events_busy_text(char *buf, int n)
         if (n > 0) snprintf(buf, n, "Waiting for players to join the festival contest (%d/%d)", bitcount(s_fes.joined), bitcount(s_fes.need));
         return 1;
     }
+    if (s_park.on && s_park.holdSince) {
+        if (n > 0) snprintf(buf, n, "Your event waits for Player %d's to finish (your item is kept)", s_park.holder + 1);
+        return 1;
+    }
     for (p = 0; p < 4; p++) if (s_busyMask & (1u << p)) {
         if (n > 0) snprintf(buf, n, "Player %d is in an event", p + 1);
         return 1;
     }
     return 0;
+}
+
+int events_chain_line(char *buf, int n)
+{
+    int me = mp_player_index();
+    if (n > 0) buf[0] = 0;
+    if (!others() || !s_chainView.bank || s_chainView.owner < 0 || s_chainView.owner > 3) return 0;
+    if (s_chainView.owner == me) {
+        if (n > 0) snprintf(buf, n, "Your town event is running: only you can play its steps.");
+        return 2;
+    }
+    if (n > 0) snprintf(buf, n, "Player %d's town event is running: its steps are theirs.", s_chainView.owner + 1);
+    return 1;
+}
+
+void events_chain_release(void)
+{
+    if (!s_installed || !s_chainView.bank || s_chainView.owner != mp_player_index()) return;
+    mp_log("events: this player gives its town event (bank %d) up", s_chainView.bank);
+    if (mp_is_host()) host_chain_release(0, "its owner gave it up");
+    else {
+        MsgEvent m;
+        m.type = M_EVENT; m.seq = 0; m.op = EV_CHAIN_RELEASE; m.key = EVK_SUBEV(s_chainView.bank); m.id = 0;
+        mp_lock_send(0, &m, sizeof m);
+    }
+}
+
+int events_bed_scene(const void *vm)
+{
+    const uint8_t *sl = s_started.slot;
+    if (!s_installed || !vm || vm != s_started.vm || !sl || !sl[SLOT_LOADED]) return 0;
+    if (s_started.kind != 0 && s_started.kind != 2) return 0;   /* global bank (1120) or a map bank (the inn, 152) */
+    if (*(const int32_t *)(sl + SLOT_KIND) != s_started.kind || *(const int32_t *)(sl + SLOT_INDEX) != s_started.bank) return 0;
+    return bank_has(sl, 2, (uint32_t)s_started.pc, NULL);   /* type 2 ActorInteractScene: the bed itself */
 }
 
 /* ------------------------------------------------------------------ install */
@@ -1934,12 +2458,23 @@ void events_install(void)
     for (ok = 0, i = 0; i < (int)(sizeof k_storySites / sizeof k_storySites[0]); i++)
         ok += hook_call(k_storySites[i], RVA_NpcAi_CheckSpecialEventCondition, (void *)story_check_hook);
     if (ok != (int)(sizeof k_storySites / sizeof k_storySites[0])) mp_log("events: story check hooks %d/%d", ok, (int)(sizeof k_storySites / sizeof k_storySites[0]));
-    {   /* game event 18 (one-shot story prompts): kind18_hook keeps a refused one */
-        uint64_t expect = (uint64_t)(uintptr_t)RF4(RVA_NpcAi_ProbeKind18), with = (uint64_t)(uintptr_t)kind18_hook;
-        s_origK18 = (Kind18Fn)RF4(RVA_NpcAi_ProbeKind18);
-        if (!patch_bytes(RVA_EventKindSlot18, (const uint8_t *)&expect, (const uint8_t *)&with, 8, "game event 18 handler"))
-            mp_log("events: game event 18 slot not as expected; a refused story prompt (the apple pie) is not retried");
+    for (s_oneSlots = 0, i = 0; i < N_ONEK; i++) {   /* one-shot game events 18 / 26 / 27 / 28: one_hook keeps a lost one */
+        uint64_t expect = (uint64_t)(uintptr_t)RF4(k_oneKinds[i].rva), with = (uint64_t)(uintptr_t)k_oneW[i];
+        char what[48];
+        s_oneOrig[i] = (KindFn)RF4(k_oneKinds[i].rva);
+        snprintf(what, sizeof what, "game event %d handler", k_oneKinds[i].kind);
+        s_oneSlots += patch_bytes(RVA_EventKindTable + 8u * (uint32_t)k_oneKinds[i].kind, (const uint8_t *)&expect,
+                                  (const uint8_t *)&with, 8, what);
     }
+    if (s_oneSlots != N_ONEK) mp_log("events: one-shot game event slots %d/%d; a lost one of the others is not retried", s_oneSlots, N_ONEK);
+    for (ok = 0, i = 0; i < 2; i++) {   /* ops 640 / 642 in every-PC scenes: paid once */
+        uint64_t expect = (uint64_t)(uintptr_t)RF4(k_payOps[i].rva), with = (uint64_t)(uintptr_t)(i ? pay_w1 : pay_w0);
+        char what[48];
+        s_payOrig[i] = (OpFn)RF4(k_payOps[i].rva);
+        snprintf(what, sizeof what, "script op %u (pay once)", k_payOps[i].op);
+        ok += patch_bytes(RVA_SceneActionTable + 8u * k_payOps[i].op, (const uint8_t *)&expect, (const uint8_t *)&with, 8, what);
+    }
+    if (ok != 2) mp_log("events: pay-once ops %d/2; an every-PC scene's prince points may be added per player", ok);
     s_installed = 1;
     mp_log("events installed (toast %s)", s_toastOn ? "on" : "off");
 }

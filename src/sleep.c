@@ -8,7 +8,13 @@
  * this PC reports "in bed" in its player state (mp.c) and asks mp_all_in_bed() each frame. Cancel
  * (after letting go of it once) leaves the bed without sleeping and ends the bed scene (as "Stay up.").
  * Otherwise bank 1120 would run on into its morning greeting with no night.
- * Story sleeps (argument 0) are never held.
+ * A sleep with argument 0 (the night at once: 17 town-event, 2 story and 2 map-bank scenes, e.g. the
+ * prologue's wake-up bank 211 pc 0x18B2, and one branch of the beds in bank 1120) waits the same way (user
+ * decision 2026-10-21: a scene's sleep counts as going to bed, nobody gets a forced night). Inside a scene it
+ * cannot be cancelled (the scene goes on after it); in a bed the player chose (events_bed_scene) it can.
+ * On a guest such a scene is then held on its next statement until the host's morning has been applied,
+ * so what the scene writes after its night (AdvanceStoryProgress, items) lands on the morning world instead
+ * of being overwritten by it.
  *
  * The overnight work is Player_SleepInBed (+0x1EF6E0), called from Bed_TickSleepSequence at two sites.
  * mp.c is told when it starts and ends: deltas stop, every PC runs its own night, and the host's
@@ -20,6 +26,9 @@
 #include "patch.h"
 #include "sleep.h"
 #include "hud.h"
+#include "events.h"
+
+int mp_night_pending(void);   /* mp.c: this PC's night is not over (a guest: the host's morning not applied yet) */
 
 #define RVA_Player_SleepInBed     0x1EF6E0   /* the overnight handler */
 #define RVA_SleepSite_Immediate   0x205E58   /* E8 in Bed_TickSleepSequence, SleepInBed(0) path */
@@ -28,12 +37,17 @@
 #define RVA_ActionTable_Op204     0x4DBDF0   /* &g_sceneActionHandlerTable[204] (table +0x4DB790) */
 #define SCENE_STATE_BYTE          161        /* Bed_TickSleepSequence state (0 = not started) */
 #define VM_REPLAY                 0x88       /* ScriptVMContext_t replay_cached: the next step runs END */
+#define VM_PC                     0x3C       /* ScriptVMContext_t: the next statement while an action op runs */
 
 typedef uint64_t (__fastcall *OpFn)(void *ctx, void *vm);
 typedef uint64_t (__fastcall *SleepFn)(uint64_t a, uint64_t b, uint64_t c, uint64_t d);
 
+#define MORNING_HOLD_MAX 1800     /* frames a guest's scene waits after its night for the host's morning */
+
 static int s_waiting, s_armed, s_installed;
-static uint32_t s_lastCall;
+static int s_strict;              /* the wait is a scene's sleep (no cancel) */
+static uint32_t s_lastCall, s_toastAt;
+static struct { void *vm; uint32_t pc, since; } s_after;   /* a guest's scene held after its night (morning pending) */
 
 /* The op's argument, read exactly as Bed_TickSleepSequence reads it (vm +52 top, vm +40 stack). */
 static int op_arg(uint8_t *vm)
@@ -59,17 +73,38 @@ static void stop_waiting(const char *why)
 
 static uint64_t __fastcall bed_op_hook(void *ctx, void *vm)
 {
+    int kind, arg;
+    uint64_t r;
     s_lastCall = mp_tick();
-    if (ctx && ((uint8_t *)ctx)[SCENE_STATE_BYTE] == 0 && op_arg((uint8_t *)vm) && mp_others_present()) {
-        int cancel = (*(uint32_t *)((uint8_t *)RF4(RVA_PadBlock) + PAD_HELD_LO) & BTN_CANCEL) != 0;
+    if (s_after.vm) {   /* this statement's night already ran: wait for the host's morning, then go on */
+        if (vm != s_after.vm || *(uint32_t *)((uint8_t *)vm + VM_PC) != s_after.pc) s_after.vm = NULL;
+        else {
+            if (mp_night_pending() && mp_tick() - s_after.since < MORNING_HOLD_MAX) return 1;
+            mp_log("frame %u: %s; the scene goes on", mp_tick(), mp_night_pending() ? "no morning from the host in 30 s" : "the host's morning is here");
+            s_after.vm = NULL;
+            return 0;   /* the op is done: its night ran the first time */
+        }
+    }
+    arg = op_arg((uint8_t *)vm);
+    kind = ctx ? sleep_hold_kind(arg, ((uint8_t *)ctx)[SCENE_STATE_BYTE] != 0, mp_others_present(), events_bed_scene(vm))
+               : SLEEP_RUN;
+    if (kind != SLEEP_RUN) {
+        int cancel = kind == SLEEP_WAIT_CANCEL && (*(uint32_t *)((uint8_t *)RF4(RVA_PadBlock) + PAD_HELD_LO) & BTN_CANCEL) != 0;
         if (!s_waiting) {
             s_waiting = 1;
             s_armed = 0;
+            s_strict = kind == SLEEP_WAIT;
+            s_toastAt = mp_tick();
             mp_set_in_bed(1);
-            mp_log("frame %u: in bed, waiting for the others (cancel leaves the bed)", mp_tick());
-            hud_toast("Waiting for everyone to go to bed (cancel to get up)");
+            mp_log("frame %u: in bed, waiting for the others (%s)", mp_tick(), s_strict ? "a scene's sleep" : "cancel leaves the bed");
+            hud_toast(s_strict ? "Waiting for everyone to go to bed (the night starts when everyone sleeps)"
+                               : "Waiting for everyone to go to bed (cancel to get up)");
+        } else if (s_strict && mp_tick() - s_toastAt > 600) {
+            s_toastAt = mp_tick();
+            hud_toast("Waiting for everyone to go to bed");
         }
         if (!mp_all_in_bed()) {
+            if (kind == SLEEP_WAIT) return 1;
             if (!cancel) s_armed = 1;
             else if (s_armed) {
                 /* End the scene like "Stay up." (a RET): returning 0 alone runs the next statement,
@@ -85,7 +120,15 @@ static uint64_t __fastcall bed_op_hook(void *ctx, void *vm)
         mp_bed_go();     /* host: release the guests' beds now, together with this one */
         mp_log("frame %u: everyone is in bed", mp_tick());
     }
-    return ((OpFn)RF4(RVA_Bed_TickSleepSequence))(ctx, vm);
+    r = ((OpFn)RF4(RVA_Bed_TickSleepSequence))(ctx, vm);
+    /* a guest's scene sleep (argument 0: the night ran inside this call, Player_SleepInBed): its next statements
+     * wait for the host's morning (a full snapshot that replaces the world) */
+    if (kind == SLEEP_WAIT && !arg && !r && !mp_is_host() && mp_night_pending()) {
+        s_after.vm = vm; s_after.pc = *(uint32_t *)((uint8_t *)vm + VM_PC); s_after.since = mp_tick();
+        mp_log("frame %u: the scene's night ran here; it goes on once the host's morning is applied", mp_tick());
+        return 1;
+    }
+    return r;
 }
 
 static uint64_t __fastcall sleep_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d)
@@ -101,6 +144,7 @@ static uint64_t __fastcall sleep_hook(uint64_t a, uint64_t b, uint64_t c, uint64
 void sleep_tick(void)
 {
     if (s_installed && s_waiting && mp_tick() - s_lastCall > 30) stop_waiting("bed scene ended");
+    if (s_installed && s_after.vm && mp_tick() - s_lastCall > 30) s_after.vm = NULL;   /* that scene went away */
 }
 
 void sleep_install(void)

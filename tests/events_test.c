@@ -1,6 +1,7 @@
-/* Offline checks of events.c's pure pieces (the festival days, DESIGN.md section 13): the scene scan's op flags,
- * the judged-contest "results still due" rule and the game-day key. events.c is compiled in with stubs for
- * the mod functions it calls; nothing here touches a game. */
+/* Offline checks of events.c's pure pieces (DESIGN.md section 13): the scene scan's op flags, the judged-contest
+ * "results still due" rule, the game-day key, the kept one-shot game events (18 / 26 / 27 / 28), the deferred map
+ * scene list, the town-event owner rule, pay-once, and sleep.h's hold rule (scene sleeps, decision 2). events.c
+ * is compiled in with stubs for the mod functions it calls; a zeroed buffer stands in for the game's memory. */
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -22,11 +23,35 @@ void hud_toast(const char *s) { (void)s; }
 int relations_hosts_town_event(int bank) { (void)bank; return 0; }   /* relations.c (host-only banks 107..143) */
 void relations_town_event_refused(int bank) { (void)bank; }
 #include "../src/events.c"
+#include "../src/sleep.h"
 
 static int fails;
 #define CHECK(c, what) do { if (!(c)) { printf("FAIL: %s\n", what); fails++; } } while (0)
 
 static void put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void put32(uint8_t *p, uint32_t v) { put16(p, (uint16_t)v); put16(p + 2, (uint16_t)(v >> 16)); }
+
+/* HandOrDropItem (op 208 / 209) gives the player an item only with the player (a constant 0) as its holder */
+static void test_hand_scan(void)
+{
+    static uint8_t b[0x80];
+    memset(b, 0, sizeof b);
+    /* 0x00: HandOrDropItem(tag3(0), reg0); RET   0x20: HandOrDropItem(tag3(4), reg0); RET   0x40: op 209 with "0" */
+    put16(b + 0x00, 208); put16(b + 0x02, 2); put16(b + 0x04, 0x60); put16(b + 0x06, 0x66); put16(b + 0x08, 0xFFFF);
+    put16(b + 0x20, 208); put16(b + 0x22, 2); put16(b + 0x24, 0x68); put16(b + 0x26, 0x66); put16(b + 0x28, 0xFFFF);
+    put16(b + 0x40, 209); put16(b + 0x42, 2); put16(b + 0x44, 0x6E); put16(b + 0x46, 0x66); put16(b + 0x48, 0xFFFF);
+    b[0x60] = 3; put32(b + 0x61, 0);          /* tag3(0) = actor(player) */
+    b[0x66] = 0x07; b[0x67] = 0;              /* reg0, END */
+    b[0x68] = 3; put32(b + 0x69, 4);          /* tag3(4) = Forte */
+    b[0x6E] = 0x14; b[0x6F] = 0;              /* push 0, END */
+    CHECK((scan_scene(b, sizeof b, 0) & SC_HAND) != 0, "hand scan: HandOrDropItem(player, item) is SC_HAND");
+    CHECK((scan_scene(b, sizeof b, 0x20) & SC_HAND) == 0, "hand scan: HandOrDropItem(villager, item) is a prop, not SC_HAND");
+    CHECK((scan_scene(b, sizeof b, 0x40) & SC_HAND) != 0, "hand scan: op 209 with a postfix 0 is SC_HAND");
+    CHECK(expr_is_zero(b, sizeof b, 0x66) == 0, "hand scan: reg0 is not a constant");
+    CHECK(expr_is_zero(b, 0x62, 0x60) == 0, "hand scan: a leaf past the bank's end is not read");
+    CHECK((SC_HAND & SC_DONE) == 0 && (SC_HAND & (SC_OPS | SC_SUBEV | SC_FESTIVAL | SC_REWARD | SC_SPAWN | SC_FESRANK)) == 0,
+          "hand scan: SC_HAND is its own bit");
+}
 
 static void test_scan(void)
 {
@@ -97,58 +122,226 @@ static void test_day_key(void)
     CHECK(fes_day_key(1, 0, 3, 3) == fes_day_key(30, 3, 2, 6), "day key: the night after Winter 30");
 }
 
-/* a refused one-shot story prompt (game event 18: the apple pie in chapter 9) is kept and queued again */
-static int t_lose;   /* the fake original: its scene start was refused */
-static char __fastcall t_probe(void *ctx, const uint8_t *entry) { (void)ctx; (void)entry; if (t_lose) s_k18Lost = 1; return 1; }
+/* one-shot game events (one_hook): a lost scene keeps its event, which is queued again later */
+static int t_lose;   /* the fake original: its scene start was refused (or blocked by story_check_hook) */
+static char __fastcall t_probe(void *ctx, const uint8_t *entry) { (void)ctx; (void)entry; if (t_lose) one_lost(EVK_STORY, -1); return 1; }
+/* game event 28's handler reads and clears the scene context's follow-up state */
+static uint32_t t_key28 = EVK_STORY;
+static char __fastcall t_probe28(void *ctx, const uint8_t *entry)
+{
+    uint8_t *c = (uint8_t *)ctx;
+    (void)entry;
+    c[CTX_POST_FLAGS] &= (uint8_t)~0x40; c[CTX_POST_MODE] &= (uint8_t)~3; c[CTX_PREV_EVENT] = 0; c[CTX_PREV_EVENT + 1] = 0;
+    if (t_lose) one_lost(t_key28, 1);
+    return 1;
+}
+
+static uint8_t *t_img(void)
+{
+    uint8_t *img = (uint8_t *)calloc(1, 0xF00000);
+    if (!img) return NULL;
+    g_base = img;
+    RF4V(void *, RVA_g_gameMainTask) = img;   /* a game is running (scene_idle) */
+    return img;
+}
+static void t_img_free(uint8_t *img) { t_lose = 0; t_now = 0; g_base = NULL; free(img); }
+static int t_kept(int kind) { int i, n = 0; for (i = 0; i < ONE_MAX; i++) n += s_one[i].used && s_one[i].kind == kind; return n; }
 
 static void test_kind18(void)
 {
     const uint64_t ev = 0x10012;   /* kind 18, byte 2 = 1 (type 57) */
     uint64_t q;
-    uint8_t *img = (uint8_t *)calloc(1, 0xF00000);
+    uint8_t *img = t_img();
     if (!img) { CHECK(0, "kind18: no memory"); return; }
-    g_base = img;
-    RF4V(void *, RVA_g_gameMainTask) = img;   /* a game is running (scene_idle) */
-    s_origK18 = t_probe;
+    s_oneOrig[0] = t_probe;
     t_now = 1000;
     memcpy(&q, &ev, 8);
     t_lose = 0;
-    kind18_hook(NULL, (const uint8_t *)&q);
-    CHECK(!s_k18.on, "kind18: a prompt that ran is not kept");
+    one_w0(NULL, (const uint8_t *)&q);
+    CHECK(!t_kept(18), "kind18: a prompt that ran is not kept");
     t_lose = 1;
-    kind18_hook(NULL, (const uint8_t *)&q);
-    CHECK(s_k18.on && s_k18.ev == ev, "kind18: a refused prompt is kept");
-    CHECK(!s_inK18 && !s_k18Lost, "kind18: the hook's flags are put back");
-    tick_k18();
-    CHECK(RF4V(uint64_t, RVA_g_gameEventQueue) == 0, "kind18: not queued again before K18_GAP");
-    t_now += K18_GAP;
-    tick_k18();
-    CHECK(RF4V(uint64_t, RVA_g_gameEventQueue) == ev && !s_k18.on, "kind18: queued again at the queue head once idle");
-    kind18_hook(NULL, (const uint8_t *)&q);   /* refused again: the first loss's time is kept */
-    CHECK(s_k18.on && s_k18.tries == 1, "kind18: a second loss of the same prompt counts on");
-    t_now += K18_GAP;
-    tick_k18();
-    CHECK(s_k18.on, "kind18: not queued while the queue head is taken");
+    one_w0(NULL, (const uint8_t *)&q);
+    CHECK(t_kept(18) == 1 && s_one[0].ev == ev && s_one[0].key == EVK_STORY, "kind18: a refused prompt is kept (story token)");
+    CHECK(!s_inOne && !s_oneLost, "kind18: the hook's flags are put back");
+    one_w0(NULL, (const uint8_t *)&q);
+    CHECK(t_kept(18) == 1, "kind18: the same event lost twice is kept once");
+    tick_one();
+    CHECK(RF4V(uint64_t, RVA_g_gameEventQueue) == 0, "kind18: not queued again before ONE_RETRY");
+    t_now += ONE_RETRY;
+    tick_one();
+    CHECK(RF4V(uint64_t, RVA_g_gameEventQueue) == ev && !t_kept(18), "kind18: queued again at the queue head once idle");
+    one_w0(NULL, (const uint8_t *)&q);   /* lost again: the first loss's time is kept */
+    CHECK(t_kept(18) == 1 && s_one[0].tries == 1, "kind18: a second loss of the same prompt counts on");
+    t_now += ONE_RETRY;
+    tick_one();
+    CHECK(t_kept(18) == 1, "kind18: not queued while the queue head is taken");
     RF4V(uint64_t, RVA_g_gameEventQueue) = 0;
-    tick_k18();
-    CHECK(!s_k18.on && s_k18.tries == 2 && RF4V(uint64_t, RVA_g_gameEventQueue) == ev, "kind18: queued again once the head is free");
+    tick_one();
+    CHECK(!t_kept(18) && s_one[0].tries == 2 && RF4V(uint64_t, RVA_g_gameEventQueue) == ev, "kind18: queued again once the head is free");
     RF4V(uint64_t, RVA_g_gameEventQueue) = 0;
-    kind18_hook(NULL, (const uint8_t *)&q);
-    t_now += K18_MAX;
-    tick_k18();
-    CHECK(!s_k18.on && RF4V(uint64_t, RVA_g_gameEventQueue) == 0, "kind18: dropped when too old");
-    kind18_hook(NULL, (const uint8_t *)&q);
+    one_w0(NULL, (const uint8_t *)&q);
+    t_now += ONE_AGE;
+    tick_one();
+    CHECK(!t_kept(18) && RF4V(uint64_t, RVA_g_gameEventQueue) == 0, "kind18: dropped when too old");
+    one_w0(NULL, (const uint8_t *)&q);
     events_reset();
-    CHECK(!s_k18.on, "kind18: a world reset drops it");
-    t_lose = 0;
+    CHECK(!t_kept(18), "kind18: a world reset drops it");
+    t_img_free(img);
+}
+
+/* game event 28 (warp arrival): its context fields are kept and put back with the event; a room change drops it */
+static void test_kind28(void)
+{
+    uint64_t q = 28;
+    uint8_t *img = t_img(), *ctx;
+    if (!img) { CHECK(0, "kind28: no memory"); return; }
+    ctx = ctx_block();
+    s_oneOrig[3] = t_probe28;
+    t_now = 5000;
+    RF4V(uint16_t, RVA_g_currentRoomId) = 64;
+    ctx[CTX_POST_FLAGS] = 0x41; ctx[CTX_POST_MODE] = 0x82; put16(ctx + CTX_PREV_EVENT, 120);   /* story mode, warp event 120 */
+    t_lose = 1;
+    one_w3(ctx, (const uint8_t *)&q);
+    CHECK(t_kept(28) == 1 && s_one[0].c66 == 120 && (s_one[0].c57 & 3) == 2 && (s_one[0].c56 & 0x40)
+          && s_one[0].key == EVK_STORY && s_one[0].holder == 1, "kind28: kept with its follow-up state and key");
+    CHECK(rd16(ctx + CTX_PREV_EVENT) == 0, "kind28: (the handler cleared the context)");
+    t_now += ONE_RETRY;
+    tick_one();
+    CHECK(RF4V(uint64_t, RVA_g_gameEventQueue) == 28 && rd16(ctx + CTX_PREV_EVENT) == 120 && (ctx[CTX_POST_MODE] & 3) == 2
+          && ctx[CTX_POST_MODE] == 0x82 && (ctx[CTX_POST_FLAGS] & 0x40), "kind28: queued again with its context put back");
+    RF4V(uint64_t, RVA_g_gameEventQueue) = 0;
+    put16(ctx + CTX_PREV_EVENT, 120);
+    one_w3(ctx, (const uint8_t *)&q);
+    RF4V(uint16_t, RVA_g_currentRoomId) = 65;
+    t_now += ONE_RETRY;
+    tick_one();
+    CHECK(!t_kept(28) && RF4V(uint64_t, RVA_g_gameEventQueue) == 0, "kind28: dropped when this player left the room");
+    t_key28 = EVK_SUBEV(60);   /* a town event's warp arrival: REG_SUBEV_NOW / _RSV read 0 here, the event is over */
+    one_w3(ctx, (const uint8_t *)&q);
+    CHECK(t_kept(28) == 1, "kind28: a town event's lost warp arrival is kept");
+    t_now += ONE_RETRY;
+    tick_one();
+    CHECK(!t_kept(28) && RF4V(uint64_t, RVA_g_gameEventQueue) == 0, "kind28: dropped once its town event is over");
+    t_key28 = EVK_STORY;
+    events_reset();
+    t_img_free(img);
+}
+
+/* a refused map setup scene: up to DEF_MAX wait at once, the oldest gives way, one id waits once */
+static void test_defer_list(void)
+{
+    EvClass c;
+    int i, n = 0;
+    uint8_t *img = t_img();
+    if (!img) { CHECK(0, "defer: no memory"); return; }
+    memset(&c, 0, sizeof c);
+    c.policy = POL_DEFER;
+    for (i = 0; i < DEF_MAX + 1; i++) { t_now = 100 + (uint32_t)i; c.id = c.key = 0x20300000u + (uint32_t)i; defer_scene(&c); }
+    for (i = 0; i < DEF_MAX; i++) n += s_def[i].on;
+    CHECK(n == DEF_MAX, "defer: DEF_MAX scenes wait at once");
+    for (i = 0; i < DEF_MAX; i++) CHECK(!s_def[i].on || s_def[i].c.id != 0x20300000u, "defer: the oldest gave way");
+    defer_scene(&c);
+    for (n = 0, i = 0; i < DEF_MAX; i++) n += s_def[i].on && s_def[i].c.id == c.id;
+    CHECK(n == 1, "defer: the same scene waits once");
+    def_drop(c.id);
+    for (n = 0, i = 0; i < DEF_MAX; i++) n += s_def[i].on && s_def[i].c.id == c.id;
+    CHECK(n == 0, "defer: a scene that starts no longer waits");
+    c.policy = POL_REFUSE; c.id = 0x20400000u; defer_scene(&c);
+    for (n = 0, i = 0; i < DEF_MAX; i++) n += s_def[i].on && s_def[i].c.id == c.id;
+    CHECK(n == 0, "defer: only map setup scenes (types 6 / 15) wait");
+    CHECK(DEFER_GIVEUP == 60 * 600, "defer: waits up to 10 min");
+    events_reset();
+    t_img_free(img);
+}
+
+/* town events belong to their starter (host table): its token's holder owns it; the others are refused,
+ * except a scene whose trigger used an item up; the morning step runs on the owner */
+static void test_chain(void)
+{
+    int h; uint32_t d;
+    uint8_t *img = t_img();
+    if (!img) { CHECK(0, "chain: no memory"); return; }
+    events_reset();
+    t_now = 2000;
+    CHECK(host_acquire(2, EVK_SUBEV(60), 0x10200, 0, &h, &d) == 1, "chain: player 3 starts town event 60 (token granted)");
+    CHECK(chain_starter(60) == 2, "chain: the token's holder is the starter");
+    host_release(2, EVK_SUBEV(60));
+    CHECK(chain_starter(60) == 2, "chain: ... also just after its release");
+    t_now += CHAIN_RECENT;
+    CHECK(chain_starter(60) == -1, "chain: an old release names nobody");
+    chain_set(60, 2, "test");
+    CHECK(s_chainView.bank == 60 && s_chainView.owner == 2, "chain: the host's own view follows its table");
+    CHECK(host_acquire(1, EVK_SUBEV(60), 0, 0, &h, &d) == 0 && h == (2 | EV_HOLDER_CHAIN), "chain: another player's step is refused (owner, chain bit)");
+    CHECK(holder_chain(h) && holder_player(h) == 2, "chain: the holder decodes");
+    CHECK(host_acquire(2, EVK_SUBEV(60), 0, 0, &h, &d) == 1, "chain: the owner plays its steps");
+    host_release(2, EVK_SUBEV(60));
+    CHECK(host_acquire(1, EVK_SUBEV(60), 0, 1, &h, &d) == 1, "chain: a scene whose trigger used an item up is not refused by the owner");
+    host_release(1, EVK_SUBEV(60));
+    CHECK(host_acquire(1, EVK_SUBEV(61), 0, 0, &h, &d) == 1, "chain: other town events are free");
+    host_release(1, EVK_SUBEV(61));
+    CHECK(morning_runner(60) == 2 && morning_runner(61) == 0, "chain: the morning step runs on the owner, else the host");
+    host_chain_release(1, "not the owner");
+    CHECK(s_chain.owner == 2, "chain: only the owner gives it up");
+    host_chain_release(2, "left");
+    CHECK(s_chain.bank == 60 && s_chain.owner == -1 && s_chainView.owner == -1, "chain: given up (or left): no owner, the event stays");
+    CHECK(host_acquire(1, EVK_SUBEV(60), 0, 0, &h, &d) == 1, "chain: then anyone plays its steps");
+    host_release(1, EVK_SUBEV(60));
+    CHECK(morning_runner(60) == 0, "chain: and the host runs its morning step");
+    chain_set(60, 0, "host started it");
+    CHECK(host_acquire(1, EVK_SUBEV(60), 0, 0, &h, &d) == 0 && holder_chain(h) && holder_player(h) == 0, "chain: the host's event refuses a guest");
+    chain_set(0, -1, "over");
+    CHECK(host_acquire(1, EVK_SUBEV(60), 0, 0, &h, &d) == 1, "chain: over: free");
+    events_reset();
+    t_img_free(img);
+}
+
+/* every-PC scenes pay once: the first copy that asks pays each op, again only after PAY_WINDOW */
+static void test_pay_once(void)
+{
+    t_now = 10000;
+    memset(s_paid, 0, sizeof s_paid);
+    CHECK(host_pay_once(0x212C0ECE, 640) == 1, "pay: the first copy pays its prince points");
+    CHECK(host_pay_once(0x212C0ECE, 640) == 0, "pay: the second copy does not");
+    CHECK(host_pay_once(0x212C0ECE, 642) == 1, "pay: each op of the scene once");
+    CHECK(host_pay_once(0x215B22FE, 640) == 1, "pay: another scene pays");
+    t_now += PAY_WINDOW;
+    CHECK(host_pay_once(0x212C0ECE, 640) == 1, "pay: after the window it pays again");
+    memset(s_paid, 0, sizeof s_paid);
     t_now = 0;
-    g_base = NULL;
-    free(img);
+}
+
+/* scene sleeps (user decision 2026-10-21): every sleep waits for the others; only a bed may be left again */
+static void test_sleep_rule(void)
+{
+    CHECK(sleep_hold_kind(1, 0, 1, 1) == SLEEP_WAIT_CANCEL, "sleep: a bed's cinematic sleep waits, cancel leaves");
+    CHECK(sleep_hold_kind(0, 0, 1, 1) == SLEEP_WAIT_CANCEL, "sleep: a bed's quick sleep (bank 1120, argument 0) waits too, cancel leaves");
+    CHECK(sleep_hold_kind(0, 0, 1, 0) == SLEEP_WAIT, "sleep: a scene's sleep (story / town event) waits for everyone, no cancel");
+    CHECK(sleep_hold_kind(1, 0, 1, 0) == SLEEP_WAIT_CANCEL, "sleep: a cinematic sleep keeps its cancel");
+    CHECK(sleep_hold_kind(0, 0, 0, 0) == SLEEP_RUN && sleep_hold_kind(1, 0, 0, 1) == SLEEP_RUN, "sleep: alone: at once");
+    CHECK(sleep_hold_kind(1, 1, 1, 1) == SLEEP_RUN, "sleep: a sequence already started runs on");
+}
+
+static void test_req_busy(void)
+{
+    memset(&s_req, 0, sizeof s_req);
+    CHECK(!req_busy(EVK_STORY), "req: idle");
+    s_req.state = RQ_WAIT; s_req.key = EVK_SUBEV(60);
+    CHECK(req_busy(EVK_STORY) && !req_busy(EVK_SUBEV(60)), "req: another key's request in flight blocks, its own does not");
+    s_req.state = RQ_DONE;
+    CHECK(req_busy(EVK_STORY), "req: another key's answer not picked up yet blocks");
+    memset(&s_req, 0, sizeof s_req);
 }
 
 int main(void)
 {
     test_kind18();
+    test_kind28();
+    test_defer_list();
+    test_chain();
+    test_pay_once();
+    test_sleep_rule();
+    test_req_busy();
+    test_hand_scan();
     test_scan();
     test_leave_scan();
     test_leave_diff();
