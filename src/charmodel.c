@@ -906,6 +906,17 @@ static int map_icon_of(const Entry *e)
     return (!i && e && e->pslot) ? pc_map_icon(pc_char_of_slot(e->pslot)) : i;
 }
 
+/* puppet.c: the minimap face icon of the costume another player wears, from its model (PuppetState
+ * .model_base = actor +0x220, which Player_TransformToCharacterById sets to the costume's model); 0 = no
+ * costume of the list, or one without a face icon: the caller keeps Lest/Frey */
+int charmodel_map_icon_of_model(uint32_t model)
+{
+    int i;
+    if (!s_listReady || !model) return 0;
+    for (i = 1; i < s_count; i++) if (s_list[i].model == model) return map_icon_of(&s_list[i]);
+    return 0;
+}
+
 /* The HUD face icon (g_fMenuTask work +200) and the minimap's player icon (g_minimapTask work +168) while a
  * costume is on. Player_TransformToCharacterById retargets the HUD icon for chars 1..25 and 309 only and
  * keeps the minimap's Lest/Frey icon, and both widgets are built again with Lest/Frey (f_menu_BuildWidgets,

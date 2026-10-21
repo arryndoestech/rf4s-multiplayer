@@ -4,6 +4,7 @@
  * below and DESIGN.md. Build + run: cmd //c "C:\abs\path\tests\build_tests.bat" */
 #include <stdio.h>
 #include <string.h>
+#include <stddef.h>
 #include "proto.h"
 #include "locks.h"
 #include "events.h"
@@ -64,6 +65,7 @@ int main(void)
     SIZE(JoinReply, 94);
     SIZE(MsgPlayer, 5 + 64);
     SIZE(PuppetState, 64);
+    CHECK(offsetof(PuppetState, carrier) == 61 && offsetof(PuppetState, lifted) == 62, "PuppetState carrier/lifted moved");
     SIZE(MsgLoaded, 3);
     SIZE(MsgPeerLeft, 3);
     SIZE(MsgFull, 6);
