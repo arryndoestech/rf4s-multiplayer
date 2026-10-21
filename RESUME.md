@@ -2,8 +2,11 @@
 
 Branch `state-sync` (committed, not pushed; see `git log`). All agent branches are merged and
 their worktrees removed. Build clean, all offline tests pass (`tests\build_tests.bat`,
-`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-21-f7f4e16-4b7d9b87.zip` (NOT installed; the game folder runs 848ed79 = e2e9f38
-code). f7f4e16 adds: overlays movable with the mouse while F9 is open (rf4mp.ini [ui] *_pos), chat while waiting in
+`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-21-4e60181-5a78a814.zip` (NOT installed; the game folder runs 848ed79 = e2e9f38
+code). 4e60181 = f7f4e16 + "show the other players" always on (option hidden), barrier rooms kept when the
+authority faints + Water Ruins trap chest shared (barrierkeep), status tags in the player list (statuslist),
+other players' spells replayed (spellvis), furniture break guarded + flagless crates / theatre furniture
+shared (liftbox). f7f4e16 adds: overlays movable with the mouse while F9 is open (rf4mp.ini [ui] *_pos), chat while waiting in
 bed / the festival lobby, and the swapped portrait laid out with the costume's speaker slot (no stray face square).
 e2e9f38 (installed as 848ed79) added the whole cutscene-safety round and the bug reports after bc11b55: Volkanon/Clorica
 (story-locked villagers, kept story prompts), scene cast (scenes own their villagers, claims, talk refusal,
