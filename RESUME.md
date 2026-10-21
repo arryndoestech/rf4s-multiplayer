@@ -10,8 +10,6 @@ Install: copy `rf4mp.exe` + `rf4mpdriver.dll` from the zip into `Documents\rf4s\
 (`python tools/make_release.py --no-install` builds a new zip; never auto-install).
 
 ## Still open
-- An open box during a guest resync: edits made between the resync request and the snapshot are
-  overwritten by the snapshot. Fix idea: freeze or close the box screen while a resync runs (`locks.c`).
 - `tests/bot_guest.c`: the guest id is fixed (`0xB07B07B07`), so two bot guests on one host now replace
   each other (duplicate-connection drop). Make it configurable or random.
 - `tests/`: no `net_test` case for `netc_drop` yet.
@@ -20,7 +18,8 @@ Install: copy `rf4mp.exe` + `rf4mpdriver.dll` from the zip into `Documents\rf4s\
 
 ## In-game checks for the new release
 - Two-player clock: about one game minute per real minute; the hour rolls promptly.
-- Resync with a box open keeps the box locked to that guest.
+- Resync with a box open keeps the box locked to that guest, and its edits during the resync stay
+  (built after the f355476 zip: locks.c pause_tick; RF4MP_LOCKTEST or a forced ss_need_full).
 - A guest at the title: nobody sees its puppet, monsters or chests.
 - Restart the guest's game and rejoin: the old player leaves at once (not after 30 s).
 - Drop an item, go straight to the title and reload: no duplicate.

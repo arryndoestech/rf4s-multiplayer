@@ -11,6 +11,7 @@
 #include "locks.h"
 #include "hud.h"
 #include "options.h"
+#include "state_sync.h"
 
 /* ------------------------------------------------------------------ RF4S.exe addresses */
 
@@ -95,6 +96,7 @@ static struct { int state; uint8_t seq; uint8_t op; uint16_t mask, granted; uint
 static struct { int phase; int id; uint16_t mask; uint32_t t; int saw; int clear; } s_menu;
 static uint32_t s_takeRetryAt;
 static int      s_takeNoticed;
+static uint16_t s_paused;                /* boxes whose sync region is paused for a resync (pause_tick) */
 
 /* host only */
 static int8_t   s_owner[16];             /* page index -> player (0 = host, 1..3 guests), -1 free */
@@ -125,9 +127,9 @@ int mp_world_ready(void);   /* mp.c */
 int mp_guest_link_up(void);
 int mp_guest_in_host_world(void);
 /* Guest in the host's world, connected, not synced yet (its join or a resync): the full snapshot on
- * its way replaces every box here, so a box edited now loses the change (an item taken out stays in
- * the bag and comes back in the box). Boxes it does not hold stay hidden and closed, deposits go to
- * the host, quest takes wait; a box it already holds stays its (locks_player_reloaded). */
+ * its way replaces every box here, so a box edited now would lose the change (an item taken out stays
+ * in the bag and comes back in the box). Boxes it does not hold stay hidden and closed, deposits go to
+ * the host, quest takes wait; a box it already holds stays its and keeps its edits (pause_tick). */
 static int      resyncing(void) { return !mp_is_host() && !mp_session_running() && mp_guest_link_up() && mp_guest_in_host_world(); }
 static uint8_t *item_db(void) { return RF4V(uint8_t *, RVA_g_itemDatabase); }
 static void    *page_of(int c)
@@ -492,6 +494,42 @@ static char __fastcall deposit_hook(uint8_t *slot, void *page)
     return 1;
 }
 
+/* ------------------------------------------------------------------ a box held through a resync */
+
+/* A guest that re-syncs with a box screen open (mp.c ML_RESYNC: the host keeps its locks) goes on
+ * editing that box, but sends nothing while unsynced, and the full snapshot would then overwrite those
+ * edits (the bag keeps what was taken out: duplicated; what was put in: lost). While it resyncs, the
+ * sync regions of the boxes it holds are paused (ss_set_region_paused): the full only becomes their
+ * baseline and the live box stays as it is. Once synced the pause ends and the box's difference from
+ * that baseline goes to the host as an ordinary delta; the host's copy is unchanged meanwhile (the lock
+ * is ours), so SS_HOST_WINS takes it. A release of a paused box waits until the pause has ended and the
+ * delta has gone out (RELEASE_DELAY > the delta period), so nobody else edits it in between. */
+static const char *const k_boxRegion[LK_SHOPBOX + 1] = {
+    NULL, NULL, NULL, "fridge", "storage_chest", "bookshelf", "weapon_rack", "wardrobe", "tool_box",
+    "shipping_bin", "shop_box",
+};
+
+static void set_paused(uint16_t mask, int on)
+{
+    int c;
+    for (c = LK_FRIDGE; c <= LK_SHOPBOX; c++) if (mask & LK_BIT(c)) {
+        int r = ss_region_index(k_boxRegion[c]);
+        if (r >= 0) ss_set_region_paused(r, on);
+    }
+}
+
+static void pause_tick(void)
+{
+    uint16_t want = resyncing() ? (uint16_t)((s_paused | s_held) & LK_ALL) : 0, off = (uint16_t)(s_paused & ~want), on = (uint16_t)(want & ~s_paused);
+    if (on) { set_paused(on, 1); mp_log("locks: resync with boxes %03X open; their edits are kept", on); }
+    if (off) {
+        set_paused(off, 0);
+        if (s_relMask & off) s_relAt = now() + RELEASE_DELAY;   /* the box's delta goes out first */
+        mp_log("locks: synced; boxes %03X send their edits", off);
+    }
+    s_paused = want;
+}
+
 /* ------------------------------------------------------------------ messages, tick, lifecycle */
 
 int locks_on_message(int peer, const uint8_t *msg, int len)
@@ -569,9 +607,10 @@ void locks_tick(void)
         s_req.state = RQ_IDLE;
         if (g) { s_held |= g; send_release(g); }
     }
-    if (s_relMask && due(s_relAt)) {
-        uint16_t m = s_relMask;
-        s_relMask = 0;
+    pause_tick();
+    if ((s_relMask & ~s_paused) && due(s_relAt)) {   /* a paused box is released after its resync */
+        uint16_t m = (uint16_t)(s_relMask & ~s_paused);
+        s_relMask &= s_paused;
         send_release(m);
     }
 
@@ -619,6 +658,7 @@ void locks_reset(void)
 {
     int i;
     if (s_depN) mp_log("locks: %d queued deposit(s) dropped with the world", s_depN);
+    if (s_paused) { set_paused(s_paused, 0); s_paused = 0; }
     s_held = s_relMask = 0;
     memset(&s_req, 0, sizeof s_req);
     memset(&s_menu, 0, sizeof s_menu);

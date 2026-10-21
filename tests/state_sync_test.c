@@ -547,6 +547,27 @@ int main(void)
         CHECK(all_same("pause"), "pause convergence");
     }
 
+    /* 16d. a box held through a resync (locks.c pause_tick): the guest edits the box while unsynced,
+     * the full only becomes the baseline of the paused box region, and the edit reaches the host and
+     * the other guest once the pause ends. */
+    {
+        uint8_t mine[28];
+        ssx_set_region_paused(G1.c, R_BOX, 1);
+        ssx_peer_leave(H.c, 0);
+        ssx_reset(G1.c);
+        slot(&G1, 4)[0] ^= 0x5A;                              /* taken out / put in while resyncing */
+        slot(&G1, 4)[1] = 0x11;
+        memcpy(mine, slot(&G1, 4), sizeof mine);
+        join(&G1, 0);
+        CHECK(!memcmp(slot(&G1, 4), mine, sizeof mine), "held box: the full leaves the guest's edit");
+        CHECK(memcmp(slot(&H, 4), mine, sizeof mine), "held box: the host does not have it yet");
+        ssx_set_region_paused(G1.c, R_BOX, 0);
+        pump();
+        CHECK(!memcmp(slot(&H, 4), mine, sizeof mine) && !memcmp(slot(&G2, 4), mine, sizeof mine),
+              "held box: the edit reaches the host and G2");
+        CHECK(all_same("held box"), "held box convergence");
+    }
+
     /* 17. the real catalogue validates and runs on a fake image */
     {
         size_t sz = 0xEA0000;
