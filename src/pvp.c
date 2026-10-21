@@ -25,6 +25,10 @@ extern void *puppet_actor(int peer);          /* live body of peer 1..3, NULL if
 extern int   puppet_player_of(void *actor);   /* peer index 1..3 of a puppet body, 0 if not a puppet */
 extern int   puppet_flags(int peer);          /* PST_* of its newest fresh state, -1 none */
 #define PST_STUNNED 0x40                       /* puppet.h */
+extern void  puppet_set_hold_pose(int mode);  /* the local player's carry clips (glove grab) */
+#define PUPPET_HOLD_OFF   0                    /* puppet.h */
+#define PUPPET_HOLD_ON    1
+#define PUPPET_HOLD_THROW 2
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs */
 #define PVP_RVA_g_playerActor           0xE15078
@@ -813,6 +817,7 @@ void pvp_set_enabled(int on)
         uint8_t *me = local_actor(), *atk = me ? AT(uint8_t *, me, A_ATTACK_VOL) : NULL;
         if (atk) AT(uint8_t, atk, HV_TESTMASK) &= (uint8_t)~CH_PVP;
         s_inN = 0;
+        grab_off();
     }
 }
 

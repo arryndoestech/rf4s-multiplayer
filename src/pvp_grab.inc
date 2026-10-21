@@ -13,7 +13,12 @@
  *   while the carrier's action state +460 is 17/18). The puppet's +460 comes from the attacker's
  *   stream, so it is held at 17 here; the throw sets 18 with the model's anim time (+392) at 36, and
  *   the carried tick throws the player along the attacker's facing (Actor_BeginThrownByCarrier). The
- *   attacker sees all of it through the victim's own stream. */
+ *   attacker sees all of it through the victim's own stream.
+ * - the attacker's own pose: once the victim says it is held, this PC's player shows the game's carry
+ *   clips (lift, then hold / carry walk / carry run, the throw clip at the throw) over its normal states,
+ *   without the game's hold state (puppet_set_hold_pose, puppet.c); its stream carries them, so the
+ *   victim's PC and a third PC see the attacker's puppet holding. The victim's puppet is drawn in the
+ *   carrier's R hand everywhere (PuppetState.carrier, puppet.c follow_carrier). */
 
 #define RVA_Npc_IsBusyOrInaccessible     0xA6AB0    /* (actor) -> char: stunned, knocked about, KO, carried */
 #define RVA_Actor_OnGrabbedByMount       0xAA020    /* (victim, carrier) -> char ok */
@@ -34,6 +39,7 @@
 static int      s_holdSlot;         /* attacker: the puppet slot it holds (0 none) */
 static uint32_t s_holdAt, s_grabSerial;
 static int      s_prevInteract;
+static int      s_holdPose;         /* attacker: the victim confirmed the grab; the carry pose is on */
 static int      s_heldBy;           /* victim: the attacker's puppet slot holding my player (0 none) */
 static uint32_t s_heldAt;
 static int      s_throwing;
@@ -67,6 +73,22 @@ static void send_grab(int slot, uint16_t flag)
     push_out(&h);
 }
 
+/* attacker: the hold ends; thrown = a throw was sent (the throw clip), else the pose just ends */
+static void hold_end(int thrown)
+{
+    if (s_holdPose) puppet_set_hold_pose(thrown ? PUPPET_HOLD_THROW : PUPPET_HOLD_OFF);
+    s_holdPose = 0;
+    s_holdSlot = 0;
+}
+
+/* friendly fire turned off: the carry pose goes. The victim's PC lets go at once: its grab_tick no
+ * longer holds the puppet's +460 at 17, so the carried tick sees the streamed state and releases. */
+static void grab_off(void)
+{
+    if (s_holdSlot) mp_log("pvp: friendly fire off while holding player %d", s_holdSlot);
+    hold_end(0);
+}
+
 /* every tick (pvp_tick, after puppet_tick): the attacker's button, the victim's hold */
 static void grab_tick(uint8_t *me)
 {
@@ -98,7 +120,7 @@ static void grab_tick(uint8_t *me)
         if (s_holdSlot) {
             send_grab(s_holdSlot, PVPF_THROW);
             mp_log("pvp: throw player %d", s_holdSlot);
-            s_holdSlot = 0;
+            hold_end(1);
         } else if (wears_gloves(me) && st && !AT(uint16_t, st, S_HELD_ID) && !actor_paused(me)) {
             int best = 0;
             int64_t bestD = (int64_t)GRAB_RANGE * GRAB_RANGE;
@@ -121,8 +143,9 @@ static void grab_tick(uint8_t *me)
     }
     s_prevInteract = press;
     if (s_holdSlot && (!puppet_actor(s_holdSlot) || mp_tick() - s_holdAt > GRAB_MAX_TICKS)) {
-        if (puppet_actor(s_holdSlot)) send_grab(s_holdSlot, PVPF_THROW);
-        s_holdSlot = 0;
+        int thrown = puppet_actor(s_holdSlot) != NULL;
+        if (thrown) send_grab(s_holdSlot, PVPF_THROW);
+        hold_end(thrown);
     }
 }
 
@@ -151,6 +174,9 @@ static int grab_incoming(const InHit *e, uint8_t *me, uint8_t *p)
 static void grab_result(int slot, const PvpResult *r)
 {
     if (!s_holdSlot || slot != s_holdSlot || r->serial != s_grabSerial) return;
-    if (r->flags & PVPR_GRABBED) mp_log("pvp: holding player %d (interact to throw)", slot);
-    else { mp_log("pvp: grab of player %d refused (not stunned there)", slot); s_holdSlot = 0; }
+    if (r->flags & PVPR_GRABBED) {
+        mp_log("pvp: holding player %d (interact to throw)", slot);
+        s_holdPose = 1;
+        puppet_set_hold_pose(PUPPET_HOLD_ON);
+    } else { mp_log("pvp: grab of player %d refused (not stunned there)", slot); s_holdSlot = 0; }
 }
