@@ -45,6 +45,7 @@
 #include "chat.h"
 #include "grounditems.h"
 #include "monspawn.h"
+#include "barnsync.h"
 int  chests_install(void);   /* chests.c */
 void chests_tick(void);
 void chests_on_message(int from, const uint8_t *msg, int len);
@@ -1402,6 +1403,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
     if (events_on_message(peer, msg, len)) return;
     if (world_on_message(peer, msg, len)) return;
     if (grounditems_on_message(peer, msg, len)) return;
+    if (barnsync_on_message(peer, msg, len)) return;
     switch (msg[0]) {
     case M_PLAYER:
         if (len >= (int)sizeof(MsgPlayer)) {
@@ -1923,6 +1925,7 @@ static void session_frame(void)
     GUARDED("monsters", monsters_tick());
     GUARDED("monspawn", monspawn_tick());
     GUARDED("npcs", npcs_tick());
+    GUARDED("barnsync", barnsync_tick());
     GUARDED("grounditems", grounditems_tick(0));
     GUARDED("chests", chests_tick());
     if (cfg.mode == MODE_HOST) GUARDED("sharedfiles", sharedfiles_host_tick());
@@ -2417,6 +2420,7 @@ void mp_init(void)
     if (!puppet_install()) mp_log("puppets disabled (unexpected code bytes)");
     if (!companions_install()) mp_log("companion puppets disabled (unexpected code bytes)");
     if (!npcs_install(M_NPC)) mp_log("villager sync disabled (unexpected code bytes)");
+    barnsync_install();
     if (!grounditems_install()) mp_log("shared ground items disabled");
     chests_install();
     charmodel_install();
