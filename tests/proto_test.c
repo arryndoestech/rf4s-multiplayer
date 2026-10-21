@@ -15,6 +15,7 @@
 #include "scriptsync.h"
 #include "sharedfiles.h"
 #include "hud.h"
+#include "requests.h"
 
 #define M_CHESTS 30   /* chests.c keeps its own define */
 
@@ -36,6 +37,7 @@ int main(void)
         { M_GROUND, "M_GROUND" }, { M_FILEREQ, "M_FILEREQ" }, { M_FILE, "M_FILE" }, { M_CHESTS, "M_CHESTS" },
         { M_EMOTE, "M_EMOTE" }, { M_SHARELIST, "M_SHARELIST" }, { M_SHAREREQ, "M_SHAREREQ" }, { M_SHAREFILE, "M_SHAREFILE" },
         { M_PVP_NUMBERS, "M_PVP_NUMBERS" }, { M_CHAT, "M_CHAT" }, { M_NPC, "M_NPC" }, { M_BARN, "M_BARN" },
+        { M_ORDER, "M_ORDER" },
     };
     int n = (int)(sizeof ids / sizeof ids[0]), i, j;
 
@@ -75,6 +77,7 @@ int main(void)
     SIZE(ShareEntry, 76);
     SIZE(MsgShareReq, 3);
     SIZE(MsgShareFile, 20);
+    SIZE(MsgOrder, 2);
 
     /* 4. M_CHAT: the text length is a u8; a line and a name fit the HUD's buffers */
     CHECK(CHAT_TEXT_BYTES - 1 <= 255, "CHAT_TEXT_BYTES %d does not fit the u8 length", CHAT_TEXT_BYTES);

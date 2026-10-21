@@ -22,7 +22,14 @@
  * char, x, y), and when its event 15 comes up the progress step is skipped; the authority's PC counts
  * the kill and the counter reaches everyone through the region. Event 1, the Prince Points and the
  * rest of the cleanup are untouched. Kills of monsters only this PC has (not shared) count as before.
- * Without a session nothing is remembered and every event passes through. */
+ * Without a session nothing is remembered and every event passes through.
+ *
+ * Prince Point orders (Eliza's order symbol, map bank 60) run on the PC of the player who orders: op 643
+ * ApplyPrinceOrder = Script_DispatchEffectById (+0x21E0E0) -> Effects_DispatchById (+0x1EA3C0) pays (the
+ * SUM regions prince_points, lumber_stone, gold) and applies. Every effect writes shared regions except
+ * 94 / 95 (typhoon sooner / later: weather work +0x4C, in the host-only region weather_state): a guest's
+ * order was paid and then reverted by the host's weather. The call at +0x21E15C goes through order_hook:
+ * a guest that paid for 94 / 95 sends M_ORDER and the host moves its own countdown the same way. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdint.h>
@@ -30,8 +37,10 @@
 #include "rf4s.h"
 #include "patch.h"
 #include "requests_core.h"
+#include "requests.h"
 
-int monsters_is_mirror_actor(const void *actor);   /* monsters.c */
+int  monsters_is_mirror_actor(const void *actor);   /* monsters.c */
+void mp_send(int peer, int reliable, const void *msg, int len);   /* mp.c */
 
 #define RVA_Reward_LogActorEventAndAwardPP  0x1F1330   /* (actor): PP for the kill, kill ring entry */
 #define SITE_CleanupRewardLog               0xA8F5A    /* E8 in Actor_OnDefeatedCleanup (+0xA8E00), rcx = the dead actor */
@@ -41,9 +50,17 @@ int monsters_is_mirror_actor(const void *actor);   /* monsters.c */
 #define CTX_KILL_RING                       672        /* 16 x 12 B (Reward_LogActorEventAndAwardPP) */
 #define CTX_EVENT_QUEUE                     0x1A0      /* g_gameEventQueue +0xE3CCB0, 32 x 8 B */
 #define MAX_SKIP                            REQK_RING_SLOTS
+#define RVA_Effects_DispatchById            0x1EA3C0   /* (effect, sub) -> 1 paid and applied */
+#define SITE_OrderDispatch                  0x21E15C   /* E8 in Script_DispatchEffectById (+0x21E0E0, op 643) */
+#define AT_U32(p, off)                      (*(uint32_t *)((uint8_t *)(p) + (off)))
+#define RVA_g_weather                       0xE96010   /* -> weather work */
+#define WEATHER_TYPHOON                     0x4C       /* u32 1..63: effects 94 (-12) / 95 (+12), Effects_DispatchById +0x1EAF1F */
+#define EFF_TYPHOON_SOONER                  94
+#define EFF_TYPHOON_LATER                   95
 
 typedef int64_t (__fastcall *RewardLogFn)(void *actor);
 typedef char (__fastcall *AdvanceFn)(void *ctx, void *ev);
+typedef uint8_t (__fastcall *DispatchFn)(int effect, int sub);
 
 static ReqSkip  s_skip[MAX_SKIP];
 static uint32_t s_skipped, s_counted;
@@ -87,13 +104,50 @@ static char __fastcall advance_hook(void *ctx, void *ev)
     return ((AdvanceFn)RF4(RVA_NpcAi_AdvanceQuestProgress))(ctx, ev);
 }
 
-/* Once at load (mp.c). 0 = not installed (unexpected code or data): kill counts then behave as before. */
-int requests_install(void)
+/* weather work +0x4C moved as Effects_DispatchById's cases 94 / 95 do (30 without a weather task,
+ * clamped to 1..63) */
+static void apply_typhoon(int effect)
+{
+    uint8_t *w = RF4V(uint8_t *, RVA_g_weather);
+    int v = (w ? (int)AT_U32(w, WEATHER_TYPHOON) : 30) + (effect == EFF_TYPHOON_SOONER ? -12 : 12);
+    if (v < 1) v = 1;
+    if (v > 63) v = 63;
+    if (w) AT_U32(w, WEATHER_TYPHOON) = (uint32_t)(v & 0x3F);
+}
+
+/* E8 at +0x21E15C (Script_DispatchEffectById, op 643) */
+static uint8_t __fastcall order_hook(int effect, int sub)
+{
+    uint8_t r = ((DispatchFn)RF4(RVA_Effects_DispatchById))(effect, sub);
+    if (r && (effect == EFF_TYPHOON_SOONER || effect == EFF_TYPHOON_LATER) && !mp_is_host() && mp_session_running()) {
+        MsgOrder m;
+        m.type = M_ORDER;
+        m.effect = (uint8_t)effect;
+        mp_send(0, 1, &m, sizeof m);
+        mp_log("requests: order %d (typhoon) paid here; the host moves the world's typhoon", effect);
+    }
+    return r;
+}
+
+void requests_on_message(int from, const uint8_t *msg, int len)
+{
+    uint8_t *w;
+    uint32_t was;
+    if (len < (int)sizeof(MsgOrder) || msg[0] != M_ORDER || !mp_is_host()) return;
+    if (msg[1] != EFF_TYPHOON_SOONER && msg[1] != EFF_TYPHOON_LATER) return;
+    w = RF4V(uint8_t *, RVA_g_weather);
+    was = w ? AT_U32(w, WEATHER_TYPHOON) : 0;
+    apply_typhoon(msg[1]);
+    mp_log("requests: player %d ordered %s: typhoon countdown %u -> %u", from,
+           msg[1] == EFF_TYPHOON_SOONER ? "typhoon sooner" : "typhoon later", was, w ? AT_U32(w, WEATHER_TYPHOON) : 0);
+}
+
+/* Once at load (mp.c). 0 = something not installed (unexpected code or data): that part behaves as before. */
+static int install_kills(void)
 {
     static const uint8_t kRewardLog[9] = { 0x40, 0x56, 0x48, 0x83, 0xEC, 0x30, 0x8B, 0x71, 0x08 };
     static const uint8_t kAdvance[12]  = { 0x40, 0x55, 0x53, 0x41, 0x55, 0x48, 0x8B, 0xEC, 0x48, 0x83, 0xEC, 0x70 };
     uint64_t want, mine;
-    if (s_installed) return 1;
     if (memcmp(RF4(RVA_Reward_LogActorEventAndAwardPP), kRewardLog, sizeof kRewardLog)
         || memcmp(RF4(RVA_NpcAi_AdvanceQuestProgress), kAdvance, sizeof kAdvance)) {
         mp_log("requests: unexpected code bytes; kill-count requests are not deduplicated");
@@ -112,7 +166,30 @@ int requests_install(void)
         mp_log("requests: Actor_OnDefeatedCleanup call not hooked: mirror kills still count");
         return 0;
     }
-    s_installed = 1;
     mp_log("requests: kill-count requests advance on the monster authority only");
     return 1;
+}
+
+static int install_orders(void)
+{
+    /* Effects_DispatchById's first bytes and the typhoon case's read of weather +0x4C */
+    static const uint8_t kDispatch[8] = { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x55, 0x56, 0x57 };
+    static const uint8_t kTyphoon[3]  = { 0x8B, 0x41, 0x4C };   /* +0x1EAF64 mov eax, [rcx+4Ch] */
+    if (memcmp(RF4(RVA_Effects_DispatchById), kDispatch, sizeof kDispatch) || memcmp(RF4(0x1EAF64), kTyphoon, sizeof kTyphoon)) {
+        mp_log("requests: unexpected Effects_DispatchById bytes; a guest's typhoon order stays local");
+        return 0;
+    }
+    if (!hook_call(SITE_OrderDispatch, RVA_Effects_DispatchById, (void *)order_hook)) return 0;
+    mp_log("requests: a guest's typhoon orders go to the host");
+    return 1;
+}
+
+int requests_install(void)
+{
+    int ok;
+    if (s_installed) return 1;
+    s_installed = 1;
+    ok = install_kills();
+    ok &= install_orders();
+    return ok;
 }
