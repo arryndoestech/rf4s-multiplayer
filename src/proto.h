@@ -14,6 +14,7 @@ enum { M_SAVES = 1, M_PLAYER, M_LOADED, M_DELTA, M_FULL, M_PAYLOAD, M_TEXT, M_OP
 #define M_HOSTSTATE 25     /* h->g, reliable: MsgHostState, on connect and whenever it changes (quick join) */
 #define M_SAVESREQ  26     /* g->h, reliable, type byte only: send me M_SAVES again (my copy of your slot is older) */
 /* 27 = M_GROUND (grounditems.h): shared ground items */
+#define M_PEERLEFT  50     /* h->g, reliable: MsgPeerLeft, to the other guests when a guest disconnects */
 #define PF_IN_WORLD 0x01   /* arrived in the field of a loaded world */
 #define PF_IN_BED   0x02   /* waiting in bed for the night (sleep.c) */
 #define PF_NIGHT    0x04   /* the night is being processed */
@@ -27,6 +28,7 @@ typedef struct { uint32_t proto, exeStamp, exeSize; uint64_t guestId; uint64_t b
 typedef struct { uint32_t proto; uint8_t accepted; uint8_t you; char why[64]; uint64_t build; char label[16]; } JoinReply;
 typedef struct { uint8_t type; uint8_t from; uint8_t flags; int16_t slotFile; PuppetState st; } MsgPlayer;
 typedef struct { uint8_t type; int16_t slotFile; } MsgLoaded;
+typedef struct { uint8_t type, player, reason; } MsgPeerLeft;   /* reason = NET_BYE_* (net.h) */
 /* optional 4th byte of M_LOADED (3-byte messages read as 0): the guest is still in the host's world
  * and only asks for a full snapshot again (out of step, a night it slept alone); the host keeps what
  * it holds there (box locks, event tokens, tile reservations, its companions, claims) */

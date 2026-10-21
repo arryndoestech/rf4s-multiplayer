@@ -427,3 +427,18 @@ int sharedfiles_status(char *buf, int n)
     else snprintf(buf, n, "Files: %d of the host's %d shared files in use (the rest are this PC's)", s_active, s_n);
     return 1;
 }
+
+/* Joining again from the title: the file index was built once with the list of the first join (and
+ * resident files were read from it), so a host that shares other files can only be joined after a
+ * restart. Nothing is requested or written here. */
+int sharedfiles_guest_same_list(const uint8_t *msg, int len)
+{
+    const MsgShareList *m = (const MsgShareList *)msg;
+    const ShareEntry *e = (const ShareEntry *)(m + 1);
+    int i;
+    if (len < (int)sizeof *m || m->count > SHARE_MAX || len < (int)sizeof *m + m->count * (int)sizeof *e) return 0;
+    if (m->count != (s_listed ? s_n : 0)) return 0;
+    for (i = 0; i < m->count; i++)
+        if (strncmp(e[i].name, s_ent[i].name, SHARE_NAME - 1) || e[i].size != s_ent[i].size || e[i].hash != s_ent[i].hash) return 0;
+    return 1;
+}

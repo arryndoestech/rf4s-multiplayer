@@ -878,6 +878,12 @@ static void on_connect(NetCtx *c, const SOCKADDR_IN *from, uint32_t token, const
         drop_peer(c, p, NET_BYE_REPLACED);
     }
     for (id = 1; id < NET_MAX_PEERS && c->peer[id].state != P_FREE; id++) ;
+    if (id == NET_MAX_PEERS && c->accept) {       /* full: the callback (peer -1) may drop a stale link of this
+                                                     same player (netc_drop) to make room; its answer is not used */
+        c->accept(-1, blob, len, reply, &rlen);
+        rlen = 0;
+        for (id = 1; id < NET_MAX_PEERS && c->peer[id].state != P_FREE; id++) ;
+    }
     if (id == NET_MAX_PEERS) {
         LOG(c, "net: %s turned away, all slots taken", addr_str(from, as, sizeof as));
         send_to(c, from, token, T_REJECT, 1, NULL, 0);

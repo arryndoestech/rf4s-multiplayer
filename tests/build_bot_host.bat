@@ -5,5 +5,5 @@ cd /d "%~dp0"
 if not exist ..\build\buildid.h (echo run build.bat first: it writes build\buildid.h & exit /b 1)
 call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 if not exist ..\build\bot_host mkdir ..\build\bot_host
-cl /nologo /W4 /O2 bot_host.c ..\src\net.c ..\src\savepack.c ..\src\version.c /I..\src /I..\build /Fo..\build\bot_host\ /Fe:..\build\bot_host.exe /link ws2_32.lib user32.lib || (echo BUILD FAILED & exit /b 1)
+cl /nologo /W4 /O2 bot_host.c ..\src\net.c ..\src\savepack.c ..\src\state_sync.c ..\src\version.c /I..\src /I..\build /Fo..\build\bot_host\ /Fe:..\build\bot_host.exe /link ws2_32.lib user32.lib || (echo BUILD FAILED & exit /b 1)
 echo BUILT

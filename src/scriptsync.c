@@ -72,7 +72,7 @@ typedef int64_t (__fastcall *MgrOpenFn)(void *mgr, void *path, int mode, int64_t
 typedef void   *(__cdecl *AlignedMallocFn)(size_t size, size_t align);
 
 static char s_dir[MAX_PATH];                 /* <game>\rf4mp\guest\files */
-static struct { int id; uint32_t size; int host; } s_got[3];   /* host = the host's copy is in use */
+static struct { int id; uint32_t size; int host; uint64_t hash; } s_got[3];   /* host = the host's copy is in use; hash = FNV-64 of the copy in use */
 static uint32_t s_emSize;                    /* em.bin's size when the host's copy is in */
 
 static uint64_t fnv64(const uint8_t *p, size_t n)
@@ -273,10 +273,10 @@ static void *install(int id, const uint8_t *p, uint32_t n)
     return buf;
 }
 
-static void note(int id, uint32_t size, int host)
+static void note(int id, uint32_t size, int host, uint64_t hash)
 {
     int i = id == ID_MC ? 0 : id == ID_TEXT ? 1 : 2;
-    s_got[i].id = id; s_got[i].size = size; s_got[i].host = host;
+    s_got[i].id = id; s_got[i].size = size; s_got[i].host = host; s_got[i].hash = hash;
 }
 
 /* Ask the host for archive id; the game just loaded its own copy into `mine`. */
@@ -313,10 +313,10 @@ static void *exchange(int id, void *mine)
         if (ev.type == NET_EV_MSG && ev.peer == 0 && ev.len >= (int)sizeof(MsgFile) && ev.data[0] == M_FILE
             && ((MsgFile *)ev.data)->id == id) {
             const MsgFile *r = (const MsgFile *)ev.data;
-            if (r->kind == FILE_SAME) { note(id, size, 1); mp_log("scripts: %s is the host's", name); }
+            if (r->kind == FILE_SAME) { note(id, size, 1, q.hash); mp_log("scripts: %s is the host's", name); }
             else if (r->kind == FILE_CACHED && cached) {
                 result = install(id, cached, csize);
-                note(id, csize, 1);
+                note(id, csize, 1, q.cached);
                 mp_log("scripts: %s - the host's (cached copy, %u bytes)", name, csize);
             } else if (r->kind == FILE_DATA && r->packed <= (uint32_t)(ev.len - (int)sizeof *r) && r->size <= (64u << 20)
                        && (r->comp || r->size == r->packed)) {   /* raw data: the hash below reads size bytes of the message */
@@ -326,7 +326,7 @@ static void *exchange(int id, void *mine)
                     CreateDirectoryA(s_dir, NULL);
                     write_file(cache, p, r->size);
                     result = install(id, p, r->size);
-                    note(id, r->size, 1);
+                    note(id, r->size, 1, r->hash);
                     mp_log("scripts: %s - the host's (%u bytes received)", name, r->size);
                 } else mp_log("scripts: %s arrived damaged; using this PC's copy", name);
                 free(raw);
@@ -341,7 +341,7 @@ static void *exchange(int id, void *mine)
     }
     joinwin_close();
     free(cached);
-    if (result == mine && !s_got[id == ID_MC ? 0 : id == ID_TEXT ? 1 : 2].host) note(id, size, 0);
+    if (result == mine && !s_got[id == ID_MC ? 0 : id == ID_TEXT ? 1 : 2].host) note(id, size, 0, q.hash);
     return result;
 }
 
@@ -382,3 +382,44 @@ int scriptsync_status(char *buf, int n)
     }
     return 1;
 }
+
+/* ------------------------------------------------------------------ joining again from the title (mp.c)
+ *
+ * The scripts stay resident from boot: a guest that joins a host again without restarting plays with
+ * the copies it loaded then. It asks the host whether those are its files: an M_FILEREQ per file with
+ * the hash noted at boot (never a hash of the resident bytes, which the game may have changed). The
+ * host answers as at boot; anything but SAME (or KEEP: the host could not read it) means the host plays
+ * other scripts, and the game must be restarted to join it. */
+static uint8_t s_rjWait;   /* bit i: the answer for s_got[i] is awaited */
+
+int scriptsync_rejoin_check(void)
+{
+    int i, n = 0;
+    s_rjWait = 0;
+    for (i = 0; i < 3; i++) {
+        MsgFileReq q;
+        if (!s_got[i].id) continue;
+        memset(&q, 0, sizeof q);
+        q.type = M_FILEREQ; q.id = (uint16_t)s_got[i].id; q.size = s_got[i].size; q.hash = s_got[i].hash;
+        my_loc3(q.loc);
+        mp_send(0, 1, &q, sizeof q);
+        s_rjWait |= (uint8_t)(1u << i);
+        n++;
+    }
+    return n;
+}
+
+int scriptsync_rejoin_answer(const uint8_t *msg, int len, char *what, int n)
+{
+    const MsgFile *r = (const MsgFile *)msg;
+    int i;
+    if (len < (int)sizeof *r) return -1;
+    i = r->id == ID_MC ? 0 : r->id == ID_TEXT ? 1 : r->id == ID_EM ? 2 : -1;
+    if (i < 0 || !(s_rjWait & (1u << i))) return -1;
+    s_rjWait &= (uint8_t)~(1u << i);
+    if (r->kind == FILE_SAME || r->kind == FILE_KEEP) return 1;
+    if (what) snprintf(what, n, "%s", i == 0 ? "rf3.mc" : i == 1 ? "the dialogue text" : "em.bin");
+    return 0;
+}
+
+int scriptsync_rejoin_pending(void) { return s_rjWait != 0; }

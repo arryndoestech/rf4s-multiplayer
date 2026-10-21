@@ -16,6 +16,8 @@
 #include "sharedfiles.h"
 #include "hud.h"
 #include "requests.h"
+#include "net.h"
+#include "state_sync.h"
 
 #define M_CHESTS 30   /* chests.c keeps its own define */
 
@@ -39,6 +41,7 @@ int main(void)
         { M_PVP_NUMBERS, "M_PVP_NUMBERS" }, { M_CHAT, "M_CHAT" }, { M_NPC, "M_NPC" }, { M_BARN, "M_BARN" },
         { M_ORDER, "M_ORDER" },
         { M_WOBJ, "M_WOBJ" },
+        { M_PEERLEFT, "M_PEERLEFT" },
     };
     int n = (int)(sizeof ids / sizeof ids[0]), i, j;
 
@@ -60,6 +63,7 @@ int main(void)
     SIZE(MsgPlayer, 5 + 64);
     SIZE(PuppetState, 64);
     SIZE(MsgLoaded, 3);
+    SIZE(MsgPeerLeft, 3);
     SIZE(MsgFull, 6);
     SIZE(MsgOptions, 5);
     SIZE(MsgHostState, 17);
@@ -91,6 +95,13 @@ int main(void)
               "name buffers differ (MsgName %d, ChatLine %d, JoinBlob %d, HUD %d)", (int)sizeof m.name, (int)sizeof l.name,
               (int)sizeof ((JoinBlob *)0)->name, HUD_NAME_BYTES);
     }
+
+    /* 5. one number of players (host + 3 guests): the transport, the session, the puppets, the monsters,
+     * the state sync and the wire arrays sized per player agree (DESIGN.md section 19 lists the rest) */
+    CHECK(NET_MAX_PEERS == MAX_PEERS && MON_PLAYERS == MAX_PEERS && PUPPET_MAX_PEERS == MAX_PEERS - 1
+          && SS_MAX_PEERS == MAX_PEERS - 1, "player limits differ (net %d, session %d, monsters %d, puppets %d, state sync %d)",
+          NET_MAX_PEERS, MAX_PEERS, MON_PLAYERS, PUPPET_MAX_PEERS, SS_MAX_PEERS);
+    CHECK(sizeof ((NpcOwners *)0)->ack / sizeof ((NpcOwners *)0)->ack[0] == MAX_PEERS, "NpcOwners.ack is not per player");
 
     if (g_fail) { printf("%d FAILURES\n", g_fail); return 1; }
     printf("all passed (%d message types)\n", n);

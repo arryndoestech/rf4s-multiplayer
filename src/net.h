@@ -39,7 +39,9 @@ typedef struct {
 
 typedef void (*net_log_fn)(const char *fmt, ...);
 /* Host side: decide on a guest's CONNECT. reply has room for NET_MAX_BLOB bytes; *replyLen is 0 on
- * entry, set it to the reply length. Return 1 to accept, 0 to reject (the reply goes back either way). */
+ * entry, set it to the reply length. Return 1 to accept, 0 to reject (the reply goes back either way).
+ * peer -1: every slot is taken; the callback may netc_drop a stale link of the same player (its game
+ * restarted) and is then called again with the freed slot; the answer to the -1 call is not used. */
 typedef int (*net_accept_fn)(int peer, const void *blob, int len, void *reply, int *replyLen);
 
 /* ---- context API (tests run several contexts in one process) */
