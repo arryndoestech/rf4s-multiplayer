@@ -25,6 +25,7 @@
 #include "net.h"
 #include "joinwin.h"
 #include "scriptsync.h"
+#include "xpress.h"
 
 /* mp.c */
 void mp_send(int peer, int reliable, const void *msg, int len);
@@ -181,46 +182,6 @@ static uint8_t *game_read(int id, const char *loc, uint32_t *size)
     } __except (EXCEPTION_EXECUTE_HANDLER) { return NULL; }
 }
 
-/* ------------------------------------------------------------------ compression (ntdll, Windows 8+) */
-
-typedef LONG (NTAPI *RtlWsFn)(USHORT, PULONG, PULONG);
-typedef LONG (NTAPI *RtlCompFn)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG, ULONG, PULONG, PVOID);
-typedef LONG (NTAPI *RtlDecompFn)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG, PULONG, PVOID);
-#define XPRESS_HUFF 4
-
-static uint8_t *pack(const uint8_t *src, uint32_t n, uint32_t *packed)
-{
-    HMODULE nt = GetModuleHandleA("ntdll.dll");
-    RtlWsFn ws = (RtlWsFn)GetProcAddress(nt, "RtlGetCompressionWorkSpaceSize");
-    RtlCompFn comp = (RtlCompFn)GetProcAddress(nt, "RtlCompressBuffer");
-    ULONG wsz = 0, fwsz = 0, out = 0;
-    uint8_t *dst, *work;
-    if (!ws || !comp || ws(XPRESS_HUFF, &wsz, &fwsz)) return NULL;
-    dst = (uint8_t *)malloc(n + n / 8 + 4096);
-    work = (uint8_t *)malloc(wsz);
-    if (dst && work && !comp(XPRESS_HUFF, (PUCHAR)src, n, dst, n + n / 8 + 4096, 4096, &out, work) && out < n) {
-        free(work);
-        *packed = out;
-        return dst;
-    }
-    free(dst); free(work);
-    return NULL;
-}
-
-static uint8_t *unpack(const uint8_t *src, uint32_t packed, uint32_t n)
-{
-    HMODULE nt = GetModuleHandleA("ntdll.dll");
-    RtlWsFn ws = (RtlWsFn)GetProcAddress(nt, "RtlGetCompressionWorkSpaceSize");
-    RtlDecompFn dec = (RtlDecompFn)GetProcAddress(nt, "RtlDecompressBufferEx");
-    ULONG wsz = 0, fwsz = 0, out = 0;
-    uint8_t *dst = (uint8_t *)malloc(n ? n : 1), *work;
-    if (!dst || !ws || !dec || ws(XPRESS_HUFF, &wsz, &fwsz)) { free(dst); return NULL; }
-    work = (uint8_t *)malloc(wsz ? wsz : 1);
-    if (!work || dec(XPRESS_HUFF, dst, n, (PUCHAR)src, packed, &out, work) || out != n) { free(dst); dst = NULL; }
-    free(work);
-    return dst;
-}
-
 /* ------------------------------------------------------------------ host */
 
 void scriptsync_host_request(int peer, const uint8_t *msg, int len)
@@ -248,7 +209,7 @@ void scriptsync_host_request(int peer, const uint8_t *msg, int len)
     {
         uint64_t h = fnv64(data, size);
         int kind = h == q->hash && size == q->size ? FILE_SAME : h == q->cached ? FILE_CACHED : FILE_DATA;
-        if (kind == FILE_DATA) packed = pack(data, size, &psize);
+        if (kind == FILE_DATA) packed = xpress_pack(data, size, &psize);
         n = (int)sizeof *r + (kind != FILE_DATA ? 0 : packed ? (int)psize : (int)size);
         r = (MsgFile *)malloc(n);
         if (!r) { free(data); free(packed); return; }
@@ -358,7 +319,7 @@ static void *exchange(int id, void *mine)
                 note(id, csize, 1);
                 mp_log("scripts: %s - the host's (cached copy, %u bytes)", name, csize);
             } else if (r->kind == FILE_DATA && ev.len >= (int)sizeof *r + (int)r->packed) {
-                uint8_t *raw = r->comp ? unpack((const uint8_t *)(r + 1), r->packed, r->size) : NULL;
+                uint8_t *raw = r->comp ? xpress_unpack((const uint8_t *)(r + 1), r->packed, r->size) : NULL;
                 const uint8_t *p = r->comp ? raw : (const uint8_t *)(r + 1);
                 if (p && fnv64(p, r->size) == r->hash) {
                     CreateDirectoryA(s_dir, NULL);

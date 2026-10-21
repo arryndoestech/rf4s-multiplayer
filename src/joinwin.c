@@ -1,7 +1,7 @@
 /* joinwin.c - a small status window while a guest joins at startup.
  *
- * The guest connects and downloads the host's save folder inside the game's first SHGetFolderPathA
- * call, before the game has a window (DESIGN.md §3 Join), and checks the host's scripts during the
+ * The guest connects and downloads the host's save folder and shared files after the game's first
+ * MageEngine_GetStoragePath call, before the game has a window (DESIGN.md §3 Join), and checks the host's scripts during the
  * boot preload (scriptsync.c), so the in-game status line cannot show these phases. One window runs
  * on its own thread for the whole process and is only shown and hidden (posted messages), so it
  * stays responsive while the game thread waits on the network, and a hide always lands even when the

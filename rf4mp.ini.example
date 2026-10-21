@@ -10,6 +10,9 @@ port=47774
 upnp=1
 ; frames between shared-world updates (1 frame = 16.7 ms)
 sync_every=6
+; host only: folders under Bundle whose files the guests load (';'-separated), e.g. an
+; Archipelago seed's generated files
+share_folders=mods\archipelago
 
 [fixes]
 ; applied in every mode, also with mode=off

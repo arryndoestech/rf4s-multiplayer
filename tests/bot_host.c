@@ -5,7 +5,7 @@
  *
  * It accepts the guest with RF4S.exe's identity and the mod build of build\rf4mpdriver.dll (the
  * version check of a real host; RF4MP_IGNORE_VERSION=1 lets a different build through), then sends
- * what a real host sends on connect: M_OPTIONS (BOT_OPTIONS hex, default 0x20D = gold, materials, sleep together, compost), M_SAVES (the
+ * what a real host sends on connect: M_OPTIONS (BOT_OPTIONS hex, default 0x20D = gold, materials, sleep together, compost), an empty M_SHARELIST, M_SAVES (the
  * save folder packed, e.g. rf4mp\test_host\Rune Factory 4 Special) and M_HOSTSTATE {in the world,
  * slot file (default 3), that file's stamp}. It answers M_SAVESREQ with the folder and the state again,
  * logs M_LOADED (the slot the guest loaded) and the guest's player flags, and never sends a snapshot
@@ -26,6 +26,7 @@
 #include "proto.h"
 #include "savepack.h"
 #include "version.h"
+#include "sharedfiles.h"
 
 static uint32_t s_stamp, s_size;
 static char     s_folder[MAX_PATH];
@@ -199,6 +200,11 @@ int main(int argc, char **argv)
             logf_("player %d joined", peer + 1);
             mo.type = M_OPTIONS; mo.bits = options;
             net_send(peer, 1, &mo, sizeof mo);
+            {   /* an empty shared-file list, as a host without shared folders sends */
+                MsgShareList sl;
+                sl.type = M_SHARELIST; sl.count = 0;
+                net_send(peer, 1, &sl, sizeof sl);
+            }
             send_saves(peer);
             send_state(peer);
         } else if (ev.type == NET_EV_DISCONNECT) {

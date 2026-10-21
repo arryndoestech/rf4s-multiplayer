@@ -39,6 +39,7 @@
 #include "quickjoin.h"
 #include "joinwin.h"
 #include "scriptsync.h"
+#include "sharedfiles.h"
 #include "emotes.h"
 #include "grounditems.h"
 int  chests_install(void);   /* chests.c */
@@ -75,6 +76,7 @@ static struct {
     char host[128];
     int  port;
     char storage[MAX_PATH];  /* optional: use this folder instead of %APPDATA% (testing on copies) */
+    char share_folders[512]; /* host: folders under Bundle whose files the guests load (sharedfiles.c) */
     uint64_t guest_id;       /* this PC's player identity in sidecar records (generated once) */
     int  sync_every;         /* ticks between region-delta messages */
     int  upnp;               /* host: ask the router to forward the port */
@@ -108,6 +110,7 @@ static void load_config(void)
     cfg_str("host", "127.0.0.1", cfg.host, sizeof cfg.host, ini);
     cfg.port = cfg_int("port", 47774, ini);
     cfg_str("storage", "", cfg.storage, sizeof cfg.storage, ini);
+    cfg_str("share_folders", "mods\\archipelago", cfg.share_folders, sizeof cfg.share_folders, ini);
     cfg.sync_every = cfg_int("sync_every", 6, ini);
     cfg.upnp = cfg_int("upnp", 1, ini);
     if (cfg.sync_every < 1) cfg.sync_every = 1;
@@ -583,13 +586,28 @@ static void send_to(int peer, int reliable, const void *msg, int len)
 
 /* ------------------------------------------------------------------ save folder (storage redirect) */
 
-/* MageEngine_GetStoragePath builds the save folder from SHGetFolderPathA(CSIDL_APPDATA) +
- * "/Rune Factory 4 Special". The guest redirects that base to <game>\rf4mp\guest, fills it with the
- * host's files, and so boots, lists and loads exactly what the host has. Its own saves are untouched. */
+/* MageEngine_GetStoragePath (+0x254D90) decides the save folder once and caches it in the engine
+ * (+0x1F8): SHGetFolderPathA(CSIDL_APPDATA) + "/Rune Factory 4 Special". Every call into it goes
+ * through storage_path_hook. Once the first call has decided, the mod takes the folder the game picked
+ * (so a tool that patches the function is followed: an Archipelago client points it at its own save
+ * folder) and replaces the cached path for a test copy ([mp] storage) or a joined guest. The guest's
+ * folder is <game>\rf4mp\guest\Rune Factory 4 Special, filled with the host's files: it boots, lists
+ * and loads exactly what the host has. Its own saves are untouched. */
 #define STORAGE_PRODUCT "Rune Factory 4 Special"
-typedef HRESULT (WINAPI *SHGetFolderPathAFn)(HWND, int, HANDLE, DWORD, LPSTR);
-static SHGetFolderPathAFn s_origSHGetFolderPathA;
-static char s_realStorage[MAX_PATH];     /* <storage base>\Rune Factory 4 Special */
+#define RVA_MageEngine_GetStoragePath 0x254D90   /* (engine, MFString *out) -> out */
+#define ENGINE_STORAGE_PATH           0x1F8      /* MFString: the cached folder */
+#define RVA_MFString_ctor_            0x247C60
+#define RVA_MFString_dtor_            0x248070
+#define RVA_MFString_c_str_           0x248240
+#define RVA_MFString_assign           0x248110   /* (dst, src) */
+static const uint32_t k_storageSites[] = {   /* every E8 call of MageEngine_GetStoragePath */
+    0x24957D, 0x255AAC, 0x25641F, 0x2564ED, 0x25705F, 0x257152, 0x257A97, 0x257B5F,
+    0x258174, 0x25823D, 0x25AD5E, 0x25B23C, 0x25B4C3, 0x3C0FFD, 0x3E5D99, 0x3EBD0B,
+};
+typedef void *(__fastcall *GetStoragePathFn)(void *engine, void *out);
+typedef void  (__fastcall *MFStrFn)(void *s, const void *arg);
+typedef const char *(__fastcall *MFStrCStrFn)(void *s);
+static char s_realStorage[MAX_PATH];     /* the folder this PC's saves are in (the game's choice, or [mp] storage) */
 static char s_effStorage[MAX_PATH];      /* the folder the game really uses (guest: the redirected copy) */
 
 static uint8_t *pack_host_saves(int *outLen) { return savepack_build(s_realStorage, M_SAVES, outLen, mp_log); }
@@ -625,13 +643,16 @@ static int accept_guest(int peer, const void *blob, int len, void *reply, int *r
     return 1;   /* the guest id is taken from the CONNECT event's blob on the game thread */
 }
 
-/* Guest, inside the first SHGetFolderPathA: connect, then receive the host's save folder. */
+void mp_defer_event(const NetEvent *ev);
+
+/* Guest, after the first MageEngine_GetStoragePath: connect, then receive the host's save folder and
+ * the files it shares (sharedfiles.c). */
 static int guest_join(const char *folder)
 {
     JoinBlob b;
     JoinReply r;
     NetEvent ev;
-    int rl = sizeof r, res;
+    int rl = sizeof r, res, savesOk = -1;
     DWORD start = GetTickCount();
     memset(&b, 0, sizeof b);
     b.proto = PROTO; b.exeStamp = s_exeStamp; b.exeSize = s_exeSize; b.guestId = cfg.guest_id;
@@ -667,63 +688,124 @@ static int guest_join(const char *folder)
     s_netUp = 1;
     mp_log("connected as player %d; receiving the host's save folder", s_me + 1);
     joinwin_set("Connected - receiving the host's saves ...");
-    for (;;) {
+    for (;;) {   /* the host sends M_OPTIONS, M_SHARELIST, M_SAVES; the files we ask for come after */
         if (net_poll(&ev)) {
-            int saves = ev.type == NET_EV_MSG && ev.len > 0 && ev.data[0] == M_SAVES;
-            if (ev.type == NET_EV_MSG && ev.len >= (int)sizeof(MsgOptions) && ev.data[0] == M_OPTIONS) {
+            uint8_t t = ev.type == NET_EV_MSG && ev.len > 0 ? ev.data[0] : 0;
+            start = GetTickCount();   /* 5 minutes from the last message: big files take time */
+            if (ev.type == NET_EV_DISCONNECT) {
+                net_free(ev.data);
+                mp_log("the host left while sending its saves");
+                strcpy(s_joinFailed, "the host left during the download");
+                return 0;
+            }
+            if (t == M_OPTIONS && ev.len >= (int)sizeof(MsgOptions)) {
                 options_apply_session_bits(((MsgOptions *)ev.data)->bits);   /* sent ahead of the saves */
                 mp_log("host options received (%08X)", ((MsgOptions *)ev.data)->bits);
+            } else if (t == M_SHARELIST) {
+                sharedfiles_guest_list(ev.data, ev.len);
+            } else if (t == M_SHAREFILE) {
+                sharedfiles_guest_file(ev.data, ev.len);
+            } else if (t == M_SAVES && savesOk < 0) {
+                savesOk = unpack_saves(folder, ev.data, ev.len);
+            } else if (savesOk >= 0) {
+                mp_defer_event(&ev);   /* the game loop's (M_HOSTSTATE, ...): it keeps the data */
+                ev.data = NULL;
             }
-            int ok = saves && unpack_saves(folder, ev.data, ev.len);
-            net_free(ev.data);
-            if (saves) return ok;
-            if (ev.type == NET_EV_DISCONNECT) { mp_log("the host left while sending its saves"); strcpy(s_joinFailed, "the host left during the download"); return 0; }
+            if (ev.data) net_free(ev.data);
+            if (savesOk >= 0) {
+                int left = sharedfiles_guest_pending();
+                char line[96];
+                if (!left) return savesOk;
+                snprintf(line, sizeof line, "Connected - receiving the host's files (%d left) ...", left);
+                joinwin_set(line);
+            }
         } else {
-            if (GetTickCount() - start > 300000) { mp_log("no save folder within 5 minutes"); strcpy(s_joinFailed, "the saves did not arrive"); return 0; }
+            if (GetTickCount() - start > 300000) {
+                if (savesOk >= 0) { mp_log("shared files: %d did not arrive within 5 minutes; this PC uses its own", sharedfiles_guest_pending()); return savesOk; }
+                mp_log("no save folder within 5 minutes");
+                strcpy(s_joinFailed, "the saves did not arrive");
+                return 0;
+            }
             Sleep(5);
         }
     }
 }
 
-static HRESULT WINAPI storage_hook(HWND hwnd, int csidl, HANDLE token, DWORD flags, LPSTR out)
+/* the engine's cached folder and the caller's copy of it become `folder` */
+static void set_storage(uint8_t *engine, void *out, const char *folder)
 {
-    static int done;
-    char base[MAX_PATH], folder[MAX_PATH], src[MAX_PATH], dst[MAX_PATH];
+    __declspec(align(16)) uint8_t str[64];
+    ((MFStrFn)RF4(RVA_MFString_ctor_))(str, folder);
+    ((MFStrFn)RF4(RVA_MFString_assign))(engine + ENGINE_STORAGE_PATH, str);
+    ((MFStrFn)RF4(RVA_MFString_assign))(out, str);
+    ((MFStrFn)RF4(RVA_MFString_dtor_))(str, NULL);
+}
+
+/* After the first MageEngine_GetStoragePath: where this PC's saves are, and the guest's join. */
+static void storage_settle(uint8_t *engine, void *out)
+{
+    char real[MAX_PATH], base[MAX_PATH], folder[MAX_PATH], src[MAX_PATH], dst[MAX_PATH], game[MAX_PATH];
+    const char *p = NULL;
+    size_t n;
     int res;
-    HRESULT hr = s_origSHGetFolderPathA(hwnd, csidl, token, flags, out);
-    if ((csidl & 0xFF) != 0x1A || hr < 0 || done) return hr;
-    done = 1;
+    __try { p = ((MFStrCStrFn)RF4(RVA_MFString_c_str_))(engine + ENGINE_STORAGE_PATH); } __except (EXCEPTION_EXECUTE_HANDLER) { p = NULL; }
+    snprintf(real, sizeof real, "%s", p ? p : "");
+    for (n = 0; real[n]; n++) if (real[n] == '/') real[n] = '\\';
+    while ((n = strlen(real)) > 3 && real[n - 1] == '\\') real[n - 1] = 0;
+    mp_log("the game's save folder: %s", real);
+    snprintf(s_realStorage, sizeof s_realStorage, "%s", real);
+    game[0] = 0;
     if (cfg.storage[0]) {   /* explicit base folder (holds "Rune Factory 4 Special"), e.g. a test copy */
-        strcpy(out, cfg.storage);
+        snprintf(s_realStorage, sizeof s_realStorage, "%s\\%s", cfg.storage, STORAGE_PRODUCT);
+        CreateDirectoryA(s_realStorage, NULL);
+        snprintf(game, sizeof game, "%s/%s", cfg.storage, STORAGE_PRODUCT);
         mp_log("storage base set to %s", cfg.storage);
     }
-    snprintf(s_realStorage, sizeof s_realStorage, "%s\\%s", out, STORAGE_PRODUCT);
     strcpy(s_effStorage, s_realStorage);
-    if (cfg.mode != MODE_GUEST) return hr;
-
-    snprintf(base, sizeof base, "%s\\rf4mp", s_dir);
-    CreateDirectoryA(base, NULL);
-    snprintf(base, sizeof base, "%s\\rf4mp\\guest", s_dir);
-    CreateDirectoryA(base, NULL);
-    snprintf(folder, sizeof folder, "%s\\%s", base, STORAGE_PRODUCT);
-    CreateDirectoryA(folder, NULL);
-    res = guest_join(folder);
-    joinwin_close();
-    if (!res) {
-        mp_log("joining failed; starting solo with your own saves");
-        if (s_netUp) net_shutdown();
-        s_netUp = 0;
-        cfg.mode = MODE_OFF;
-        return hr;
+    if (cfg.mode == MODE_GUEST) {
+        snprintf(base, sizeof base, "%s\\rf4mp", s_dir);
+        CreateDirectoryA(base, NULL);
+        snprintf(base, sizeof base, "%s\\rf4mp\\guest", s_dir);
+        CreateDirectoryA(base, NULL);
+        snprintf(folder, sizeof folder, "%s\\%s", base, STORAGE_PRODUCT);
+        CreateDirectoryA(folder, NULL);
+        res = guest_join(folder);
+        joinwin_close();
+        if (!res) {
+            mp_log("joining failed; starting solo with your own saves");
+            sharedfiles_guest_abort();
+            if (s_netUp) net_shutdown();
+            s_netUp = 0;
+            cfg.mode = MODE_OFF;
+        } else {
+            /* keep the guest's own display / key settings */
+            snprintf(src, sizeof src, "%s\\Settings.plist", s_realStorage);
+            snprintf(dst, sizeof dst, "%s\\Settings.plist", folder);
+            CopyFileA(src, dst, FALSE);
+            strcpy(s_effStorage, folder);
+            snprintf(game, sizeof game, "%s/%s", base, STORAGE_PRODUCT);
+            mp_log("save folder redirected to %s", folder);
+        }
     }
-    /* keep the guest's own display / key settings */
-    snprintf(src, sizeof src, "%s\\Settings.plist", s_realStorage);
-    snprintf(dst, sizeof dst, "%s\\Settings.plist", folder);
-    CopyFileA(src, dst, FALSE);
-    strcpy(out, base);
-    strcpy(s_effStorage, folder);
-    mp_log("save folder redirected to %s", folder);
-    return hr;
+    if (game[0]) {
+        __try { set_storage(engine, out, game); } __except (EXCEPTION_EXECUTE_HANDLER) { mp_log("could not set the save folder; the game uses %s", real); }
+    }
+}
+
+static void *__fastcall storage_path_hook(void *engine, void *out)
+{
+    static int settled;
+    void *r = ((GetStoragePathFn)RF4(RVA_MageEngine_GetStoragePath))(engine, out);
+    if (!settled) { settled = 1; storage_settle((uint8_t *)engine, out); }
+    return r;
+}
+
+static int storage_install(void)
+{
+    int i, ok = 0, n = (int)(sizeof k_storageSites / sizeof k_storageSites[0]);
+    for (i = 0; i < n; i++) ok += hook_call(k_storageSites[i], RVA_MageEngine_GetStoragePath, (void *)storage_path_hook);
+    if (ok != n) mp_log("save folder hooks: only %d/%d", ok, n);
+    return ok == n;
 }
 
 /* ------------------------------------------------------------------ sidecar glue */
@@ -1490,6 +1572,9 @@ static void handle_msg(int peer, uint8_t *msg, int len)
                    s_hostState.slot_file, guest_copy_current() ? "current" : "missing or older");
         }
         break;
+    case M_SHAREREQ:  /* a joining guest asks for files it does not have (sharedfiles.c) */
+        if (cfg.mode == MODE_HOST && peer > 0) sharedfiles_host_request(peer, msg, len);
+        break;
     case M_FILEREQ:   /* a guest at boot: is its script file the host's? (scriptsync.c) */
         if (cfg.mode == MODE_HOST && peer > 0) scriptsync_host_request(peer, msg, len);
         break;
@@ -1542,6 +1627,7 @@ static int next_event(NetEvent *ev)
 void mp_send(int peer, int reliable, const void *msg, int len) { send_to(peer, reliable, msg, len); }
 int  mp_guest_link_up(void) { return cfg.mode == MODE_GUEST && s_netUp && s_peer[0].connected; }
 int  mp_scripts_line(char *buf, int n) { return cfg.mode == MODE_GUEST && scriptsync_status(buf, n); }
+int  mp_files_line(char *buf, int n) { return cfg.mode == MODE_GUEST && sharedfiles_status(buf, n); }
 
 /* Guest: the host left while this PC played its world. The world was the host's (its saves, its
  * clock), so the guest leaves it too: back to the title as script op 697
@@ -1592,6 +1678,7 @@ static void pump_network(void)
                 mo.type = M_OPTIONS; mo.bits = options_session_bits();
                 send_to(i, 1, &mo, sizeof mo);
             }
+            sharedfiles_host_list(i);   /* before the saves: the guest waits for both */
             if ((pack = pack_host_saves(&n)) != NULL) { send_to(i, 1, pack, n); free(pack); }
             {   /* where the host is (quick join), after the folder */
                 MsgHostState hs;
@@ -2220,8 +2307,9 @@ void mp_init(void)
         cfg.mode = MODE_OFF;
         return;
     }
-    if (!(s_origSHGetFolderPathA = (SHGetFolderPathAFn)hook_import("SHELL32.dll", "SHGetFolderPathA", (void *)storage_hook)))
-        mp_log("storage hook failed; the guest would load its own saves");
+    if (!storage_install()) mp_log("the guest may load its own saves (save folder hooks incomplete)");
+    sharedfiles_init(s_dir, cfg.share_folders, cfg.mode == MODE_GUEST);
+    if (cfg.mode == MODE_GUEST) sharedfiles_install();
     {
         static const uint32_t sites[] = { RVA_ApplySite_BootMainWorld, RVA_ApplySite_LoadDataBuild,
                                           RVA_ApplySite_TitleCharSelect };
