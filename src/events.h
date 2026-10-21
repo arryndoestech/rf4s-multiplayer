@@ -23,10 +23,15 @@
 /* Message types. Clear of proto.h (1..10) and locks.h (16..19). Move them into proto.h if you like. */
 enum { M_EVENT = 20, M_EVENTREPLY, M_EVENTNOTE };
 
-/* MsgEvent.op */
-enum { EV_RELEASE = 0, EV_ACQUIRE = 1 };
-/* MsgEventNote.op */
-enum { EVN_FREE = 0, EVN_BUSY = 1 };
+/* MsgEvent.op. Festival lobby (DESIGN.md section 13, "Festival contests together"): key = EVK_FESTIVAL;
+ * FES_JOIN: this player's Volkanon scene reached op 559, id = room | festival (REG_FESTA) << 16;
+ * FES_LEAVE: it went away before the start; FES_DONE: its contest is over (or a start came too late). */
+enum { EV_RELEASE = 0, EV_ACQUIRE = 1, EV_FES_JOIN = 2, EV_FES_LEAVE = 3, EV_FES_DONE = 4 };
+/* MsgEventNote.op. Festival lobby notes go to every other player (key = EVK_FESTIVAL):
+ * FES_LOBBY: player = the first joiner, id = joined mask | waited-for mask << 4 | room << 8 | seconds left << 24;
+ * FES_GO: id = the mask of players whose contest starts now; FES_REFUSED: player = a contestant, id = the
+ * refused player (the contest already runs). */
+enum { EVN_FREE = 0, EVN_BUSY = 1, EVN_FES_LOBBY = 2, EVN_FES_GO = 3, EVN_FES_REFUSED = 4 };
 
 /* Token keys (MsgEvent.key). A per-scene key is the scene id itself: kind << 28 | bank << 16 | pc,
  * kind 0 global bank, 1 primary bank, 2 map (tail) bank. */
@@ -56,6 +61,9 @@ void events_reset(void);            /* this PC's world unloaded, or the session 
 /* For the overlay: "Player 2 is in an event" while another player holds a token for long enough
  * to be noted; returns 0 (and buf = "") when nobody is. */
 int  events_busy_text(char *buf, int n);
+
+/* mp.c: the room player i is in (-1 when unknown); the host's festival lobby counts who is on its map */
+int  mp_player_room(int i);
 
 /* Provided elsewhere (hud). If nothing defines it, events.c falls back to the game's instant
  * message (Toast_SpawnInstantMessage) through a linker alternate name. */

@@ -2108,6 +2108,16 @@ static int peer_on_my_map(int i)
     return s_peer[i].room == RF4V(uint16_t, RVA_g_currentRoomId) && s_peer[i].place == monsters_place_key();
 }
 
+/* events.c (festival lobby, host): the room player i is in, -1 when unknown (not in the world, stale, not synced) */
+int mp_player_room(int i)
+{
+    if (i == s_me) return world_ready() && !(RF4V(uint32_t, RVA_g_globalGameStateFlags) & 0x401000u) ? (int)RF4V(uint16_t, RVA_g_currentRoomId) : -1;
+    if (i < 0 || i >= MAX_PEERS || !s_peer[i].lastState) return -1;
+    if (GetTickCount() - s_peer[i].lastState > 2000 || !(s_peer[i].flags & PF_IN_WORLD)) return -1;
+    if (cfg.mode == MODE_HOST ? !s_peer[i].synced : !s_guestSynced) return -1;
+    return s_peer[i].room;
+}
+
 int mp_map_authority(void)
 {
     int i;

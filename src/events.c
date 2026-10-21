@@ -12,6 +12,7 @@
 
 /* monsters.c (v4): is another player's boss fight running on this PC's place? (1 / 2 yes, 3 the authority here already won it and stayed, 0 no, -1 unknown yet) */
 int monsters_boss_fight_state(void);
+int mp_player_index(void);   /* mp.c */
 
 /* hud_toast may not exist yet: without a definition the linker uses the fallback below. */
 #pragma comment(linker, "/alternatename:hud_toast=events_toast_fallback")
@@ -122,6 +123,7 @@ enum { RQ_IDLE, RQ_WAIT, RQ_DONE };
 typedef struct {
     uint32_t id, key;
     int      policy, hostOnly, box;   /* box: a type 3 walk-in box scene */
+    int      lobby;                   /* an NPC scene whose only gated op is 559 (Volkanon's festival talk) */
     int      kind, bank, pc;
     const char *why;
 } EvClass;
@@ -148,6 +150,22 @@ static struct { int on; uint8_t *vm; uint8_t *slot; uint32_t pc; EvClass c; uint
 static int      s_skipTest;      /* RF4MP_TEST_INTRO_SKIP=1: every map-entry scene that spawns event actors runs skipped */
 #define BHOLD_MAX 120            /* frames a boss-room intro waits for monsters.c to know whether a fight runs */
 
+/* festival lobby (DESIGN.md section 13, "Festival contests together") */
+enum { FS_IDLE, FS_WAIT, FS_RUN };
+static struct {
+    int      state;
+    uint8_t *armVm; int armBank;          /* a Volkanon scene started here (gate): its op 559 joins the lobby */
+    uint8_t *vm; int bank;                /* FS_WAIT: the scene held at op 559 */
+    uint32_t t, toastAt, overSince;
+    int      go, refused, holder, seen;
+    uint8_t  joined, need, secs; uint16_t room; int first; uint32_t noteAt;   /* the last FES_LOBBY note */
+} s_fes;
+static int  s_fesOk;                      /* op 559's slot is ours: the lobby is on */
+static void fes_on_note(int op, int player, uint32_t id);
+enum { LB_IDLE, LB_OPEN, LB_RUN };
+/* host only: the lobby. joined = players held at op 559, need = players on the lobby's room, run = started */
+static struct { int state; uint16_t room; int festa; uint8_t joined, need, run; uint32_t openedAt, runAt, noteAt; } s_lob;
+
 /* host only */
 static struct { uint32_t key, id; int owner; uint32_t since; int noted; int relBy; uint32_t relAt; int used; } s_tok[MAX_TOK];
 static struct { int peer; MsgEventReply r; uint32_t at; int used; } s_replies[8];
@@ -156,6 +174,7 @@ static struct { int peer; MsgEventReply r; uint32_t at; int used; } s_replies[8]
 #define TB_STORY 1
 #define TB_SUBEV 2
 #define TB_SCENE 4
+#define TB_FESTA 8                       /* busy=festlobby: player 4 stands on the festival lobby's map and never joins */
 static int      s_testBusy;              /* TB_* mask */
 static uint32_t s_testKey;               /* busy=0x... : this exact key */
 static uint32_t s_testFrames, s_testDelay, s_testStart;
@@ -372,7 +391,13 @@ static int classify(const uint8_t *vm, EvClass *c)
     if (c->policy == POL_NONE && (c->kind == 1 || c->kind == 2)) {
         /* an NPC / map scene the bank rule lets through: look at what it does */
         int f = scene_flags(slot, c->id, (uint32_t)c->pc);
-        if (f & SC_FESTIVAL) { c->key = EVK_FESTIVAL; c->policy = POL_REFUSE; c->why = "festival contest start"; }
+        if (f & SC_FESTIVAL) {
+            c->key = EVK_FESTIVAL; c->policy = POL_REFUSE; c->why = "festival contest start";
+            /* Volkanon's FestivalTalkDuring scenes (primary bank 3, type 24, festivals 1..7): no token at the
+             * start, the festival lobby holds them at op 559 instead. The map-bank ones (trophy-room replays
+             * in bank 70, the debug menus in 4 / 44) fade the screen before op 559 and keep the token. */
+            c->lobby = s_fesOk && c->kind == 1 && f == SC_FESTIVAL;
+        }
         else if (f & SC_SUBEV) {
             int b = read_flag(GF_REG_SUBEV_NOW, 9);
             if (!b) b = read_flag(GF_REG_SUBEV_RSV, 9);
@@ -429,6 +454,12 @@ static int host_acquire(int player, uint32_t key, uint32_t id, int *holder, uint
     int i;
     *holder = -1; *delay = 0;
     if (test_holds(key)) { *holder = 3; return 0; }
+    if (key == EVK_FESTIVAL && s_lob.state != LB_IDLE) {   /* a replay or debug contest while the lobby's contest is on */
+        uint8_t m = s_lob.state == LB_RUN ? s_lob.run : s_lob.joined;
+        for (i = 0; i < 4 && !(m & (1u << i)); i++) {}
+        *holder = i < 4 ? i : -1;
+        return 0;
+    }
     if ((i = tok_find(key, 1)) < 0) { mp_log("events: token table full; %08X granted untracked", key); return 1; }
     if (s_tok[i].owner >= 0 && s_tok[i].owner != player) { *holder = s_tok[i].owner; return 0; }
     if (s_tok[i].owner < 0) {
@@ -665,6 +696,314 @@ static int boss_intro(uint8_t *vm, const EvClass *c)
     return (c->policy == POL_DEFER || c->box) && slot && (scene_flags(slot, c->id, (uint32_t)c->pc) & SC_SPAWN);
 }
 
+/* ------------------------------------------------------------------ festival contests together
+ *
+ * Volkanon's FestivalTalkDuring scenes (primary bank 3, type 24, festivals 1..7) end in EndDialogue +
+ * op 559 StartFestivalContest (Script_VMOp_SpawnFestivalSceneEvent +0x2191E0): it spawns the contest task
+ * (SceneEvent_TickLifecycleStateMachine +0x1DC540, subtype 1..7 = ONI/EAT/MOKO/MATO/YUKI/QUIZ/PET) on this
+ * PC, which builds its rivals from this PC's villagers (Scene_BuildNpcRoster, the gameplay RNG) and runs
+ * the contest map scenes (map bank 48, type 24 rules / quiz rounds, type 25 results and prize). So each
+ * PC runs its own contest; what the players share is the moment it starts. The lobby: a Volkanon scene
+ * runs without a token; at its op 559 this PC joins the host's lobby and the op answers "not done" (1:
+ * Script_VMStep keeps the VM on that statement in state 3 and calls it again next frame) until the host
+ * says go: when every player on that map has joined, or 60 s after the first joined. A player who reaches
+ * op 559 while that contest runs is refused (the op is skipped; the scene's RET follows). */
+#define FES_OP                     559
+#define RVA_Op559_SpawnFestival    0x2191E0   /* Script_VMOp_SpawnFestivalSceneEvent */
+#define RVA_FesResolvePhase        0x221400   /* NpcActionEntry_ResolveForFestivalPhase(out, ctx, slot, subtype) */
+#define SITE_FesResolvePhase       0x1F0561   /* NpcAi_PerFrameTick: the contest's phase scene, type 23 + REG_FES_STATUS */
+#define SITE_FesReadStatus         0x1F0592   /* NpcAi_PerFrameTick: REG_FES_STATUS == 2 -> the held item is used up */
+#define RVA_FesScenePending        0xE3CBB5   /* byte: the contest asks for its next phase scene (subtype) */
+#define SCENE_FES_MODE             533        /* contest work (= g_currentScene): bit 3 game-only (trophy-room replay),
+                                                 high nibble the phase (1 at state 1, 2 at state 4) */
+#define GF_REG_FESTA               1196       /* 5 bits: today's festival */
+#define GF_REG_FES_STATUS          1231       /* 2 bits: festival phase */
+#define LOBBY_MAX        (60 * 60)            /* host: the contest starts at the latest this long after the first joiner */
+#define LOBBY_GUEST_MAX  (LOBBY_MAX + 20 * 60) /* a joiner with no start from the host runs anyway (fail open) */
+#define LOBBY_NOTE       60                   /* host: lobby notes this often */
+#define FES_RUN_MAX      (20 * 60 * 60)       /* host: a contest nobody reported done is forgotten */
+#define FES_NOSCENE      600                  /* the contest task never came up: over */
+#define FES_TOAST        240
+
+static OpFn s_op559Orig;
+typedef char (__fastcall *PhaseFn)(uint32_t *out, void *base, unsigned int slot, int sub);
+
+static int bitcount(uint8_t m) { int n = 0; while (m) { n += m & 1; m >>= 1; } return n; }
+static int lowest(uint8_t m)   { int i; for (i = 0; i < 4; i++) if (m & (1u << i)) return i; return -1; }
+
+static void fes_toast(const char *msg)
+{
+    mp_log("events: %s", msg);
+    if (s_toastOn) hud_toast(msg);
+}
+
+/* ---- host: the lobby */
+
+static void lobby_send_to(int p, int op, int player, uint32_t id)
+{
+    MsgEventNote m;
+    if (p == 0) { fes_on_note(op, player, id); return; }   /* the host's own player */
+    m.type = M_EVENTNOTE; m.op = (uint8_t)op; m.player = (uint8_t)player; m.key = EVK_FESTIVAL; m.id = id;
+    mp_lock_send(p, &m, sizeof m);
+}
+static void lobby_send(int op, int player, uint32_t id)
+{
+    int i;
+    for (i = 0; i < 4; i++) lobby_send_to(i, op, player, id);
+}
+
+static uint8_t lobby_need(void)
+{
+    uint8_t m = s_lob.joined;
+    int i;
+    for (i = 0; i < 4; i++) if (mp_player_room(i) == (int)s_lob.room) m |= (uint8_t)(1u << i);
+    if ((s_testBusy & TB_FESTA) && s_testArmed == 1) m |= 8;   /* test: player 4 is there and never joins */
+    return m;
+}
+
+static void lobby_note(void)
+{
+    uint32_t gone = now() - s_lob.openedAt, left = gone >= LOBBY_MAX ? 0 : (LOBBY_MAX - gone + 59) / 60;
+    if (left > 255) left = 255;
+    s_lob.noteAt = now() | 1;
+    lobby_send(EVN_FES_LOBBY, lowest(s_lob.joined), (uint32_t)s_lob.joined | (uint32_t)s_lob.need << 4
+               | (uint32_t)s_lob.room << 8 | left << 24);
+}
+
+static void lobby_go(const char *why)
+{
+    s_lob.state = LB_RUN; s_lob.run = s_lob.joined; s_lob.runAt = now();
+    mp_log("events: festival %d contest starts for players mask %X (%s; waited for mask %X)", s_lob.festa,
+           s_lob.run, why, s_lob.need);
+    lobby_send(EVN_FES_GO, lowest(s_lob.run), s_lob.run);
+}
+
+/* player p's Volkanon scene reached op 559 on `room`. 1 = in the lobby (or its contest already started),
+ * 0 = refused (*holder: a contestant, or the player running a trophy-room replay) */
+static int host_fes_join(int p, uint16_t room, int festa, int *holder)
+{
+    uint8_t bit = (uint8_t)(1u << p);
+    int t = tok_find(EVK_FESTIVAL, 0);
+    *holder = -1;
+    if (t >= 0 && s_tok[t].owner >= 0 && s_tok[t].owner != p) { *holder = s_tok[t].owner; return 0; }
+    if ((s_testBusy & TB_STORY) && s_testArmed == 1) { *holder = 3; return 0; }   /* busy=story holds the festival too */
+    if (s_lob.state == LB_RUN) {
+        if (s_lob.run & bit) { lobby_send_to(p, EVN_FES_GO, lowest(s_lob.run), bit); return 1; }
+        *holder = lowest(s_lob.run);
+        return 0;
+    }
+    if (s_lob.state == LB_IDLE) {
+        memset(&s_lob, 0, sizeof s_lob);
+        s_lob.state = LB_OPEN; s_lob.room = room; s_lob.festa = festa; s_lob.openedAt = now();
+        mp_log("events: festival %d lobby opened by player %d on room %u", festa, p + 1, room);
+    } else if (room != s_lob.room) {
+        mp_log("events: player %d joins the festival lobby from room %u (the lobby is on room %u)", p + 1, room, s_lob.room);
+    }
+    s_lob.joined |= bit;
+    s_lob.noteAt = 0;   /* a note goes out with the next tick */
+    return 1;
+}
+
+/* player p left the lobby before the start, or its contest is over */
+static void host_fes_leave(int p)
+{
+    uint8_t bit = (uint8_t)(1u << p);
+    if (s_lob.state == LB_OPEN && (s_lob.joined & bit)) {
+        s_lob.joined &= (uint8_t)~bit;
+        s_lob.noteAt = 0;
+        if (!s_lob.joined) { mp_log("events: festival lobby closed (nobody waits)"); s_lob.state = LB_IDLE; }
+    } else if (s_lob.state == LB_RUN && (s_lob.run & bit)) {
+        s_lob.run &= (uint8_t)~bit;
+        mp_log("events: player %d's festival contest is over", p + 1);
+        if (!s_lob.run) { mp_log("events: festival contest over for everyone"); s_lob.state = LB_IDLE; }
+    }
+}
+
+static void tick_lobby(void)
+{
+    if (s_lob.state == LB_OPEN) {
+        s_lob.need = lobby_need();
+        if (!(s_lob.need & ~s_lob.joined)) { lobby_go("everyone on the map joined"); return; }
+        if (elapsed(s_lob.openedAt, LOBBY_MAX)) { lobby_go("waited 60 s"); return; }
+        if (!s_lob.noteAt || elapsed(s_lob.noteAt, LOBBY_NOTE)) lobby_note();
+    } else if (s_lob.state == LB_RUN && elapsed(s_lob.runAt, FES_RUN_MAX)) {
+        mp_log("events: festival contest of mask %X never reported done; forgotten", s_lob.run);
+        s_lob.state = LB_IDLE;
+    }
+}
+
+/* ---- this PC */
+
+static void fes_send(int op)
+{
+    uint16_t room = RF4V(uint16_t, RVA_g_currentRoomId);
+    int festa = read_flag(GF_REG_FESTA, 5);
+    if (mp_is_host()) {
+        int h;
+        if (op != EV_FES_JOIN) host_fes_leave(0);
+        else if (!host_fes_join(0, room, festa, &h)) fes_on_note(EVN_FES_REFUSED, h, (uint32_t)mp_player_index());
+    } else {
+        MsgEvent m;
+        m.type = M_EVENT; m.seq = 0; m.op = (uint8_t)op; m.key = EVK_FESTIVAL; m.id = (uint32_t)room | (uint32_t)festa << 16;
+        mp_lock_send(0, &m, sizeof m);
+    }
+}
+
+static void fes_wait_toast(int force)
+{
+    char b[128];
+    if (!force && s_fes.toastAt && !elapsed(s_fes.toastAt, FES_TOAST)) return;
+    s_fes.toastAt = now() | 1;
+    if (s_fes.noteAt) snprintf(b, sizeof b, "Waiting for the other players: talk to Volkanon to join (%d/%d, %us)",
+                               bitcount(s_fes.joined), bitcount(s_fes.need), (unsigned)s_fes.secs);
+    else snprintf(b, sizeof b, "Waiting for the other players: talk to Volkanon to join");
+    fes_toast(b);
+}
+
+/* a lobby note from the host (or, on the host, from its own lobby) */
+static void fes_on_note(int op, int player, uint32_t id)
+{
+    uint8_t me = (uint8_t)(1u << (mp_player_index() & 3));
+    char b[128];
+    if (op == EVN_FES_LOBBY) {
+        int changed = bitcount((uint8_t)(id & 15)) != bitcount(s_fes.joined) || bitcount((uint8_t)((id >> 4) & 15)) != bitcount(s_fes.need);
+        s_fes.joined = (uint8_t)(id & 15); s_fes.need = (uint8_t)((id >> 4) & 15);
+        s_fes.room = (uint16_t)(id >> 8); s_fes.secs = (uint8_t)(id >> 24); s_fes.first = player; s_fes.noteAt = now() | 1;
+        if (s_fes.state == FS_WAIT) fes_wait_toast(changed);
+        else if (s_fes.state == FS_IDLE && !(s_fes.joined & me) && (s_fes.need & me)
+                 && s_fes.room == RF4V(uint16_t, RVA_g_currentRoomId) && (!s_fes.toastAt || elapsed(s_fes.toastAt, 2 * FES_TOAST))) {
+            s_fes.toastAt = now() | 1;
+            snprintf(b, sizeof b, "Player %d is waiting for the festival contest: talk to Volkanon to join (%d/%d, %us)",
+                     player + 1, bitcount(s_fes.joined), bitcount(s_fes.need), (unsigned)s_fes.secs);
+            fes_toast(b);
+        }
+    } else if (op == EVN_FES_GO) {
+        if (!(id & me)) return;
+        if (s_fes.state == FS_WAIT) s_fes.go = 1;
+        else if (s_fes.state != FS_RUN) fes_send(EV_FES_DONE);   /* no longer waiting: not a contestant */
+    } else if (op == EVN_FES_REFUSED) {
+        if ((int)id == mp_player_index() && s_fes.state == FS_WAIT) { s_fes.refused = 1; s_fes.holder = player; }
+    }
+}
+
+static void fes_begin_run(void)
+{
+    s_fes.state = FS_RUN; s_fes.t = now(); s_fes.seen = 0; s_fes.overSince = 0;
+}
+
+/* script op 559 (slot of g_sceneActionHandlerTable): the lobby's hold. Returns 1 = not done yet */
+static char __fastcall fes_op559(void *ctx, uint8_t *vm)
+{
+    if (s_fes.state == FS_WAIT && vm == s_fes.vm) {
+        char b[96];
+        if (s_fes.refused) {
+            s_fes.state = FS_IDLE;
+            if (s_fes.holder >= 0 && s_fes.holder < 4) snprintf(b, sizeof b, "The contest has already started (Player %d is in it).", s_fes.holder + 1);
+            else snprintf(b, sizeof b, "The contest has already started.");
+            fes_toast(b);
+            return 0;   /* skipped: the talk ends with its RET */
+        }
+        if (s_fes.go || !others() || elapsed(s_fes.t, LOBBY_GUEST_MAX)) {
+            if (s_fes.go) fes_toast(bitcount(s_fes.joined) > 1 ? "The contest starts for everyone!" : "The contest starts!");
+            else mp_log("events: festival lobby: %s; the contest starts here", others() ? "no start from the host" : "the session ended");
+            fes_begin_run();
+            return s_op559Orig(ctx, vm);
+        }
+        fes_wait_toast(0);
+        return 1;
+    }
+    if (vm && vm == s_fes.armVm && s_fes.state == FS_IDLE && others()) {
+        const uint8_t *slot = *(uint8_t *const *)(vm + VM_BANK);
+        s_fes.armVm = NULL;
+        if (slot && *(const int32_t *)(slot + SLOT_KIND) == 1 && *(const int32_t *)(slot + SLOT_INDEX) == s_fes.armBank) {
+            s_fes.state = FS_WAIT; s_fes.vm = vm; s_fes.bank = s_fes.armBank; s_fes.t = now();
+            s_fes.go = 0; s_fes.refused = 0; s_fes.holder = -1; s_fes.toastAt = 0; s_fes.noteAt = 0;
+            mp_log("events: festival contest: joining the lobby (room %u)", RF4V(uint16_t, RVA_g_currentRoomId));
+            fes_send(EV_FES_JOIN);
+            fes_wait_toast(1);
+            return 1;
+        }
+    }
+    return s_op559Orig(ctx, vm);
+}
+
+/* The contest's own phase (1 during, 2 after) while a contest (not a trophy-room replay) runs here with
+ * other players in the session; 0 otherwise. NpcAi_PerFrameTick picks the contest's phase scene by the
+ * shared REG_FES_STATUS (type 23 + status); another player's contest ending first set it to 2 here, and
+ * this PC's next quiz / monster-contest round would have started the results scene (and its prize) early.
+ * The game itself uses this phase for replays (game-only mode, bit 3). */
+static int fes_own_phase(void)
+{
+    uint8_t *scene;
+    int p;
+    if (!others() || !(scene = RF4V(uint8_t *, RVA_g_currentScene)) || (scene[SCENE_FES_MODE] & 8)) return 0;
+    p = scene[SCENE_FES_MODE] >> 4;
+    return (p == 1 || p == 2) ? p : 0;
+}
+
+static char __fastcall fes_phase_hook(uint32_t *out, void *base, unsigned int slot, int sub)
+{
+    uint8_t *scene, save;
+    char r;
+    if (!fes_own_phase()) return ((PhaseFn)RF4(RVA_FesResolvePhase))(out, base, slot, sub);
+    scene = RF4V(uint8_t *, RVA_g_currentScene);
+    save = scene[SCENE_FES_MODE];
+    scene[SCENE_FES_MODE] = (uint8_t)(save | 8);   /* for this call only: the resolver reads the contest's phase */
+    r = ((PhaseFn)RF4(RVA_FesResolvePhase))(out, base, slot, sub);
+    scene[SCENE_FES_MODE] = save;
+    return r;
+}
+
+static char __fastcall fes_status_hook(int *out, char sel, int bit, int width)
+{
+    int p = fes_own_phase();
+    if (p && out && !sel && bit == GF_REG_FES_STATUS && width == 2) { *out = p; return 1; }
+    return ((ReadFieldFn)RF4(RVA_GameFlags_ReadField))(out, sel, bit, width);
+}
+
+/* the contest's phase scenes (map bank, type 24 FestivalTalkDuring / 25 FestivalTalkAfter) */
+static int fes_phase_scene(uint8_t *vm, const EvClass *c)
+{
+    const uint8_t *slot = *(uint8_t *const *)(vm + VM_BANK);
+    return c->kind == 2 && slot && (bank_has(slot, 24, (uint32_t)c->pc, NULL) || bank_has(slot, 25, (uint32_t)c->pc, NULL));
+}
+
+static void tick_fes(void)
+{
+    if (s_fes.state == FS_WAIT) {
+        uint8_t *vm = s_fes.vm, *slot = vm ? *(uint8_t **)(vm + VM_BANK) : NULL;
+        if (!vm || vm_state(vm) != 3 || !slot || *(int32_t *)(slot + SLOT_INDEX) != s_fes.bank || *(int32_t *)(slot + SLOT_KIND) != 1) {
+            mp_log("events: festival lobby: the waiting scene went away");
+            s_fes.state = FS_IDLE;
+            if (others()) fes_send(EV_FES_LEAVE);
+        }
+    } else if (s_fes.state == FS_RUN) {
+        uint8_t *vm = *(uint8_t **)(ctx_block() + CTX_VM);
+        if (RF4V(void *, RVA_g_currentScene)) { s_fes.seen = 1; s_fes.overSince = 0; return; }
+        if ((s_fes.seen && (!vm || vm_state(vm) == 1 || vm_state(vm) == 5) && !RF4V(uint8_t, RVA_FesScenePending))
+            || (!s_fes.seen && elapsed(s_fes.t, FES_NOSCENE))) {
+            if (!s_fes.overSince) { s_fes.overSince = now() | 1; return; }
+            if (!elapsed(s_fes.overSince, RELEASE_DELAY)) return;
+            mp_log("events: festival contest over here");
+            s_fes.state = FS_IDLE;
+            if (others()) fes_send(EV_FES_DONE);
+        } else s_fes.overSince = 0;
+    }
+}
+
+static void fes_install(void)
+{
+    uint64_t expect = (uint64_t)(g_base + RVA_Op559_SpawnFestival), with = (uint64_t)fes_op559;
+    int n;
+    s_op559Orig = (OpFn)(g_base + RVA_Op559_SpawnFestival);
+    s_fesOk = patch_bytes(RVA_SceneActionTable + 8u * FES_OP, (const uint8_t *)&expect, (const uint8_t *)&with, 8,
+                          "script op 559 (festival lobby)");
+    n = hook_call(SITE_FesResolvePhase, RVA_FesResolvePhase, (void *)fes_phase_hook)
+      + hook_call(SITE_FesReadStatus, RVA_GameFlags_ReadField, (void *)fes_status_hook);
+    if (!s_fesOk) mp_log("events: op 559 not hooked; festival contests stay one player at a time");
+    if (n != 2) mp_log("events: festival phase hooks %d/2", n);
+}
+
 /* ------------------------------------------------------------------ the gate */
 
 static void defer_scene(const EvClass *c)
@@ -685,7 +1024,6 @@ static void defer_scene(const EvClass *c)
  * event-starting call sites, so nothing starts and the player moves freely; it answers normally once
  * that player's FREE note arrives (or 10 s after a refusal when no note says so). */
 #define RVA_NpcAi_CheckSpecialEventCondition 0x1FEAB0
-int mp_player_index(void);   /* mp.c */
 static const uint32_t k_storySites[] = {
     0x1EEC01,   /* Map_OnEnter_QueueMapEvents */
     0x1F2E72,   /* NpcAi_TickEventPriorityCascade */
@@ -745,6 +1083,7 @@ static int gate(uint8_t *vm, int site)
     if (s_park.on && s_park.vm == vm) s_park.on = 0;   /* the parked scene was replaced */
     if (s_bhold.on && s_bhold.vm == vm) s_bhold.on = 0;
     if (s_skip.on && s_skip.vm == vm) s_skip.on = 0;   /* the skipped scene is over: a new one starts */
+    if (s_fes.armVm == vm) s_fes.armVm = NULL;         /* the Volkanon scene that could join the lobby is over */
     if (!others() && !s_trace && !s_skipTest) return V_RUN;
     if (!classify(vm, &c)) {
         if (s_trace) mp_log("events: %s scene kind %d bank %d pc 0x%04X: ungated", site ? "start" : "kick", c.kind, c.bank, c.pc);
@@ -765,6 +1104,16 @@ static int gate(uint8_t *vm, int site)
         }
     }
     if (!others()) return V_RUN;
+    if (c.lobby) {   /* Volkanon's festival talk: no token; its op 559 joins the festival lobby */
+        s_fes.armVm = vm; s_fes.armBank = c.bank;
+        return V_RUN;
+    }
+    /* this PC's own contest (started from the lobby): its rules, rounds and results scenes run here
+     * whoever else runs theirs (each player's results scene gives that player's prize) */
+    if (s_fes.state == FS_RUN && fes_phase_scene(vm, &c)) {
+        if (s_trace) mp_log("events: scene %08X is this PC's festival contest scene: runs", c.id);
+        return V_RUN;
+    }
     if (c.hostOnly && !mp_is_host()) {
         mp_log("events: %s is the host's (town-event morning scene); skipped here", key_name(c.id, k, sizeof k));
         return V_DENY;
@@ -1014,7 +1363,15 @@ int events_on_message(int peer, const uint8_t *msg, int len)
         if (mp_is_host() && peer > 0 && len >= (int)sizeof(MsgEvent)) {
             const MsgEvent *m = (const MsgEvent *)msg;
             if (m->op == EV_RELEASE) host_release(peer, m->key);
-            else {
+            else if (m->op == EV_FES_JOIN) {
+                int h;
+                if (peer < 4 && !host_fes_join(peer, (uint16_t)(m->id & 0xFFFF), (int)(m->id >> 16), &h)) {
+                    mp_log("events: player %d's festival contest refused (player %d's runs)", peer + 1, h + 1);
+                    lobby_send_to(peer, EVN_FES_REFUSED, h, (uint32_t)peer);
+                }
+            } else if (m->op == EV_FES_LEAVE || m->op == EV_FES_DONE) {
+                if (peer < 4) host_fes_leave(peer);
+            } else {
                 int h; uint32_t d;
                 int g = host_acquire(peer, m->key, m->id, &h, &d);
                 host_send_reply(peer, m->seq, m->key, g, h, g ? d : 0);
@@ -1031,6 +1388,10 @@ int events_on_message(int peer, const uint8_t *msg, int len)
         if (!mp_is_host() && len >= (int)sizeof(MsgEventNote)) {
             const MsgEventNote *n = (const MsgEventNote *)msg;
             char k[64];
+            if (n->op == EVN_FES_LOBBY || n->op == EVN_FES_GO || n->op == EVN_FES_REFUSED) {
+                fes_on_note(n->op, n->player, n->id);
+                return 1;
+            }
             if (n->player < 4) {
                 if (n->key == EVK_STORY && n->player != (uint8_t)mp_player_index()) story_note(n->op == EVN_BUSY);
                 if (n->op == EVN_BUSY) {
@@ -1062,7 +1423,8 @@ void events_tick(void)
     tick_park();
     tick_running();
     tick_defer();
-    if (mp_is_host()) tick_host();
+    tick_fes();
+    if (mp_is_host()) { tick_host(); tick_lobby(); }
 }
 
 void events_player_left(int peer)
@@ -1076,6 +1438,7 @@ void events_player_left(int peer)
             host_release(peer, s_tok[i].key);
         }
     for (i = 0; i < 8; i++) if (s_replies[i].used && s_replies[i].peer == peer) s_replies[i].used = 0;
+    if (peer < 4) host_fes_leave(peer);   /* the lobby no longer waits for it (nor its contest) */
     s_busyMask &= (uint8_t)~(1u << peer);
 }
 
@@ -1093,6 +1456,8 @@ void events_reset(void)
     memset(s_replies, 0, sizeof s_replies);
     memset(&s_selfReply, 0, sizeof s_selfReply);
     memset(s_scanCache, 0, sizeof s_scanCache);   /* banks may have been hot-reloaded */
+    memset(&s_fes, 0, sizeof s_fes);   /* a scene still held at op 559 starts its contest at its next step */
+    memset(&s_lob, 0, sizeof s_lob);
     s_busyMask = 0;
     if (s_testArmed == 1) s_testArmed = 0;   /* re-arm the pretend holder for the next world */
 }
@@ -1101,6 +1466,10 @@ int events_busy_text(char *buf, int n)
 {
     int p;
     if (n > 0) buf[0] = 0;
+    if (s_fes.state == FS_WAIT) {
+        if (n > 0) snprintf(buf, n, "Waiting for players to join the festival contest (%d/%d)", bitcount(s_fes.joined), bitcount(s_fes.need));
+        return 1;
+    }
     for (p = 0; p < 4; p++) if (s_busyMask & (1u << p)) {
         if (n > 0) snprintf(buf, n, "Player %d is in an event", p + 1);
         return 1;
@@ -1123,6 +1492,7 @@ static void read_test_knobs(void)
             if (strstr(v, "story")) s_testBusy |= TB_STORY;
             if (strstr(v, "subev")) s_testBusy |= TB_SUBEV;
             if (strstr(v, "scene")) s_testBusy |= TB_SCENE;
+            if (strstr(v, "festlobby")) s_testBusy |= TB_FESTA;
             if (strstr(v, "all"))   s_testBusy |= TB_STORY | TB_SUBEV | TB_SCENE;
         }
     }
@@ -1146,6 +1516,7 @@ void events_install(void)
     for (ok = 0, i = 0; i < N_START; i++) ok += hook_call(k_startSites[i], RVA_NpcAi_StartEventScriptAtPc, (void *)start_hook);
     if (ok != N_START) mp_log("events: scene start hooks %d/%d", ok, N_START);
     skip_install();
+    fes_install();
     for (ok = 0, i = 0; i < (int)(sizeof k_storySites / sizeof k_storySites[0]); i++)
         ok += hook_call(k_storySites[i], RVA_NpcAi_CheckSpecialEventCondition, (void *)story_check_hook);
     if (ok != (int)(sizeof k_storySites / sizeof k_storySites[0])) mp_log("events: story check hooks %d/%d", ok, (int)(sizeof k_storySites / sizeof k_storySites[0]));
