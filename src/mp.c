@@ -49,6 +49,7 @@
 int  chests_install(void);   /* chests.c */
 void chests_tick(void);
 void chests_on_message(int from, const uint8_t *msg, int len);
+#include "requests.h"
 #include "version.h"
 
 uint8_t *g_base;
@@ -1643,6 +1644,9 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             chests_on_message(from, msg, len);
         }
         break;
+    case M_ORDER:   /* requests.c: a guest's Prince Point order the host applies (host-only state) */
+        if (cfg.mode == MODE_HOST && s_peer[peer].synced) requests_on_message(peer, msg, len);
+        break;
     case M_PVP_NUMBERS:
         if (len >= (int)sizeof(MsgPvpNumbers)) {
             int from = cfg.mode == MODE_HOST ? peer : msg[1], i;
@@ -2600,6 +2604,7 @@ void mp_init(void)
     barnsync_install();
     if (!grounditems_install()) mp_log("shared ground items disabled");
     chests_install();
+    requests_install();
     charmodel_install();
     sleep_install();
     mp_log("hooks installed");

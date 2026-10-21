@@ -397,6 +397,9 @@ int  monsters_boss_fight_state(void);
  * fading, no world, echo test), 1 = authority, 2 = mirror; *stream_from = the player index a mirror
  * follows (-1 otherwise). */
 int  monsters_place_role(int *stream_from);
+/* requests.c: 1 = the actor is one of this PC's mirrors (its entry lives until the actor's destroy, so
+ * this also holds inside the defeat cleanup of a killed mirror) */
+int  monsters_is_mirror_actor(const void *actor);
 /* monspawn.c, every tick: on a mirror, a plain mirror of a scene's monster (MSF_EVENT) gives way to
  * this PC's own copy (monspawn_own_event_monsters) once one exists and no scene runs here. */
 void monsters_event_tick(void);

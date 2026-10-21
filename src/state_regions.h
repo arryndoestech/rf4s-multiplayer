@@ -236,7 +236,14 @@ static const ss_region_t g_state_regions[] = {
     /* PrincePointMenuState_t (+0xE9AC08, file +0x20710): +0 prince points, +4 tourists (counters,
      * concurrently earned/spent), +8 rank, +9 daily counter, +0xC license bits, rest */
     SSR_DIRECT("prince_points", 0xE9AC08, 8, SS_SUM, 4, SSF_CLAMP0),
-    SSR_DIRECT("prince_state",  0xE9AC10, 24, SS_HOST_WINS, 0, 0),
+    /* +8 rank, +0xC unlocks (orders' unlock and toggle bits; bit 20 new Shop Box record, bit 21 town
+     * events paused), +0x10.. Shop Box today / record, wake-up call, enemy-level adjust. The unlocks
+     * dword is a bitfield that two players' orders can change in one window (Effects_DispatchById
+     * +0x1EA3C0 ORs or toggles one bit per order): merged per bit (commerce, 2026-10-21; host-wins
+     * bytes kept only one of two orders whose bits share a byte, both paid). */
+    SSR_DIRECT("prince_rank",    0xE9AC10, 4,  SS_HOST_WINS, 0, 0),
+    SSR_DIRECT("prince_unlocks", 0xE9AC14, 4,  SS_BITS, 0, 0),
+    SSR_DIRECT("prince_state",   0xE9AC18, 16, SS_HOST_WINS, 0, 0),
     /* g_effectAppliedBits (+0xE9AC28, 4 x u32, file +0x20730): party-join bits, festival
      * scheduled bitmap, effect-29 grants (Airship License), festivals ever ordered */
     SSR_DIRECT("effect_bits", 0xE9AC28, 16, SS_BITS, 0, 0),
@@ -283,6 +290,24 @@ static const ss_region_t g_state_regions[] = {
 
     /* ---- difficulty (k_gsfOwn above): one player's choice is everyone's (2026-10-21) ---- */
     { "difficulty", 0xE94F6C, 0, SS_BITS, 0, 0, 0, 1, 0, 0, 4, 1, 0, 4, 0, 0, k_gsfOwn },
+
+    /* ---- shops (task "commerce", 2026-10-21) ---- */
+    /* g_playTimeSeconds (+0xE94F28, u32): the seed of every shop's daily random stock. rf4ShowcaseTask_Build
+     * (+0x60EC0) seeds Shop_RollRandomInventory (+0x3B180) with the open shop's id
+     * (g_pendingInteractionSubId, op 376) plus this value; Day_OnAdvance (+0x85AF9) and appInit (+0x891B0)
+     * set it to PlayTime_GetSeconds (+0x3C2800), seconds since this PC's engine started, so each PC
+     * showed different random pages. Its only reader is Game_GetPlayTimeSeconds (+0x3B170, the shop's
+     * callback); it is not saved. Host-only: the host's day start is the world's. */
+    SSR_DIRECT("shop_seed", 0xE94F28, 4, SS_HOST_WINS, 0, SSF_HOST_ONLY),
+    /* The day's visitor offer (+0xE9B190..+0xE9B19A: offer item of category 0 and 52, wanted item, its
+     * villager, price tier, alternative item, quantity), not saved: Daily_RollRandomVisitor (+0x1ECA80)
+     * rolls it with the gameplay RNG in Day_OnAdvance_EventChecks (host) and in Schedule_RefreshKeyNpcs
+     * at every load (each PC its own). Read by op 534 GetDailyVisitor (+0x2186F0): the Request Box's
+     * daily "Ship: X" / "X needs Y x N" requests (bank 210). Host-only, as the host's daily roll. */
+    SSR_DIRECT("daily_visitor", 0xE9B190, 11, SS_HOST_WINS, 0, SSF_HOST_ONLY),
+    /* +0xE9B19B: which of those daily requests are still open; set by the roll, cleared by
+     * Quest_OnComplete (+0x218060, records 99..102) and op 534 on the PC that runs the scene */
+    SSR_DIRECT("daily_visitor_bits", 0xE9B19B, 1, SS_BITS, 0, 0),
 };
 
 #define STATE_REGION_COUNT ((int)(sizeof g_state_regions / sizeof g_state_regions[0]))

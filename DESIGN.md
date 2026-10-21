@@ -56,6 +56,7 @@ Up to 4 players (the host and 3 guests) on separate PCs share one world over the
 | `monspawn.c` | monsters that map scenes spawn (the sealed-room fights) follow the map authority (§10) |
 | `npcs.c` | villagers shared per place: stream, talk hold, parties, outfits, held items, greetings, "is X here" / "where is X" (§10b) |
 | `chests.c` | chests and crates opened or carried by another player, maze chests (§5 Chests and crates) |
+| `requests.c` | kill-count requests advance once per kill, a guest's typhoon orders go to the host (§5 Shops, requests and orders) |
 | `grounditems.c` | shared ground items: sharing, copies, host-arbitrated pickup (§5) |
 | `pvp.c` | friendly fire; the pair-handler patch the monsters share (§11) |
 | `locks.c` | one player per shared box (§12) |
@@ -240,6 +241,7 @@ The first byte of every message is its type. All little-endian, packed. Types 1.
 | `M_CHAT` 36 | both (host relays) | rel | u8 from, u8 len, `len` bytes of UTF-8 text (at most 240, no NUL; §15) |
 | `M_NPC` 40 | per kind (the host relays `NK_STATES` / `NK_BUSY` to the guests on the header's room, on the channel it came on) | per kind (below) | `NpcMsgHdr` rest (u8 kind, u8 from, u8 to, u16 room, u8 count, u8 version 1, u32 place) + the kind's body (§10b) |
 | `M_BARN` 42 | h→g, the guests on its room (`mp_monster_send`) | unrel every 2 frames | `BarnMsgHdr` rest (u8 version 1, u8 from, u8 count, u16 room, u16 reserved, u32 place, u32 tick) + count × `BarnState` (28 B, §8b) |
+| `M_ORDER` 45 | g→h | rel | u8 effect (94 / 95): a Prince Point order the guest paid for that changes host-only state; the host applies it (§5 Shops, requests and orders) |
 
 **Ground-item kinds** (`M_GROUND`, `MsgGround.kind`; an item's network id is (owner player, serial)):
 
@@ -317,7 +319,7 @@ Game-agnostic. A region is a run of bytes reached from the image base directly (
 
 **Heap regions** (game flags, clock, weather, item pages, farm tiles/soil/objects, search spots, villager records, barn names/fodder) are re-resolved on every collect; a NULL base is skipped. A changed block pointer counts as a re-created object: a guest re-baselines that block and asks for a full snapshot.
 
-### Catalogue (`state_regions.h`: 64 regions, 137,134 bytes; full snapshot bound 140,476 bytes)
+### Catalogue (`state_regions.h`: 69 regions, 137,150 bytes; full snapshot bound 140,552 bytes)
 
 Built from the save serializer: `rf3BackupSaveDataBuild` (+0x7D6F0) reads every live source below; `rf3BackupLoadDataApply` (+0x7F770), `Save_DeserializeInventory` (+0x7F1E0) and `MonsterFarm_RestoreFromSaveData` (+0x1E2F10) write them back. Some fields are kept by the game in the save buffer itself ("in place": the live address is the save-buffer address; `rf3BackupContinueJustInit` +0x81010 restores them raw).
 
@@ -389,12 +391,17 @@ Item pages: `*g_itemDatabase` (+0xE6EED0) + page offset → a 24-byte `Inventory
 | requests | +0xE9AC52 | 1,330 | HW | the rest: request slots, reward popup, throw templates, sub-event words (file +0x1E028) |
 | today_request_npc | +0xE98DE4 | 4 | HW, HO | `g_dailyRequest_todayActiveNpcId` |
 | prince_points | +0xE9AC08 | 8 | SUM u32, clamp 0 | +0 points, +4 tourists |
-| prince_state | +0xE9AC10 | 24 | HW | rank, daily counter, license bits |
+| prince_rank | +0xE9AC10 | 4 | HW | rank |
+| prince_unlocks | +0xE9AC14 | 4 | BITS | the orders' unlock and toggle bits (bit 20 new Shop Box record, bit 21 town events paused); BITS since 2026-10-21 (Shops, requests and orders) |
+| prince_state | +0xE9AC18 | 16 | HW | Shop Box today / record, wake-up call, enemy-level adjust, inherit pending |
 | effect_bits | +0xE9AC28 | 16 | BITS | party-join bits, festival bitmap, effect-29 grants, festivals ordered |
 | sakura_state | +0xE9ABF8 | 16 | HW | |
 | script_dword | +0xE9AC40 | 4 | HW | |
 | entity_registry | +0xE95D60 | 512 | HW, CUSTOM | 64 × 8 B furniture/tile-object registry, file +0x1E6A6 |
 | tame_ring | +0xE956A0 | 6 | HW | recent taming items |
+| daily_visitor | +0xE9B190 | 11 | HW, HO | the day's visitor offer (`Daily_RollRandomVisitor`), not saved; the Request Box's daily requests (Shops, requests and orders) |
+| daily_visitor_bits | +0xE9B19B | 1 | BITS | which of those daily requests are still open |
+| shop_seed | +0xE94F28 | 4 | HW, HO | `g_playTimeSeconds`, the seed of every shop's random pages (Shops, requests and orders) |
 
 House, farm, barn and storage levels and fashion unlocks are game flags; the save's mirror bytes are derived on save and not synced.
 
@@ -517,6 +524,25 @@ Verified with the bot: registry slots 63 and 62 granted, freed when it left.
 8. **Classes decided:** `family_name` (+0xE3CBB7, written by `ScriptVMOp_CommitMarriageToSpouseAndFireAchievements`, read by NPC names, dialogue codes and the calendar) is the world's family name: shared HW. `tame_ring` (`g_monsterTameRecentItemsRing_3slot`, read and written by `MonsterTame_RollAttemptWithItem`) is world state used by whichever PC rolls (the map authority, §10): shared HW; two authorities rolling in one window keep the host's ring.
 9. **`Calendar_SetAbsoluteDateTimeAndAdvance` sets calendar work +64 to 0xFFFF**; whether readers of +64 (`RuneMedal_PassiveTick` tests bit 2) do extra work is untested.
 10. **Check, then take:** a quest script that counts items and then takes them with op 428 can lose the race between the two ops.
+
+### Shops, requests and orders (`requests.c`)
+
+Checked 2026-10-21 in the IDB which parts of buying, requests and Prince Point orders run on each PC. Not verified in game.
+
+**Shops have no stock to share.** A shop is the `rf4Shop` task (`rf4ShopTask_Init` +0x60080, spawned by `Script_DispatchAction` (+0x4CCF0) after op 376 `OpenShop`). Its pages are template rows of `g_shopCategoryTemplates` (+0x4BAC90, chosen by the shop id and the shared prince rank / story flags); there is no per-item quantity, no sold-out state and nothing that remembers a purchase: the buy screen's limit is what fits in the bag (`rf4Shop_CountAcceptableItemCount_cb` +0x3AAF0), the sold-out icon callback is a stub returning 0 (+0x193D0), and the checkout (`Shop_OnCheckoutComplete_CommitTransactionAndSpawnPaymentEffect` +0x631B0 → `Shop_PurchaseImpl_CreditItemsToInventoryAndMarkDiscovered` +0x3ABE0) only puts the items into this player's bag and sets their discovered bits (shared `item_discovered`). So two players can both buy the "last" item: there is no last item, in single player either. Prices come from the item table and the daily sale (`g_interactionDailyRollPassed`, rolled by op 376 from the shop id, the shared daily seed and the shared calendar), so they agree.
+
+- **Random pages were per PC.** `rf4ShowcaseTask_Build` (+0x60EC0) seeds `Shop_RollRandomInventory` (+0x3B180, the daily-random slots, strategies 0..10 into `g_shopDailyRandomItemList` +0xE6ED90) with the shop id plus `g_playTimeSeconds` (+0xE94F28), which `Day_OnAdvance` (+0x85AF9) and `appInit` (+0x891B0) set to this PC's seconds since the engine started (`PlayTime_GetSeconds` +0x3C2800). Every PC showed different random stock. Region **`shop_seed`** (HW, host-only) gives everyone the host's value; the roll's other inputs (sale records, discovered bits, story progress, the saved/restored gameplay RNG) are already shared or local-neutral, so the pages are the same on every PC.
+- **Gold.** The payment animation (`rf4ShopPaymentEffect_Step1_PayOutCoins` +0x66BC0, `Player_AddGoldClamped` +0x3AFA0) takes the price in coin-sized steps from `g_playerGold`; `gold` is a SUM region, so each player's purchases are taken once from the shared purse. Two players spending more than the purse holds inside one sync window both get their items and the purse stops at 0 (clamp); not closed.
+
+**The day's visitor offer** (+0xE9B190..+0xE9B19B: offer items of categories 0 and 52, a villager and the item it wants, price tier, alternative item, quantity, open bits) is not saved: `Daily_RollRandomVisitor` (+0x1ECA80) rolls it with the gameplay RNG in `Day_OnAdvance_EventChecks` (+0x1F0C00, the host) and in `Schedule_RefreshKeyNpcs` (+0x1F1570) at every load, so each player's Request Box (bank 210, the only user of op 534 `GetDailyVisitor` +0x2186F0) listed different daily "Ship: X" / "X needs Y x N" requests. Region **`daily_visitor`** (11 bytes, HW, host-only) and **`daily_visitor_bits`** (1 byte, BITS: cleared by `Quest_OnComplete` +0x218060 for records 99..102 and by op 534 on the PC that runs the scene).
+
+**Requests.** Slots, templates and the board state are the shared region `requests` (+0xE9AC52); the quest-log bits, `REG_RQ_*` and `REG_INSERT_NOW` are game flags. Every scene that posts, accepts or completes a request (ops 507..523 `Post*Request`, 530 `CommitQuestAcceptance`, 525 `CompleteQuest`) is in a primary bank 48..224 (the rf3.mc listing: 67 posting/accepting scenes, 92 completing ones), so events.c's `EVK_SUBEV(bank)` token runs each request bank on one PC at a time (§13): the same request cannot be accepted or turned in twice at once, an accepted request is in the shared slot for everyone, and the completion (+10 FP, Prince Points, the reward items into the bag of the player who turns it in) runs once. The only other `CompleteQuest` is Arthur's first-order tutorial in the order symbol's scene (map bank 60, `REG_RQ_COUNT == 0`, ungated). Deliveries count where the item is handed over or thrown (one PC); "Ship" requests are counted by the host's shipping (§3); a tame counts on the authority (§10 Taming).
+
+**Kill counts, once.** A kill reaches a request in three steps on the PC that runs the defeat: `Actor_OnDefeatedCleanup` calls `Reward_LogActorEventAndAwardPP` (+0x1F1330) at +0xA8F5A (Prince Points; the kill goes into the 16 × 12-byte ring at `g_currentSceneContext` +672 with a 72-frame countdown); `Quest_TickDailyTimersAndQueueEvents` (+0x1FA420) turns the expired slot into game event 15 (and event 1, the map's type-17 "monster defeated" scene); slot 15 of `g_npcAiEventKindDispatchTable_34` (+0x4DB6F8) = `NpcAi_AdvanceQuestProgressAndScheduleReaction` (+0x1F23F0) adds 1 to the first accepted template with that target (+12 progress, state 2 at the count) and plays the type-37 milestone line. With shared monsters the authority and every mirror PC on the place ran all three for one kill, so the shared counter got 1 or 2 depending on whether the host's delta reached the other PC before its own event. Now the call at +0xA8F5A goes through `reward_log_hook`: a kill of one of this PC's mirrors (`monsters_is_mirror_actor`, the entry lives until the destroy, so bosses and killed mirrors count as mirrors) is remembered by its ring slot, char and tile; slot 15 is wrapped (`advance_hook`) and skips the progress step for that event. The authority's PC counts the kill and the region carries the counter. Records whose kill vanished (a map entry clears the ring, a scene reset or a prune empties the queue) are dropped before every kill and every event 15, so they never swallow a later real kill. Event 1, the Prince Points and the rest of the cleanup are unchanged; a monster only this PC has counts here as before. `tests/requests_test.c` plays the ring, queue and dispatch. Limits: the milestone line ("There! That's N of 'em") plays on the authority's PC only; a kill made and left within 72 frames is lost on the authority as in single player (the ring is cleared on map entry).
+
+**Prince Point orders** (Eliza's order symbol, map bank 60; ops 639..648) run on the PC of the player who orders; they are not gated. Effects_DispatchById (+0x1EA3C0) pays from the SUM regions (`prince_points`, `lumber_stone`, `gold`) and applies: unlock and toggle bits of `g_princePointMenuState` +0xC, game-flag tiers, `effect_bits`, the wake-up call, the enemy-level adjust. The unlock dword is now its own BITS region (`prince_unlocks`): as host-wins bytes, two players' orders whose bits share a byte inside one sync window kept only one, both paid. Effects 94 / 95 (typhoon sooner / later) move weather work +0x4C (+0x1EAF1F..+0x1EAF6A), part of the host-only `weather_state`, so a guest's order was paid and reverted; the op's call at +0x21E15C goes through `order_hook`, and a guest that paid sends `M_ORDER` (45, {u8 effect}) to the host, which moves its own countdown the same way (−12 / +12, clamped 1..63). Effects 56 / 57 (100 rocks / branches) run `Map_SpawnDailyRandomEntities` on the orderer's PC, whose tile allocation world.c arbitrates (Allocation).
+
+**Not changed** (rare, or another module's): kill Prince Points are earned on every PC on the place in the default loot rule (category 8 in `Reward_LogActorEventAndAwardPP`; §10 Drops and XP), so a shared kill pays once per player there; villagers buying from the player's Shop Box (op 659 `MyShopAction` cases 1/2/7 in 27 villager scenes) run on whichever PC plays the scene, and two at once could sell one item twice; Arthur's tutorial `CompleteQuest` in the order symbol scene is ungated (it would need op 525 in events.c's gated set, which would also hold the whole order menu to one player).
 
 ### Ground items (`grounditems.c`)
 
@@ -904,7 +930,7 @@ A seal door (`MonsterGate_TickSealDoorUntilClear` +0x14E900 → `MonsterGate_Tic
 
 ### Drops and XP
 
-Default ("everyone on the map"): every PC on the place runs the full cleanup for each shared kill, so every player gets the kill XP and rolls its own drops (instanced loot; items are never replicated, nothing can be duplicated between players; with `killer_loot` off monster drops stay instanced per PC, §5 Ground items). Prince Points are earned per PC and `prince_points` sums them, and a request that counts kills counts on each PC. Option `killer_loot` (§14): only the killer's PC gets XP and drops; the authority still gets the PP for a remote kill; the killer's drop roll (`Actor_OnDefeatedCleanup`'s `ItemDrop` call at +0xA93E2) is shared as a ground item (grounditems.c), while boss crystal / orb drops (+0xA94EA, +0xA95DA) and on-hit drops stay local.
+Default ("everyone on the map"): every PC on the place runs the full cleanup for each shared kill, so every player gets the kill XP and rolls its own drops (instanced loot; items are never replicated, nothing can be duplicated between players; with `killer_loot` off monster drops stay instanced per PC, §5 Ground items). Prince Points are earned per PC and `prince_points` sums them; a request that counts kills counts once, on the authority's PC (§5 Shops, requests and orders). Option `killer_loot` (§14): only the killer's PC gets XP and drops; the authority still gets the PP for a remote kill; the killer's drop roll (`Actor_OnDefeatedCleanup`'s `ItemDrop` call at +0xA93E2) is shared as a ground item (grounditems.c), while boss crystal / orb drops (+0xA94EA, +0xA95DA) and on-hit drops stay local.
 
 ### Echo test (`mode=local` + `RF4MP_MON_ECHO`)
 
@@ -1118,7 +1144,7 @@ The clock stays shared: a scene that moves the time (`SetTime` / `SkipToTime` / 
 
 **Notes.** When the host has seen a token held for 60 frames it sends `M_EVENTNOTE` BUSY to every other player (toast "Player N is in an event."; the host's own player gets the same through its table) and FREE when it is released. `events_busy_text()` gives the same text to the overlay. Toasts go through `hud_toast` (a `/alternatename` falls back to `Toast_SpawnInstantMessage`); `RF4MP_EVENTTOAST=0` silences them.
 
-**Rewards applied once.** Script items (423/424/460/462, reward popups) go to the bag of the PC that runs the scene, and every scene with such an op is gated. Gold, materials, prince points and fodder are SUM regions (the runner's delta is added once). Flags and the request word are idempotent. Town-event start/finish (536/549: em.bin INIT, `REG_SUBEV_*`, WAIT_DAY roll) hold `EVK_SUBEV(bank)`. Festival prizes and rankings: every player in the lobby runs its own contest and its own results scene, which gives that player's prize into its own bag from its own placing; the placing and contest work registers are per PC (below), so nothing is given twice and no player's result picks another's prize. A trophy-room replay holds `EVK_FESTIVAL` until `g_currentScene` drops at its teardown. Type 62 morning scenes run on the host only; type 8 DailyMorningReset runs on every PC (it only clears daily flags). Residual races double nothing: two ungated scenes raising the same host-wins field in one window lose one increment; a kill-count request (type 37, global, ungated) advanced on two PCs can lag.
+**Rewards applied once.** Script items (423/424/460/462, reward popups) go to the bag of the PC that runs the scene, and every scene with such an op is gated. Gold, materials, prince points and fodder are SUM regions (the runner's delta is added once). Flags and the request word are idempotent. Town-event start/finish (536/549: em.bin INIT, `REG_SUBEV_*`, WAIT_DAY roll) hold `EVK_SUBEV(bank)`. Festival prizes and rankings: every player in the lobby runs its own contest and its own results scene, which gives that player's prize into its own bag from its own placing; the placing and contest work registers are per PC (below), so nothing is given twice and no player's result picks another's prize. A trophy-room replay holds `EVK_FESTIVAL` until `g_currentScene` drops at its teardown. Type 62 morning scenes run on the host only; type 8 DailyMorningReset runs on every PC (it only clears daily flags). Residual races double nothing: two ungated scenes raising the same host-wins field in one window lose one increment. A kill-count request advances on the monster authority's PC only (requests.c, §5 Shops, requests and orders); its type-37 milestone line plays there.
 
 **Festivals and town events that move NPCs.** At 06:00 `Day_OnAdvance_EventChecks` (+0x1F0C00) sets `REG_FESTA` / `REG_FES_STATUS` on the host; every PC gathers its NPCs at the festival from the shared flags. The contest (`SceneEvent` task +0x1DC540, spawned by op 559) builds its crowd from this PC's villagers and drives the shared `REG_FES_STATUS`, so the other players' NPCs switch to their "during" and "after" lines; its results are per PC (below). NPC movement inside a town-event scene happens only on the runner's PC; schedule overrides from em.bin are flags, picked up on the other PCs at their next refresh or spawn. Game event 2 (a companion leaves for a town event) runs on the host only, because only the host does the nightly pick; a guest's companion who is a participant stays in the guest's party.
 
@@ -1206,6 +1232,7 @@ HUD text is the panel font with `menu_size` taken out and `hud_size` put in (`hu
 - `tests/sharedfiles_test.c` (`build_tests.bat`): the shared-files exchange (host list, guest cache compare and prune, requests, packed and raw files, a damaged file, an empty list, two guests whose lists differ: the host keeps the list each guest was sent) in one process with a loopback `mp_send`; the index hook is not exercised.
 - `tests/chat_test.c` (`build_tests.bat`): `chat.c` on a fake image: the text a message may carry (control characters, 120 characters / 240 bytes cut at a character, malformed UTF-8, a NUL), names as they arrived, sending, the 200-line ring, and when T may open the box.
 - `tests/proto_test.c` (`build_tests.bat`): every message type belongs to one module, and the wire structs keep their sizes (a change there is a protocol change).
+- `tests/requests_test.c` (`build_tests.bat`): `requests_core.h` on plain arrays: the kill ring, its expiry into the event queue and the dispatch; a mirror's kill is skipped once, an own kill beside it counts, and a record whose kill vanished (map entry, queue reset) never swallows a later own kill.
 - `tests/upnp_probe.c` (`build_upnp_probe.bat`): `--selftest` (parsers and a fake IGD, 44 checks), or the real router (§4).
 
 **`mode=local`** (§3): puppet echo 30 frames late, 32 units right; PvP hits on the echo; companion copies beside the echo; the echo named "Echo" in the HUD; shared monsters with `RF4MP_MON_ECHO`.
@@ -1276,6 +1303,7 @@ HUD text is the panel font with `menu_size` taken out and `hud_size` put in (`hu
 | S20 | Barn and farm monsters follow the host's (`barnsync.c`, §8b) | built 2026-10-21, not verified in game |
 | S21 | Chests and crates (`chests.c`, §5): opened ones gone everywhere, carried and thrown crates, maze chests | built 2026-10-21, not verified in game |
 | S22 | Shared difficulty (region `difficulty`), per-PC festival result registers (`k_gameFlagsOwn`) | built 2026-10-21, not verified in game |
+| S23 | Shops, requests and orders (`requests.c`, §5): the host's shop random-stock seed and daily visitor offer, kill-count requests advanced once (authority), order unlock bits merged per bit, a guest's typhoon orders via the host (`M_ORDER`) | built 2026-10-21, not verified in game |
 
 **Open items**
 
@@ -1300,7 +1328,7 @@ HUD text is the panel font with `menu_size` taken out and `hud_size` put in (`hu
 19. **Boss-room intro skip** for late joiners (§13 Boss rooms): not verified in game; the action-table wrapping touches 20 op slots for every scene (pass-through unless skipping).
 20. **Shared ground items** (§5 Ground items): a first two-PC run 2026-10-20 (S18); the fixes since and `GI_VER` 3 not run in game. To check: the echo test (drop, throw, a crop, a rock; pick up the echo; pick up the original; ten or more items for expiry), then two PCs (both press on one item: one gets it, the other's copy vanishes; leave and come back after more than 30 s, and after a night: the items are on both PCs, none twice; a guest disconnecting with items down; forage on a town or dungeon map picked on each PC, and the same map after a day change while standing on it). Open: items in flight, scripted drops, monster drops in the default loot rule (stay per PC).
 21. **Barn and farm monsters** (§8b): a guest's barn and farm actors follow the host's on the same map; built 2026-10-21, not verified in game.
-22. **Built 2026-10-21, not verified in game** (each in its section): text chat (§15); the festival contest lobby (§13); villager outfits, held items, greetings and chats, take-over, "is X here" and "where is X" (§10b); scene-spawned monsters and shared monsters v5..v8 (§10); companions v2..v4 incl. boss companions (§8); the glove-grab carry pose and `PuppetState` v5, solid players and fixed-mask spells (§11); shared difficulty (§5); shared files and the save-folder redirect, Shift+F10 and window close leaving the session (§3); chests and crates (§5).
+22. **Built 2026-10-21, not verified in game** (each in its section): text chat (§15); the festival contest lobby (§13); villager outfits, held items, greetings and chats, take-over, "is X here" and "where is X" (§10b); scene-spawned monsters and shared monsters v5..v8 (§10); companions v2..v4 incl. boss companions (§8); the glove-grab carry pose and `PuppetState` v5, solid players and fixed-mask spells (§11); shared difficulty (§5); shared files and the save-folder redirect, Shift+F10 and window close leaving the session (§3); chests and crates (§5); shops, requests and orders (§5: shared random stock and daily visitor offer, kill-count requests once, order unlock bits, a guest's typhoon orders).
 
 ## 19. Future: dedicated server (after everything runs)
 
@@ -1358,6 +1386,12 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | `g_gameFlagsBuffer` | +0xE9E4B0 | → header; REG_SUBEV_NOW bit 162 / REG_SUBEV_RSV bit 153, width 9, via `GameFlags_ReadField` | world.c, events.c, state_regions.h, chests.c |
 | `g_calendarTask` | +0xE96008 | `Task_t*` → work +0xB0: +4 minute .. +20 year (written by `clock_write_hook`) | state_regions.h, mp.c |
 | `g_weather` | +0xE96010 | → +0x38, +0x40..+0x53, +0x70..+0x77, +0x778, +0x781 | state_regions.h |
+| `g_playTimeSeconds` | +0xE94F28 | u32 seed of the shops' random pages (region `shop_seed`); set by `Day_OnAdvance` +0x85AF9 and `appInit` +0x891B0, read only by `Game_GetPlayTimeSeconds` +0x3B170 | state_regions.h |
+| day's visitor offer (`g_dailyVisitor_*`) | +0xE9B190..+0xE9B19B | +0 / +2 offer items (categories 0 / 52), +4 wanted item, +6 villager, +7 price tier, +8 alternative item, +10 quantity, +11 open bits; regions `daily_visitor`, `daily_visitor_bits` | state_regions.h |
+| `g_npcQuestRewardTemplates_12u16PerQuest` | +0xE9AC54 | 24 × 24 B request templates inside region `requests`: +0 kind, +1 state (1 accepted, 2 done), +2 target, +4 count, +12 u16 progress | requests.c (read by the game's handler) |
+| kill ring | `g_currentSceneContext` +672 (+0xE3CDB0) | 16 × 12 B {u32 char, u32 countdown 72, i16 x >> 12, i16 y >> 12}, written by `Reward_LogActorEventAndAwardPP`, expired into game event 15 by `Quest_TickDailyTimersAndQueueEvents` +0x1FA420, cleared by `Map_OnEnter_QueueMapEvents` | requests.c |
+| `g_princePointMenuState` | +0xE9AC08 | +0 points, +4 tourists (`prince_points`), +8 rank (`prince_rank`), +0xC unlocks (`prince_unlocks`), +0x10..+0x1F (`prince_state`) | state_regions.h |
+| weather work +0x4C | `*g_weather` +0x4C | u32 1..63, moved by order effects 94 / 95 (`Effects_DispatchById` +0x1EAF1F / +0x1EAF53); the host applies a guest's `M_ORDER` | requests.c |
 | `g_calendarDailyRandomSeed` | +0xE94F98 | u32; keys the maze runs | monsters.c, state_regions.h, grounditems.c |
 | other shared-world bases | +0xE94F76, +0xE9C498, +0xE90F61, +0xE914FC, +0xE94218, +0xE9E3B0, +0xE9B308, +0xE3CBB7, +0xE9AC52, +0xE98DE4, +0xE9AC08, +0xE9AC10, +0xE9AC28, +0xE9ABF8, +0xE9AC40, +0xE956A0, +0xE92F94, +0xE6F100, +0xE943B4, +0xE98F88, +0xE942AC, +0xE942F4, +0xE956B0 | as in §5 | state_regions.h |
 | `g_activeKillAggregateList` | +0xE9ABE8 | → gate_mng work (below); NULL outside a world | monsters.c, chests.c |
@@ -1408,6 +1442,9 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | furniture actor | child of `g_gameMainTask` | +8 item+2048, +88/+92 place, +560 slot | world.c |
 | bed op VM | op 204 argument | vm +52 stack top, vm +40 stack, vm +0x88 replay | sleep.c |
 | **Functions called** | | | |
+| `Reward_LogActorEventAndAwardPP(actor)` | +0x1F1330 | `40 56 48 83 EC 30 8B 71 08`; called by `reward_log_hook` (kill PP + kill ring) | requests.c |
+| `NpcAi_AdvanceQuestProgressAndScheduleReaction(ctx, event)` | +0x1F23F0 | `40 55 53 41 55 48 8B EC 48 83 EC 70`; game event 15, called by `advance_hook` unless the event is a mirror's kill | requests.c |
+| `Effects_DispatchById(effect, sub)` | +0x1EA3C0 | `48 89 5C 24 10 55 56 57`, its typhoon read +0x1EAF64 `8B 41 4C` checked; called by `order_hook` (1 = paid and applied) | requests.c |
 | `World_FireTrigger(init)` | +0x87580 | `48 89 5C 24 10 56 48 83 EC 50`; quick join's transition (0 = one is running) | quickjoin.c |
 | `rf3BackupLoadJustInit(region)` | +0x80AB0 | 0 = `rf4_sys.sav`, 21..40 = slot; via `load_just_init_hook` for slots | mp.c, quickjoin.c |
 | `FadeTask_Init(level, frames, 0)` | +0x241490 | 1.0 / 4 after a load, as the load menu | quickjoin.c |
@@ -1604,6 +1641,9 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | their sounds and emotes | +0x22C8C2, +0x22C98A, +0x22CC44 (E8) and +0x22AC28 (E9) → `Sfx_PlayAtWorldPos` +0xA4770; +0x22CA4A, +0x22F29C, +0x22EFF6 (E8 → `Actor_ShowEmote` +0xA52E0) | queued as `NpcEvent`s on the authority | npcs.c |
 | greeting gesture | +0x22C9D3 (E8 → `Npc_PlayActionId` +0x226140) | skipped for a mirror's own greeting | npcs.c |
 | "is X here" / "where is X" op slots | action table +0x4DB790 + 8 · op: 240, 241 (→ +0x1FE4F0), 257, 258 (→ +0x2007E0), 282 (→ +0x205940), 338 (→ +0x203B50); 226 (→ +0x1FD930), 227, 228 (→ +0x1FD9F0), 339 (→ +0x203C70) (8-byte pointers checked) | hidden villagers answered as the other PCs see them (§10b) | npcs.c |
+| kill reward call | +0xA8F5A (E8 in `Actor_OnDefeatedCleanup` → `Reward_LogActorEventAndAwardPP` +0x1F1330) | `reward_log_hook`: a mirror's kill is remembered so its request progress is skipped | requests.c |
+| game event 15 (.rdata) | `g_npcAiEventKindDispatchTable_34` +0x4DB680 slot 15 (+0x4DB6F8): `NpcAi_AdvanceQuestProgressAndScheduleReaction` +0x1F23F0 → `advance_hook` (pointer checked) | kill-count requests once | requests.c |
+| order dispatch | +0x21E15C (E8 in `Script_DispatchEffectById` +0x21E0E0, op 643 → `Effects_DispatchById` +0x1EA3C0) | `order_hook`: a guest's typhoon order to the host | requests.c |
 | **Runtime pointer swaps (no code bytes)** | | | |
 | gate_mng task +0x38 | `Encounter_TickMonsterSpawnSlots` → `gate_tick` | spawn request withheld on non-authorities | monsters.c |
 | mirror / demoted monster tasks | +0x38, +0x40, +0x50, actor +0x48; parked script / behaviour task +0x38 | inert mirrors | monsters.c |
