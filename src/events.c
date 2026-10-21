@@ -143,7 +143,7 @@ static StartFn    s_origStart;
 static struct { uint32_t key; uint32_t relAt; int used; } s_held[MAX_HELD];
 static struct { uint8_t *vm; uint32_t key; int used; } s_run[MAX_RUN];
 static struct { int state; uint8_t seq; uint32_t key, id; uint8_t granted, holder; uint32_t t; } s_req;
-static struct { int on; uint8_t *vm; uint8_t *slot; uint32_t pc; EvClass c; uint32_t t; } s_park;
+static struct { int on; uint8_t *vm; uint8_t *slot; uint32_t pc; EvClass c; uint32_t t; int k18; uint64_t ev; } s_park;
 static struct { int on; EvClass c; int room; uint32_t t, next, grantAt; int granted; } s_def;
 static uint8_t  s_busyMask;      /* players noted busy (from notes / the host's table) */
 /* boss rooms (v4): a late joiner's intro scene runs without its cutscene part */
@@ -1330,6 +1330,58 @@ static void defer_scene(const EvClass *c)
     s_def.t = now(); s_def.next = now() + DEFER_RETRY;
 }
 
+/* ------------------------------------------------------------------ one-shot story prompts (game event 18)
+ * Game event 18 (slot 18 of g_npcAiEventKindDispatchTable_34 +0x4DB680, slot at +0x4DB710:
+ * NpcAi_ProbeMovementFromEventKindByPredicate +0x1F73F0) starts the story bank's type 56 + entry byte 2
+ * scene (PrologueTutorialPrompt 56 / 57) once NpcAi_CheckSpecialEventCondition (+0x1FEAB0, called at
+ * +0x1F740C) allows it. Player_TickConsumeHeldItemAndApplyEffect (+0x173360) queues it ONCE, value
+ * 0x10012 (kind 18, byte 2 = 1: type 57), when the player finishes eating anything in chapter 9 (the
+ * apple pie Clorica serves on the second morning, bank 211 pc 0x1E50 SetNextItemAttributes(.., 1083)):
+ * its scene (bank 211 pc 0x26A4) walks Clorica off and runs AdvanceStoryProgress(10). Nothing queues it
+ * again. When that start was refused (another player held EVK_STORY, e.g. the other player walking into
+ * the room's door boxes, bank 211 type 71, "please eat first", which hold the story for a moment) or
+ * blocked by story_check_hook, the pie was eaten and the chapter stayed 9 for good: the door boxes sent
+ * everyone back forever (2026-10-21). Now such an event is kept and queued again (game event queue head,
+ * as tick_defer does) once the story is free and the game is idle, while REG_MAIN_SCENARIO (game-flag
+ * bits 0..8) is still what it was; given up after K18_MAX frames or on a world reset. */
+#define RVA_EventKindSlot18        0x4DB710   /* &g_npcAiEventKindDispatchTable_34[18] */
+#define RVA_NpcAi_ProbeKind18      0x1F73F0   /* NpcAi_ProbeMovementFromEventKindByPredicate(ctx, event entry) */
+#define K18_GAP                    60         /* frames between a loss and the next try */
+#define K18_MAX                    (60 * 300) /* a kept event older than 5 min is dropped */
+typedef char (__fastcall *Kind18Fn)(void *ctx, const uint8_t *entry);
+static Kind18Fn s_origK18;
+static int      s_inK18, s_k18Lost;   /* inside the original; the start in it was refused or blocked */
+static uint64_t s_k18Ev;              /* the event being dispatched (8 B queue entry) */
+static struct { int on; uint64_t ev; int chapter; uint32_t first, next; int tries; } s_k18;
+
+static void k18_arm(uint64_t ev, const char *why)
+{
+    int ch = read_flag(0, 9);   /* REG_MAIN_SCENARIO */
+    if (!(s_k18.ev == ev && s_k18.first && s_k18.chapter == ch && !elapsed(s_k18.first, K18_MAX))) {
+        s_k18.first = now() ? now() : 1;   /* not now() | 1: one frame ahead, elapsed() would read it as ancient */
+        s_k18.tries = 0;
+    }
+    s_k18.on = 1;
+    s_k18.ev = ev;
+    s_k18.chapter = ch;
+    s_k18.next = now() + K18_GAP;
+    mp_log("events: story prompt (game event %08X%08X, chapter %d) %s; kept and queued again once the story is free",
+           (unsigned)(ev >> 32), (unsigned)ev, ch, why);
+}
+
+static char __fastcall kind18_hook(void *ctx, const uint8_t *entry)
+{
+    uint64_t ev = 0, prevEv = s_k18Ev;
+    int prevIn = s_inK18, prevLost = s_k18Lost;
+    char r;
+    if (entry) memcpy(&ev, entry, sizeof ev);
+    s_inK18 = 1; s_k18Lost = 0; s_k18Ev = ev;
+    r = s_origK18(ctx, entry);
+    if (s_k18Lost && ev) k18_arm(ev, "was refused here");
+    s_inK18 = prevIn; s_k18Lost = prevLost; s_k18Ev = prevEv;
+    return r;
+}
+
 /* ------------------------------------------------------------------ story held by another player
  * NpcAi_CheckSpecialEventCondition (+0x1FEAB0) is the game's "a story event is available now" check.
  * While another player holds the story, a story scene started here could only be refused; the check
@@ -1370,6 +1422,7 @@ static char __fastcall story_check_hook(void)
     static uint32_t lastLog;
     if (story_blocked()) {
         if (!lastLog || elapsed(lastLog, 600)) { lastLog = now(); mp_log("events: the story is another player's right now; no story event starts here"); }
+        if (s_inK18) s_k18Lost = 1;   /* a one-shot prompt: kept (tick_k18) */
         return 0;
     }
     return ((StoryCheckFn)RF4(RVA_NpcAi_CheckSpecialEventCondition))();
@@ -1382,6 +1435,7 @@ static void refused(const EvClass *c, int holder)
     toast_busy(holder);
     defer_scene(c);
     if (c->key == EVK_STORY) s_storyRefusedAt = now() ? now() : 1;
+    if (s_inK18) s_k18Lost = 1;   /* a one-shot prompt: kept (tick_k18) */
 }
 
 /* A fresh scene on vm (state 4, nothing executed yet). Decides run / park / deny. */
@@ -1445,6 +1499,7 @@ static int gate(uint8_t *vm, int site)
     if (res == AQ_DENIED) { refused(&c, holder); return V_DENY; }
     s_park.on = 1; s_park.vm = vm; s_park.slot = *(uint8_t **)(vm + VM_BANK);
     s_park.pc = *(uint32_t *)(vm + VM_PC); s_park.c = c; s_park.t = now();
+    s_park.k18 = s_inK18; s_park.ev = s_k18Ev;   /* a one-shot prompt refused after the wait is kept (tick_park) */
     return V_PARK;
 }
 
@@ -1503,7 +1558,11 @@ static void tick_park(void)
     if (res == AQ_WAIT) return;
     s_park.on = 0;
     if (res == AQ_GRANTED) run_add(vm, s_park.c.key);
-    else { refused(&s_park.c, holder); vm[VM_REPLAY] = 1; }
+    else {
+        refused(&s_park.c, holder);
+        vm[VM_REPLAY] = 1;
+        if (s_park.k18 && s_park.ev) k18_arm(s_park.ev, "was refused after waiting for the host");
+    }
     *(uint32_t *)(vm + VM_WAIT) = 0;   /* next per-frame step: state 2 -> 4, runs (or ENDs) */
 }
 
@@ -1628,6 +1687,22 @@ static void tick_defer(void)
     }
 }
 
+/* a kept one-shot story prompt (kind18_hook): queued again when the story is free and the game idle */
+static void tick_k18(void)
+{
+    if (!s_k18.on) return;
+    if (elapsed(s_k18.first, K18_MAX) || read_flag(0, 9) != s_k18.chapter) {
+        mp_log("events: kept story prompt dropped (%s)", elapsed(s_k18.first, K18_MAX) ? "too old" : "the chapter moved on");
+        s_k18.on = 0;
+        return;
+    }
+    if (!due(s_k18.next) || story_blocked() || s_park.on || !scene_idle()) return;
+    s_k18.on = 0;   /* armed again by kind18_hook if this start is refused too */
+    s_k18.tries++;
+    *(uint64_t *)RF4(RVA_g_gameEventQueue) = s_k18.ev;
+    mp_log("events: kept story prompt queued again (try %d)", s_k18.tries);
+}
+
 static void tick_running(void)
 {
     int i;
@@ -1747,6 +1822,7 @@ void events_tick(void)
     tick_park();
     tick_running();
     tick_defer();
+    tick_k18();
     tick_fes();
     tick_guest_morning();
     tick_fish_read();
@@ -1785,6 +1861,7 @@ void events_reset(void)
     memset(&s_req, 0, sizeof s_req);
     memset(&s_park, 0, sizeof s_park);
     memset(&s_def, 0, sizeof s_def);
+    memset(&s_k18, 0, sizeof s_k18);
     memset(&s_skip, 0, sizeof s_skip);
     memset(&s_bhold, 0, sizeof s_bhold);
     memset(&s_bossRun, 0, sizeof s_bossRun);   /* its vm may not outlive the world: tick_skip would write into it */
@@ -1857,6 +1934,12 @@ void events_install(void)
     for (ok = 0, i = 0; i < (int)(sizeof k_storySites / sizeof k_storySites[0]); i++)
         ok += hook_call(k_storySites[i], RVA_NpcAi_CheckSpecialEventCondition, (void *)story_check_hook);
     if (ok != (int)(sizeof k_storySites / sizeof k_storySites[0])) mp_log("events: story check hooks %d/%d", ok, (int)(sizeof k_storySites / sizeof k_storySites[0]));
+    {   /* game event 18 (one-shot story prompts): kind18_hook keeps a refused one */
+        uint64_t expect = (uint64_t)(uintptr_t)RF4(RVA_NpcAi_ProbeKind18), with = (uint64_t)(uintptr_t)kind18_hook;
+        s_origK18 = (Kind18Fn)RF4(RVA_NpcAi_ProbeKind18);
+        if (!patch_bytes(RVA_EventKindSlot18, (const uint8_t *)&expect, (const uint8_t *)&with, 8, "game event 18 handler"))
+            mp_log("events: game event 18 slot not as expected; a refused story prompt (the apple pie) is not retried");
+    }
     s_installed = 1;
     mp_log("events installed (toast %s)", s_toastOn ? "on" : "off");
 }

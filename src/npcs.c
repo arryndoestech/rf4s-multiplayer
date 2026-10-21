@@ -187,6 +187,18 @@ static const uint8_t s_sigReadField[16]  = { 0x40,0x53,0x48,0x83,0xEC,0x20,0x45,
 #define R_MOVE_DELAY   212        /* u16 frames before the schedule steps again (the greeting gesture sets 60) */
 #define R_REACTION     216        /* u8 2 = turned toward the player after a greeting gesture */
 #define R_FLAGS228     228        /* u8: bit 0 (Npc_ApplyScheduleState's second branch, with a walkability test) */
+/* record +48 bit 0x80: parked by this PC's story. Script op 222 LockNpcPose (ScriptVMOp_NpcLockFacingAndSetActionFlags
+ * +0x1FD6E0, the only writer: |= 0x10080, +170 = the facing) after the scene has placed or walked the villager. At the
+ * scene's end NpcAi_ResetNpcSceneStateAfterEvent (+0x2265D0) keeps +48 0x10000 for such a record (no daily navigation:
+ * NpcSchedule_TickActorBehavior tests it at +0x22B7EF) and sets 0x2000 with the actor's position as the "locked in
+ * place" spot (+172/+174); every other villager's 0x10000 is cleared there. Cleared only by Npc_ApplyScheduleState's
+ * third branch (+0x226B27, mask 0xFFFFEF7F: script ops ApplyNpcScheduleState) and Npc_ResetDailyScheduleAndAi
+ * (+0x2261D0, mask 0xFFF6DB77: ApplyPendingNpcPlan / NpcSchedule_ResetParsePlanAndApplyCalendar +0x2262C0);
+ * Day_RefreshNpcSchedules (+0x226B40, test at +0x226C26) skips such records. Runtime state: neither saved nor synced.
+ * The intro parks Volkanon in the player's room this way (bank 211: pc 0x1958 after the warp-arrival scene, 0x1B14,
+ * and the StoryMapScenes for map 64 chapters 5/6/8 at 0x1B3E/0x1B56/0x1B6E) and Clorica with the apple pie
+ * (0x1EA8, 0x1F96; 0x1B86/0x1B9E), and the story talks wait for them there (StoryChapterTalk, type 72). */
+#define R_STORY_LOCK   0x80u
 
 #define CTX_VM         0x08
 #define CTX_INTERACT   0x20
@@ -284,6 +296,8 @@ typedef struct {
     uint32_t heldRx;
     /* this PC set record +48 R_MM_NOICON (minimap_tick) */
     uint8_t  mmHidden;
+    /* record +48 R_STORY_LOCK seen (modes_tick: logged on change) */
+    uint8_t  storyHeld;
 } Chr;
 
 static int       s_ok, s_okDismiss, s_okOutfit, s_spawnOn = 1;
@@ -387,6 +401,10 @@ static int pool_paused(const uint8_t *task)
     uint8_t *pool = task ? AT(uint8_t *, task, T_POOL) : NULL;
     return !pool || AT(uint32_t, pool, 112) || AT(uint32_t, pool, 116);
 }
+
+/* the villager is parked here by this PC's own story (R_STORY_LOCK): this PC's game drives it, whatever the
+ * stream says (never followed, never hidden, never re-planned or put back by unforce) */
+static int story_held(const uint8_t *r) { return r && (AT(uint32_t, r, R_FLAGS48) & R_STORY_LOCK) != 0; }
 
 static int in_my_party(const uint8_t *a)
 {
@@ -1881,6 +1899,7 @@ static void unforce(int c, const char *why)
     if (!ch->forced) return;
     ch->forced = 0;
     if (!r) return;
+    if (story_held(r)) { mp_log("npcs: villager %d is parked here by this PC's story; its record stays as the story left it (%s)", c, why); return; }
     if (AT(uint16_t, r, R_ROOM) != ch->forcedRoom) { mp_log("npcs: villager %d: its schedule moved it meanwhile; left as is", c); return; }
     AT(uint16_t, r, R_ROOM) = ch->origRoom;
     AT(int32_t, r, R_X) = ch->origX;
@@ -1957,6 +1976,7 @@ static int replan(int c, const char *why)
     if (AT(uint32_t, a, 84) != room_id()) return 0;
     if (AT(uint16_t, r, R_FLAGS20) & 4) return 0;
     if (AT(uint32_t, r, R_FLAGS48) & (4u | 0x20000000u)) return 0;
+    if (story_held(r)) return 0;   /* the third branch would clear the story's park (+48 0x1080, 0x2000, 0x10000) */
     if ((AT(uint32_t, r, R_FLAGS52) & 0x1000) || (r[R_FLAGS228] & 1) || (st = r[R_STATE]) > 15) return 0;
     t = AT(uint8_t *, r, R_TASK);
     if (!t || AT(uint8_t *, t, T_WORK) != r || (AT(uint32_t, t, T_FLAGS) & TF_KILL)) return 0;
@@ -2010,7 +2030,20 @@ static void modes_tick(int role, int fok, uint16_t room)
             continue;
         }
         if (!fok) continue;   /* fade or arrival: keep whatever mode it has */
-        if (remote_party(c) && !(s_busyChar == c) && !scene) { mode = MODE_HIDE; s_modeWhy = "in another player's party"; }
+        {
+            uint8_t held = (uint8_t)story_held(record(c));
+            if (held != ch->storyHeld) {
+                ch->storyHeld = held;
+                mp_log("npcs: villager %d %s", c, held ? "parked here by this PC's story (LockNpcPose): this PC's game drives it"
+                                                       : "no longer parked by this PC's story");
+            }
+        }
+        /* parked by this PC's story between its scenes (the intro's Volkanon and Clorica): the story waits for it
+         * on this spot (a talk, the next scene). Followed, it walked off with the authority's schedule; hidden (not
+         * on the authority's map) it could not be talked to: a soft lock (2026-10-21). The authority streams it as
+         * usual, so a parked villager of the authority's own story stands still for everyone. */
+        if (ch->storyHeld) mode = MODE_PASS;
+        else if (remote_party(c) && !(s_busyChar == c) && !scene) { mode = MODE_HIDE; s_modeWhy = "in another player's party"; }
         else if (s_busyChar == c || scene) mode = MODE_PASS;   /* my talk / my cutscene: the local game drives it */
         /* not while this PC's own scene runs: a story scene that walks the villager (the Clorica
          * tutorial) waited forever on a villager held for another player's talk (2026-10-21) */
