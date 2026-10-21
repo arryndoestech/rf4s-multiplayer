@@ -109,9 +109,13 @@ void *puppet_actor(int peer);
 int   puppet_slot_of_player(int player);
 /* crates another player carries here; this PC's own carried crate */
 #define CARRY_MAX 4
-static struct { uint8_t *actor; int slot; void *origTick, *origPost; } s_carry[CARRY_MAX];
+static struct { uint8_t *actor; int slot; void *origTick, *origPost; int fly; int32_t fx, fy, fz, fd; } s_carry[CARRY_MAX];
 static uint8_t *s_myCrate;            /* the crate this PC's player carries (told to the room) */
 static int16_t  s_myCrateFlag;
+static uint8_t *s_flyCrate;           /* ... and after it left the hands, until it rests (or breaks) */
+static int16_t  s_flyFlag;
+static int      s_flyFrames, s_flyStill;
+static int32_t  s_flyLast[3];
 
 static int flag_set(int id)
 {
@@ -146,6 +150,7 @@ static void __fastcall obj_destroy(void *actor, void *arg)
     for (i = 0; i < MAZE_MAX; i++) if (s_copy[i].actor == actor) { if (!orig) orig = s_copy[i].orig; s_copy[i].actor = NULL; }
     for (i = 0; i < CARRY_MAX; i++) if (s_carry[i].actor == actor) s_carry[i].actor = NULL;
     if (s_myCrate == actor) s_myCrate = NULL;
+    if (s_flyCrate == actor) s_flyCrate = NULL;
     if (orig) orig(actor, arg);
 }
 
@@ -356,7 +361,12 @@ static void __fastcall crate_post(void *actor)
 {
     uint8_t *a = (uint8_t *)actor, *p = NULL, *slot = NULL, *node;
     int i = carry_of(a);
-    if (i >= 0 && (p = (uint8_t *)puppet_actor(s_carry[i].slot)) != NULL) {
+    if (i >= 0 && s_carry[i].fly) {   /* thrown: where the thrower's PC has it in flight */
+        AT(int32_t, a, 0x58) = s_carry[i].fx;
+        AT(int32_t, a, 0x5C) = s_carry[i].fy;
+        AT(int32_t, a, 0x60) = s_carry[i].fd;
+        AT(int32_t, a, 0x50) = s_carry[i].fz;
+    } else if (i >= 0 && (p = (uint8_t *)puppet_actor(s_carry[i].slot)) != NULL) {
         AT(int32_t, a, 0x58) = AT(int32_t, p, 0x58);
         AT(int32_t, a, 0x5C) = AT(int32_t, p, 0x5C);
         AT(int32_t, a, 0x60) = AT(int32_t, p, 0x60);
@@ -384,6 +394,7 @@ static void carry_start(uint8_t *a, int slot)
     if (f < 0) return;
     s_carry[f].actor = a;
     s_carry[f].slot = slot;
+    s_carry[f].fly = 0;
     s_carry[f].origTick = AT(void *, t, T_TICK);
     s_carry[f].origPost = AT(void *, t, T_POST);
     AT(void *, t, T_TICK) = (void *)crate_noop;   /* non-NULL, or the scheduler skips pre/post too */
@@ -424,11 +435,39 @@ static void send_carry(int kind, int16_t flag, int32_t x, int32_t y)
     send_chests(kind, &c, 1, 1);
 }
 
+/* kind 4, unreliable, every 2nd frame of a throw: c[0] = {flag, x, y}, c[1] = {0, z, depth} (units) */
+static void send_flight(int16_t flag, const uint8_t *a)
+{
+    MazeChest c[2];
+    c[0].chr = (uint16_t)flag;
+    c[0].x = (int16_t)(AT(int32_t, a, 0x58) >> 12);
+    c[0].y = (int16_t)(AT(int32_t, a, 0x5C) >> 12);
+    c[1].chr = 0;
+    c[1].x = (int16_t)(AT(int32_t, a, 0x50) >> 12);
+    c[1].y = (int16_t)(AT(int32_t, a, 0x60) >> 12);
+    send_chests(4, c, 2, 0);
+}
+
 static void carry_message(int from, int kind, const MazeChest *c)
 {
     uint8_t *a;
     int slot;
     if (!c || (int16_t)c->chr <= 0 || !(a = crate_by_flag((int16_t)c->chr))) return;
+    if (kind == 4) {   /* in flight: drawn where the thrower's PC has it (parked: it cannot be picked up here) */
+        int i = carry_of(a);
+        if (i < 0) {
+            slot = puppet_slot_of_player(from);
+            if (slot < 1 || !puppet_actor(slot)) return;
+            carry_start(a, slot);
+            if ((i = carry_of(a)) < 0) return;
+        }
+        s_carry[i].fly = 1;
+        s_carry[i].fx = (int32_t)c[0].x << 12;
+        s_carry[i].fy = (int32_t)c[0].y << 12;
+        s_carry[i].fz = (int32_t)c[1].x << 12;
+        s_carry[i].fd = (int32_t)c[1].y << 12;
+        return;
+    }
     if (kind == 2) {
         slot = puppet_slot_of_player(from);
         if (slot < 1 || !puppet_actor(slot)) return;
@@ -451,9 +490,27 @@ static void carry_tick(void)
         s_myCrateFlag = AT(int16_t, AT(uint8_t *, held, A_STATS), ST_FLAG);
         send_carry(2, s_myCrateFlag, 0, 0);
     } else if (s_myCrate && held != s_myCrate) {
-        /* thrown and broken: its flag tells the others; set down whole: tell them where */
-        if (!dying(s_myCrate) && !flag_set(s_myCrateFlag)) send_carry(3, s_myCrateFlag, AT(int32_t, s_myCrate, 0x58), AT(int32_t, s_myCrate, 0x5C));
+        /* out of the hands: thrown or set down; followed until it rests */
+        s_flyCrate = s_myCrate;
+        s_flyFlag = s_myCrateFlag;
+        s_flyFrames = s_flyStill = 0;
+        memset(s_flyLast, 0, sizeof s_flyLast);
         s_myCrate = NULL;
+    }
+    if (s_flyCrate) {
+        uint8_t *a = s_flyCrate;
+        if (held == a || dying(a) || flag_set(s_flyFlag)) s_flyCrate = NULL;   /* caught again / broken: its flag tells the others */
+        else {
+            int32_t now[3];
+            now[0] = AT(int32_t, a, 0x58); now[1] = AT(int32_t, a, 0x5C); now[2] = AT(int32_t, a, 0x50);
+            s_flyStill = s_flyFrames && !memcmp(now, s_flyLast, sizeof now) ? s_flyStill + 1 : 0;
+            memcpy(s_flyLast, now, sizeof now);
+            s_flyFrames++;
+            if (s_flyStill >= 6 || s_flyFrames > 300) {   /* resting whole: put it down there for the others */
+                send_carry(3, s_flyFlag, now[0], now[1]);
+                s_flyCrate = NULL;
+            } else if (!(s_flyFrames & 1)) send_flight(s_flyFlag, a);
+        }
     }
     for (i = 0; i < CARRY_MAX; i++)
         if (s_carry[i].actor && !puppet_actor(s_carry[i].slot)) carry_end(s_carry[i].actor, 0, 0, 0);
@@ -464,6 +521,7 @@ static void carry_reset(void)
     int i;
     for (i = 0; i < CARRY_MAX; i++) if (s_carry[i].actor) carry_end(s_carry[i].actor, 0, 0, 0);
     s_myCrate = NULL;
+    s_flyCrate = NULL;
 }
 
 void chests_on_message(int from, const uint8_t *msg, int len)
@@ -474,7 +532,7 @@ void chests_on_message(int from, const uint8_t *msg, int len)
     n = m->n > MAZE_MAX ? MAZE_MAX : m->n;
     if (len < (int)(offsetof(MsgChests, c) + sizeof(MazeChest) * n)) return;
     if (m->room != RF4V(uint16_t, RVA_g_currentRoomId)) return;
-    if (m->kind == 2 || m->kind == 3) { __try { carry_message(from, m->kind, n ? &m->c[0] : NULL); } __except (EXCEPTION_EXECUTE_HANDLER) {} return; }
+    if (m->kind == 2 || m->kind == 3 || (m->kind == 4 && n >= 2)) { __try { carry_message(from, m->kind, n ? &m->c[0] : NULL); } __except (EXCEPTION_EXECUTE_HANDLER) {} return; }
     if (!s_place || m->place != s_place) return;
     __try {
         if (m->kind == 0) {
