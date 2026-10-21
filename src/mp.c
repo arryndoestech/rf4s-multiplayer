@@ -2654,6 +2654,66 @@ static void local_frame(void)
     }
 }
 
+/* Leave the session (Shift+F10, F9 "Reconnect"): every other player goes as on a disconnect; a guest goes
+ * back to the title. */
+static int      s_autoRejoin;           /* F9 "Reconnect" on a guest: join again once back at the title */
+static uint32_t s_autoRejoinAt;
+static void leave_session(const char *why)
+{
+    mp_log("%s: leaving the session", why);
+    upload_and_drain();   /* a guest's character up to the moment it leaves */
+    net_shutdown();
+    s_netUp = 0;
+    /* the world keeps running here: every other player goes as on a disconnect. The *_world_unloading
+     * calls only forget bodies the game's teardown is about to destroy; in a running world they left
+     * the puppets, companion puppets and monster mirrors standing frozen for good. */
+    {
+        int j;
+        for (j = 0; j < MAX_PEERS; j++) {
+            if (j == s_me) continue;
+            if (cfg.mode == MODE_HOST) companions_return_monsters(puppet_slot(j));   /* the barn monsters a guest had out */
+            puppet_forget_peer(puppet_slot(j));
+            companions_forget_peer(puppet_slot(j));
+            monsters_forget_player(j);   /* their mirrors adopt here at once */
+            npcs_forget_player(j);
+        }
+    }
+    puppet_world_unloading(); companions_world_unloading();   /* nothing left to forget; resets their state */
+    locks_reset(); events_reset(); grounditems_session_end();
+    {   int j; for (j = 0; j < MAX_PEERS; j++) hud_player_left(j); }
+    hud_toast("You left the session");
+    memset(s_peer, 0, sizeof s_peer);
+    s_rejoinCheck = 0;
+    s_guestSynced = 0;
+    set_title("Rune Factory 4 Special");
+    /* a guest's world is the host's (its copy cannot be saved here): back to the title, as when the
+     * host leaves (guest_leave_world_tick). The host keeps playing its own world solo. */
+    if (cfg.mode == MODE_GUEST && s_worldLoaded) { s_toTitle = 1; mp_log("%s on a guest: back to the title (the world was the host's)", why); }
+}
+
+/* F9 panel (overlay.cpp). Guest only. Resync: the host sends the whole world again, the guest stays in it
+ * (M_LOADED + ML_RESYNC, as when the world is out of step). Reconnect: leave, back to the title, join again
+ * (rejoin_start); at the title it joins at once. */
+int mp_reconnect_available(void) { return cfg.mode == MODE_GUEST && guest_plays_host_world(); }
+int mp_resync_available(void) { return cfg.mode == MODE_GUEST && s_netUp && s_guestSynced && s_worldLoaded; }
+void mp_resync_now(void)
+{
+    if (!mp_resync_available()) return;
+    s_guestSynced = 0;
+    send_resync();
+    mp_log("F9: asking the host for a full snapshot");
+    hud_toast("Asking the host for the whole world again");
+}
+void mp_reconnect_now(void)
+{
+    if (!mp_reconnect_available()) return;
+    if (rejoin_possible()) { rejoin_start(); return; }
+    s_autoRejoin = 1;
+    s_autoRejoinAt = s_tick;
+    if (s_netUp) leave_session("F9 Reconnect");
+    else hud_toast("Reconnecting once back at the title");
+}
+
 /* ------------------------------------------------------------------ the tick hook */
 
 static InputTickFn s_origInputTick;
@@ -2699,36 +2759,10 @@ static void __fastcall tick_hook(void *block)
         }
         wasKey = key;
     }
-    if (s_netUp && key_down(VK_F10) && key_down(VK_SHIFT)) {
-        mp_log("Shift+F10: leaving the session");
-        upload_and_drain();   /* a guest's character up to the moment it leaves */
-        net_shutdown();
-        s_netUp = 0;
-        /* the world keeps running here: every other player goes as on a disconnect. The *_world_unloading
-         * calls only forget bodies the game's teardown is about to destroy; in a running world they left
-         * the puppets, companion puppets and monster mirrors standing frozen for good. */
-        {
-            int j;
-            for (j = 0; j < MAX_PEERS; j++) {
-                if (j == s_me) continue;
-                if (cfg.mode == MODE_HOST) companions_return_monsters(puppet_slot(j));   /* the barn monsters a guest had out */
-                puppet_forget_peer(puppet_slot(j));
-                companions_forget_peer(puppet_slot(j));
-                monsters_forget_player(j);   /* their mirrors adopt here at once */
-                npcs_forget_player(j);
-            }
-        }
-        puppet_world_unloading(); companions_world_unloading();   /* nothing left to forget; resets their state */
-        locks_reset(); events_reset(); grounditems_session_end();
-        {   int j; for (j = 0; j < MAX_PEERS; j++) hud_player_left(j); }
-        hud_toast("You left the session");
-        memset(s_peer, 0, sizeof s_peer);
-        s_rejoinCheck = 0;
-        s_guestSynced = 0;
-        set_title("Rune Factory 4 Special");
-        /* a guest's world is the host's (its copy cannot be saved here): back to the title, as when the
-         * host leaves (guest_leave_world_tick). The host keeps playing its own world solo. */
-        if (cfg.mode == MODE_GUEST && s_worldLoaded) { s_toTitle = 1; mp_log("Shift+F10 on a guest: back to the title (the world was the host's)"); }
+    if (s_netUp && key_down(VK_F10) && key_down(VK_SHIFT)) leave_session("Shift+F10");
+    if (s_autoRejoin && cfg.mode == MODE_GUEST) {   /* F9 "Reconnect": join again once back at the title */
+        if (rejoin_possible()) { s_autoRejoin = 0; rejoin_start(); }
+        else if (s_tick - s_autoRejoinAt > 60 * 60) { s_autoRejoin = 0; mp_log("reconnect: the title was not reached within a minute; press Shift+F10 at the title"); }
     }
     if (s_tick % 3600 == 0)
         mp_log("frame %u: world %d arrived %d field %d gsf %08X slot %d synced %d", s_tick, (int)s_worldLoaded,

@@ -45,6 +45,10 @@ int  mp_quickjoin_line(char *buf, int n);         /* guest at the title: what St
 int  mp_scripts_line(char *buf, int n);           /* guest: whose scripts are running */
 int  mp_files_line(char *buf, int n);             /* guest: whose shared files are in use */
 void natpanel_draw(void);                         /* join code, reply code, link kinds (natpanel.cpp) */
+int  mp_reconnect_available(void);                /* guest of a host's world: the Reconnect button */
+int  mp_resync_available(void);                   /* guest synced in the world: the Resync button */
+void mp_reconnect_now(void);
+void mp_resync_now(void);
 }
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -446,6 +450,16 @@ static void draw_panel(void)
     if (mp_scripts_line(line, sizeof line)) ImGui::TextDisabled("%s", line);
     if (mp_files_line(line, sizeof line)) ImGui::TextDisabled("%s", line);
     for (i = 0; i < 4; i++) if (mp_player_row(i, line, sizeof line)) { overlay_note_text(line); ImGui::BulletText("%s", line); }
+    if (mp_reconnect_available()) {   /* guest: get the host's world again, or the whole link */
+        ImGui::Spacing();
+        ImGui::BeginDisabled(!mp_resync_available());
+        if (ImGui::Button("Resync world")) mp_resync_now();
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("The host sends the whole world again; you stay where you are.");
+        ImGui::SameLine();
+        if (ImGui::Button("Reconnect")) mp_reconnect_now();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Leave, go back to the title and join the host again (then press Story Mode).");
+    }
     ImGui::Spacing();
     draw_character_combo();   /* the others see it, so it is with the session */
     ImGui::Separator();
