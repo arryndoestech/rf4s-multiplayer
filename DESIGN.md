@@ -385,6 +385,7 @@ House, farm, barn and storage levels and fashion unlocks are game flags; the sav
 | Region | Location | Bytes | Rule | Notes |
 |---|---|---|---|---|
 | sys_flags | +0xE704B0 (system buffer +0x10..+0x23) | 20 | BITS, per-PC `k_sysFlagsOwn` | +0x10 `g_saveConfigFlags`: shared bits 0..5 (bit 0 game cleared, gates Extra Orders; 1 married once; 2/3 marriage kind; 4/5 script bits) and 9 (all Newlywed spouses unlocked); per PC: bit 6 (save bank), bit 10 (voice language), unused bits. +0x14/+0x16 current slot per bank: per PC. +0x18 script system flags 0..26: per PC (no writer in the exe). +0x1C spouse-cleared bits (`Script_VMOp_MarkSpouseCleared`): shared. +0x20 NPC presence (`ScriptVMOp275`): shared. The host's next slot save writes them into its `rf4_sys.sav`. |
+| difficulty | `g_globalGameStateFlags` +0xE94F6C | 4 | BITS, per-PC `k_gsfOwn` (all but 0xC000) | 0x4000 Easy, 0x8000 Hard, neither Normal, written by `Script_VMOp_SetDifficultyMode` (op 621, +0x21CFF0: Forte's dialog, the castle basement); Hell = Hard + game flag 3005 (game_flags). Read for monster bonus levels, level-up gains, lethal status damage, Easy's faint rule; saved in the slot header. One player's choice is everyone's (2026-10-21; before, each PC kept its own and a guest's was lost at its next join) |
 
 Not synced: slot occupancy, slot rows (`g_saveSlotMetadata` +0xE70990), spouse arrays (system buffer +0x30/+0x90) and names (+0x1E90), written from the saving PC's live state by `Save_UserSlot_Init` (a guest no longer saves). Rune Medals (+0xE704CC, ticker +0xE704C8, `RuneMedal_PassiveTick` from `Calendar_FastForwardForSleep`) are each player's own, carried in payload v4 (§6); a new guest starts at 0, because a copy of the host's medals would convert into shared gold (`Currency_ConvertMedalsToGold`, op 675). Achievements: the in-game record is game flags (`GameFlags_WritePacked_OrAchievement` → `GameFlags_WriteField`, shared); the Steam unlock (`Achievement_SetCount`) happens on the PC that runs the write.
 
@@ -461,7 +462,7 @@ Verified with the bot: registry slots 63 and 62 granted, freed when it left.
 | companions (`g_playerActor[1..2]`) | each PC runs its own party; the others see copies (§8). Two players can recruit the same villager at once |
 | monsters | not memory regions: shared per place by the map authority's stream (§10) |
 | live farm-monster positions (`Save_SerializeMonsterFarm` roster, file +0x1D9D0), monster_table location, x/y, work state, actor-here bit | local; per-PC bytes `k_monsterTableOwn` |
-| appearance change `g_playerAppearanceCharId` +0xE9AC38; difficulty/sound bits `g_globalGameStateFlags & 0x4000C780` | per-player |
+| appearance change `g_playerAppearanceCharId` +0xE9AC38; sound bits `g_globalGameStateFlags & 0x40000780` (the difficulty bits 0xC000 are shared: region difficulty) | per-player |
 | scene context (+0xE98F68, +0xE98F98/+0xE98FA0), flag mirrors in the save | ephemeral or derived |
 | `rf4_sys.sav` slot rows, occupancy, current slot, spouse arrays and names; voice and bank bits | per PC (system file); shared flags are region `sys_flags`, medals are in the payload |
 

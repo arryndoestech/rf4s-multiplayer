@@ -79,6 +79,14 @@ static const uint8_t k_sysFlagsOwn[20] = {
     0, 0, 0, 0,               /* NPC presence */
 };
 
+/* g_globalGameStateFlags (+0xE94F6C, u32): only the difficulty bits are shared. Script_VMOp_SetDifficultyMode
+ * (op 621, +0x21CFF0; Forte's dialog and the castle basement) writes 0x4000 Easy / 0x8000 Hard (neither =
+ * Normal); Hell is Hard plus game flag 3005 (region game_flags, shared already). Readers: monster bonus
+ * levels (Monster_GetHardModeBonusLevelTierByCharId), level-up gains (Actor_AdvanceLevelByDays), status
+ * damage that can kill, Easy's faint rule; Save_UserSlot_Init saves them in the slot header. Every other
+ * bit of the word is this PC's own state (fades, menus, arrival, title mode). */
+static const uint8_t k_gsfOwn[4] = { 0xFF, 0x3F, 0xFF, 0xFF };
+
 static const ss_region_t g_state_regions[] = {
     /* ---- story / event / game flags ---- */
     /* GameFlags: g_gameFlagsBuffer -> {u32 0x1000, u32 0xA00, ptr bits = block+16} + 832 B of
@@ -246,6 +254,9 @@ static const ss_region_t g_state_regions[] = {
 
     /* ---- rf4_sys.sav (system file, k_sysFlagsOwn above) ---- */
     { "sys_flags", 0xE704B0, 0, SS_BITS, 0, 0, 0, 1, 0, 0, 20, 1, 0, 20, 0, 0, k_sysFlagsOwn },
+
+    /* ---- difficulty (k_gsfOwn above): one player's choice is everyone's (2026-10-21) ---- */
+    { "difficulty", 0xE94F6C, 0, SS_BITS, 0, 0, 0, 1, 0, 0, 4, 1, 0, 4, 0, 0, k_gsfOwn },
 };
 
 #define STATE_REGION_COUNT ((int)(sizeof g_state_regions / sizeof g_state_regions[0]))
