@@ -135,6 +135,7 @@ The clock region is minute..year (calendar work +4..+23, `SS_MAX_LEX`: the later
 - **Full snapshot:** copied raw.
 - **Same day, same hour:** the minutes are copied.
 - **Same day, later hour:** this PC's clock is set to minute 59 of its current hour, so the game rolls the hour itself and fires the per-hour callbacks (NPC schedules, flag clears, 6:00 day work, 8:00 shipping); the next delta catches up.
+- **Seconds restart:** with either case the seconds (calendar work +0, Q12, not synced) are set to 0. Left running, this PC still rolled its own minute 60 s after its last roll, so a minute was added whenever either PC rolled and the game time ran at about double speed with two clocks running (2026-10-21, `clock 68/68` runs out/in per real minute). Restarted, this PC rolls in step behind the other one. Not verified in game.
 - **Another day, on a guest:** copied raw (its daily work is skipped anyway, §5).
 - **Another day, on the host:** applied with `Calendar_SetAbsoluteDateTimeAndAdvance` (flag 0x10 keeps the previous time), so every crossed hour fires its callbacks, 6:00 included; `world.c` then sends the new day to everyone.
 

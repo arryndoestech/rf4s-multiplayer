@@ -1042,6 +1042,12 @@ static int clock_write_hook(void *ctx, int region, uint32_t off, void *dst, cons
     }
     if (want[1] > cur[1]) { want[1] = cur[1]; want[0] = 59; }
     memcpy((uint8_t *)dst - off, want, sizeof want);
+    /* the seconds (work +0, Q12, not synced) start again with the minute taken from the other PC: left
+     * running, this PC still rolled its own minute 60 s after its last one, so a minute was added
+     * whenever either PC rolled -- with both clocks running the game time went at about double speed
+     * (2026-10-21: "clock 68/68" runs out/in per real minute). Restarted, this PC rolls in step behind
+     * the other and the later time wins as before. */
+    *(uint32_t *)((uint8_t *)dst - off - 4) = 0;
     return 1;
 }
 
