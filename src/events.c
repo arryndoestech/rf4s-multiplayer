@@ -127,6 +127,7 @@ typedef struct {
     uint32_t id, key;
     int      policy, hostOnly, box;   /* box: a type 3 walk-in box scene */
     int      lobby;                   /* an NPC scene whose only gated op is 559 (Volkanon's festival talk) */
+    int      leave;                   /* a type 7 MapLeaveScene whose only action op is 443 SetFlagBit */
     int      kind, bank, pc;
     const char *why;
 } EvClass;
@@ -272,6 +273,9 @@ static int bank_has(const uint8_t *slot, int type, uint32_t pc, int32_t *maxKey)
 #define SC_SPAWN    8   /* op 153/154/155 SpawnEventActor(Variant/Ex): a boss room's intro spawns its boss */
 #define SC_FESRANK  0x10 /* op 569 RankFestivalContestants: a festival's results (map bank 48: the judged contests'
                             warp-arrival results, event 3700, and the arena contests' type 25 results) */
+#define SC_SETFLAG  0x20 /* op 443 SetFlagBit (Script_VMOp_SetGameFlagBitDirect +0x20AEE0) */
+#define SC_OTHEROP  0x40 /* any other action op */
+#define SC_OPS      (SC_SETFLAG | SC_OTHEROP)   /* what scene_ops() reports; scene_flags() leaves them out */
 #define SC_DONE     0x80
 #define SCAN_MAX_STMTS 4096
 #define SCAN_STACK     96
@@ -303,6 +307,7 @@ static int scan_scene(const uint8_t *buf, uint32_t size, uint32_t entry)
                     flags |= SC_REWARD;
                 else if (op >= 153 && op <= 155) flags |= SC_SPAWN;
                 else if (op == 569) flags |= SC_FESRANK;
+                flags |= op == 443 ? SC_SETFLAG : SC_OTHEROP;
                 pc += 2 * (rd16(buf + pc + 2) + 2);
                 continue;
             }
@@ -339,7 +344,7 @@ static int scan_scene(const uint8_t *buf, uint32_t size, uint32_t entry)
     return flags;
 }
 
-static int scene_flags(const uint8_t *slot, uint32_t id, uint32_t pc)
+static int scene_scan_cached(const uint8_t *slot, uint32_t id, uint32_t pc)
 {
     uint32_t h = (id * 2654435761u) >> 23;   /* 9 bits */
     int f;
@@ -349,6 +354,8 @@ static int scene_flags(const uint8_t *slot, uint32_t id, uint32_t pc)
     s_scanCache[h].flags = (uint8_t)(f | SC_DONE);
     return f;
 }
+static int scene_flags(const uint8_t *slot, uint32_t id, uint32_t pc) { return scene_scan_cached(slot, id, pc) & ~SC_OPS; }
+static int scene_ops(const uint8_t *slot, uint32_t id, uint32_t pc)   { return scene_scan_cached(slot, id, pc) & SC_OPS; }
 
 static int read_flag(int bit, int width)
 {
@@ -382,6 +389,16 @@ static int classify(const uint8_t *vm, EvClass *c)
             c->key = EVK_STORY; c->policy = POL_REFUSE; c->why = "special-item reaction";
         }
     } else if (c->kind == 2) {                          /* map bank */
+        /* a map's leave scene (type 7, game event 25, kicked at +0x1EEFAF as the next map loads; the tail
+         * slot still holds the bank of the map left, bank index = that room) that only resets flags: the
+         * Rune Prana lever rooms M37/M39/M40/M43/M44/M59 clear their lever and seal-door flags (503/504 ...)
+         * so the ambush is armed again on the next visit. Ungated; leave_step() holds its flag writes while
+         * another player is still in that room (DESIGN.md section 5, Puzzle switches). */
+        if (bank_has(slot, 7, (uint32_t)c->pc, NULL) && scene_ops(slot, c->id, (uint32_t)c->pc) == SC_SETFLAG) {
+            c->leave = 1;
+            c->why = "map leave scene (flag resets only)";
+            return 0;
+        }
         /* the judged contests' results (festivals 8..17): Volkanon's fishing talk at 17:00 and his crop / dish /
          * craft hand-in (bank 3 types 24 and 4) warp the player to map 48 with event 3700; this warp-arrival
          * scene (tail bank 48 pc 0x040E, the only type 15 scene with op 569) ranks the player's own entry
@@ -1146,6 +1163,162 @@ static void fes_install(void)
     if (n != 3) mp_log("events: festival phase hooks %d/3", n);
 }
 
+/* ---- a fishing entrant's catches after another player's results
+ *
+ * The global FishingCatch scene (bank 1120 type 9, started by Fishing_ProcessCatch at +0x1F3B5D) counts a
+ * judged-fishing catch into REG_FES_WORK only while (FLG_FES_ENTRY == 1) && (REG_FES_STATUS < 2). The first
+ * entrant's results set the shared REG_FES_STATUS to 2 (the results scene, tail bank 48 pc 0x0D34), so the
+ * other entrants' catches stopped counting. A script expression reads a game flag through the scene host's
+ * read callback (Script_StackSlot_NormalizeToInt32 +0x23DEC0 case 2: call [host +0x28](out, bit, width,
+ * host +0x68), host = vm +0x18), which ScriptTask_FirstTimeInit (+0x1EE124) sets to
+ * SceneState_ReadGameFlagField (+0x1F4330). That callback is wrapped (the pointer in the heap host, put back
+ * by every world load's init and re-wrapped here); while the FishingCatch scene runs on this PC for an
+ * entrant whose results are still due (fes_judged_waiting), REG_FES_STATUS reads 1 for it. Nothing is
+ * written; the shared flag stays 2. */
+#define RVA_SceneState_ReadGameFlagField 0x1F4330   /* (int *out, bit, width, userdata) -> 1 */
+#define VM_HOST            0x18                   /* ScriptVMContext_t: SceneState_t* host */
+#define HOST_READ_FLAG     0x28                   /* SceneState_t: the game-flag read callback */
+typedef char (__fastcall *HostReadFn)(int *out, unsigned int bit, unsigned int width, void *ud);
+static uint8_t *s_fishVm;                         /* the VM running the FishingCatch scene here */
+
+static int fes_entrant_waiting(void)
+{
+    const uint32_t *w = clock_work();
+    return others() && w && fes_judged_waiting(read_flag(GF_REG_FESTA, 5), read_flag(GF_FLG_FES_ENTRY, 1),
+                                               read_flag(GF_REG_FES_STATUS, 2), (int)w[2]);
+}
+
+static char __fastcall fes_var_read_hook(int *out, unsigned int bit, unsigned int width, void *ud)
+{
+    static uint32_t loggedAt;
+    char r = ((HostReadFn)RF4(RVA_SceneState_ReadGameFlagField))(out, bit, width, ud);
+    uint8_t *vm = *(uint8_t **)(ctx_block() + CTX_VM);
+    if (r && out && *out == 2 && bit == GF_REG_FES_STATUS && width == 2 && s_fishVm && vm == s_fishVm
+        && fes_entrant_waiting()) {
+        *out = 1;
+        if (!loggedAt || elapsed(loggedAt, 600)) {
+            loggedAt = now() | 1;
+            mp_log("events: fishing catch: this player's judged results are still due; the catch counts (REG_FES_STATUS read as 1)");
+        }
+    }
+    return r;
+}
+
+static void tick_fish_read(void)
+{
+    uint8_t *vm = *(uint8_t **)(ctx_block() + CTX_VM), *host;
+    void **cb, *orig = (void *)RF4(RVA_SceneState_ReadGameFlagField);
+    if (s_fishVm && (s_fishVm != vm || vm_state(vm) == 1 || vm_state(vm) == 5)) s_fishVm = NULL;
+    if (!vm || !(host = *(uint8_t **)(vm + VM_HOST))) return;
+    cb = (void **)(host + HOST_READ_FLAG);
+    if (*cb == orig) *cb = (void *)fes_var_read_hook;   /* a new world's host: wrap its callback again */
+}
+
+/* ---- leave scenes while another player is still in that room (DESIGN.md section 5, Puzzle switches)
+ *
+ * A map's type 7 MapLeaveScene runs on the PC whose player left (game event 25). The Rune Prana lever rooms
+ * (M37/M39/M40/M43/M44/M59, tail banks 762/764/765/768/769/784) clear their colour switch's flag and the
+ * seal door's cleared flag (e.g. SetFlagBit(504, 0); SetFlagBit(503, 0)), so the next visit can run the
+ * ambush again. Those flags are shared: a player still in that room saw its lever reset and could run the
+ * ambush a second time. Now, when another player is in the room left, the flag writes of such a scene (one
+ * whose only action op is 443) are taken back right after its first step and kept here; they are written
+ * once nobody is in that room any more (60 frames), or when the session ends. That is the state the game
+ * itself has whenever nobody is in the room. Pure pieces (lv_diff, lv_apply): tests/events_test.c. */
+#define LV_MAX     4
+#define LV_BYTES   16
+#define LV_QUIET   60
+typedef struct { int used; uint16_t room; int n; uint16_t off[LV_BYTES]; uint8_t mask[LV_BYTES], val[LV_BYTES]; uint32_t quietSince; } LvPending;
+static LvPending s_lv[LV_MAX];
+static struct { uint8_t *vm; int room; } s_lvArm;
+
+/* the bytes that differ between before and after (n bytes): offset, changed bits, their new values */
+static int lv_diff(const uint8_t *before, const uint8_t *after, int n, uint16_t *off, uint8_t *mask, uint8_t *val, int max)
+{
+    int i, k = 0;
+    for (i = 0; i < n; i++) {
+        uint8_t m = (uint8_t)(before[i] ^ after[i]);
+        if (!m) continue;
+        if (k >= max) return -1;
+        off[k] = (uint16_t)i; mask[k] = m; val[k] = (uint8_t)(after[i] & m); k++;
+    }
+    return k;
+}
+static void lv_apply(uint8_t *bits, int n, const uint16_t *off, const uint8_t *mask, const uint8_t *val, int k)
+{
+    int i;
+    for (i = 0; i < k; i++) if (off[i] < n) bits[off[i]] = (uint8_t)((bits[off[i]] & ~mask[i]) | (val[i] & mask[i]));
+}
+
+static uint8_t *flag_bits(void)
+{
+    uint8_t *buf = RF4V(uint8_t *, RVA_g_gameFlagsBuffer);
+    return buf ? *(uint8_t **)(buf + 8) : NULL;
+}
+
+static int others_on_room(int room)
+{
+    int i, me = mp_player_index();
+    for (i = 0; i < 4; i++) if (i != me && mp_player_room(i) == room) return 1;
+    return 0;
+}
+
+static void lv_write(LvPending *p, const char *why)
+{
+    uint8_t *bits = flag_bits();
+    if (bits) {
+        lv_apply(bits, 832, p->off, p->mask, p->val, p->n);
+        mp_log("events: room %u's leave-scene flag resets written (%s)", p->room, why);
+    }
+    p->used = 0;
+}
+
+/* the leave scene's first step (it runs to its RET in it: SetFlagBit never waits) */
+static char leave_step(uint8_t *vm, unsigned int delta)
+{
+    static uint8_t before[832];
+    uint8_t *bits = flag_bits();
+    uint16_t off[LV_BYTES]; uint8_t mask[LV_BYTES], val[LV_BYTES];
+    int room = s_lvArm.room, n, i, j;
+    char r;
+    s_lvArm.vm = NULL;
+    if (!bits) return s_origStep(vm, delta);
+    memcpy(before, bits, sizeof before);
+    r = s_origStep(vm, delta);
+    n = lv_diff(before, bits, 832, off, mask, val, LV_BYTES);
+    if (n <= 0) return r;
+    memcpy(bits, before, sizeof before);              /* taken back: the room keeps its levers */
+    for (i = 0; i < LV_MAX && !(s_lv[i].used && s_lv[i].room == room); i++) {}
+    if (i == LV_MAX) for (i = 0; i < LV_MAX && s_lv[i].used; i++) {}
+    if (i == LV_MAX) { lv_write(&s_lv[0], "pending list full"); i = 0; }
+    if (!s_lv[i].used) { memset(&s_lv[i], 0, sizeof s_lv[i]); s_lv[i].used = 1; s_lv[i].room = (uint16_t)room; }
+    for (j = 0; j < n; j++) {                         /* merged by byte: a later write of the same bits wins */
+        int k;
+        for (k = 0; k < s_lv[i].n && s_lv[i].off[k] != off[j]; k++) {}
+        if (k == s_lv[i].n) { if (k >= LV_BYTES) continue; s_lv[i].n++; s_lv[i].off[k] = off[j]; s_lv[i].mask[k] = 0; s_lv[i].val[k] = 0; }
+        s_lv[i].mask[k] |= mask[j];
+        s_lv[i].val[k] = (uint8_t)((s_lv[i].val[k] & ~mask[j]) | val[j]);
+    }
+    s_lv[i].quietSince = 0;
+    mp_log("events: left room %d while another player is in it: its leave scene's flag resets (%d byte(s)) wait until the room is empty", room, n);
+    return r;
+}
+
+static void tick_leave(void)
+{
+    int i, mine = mp_player_room(mp_player_index());
+    for (i = 0; i < LV_MAX; i++) {
+        LvPending *p = &s_lv[i];
+        if (!p->used) continue;
+        if (!others()) {                              /* alone now: nobody else can be in that room */
+            if (mine >= 0 && mine != p->room) lv_write(p, "the session ended"); else p->used = 0;
+            continue;
+        }
+        if (mine == p->room || others_on_room(p->room)) { p->quietSince = 0; continue; }
+        if (!p->quietSince) { p->quietSince = now() | 1; continue; }
+        if (elapsed(p->quietSince, LV_QUIET)) lv_write(p, "nobody is in that room any more");
+    }
+}
+
 /* ------------------------------------------------------------------ the gate */
 
 static void defer_scene(const EvClass *c)
@@ -1226,8 +1399,11 @@ static int gate(uint8_t *vm, int site)
     if (s_bhold.on && s_bhold.vm == vm) s_bhold.on = 0;
     if (s_skip.on && s_skip.vm == vm) s_skip.on = 0;   /* the skipped scene is over: a new one starts */
     if (s_fes.armVm == vm) s_fes.armVm = NULL;         /* the Volkanon scene that could join the lobby is over */
+    if (s_fishVm == vm) s_fishVm = NULL;               /* start_hook arms it again for a FishingCatch scene */
+    if (s_lvArm.vm == vm) s_lvArm.vm = NULL;
     if (!others() && !s_trace && !s_skipTest) return V_RUN;
     if (!classify(vm, &c)) {
+        if (c.leave && others_on_room(c.bank)) { s_lvArm.vm = vm; s_lvArm.room = c.bank; }
         if (s_trace) mp_log("events: %s scene kind %d bank %d pc 0x%04X: ungated", site ? "start" : "kick", c.kind, c.bank, c.pc);
         return V_RUN;
     }
@@ -1285,6 +1461,7 @@ static char __fastcall kick_hook(uint8_t *vm, unsigned int delta)
         int v = gate(vm, 0);
         if (v == V_PARK) { park(vm); return 2; }
         if (v == V_DENY) vm[VM_REPLAY] = 1;   /* the first step runs END: the scene is over at once */
+        else if (vm == s_lvArm.vm) return leave_step(vm, delta);
     }
     return s_origStep(vm, delta);
 }
@@ -1293,13 +1470,17 @@ static char __fastcall kick_hook(uint8_t *vm, unsigned int delta)
 static char __fastcall start_hook(uint8_t *ctx, int slot, unsigned int pc, int stepNow)
 {
     char r = s_origStart(ctx, slot, pc, stepNow);
-    uint8_t *vm;
+    uint8_t *vm, *bank;
     if ((stepNow & 0xFF) || !ctx || !(vm = *(uint8_t **)(ctx + CTX_VM))) return r;
     if (vm_state(vm) == 4 && *(uint32_t *)(vm + VM_PC) == pc && *(uint32_t *)(vm + VM_STACK_TOP) == 0
         && *(uint32_t *)(vm + VM_WAIT) == 0) {
         int v = gate(vm, 1);
         if (v == V_PARK) park(vm);
         else if (v == V_DENY) vm[VM_REPLAY] = 1;   /* the per-frame step runs END first */
+        /* the global FishingCatch scene (type 9; Fishing_ProcessCatch's start at +0x1F3B5D): fes_var_read_hook */
+        else if ((bank = *(uint8_t **)(vm + VM_BANK)) != NULL && *(const int32_t *)(bank + SLOT_KIND) == 0
+                 && bank_has(bank, 9, pc, NULL))
+            s_fishVm = vm;
     }
     return r;
 }
@@ -1568,6 +1749,8 @@ void events_tick(void)
     tick_defer();
     tick_fes();
     tick_guest_morning();
+    tick_fish_read();
+    tick_leave();
     if (mp_is_host()) { tick_host(); tick_lobby(); }
 }
 
@@ -1588,6 +1771,14 @@ void events_player_left(int peer)
 
 void events_reset(void)
 {
+    int i;
+    for (i = 0; i < LV_MAX; i++) {   /* the session (or the world) ends: held leave-scene resets go in now */
+        int mine = mp_player_room(mp_player_index());
+        if (s_lv[i].used && mine >= 0 && mine != s_lv[i].room) lv_write(&s_lv[i], "the session ended");
+    }
+    memset(s_lv, 0, sizeof s_lv);
+    memset(&s_lvArm, 0, sizeof s_lvArm);
+    s_fishVm = NULL;
     s_storyBusy = 0; s_storyRefusedAt = 0;
     memset(s_held, 0, sizeof s_held);
     memset(s_run, 0, sizeof s_run);

@@ -36,9 +36,42 @@ static void test_scan(void)
     put16(b + 0x16, 462); put16(b + 0x18, 0);
     put16(b + 0x1A, 0xFFFF);
     put16(b + 0x30, 559); put16(b + 0x32, 0); put16(b + 0x34, 0xFFFF);
-    CHECK(scan_scene(b, sizeof b, 0) == (SC_FESRANK | SC_REWARD), "scan: op 569 behind a CALL is SC_FESRANK (and 462 SC_REWARD)");
-    CHECK(scan_scene(b, sizeof b, 0x30) == SC_FESTIVAL, "scan: op 559 alone is SC_FESTIVAL");
+    CHECK((scan_scene(b, sizeof b, 0) & ~SC_OPS) == (SC_FESRANK | SC_REWARD), "scan: op 569 behind a CALL is SC_FESRANK (and 462 SC_REWARD)");
+    CHECK((scan_scene(b, sizeof b, 0x30) & ~SC_OPS) == SC_FESTIVAL, "scan: op 559 alone is SC_FESTIVAL");
+    CHECK((scan_scene(b, sizeof b, 0) & SC_OPS) == SC_OTHEROP, "scan: ops other than 443 are SC_OTHEROP");
     CHECK((SC_FESRANK & (SC_SUBEV | SC_FESTIVAL | SC_REWARD | SC_SPAWN | SC_DONE)) == 0, "scan: SC_FESRANK is its own bit");
+}
+
+/* a leave scene of the Rune Prana kind: SetFlagBit(504, 0, 0, 0); SetFlagBit(503, 0, 0, 0); RET (args are
+ * expression offsets; only the op matters to the scan) - and one of the flag-99 kind (GetFlagBit, BR_Z, CALL) */
+static void test_leave_scan(void)
+{
+    static uint8_t b[0x60];
+    memset(b, 0, sizeof b);
+    put16(b + 0, 443); put16(b + 2, 4); put16(b + 12, 443); put16(b + 14, 4); put16(b + 24, 0xFFFF);
+    put16(b + 0x30, 445); put16(b + 0x32, 1); put16(b + 0x36, 0xFFF8); put16(b + 0x38, 0); put16(b + 0x3A, 0x50);
+    put16(b + 0x3C, 443); put16(b + 0x3E, 4); put16(b + 0x48, 0xFFFF); put16(b + 0x50, 0xFFFF);
+    CHECK(scan_scene(b, sizeof b, 0) == SC_SETFLAG, "leave scan: only SetFlagBit -> SC_SETFLAG alone");
+    CHECK(scan_scene(b, sizeof b, 0x30) == (SC_SETFLAG | SC_OTHEROP), "leave scan: GetFlagBit too -> not a flag-reset-only scene");
+}
+
+static void test_leave_diff(void)
+{
+    uint8_t before[8] = { 0, 0x18, 0, 0xFF, 0, 0, 0, 0 }, after[8], live[8];
+    uint16_t off[4]; uint8_t mask[4], val[4];
+    int n;
+    memcpy(after, before, sizeof after);
+    after[1] &= (uint8_t)~0x10; after[1] &= (uint8_t)~0x08;   /* SetFlagBit(504, 0), SetFlagBit(503, 0) in one byte */
+    after[3] = 0x7F;
+    n = lv_diff(before, after, 8, off, mask, val, 4);
+    CHECK(n == 2 && off[0] == 1 && mask[0] == 0x18 && val[0] == 0 && off[1] == 3 && mask[1] == 0x80 && val[1] == 0,
+          "leave diff: changed bits per byte with their new values");
+    CHECK(lv_diff(before, before, 8, off, mask, val, 4) == 0, "leave diff: nothing changed");
+    CHECK(lv_diff(before, after, 8, off, mask, val, 1) == -1, "leave diff: more bytes than room -> -1");
+    memcpy(live, before, sizeof live);
+    live[1] |= 0x01; live[3] = 0xFF;                          /* other bits of those bytes changed meanwhile */
+    lv_apply(live, 8, off, mask, val, n);
+    CHECK(live[1] == 0x01 && live[3] == 0x7F, "leave apply: only the scene's bits are written");
 }
 
 static void test_judged(void)
@@ -65,6 +98,8 @@ static void test_day_key(void)
 int main(void)
 {
     test_scan();
+    test_leave_scan();
+    test_leave_diff();
     test_judged();
     test_day_key();
     if (fails) { printf("events_test: %d FAILED\n", fails); return 1; }

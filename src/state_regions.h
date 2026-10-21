@@ -101,6 +101,7 @@ static const uint8_t k_gsfOwn[4] = { 0xFF, 0x3F, 0xFF, 0xFF };
  *   entry or catch arriving in between picked this player's prize. */
 static const uint8_t k_gameFlagsOwn[832] = {
     [41]  = 0x40,                                            /* FLG_QUEST_GEN_STOP (bit 334; scenefights) */
+    [130] = 0x12,                                            /* FLG_DATE_EVENT_EXEC 1041, FLG_BOSS_BATTLE_NOW 1044 (lefts-world) */
     [138] = 0xFE, [139] = 0x07,                              /* REG_FES_2ND, REG_FES_3RD */
     [150] = 0xFE, [151] = 0xFF, [152] = 0xFF, [153] = 0x7F,  /* FLG_FES_ENTRY, REG_FES_WORK, _U6, _U9, REG_FES_1ST */
     /* festivals task: each villager's festival present (FLG_VIZNAR_FES_PRESENT .. FLG_CHILD_W_FES_PRESENT, bits
@@ -108,6 +109,7 @@ static const uint8_t k_gameFlagsOwn[832] = {
      * 1270..1271, cleared on every map entry): once per player, not once per world (DESIGN.md section 13) */
     [154] = 0xFE, [155] = 0xFF, [156] = 0xFF,                /* FLG_*_FES_PRESENT */
     [158] = 0xC0,                                            /* FLG_FES_GROUP_TALK_HERO, _HEROINE */
+    [209] = 0x10,                                            /* FLG_SUBEV_ALL_DEEAT 1676 (lefts-world) */
     [524] = 0x08,                                            /* zone-2 flag 99 */
     [556] = 0xF3, [557] = 0x03,                              /* zone-2 flags 352, 353, 356..361 (worldobj: hold-down switches) */
 };
@@ -138,7 +140,16 @@ static const ss_region_t g_state_regions[] = {
      * (Object_TickInteractiveFlagSyncAndScriptTrigger +0x14CE30), and entering E42/E45/E71/E73/E76/E90
      * clears 352/353/356/357. 354 and 355 are chest-opened flags (L48 / L49) and stay shared. Shared, a player in one area and a player in the other rewrote each other's bits
      * every frame. Each PC on a room computes them from every player's touch (world.c section 5), so
-     * the doors, blocks and pillars they gate still agree there. */
+     * the doors, blocks and pillars they gate still agree there.
+     * Per PC (lefts-world 2026-10-21): FLG_DATE_EVENT_EXEC (1041, byte 130 0x02), FLG_BOSS_BATTLE_NOW (1044,
+     * byte 130 0x10) and FLG_SUBEV_ALL_DEEAT (1676, byte 209 0x10), "this player's date / boss rematch /
+     * town-event fight is running": scenes set them (date scenes of map banks 36, 40, 64, 127, 129, 130, 134, 159; the
+     * D02 / D18 rematch boxes; the Ambrosia fight of town event 115), Map_OnEnter_QueueMapEvents (calls at +0x1EE804,
+     * +0x1EE810, +0x1EE81C) clears them on every map entry. Readers: NpcAi_TryCommitPendingMovementGatedByFlag0x411
+     * (+0x1F2A9B: no town-event NPC movement during a date), em.bin 36 / 37 (the rematch boxes fire only while
+     * 1044 is clear) and NpcAi_TickEventPriorityCascade (+0x1F2E96: no priority-1 event during that fight).
+     * Shared, another player's map entry cleared them under the scene's player (a rematch box could fire
+     * again mid-fight) and a late joiner's own box never fired. */
     { "game_flags", 0xE9E4B0, 1, SS_BITS, 0, 0, 0, 1, 0, 16, 832, 1, 0, 832, 0, 0, k_gameFlagsOwn },
 
     /* ---- calendar / clock / weather ---- */

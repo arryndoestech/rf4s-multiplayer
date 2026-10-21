@@ -240,6 +240,8 @@ static void test_own_bits(void)
     CHECK(k_gameFlagsOwn[153] == 0x7F && k_gameFlagsOwn[154] == 0xFE && k_gameFlagsOwn[155] == 0xFF
           && k_gameFlagsOwn[156] == 0xFF && k_gameFlagsOwn[157] == 0 && k_gameFlagsOwn[158] == 0xC0,
           "own patterns as documented (festival presents and group talk; festival phase shared)");
+    /* lefts-world: FLG_DATE_EVENT_EXEC 1041 (byte 130 bit 1), FLG_BOSS_BATTLE_NOW 1044 (bit 4), FLG_SUBEV_ALL_DEEAT 1676 (byte 209 bit 4) */
+    CHECK(k_gameFlagsOwn[130] == 0x12 && k_gameFlagsOwn[209] == 0x10, "own patterns as documented (flags 1041, 1044, 1676)");
     oside_init(&h, 1, 1); oside_init(&g1, 0, 2); oside_init(&g2, 0, 3);
     CHECK(h.c && g1.c && g2.c, "own bits: create");
     if (!h.c || !g1.c || !g2.c) return;
