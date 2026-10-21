@@ -35,7 +35,9 @@
  * The villager actor's post-tick and destroy pointers are swapped at runtime, and the schedule task's
  * tick while a remote player talks to the authority's villager. Patched (chat_install, every site
  * byte-checked): the four greeting/chat calls of the schedule AI and the sound/emote calls inside them
- * (E8 call targets), and six "is X here" script-op slots of g_sceneActionHandlerTable. */
+ * (E8 call targets), the greeting's gesture call (a mirror's own greeting), and six "is X here" script-op
+ * slots of g_sceneActionHandlerTable. When this PC starts to drive a followed villager, its schedule is
+ * re-planned from where it stands (replan: Npc_ApplyScheduleState, the game's own re-plan). */
 #include <windows.h>
 #include <string.h>
 #include <stdlib.h>
@@ -80,6 +82,13 @@
 #define NPC_RVA_NpcAi_ScanForNearbyVillager       0x22EE40  /* NpcAi_ScanForNearbyVillagerAndReact (record) -> 1: the same chat at a schedule spot */
 #define NPC_RVA_Sfx_PlayAtWorldPos                0xA4770   /* (id, x, y, volume) */
 #define NPC_RVA_Actor_ShowEmote                   0xA52E0   /* (actor, icon): emote balloon (IDB: Npc_StopAnimAndClearOutfitOverride) */
+#define NPC_RVA_Npc_PlayActionId                  0x226140  /* (u16 c, action, flag): a villager action (the greeting gesture) */
+#define NPC_SITE_GreetAct    0x22C9D3   /* NpcAi_TickProximityGreeting: call Npc_PlayActionId(c, g_npcGreetingActionIdByNpcId[c-1], 0); result unused */
+/* take-over: the game's own re-plan (replan) */
+#define NPC_RVA_Npc_ApplyScheduleState            0x226960  /* (u16 c, u8 state): re-plan the villager from where it stands (script op ApplyNpcScheduleState) */
+#define NPC_RVA_g_gameFlagsBuffer                 0xE9E4B0  /* -> {u32 zone2_base, u32, u32 *bits} */
+#define NPC_RVA_GameFlags_ReadField               0x1D74B0  /* (int *out, char buf, int bit, int width) -> ok */
+#define NPC_GF_REG_WIFE_ID                        0xC6      /* 5 bits: the spouse's char id (id 0 in the "is X here" ops) */
 #define NPC_SITE_Greet       0x22B7EA   /* NpcSchedule_TickActorBehavior: call NpcAi_TickProximityGreeting (char <= 25) */
 #define NPC_SITE_Chat        0x22B811   /* ... call Npc_TickSocialChatWithNearbyNpc (char < 24, record +228 bit 0 clear; result unused) */
 #define NPC_SITE_NpcGreet    0x22B819   /* ... call NpcAi_TickNpcToNpcGreetingAndTimeVoice */
@@ -122,6 +131,9 @@ static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; 
 /* Actor_ApplyNpcOutfitVariant: bytes 5..15 of its prologue (charmodel.c's entry detour replaces the first
  * five with E9 rel32 and runs them from its trampoline; it passes every actor but the costumed player through) */
 static const uint8_t s_sigOutfitTail[11] = { 0x48,0x89,0x6C,0x24,0x18,0x48,0x89,0x74,0x24,0x20,0x57 };
+/* the take-over re-plan and the spouse lookup (each turns only its own feature off) */
+static const uint8_t s_sigApplyState[16] = { 0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xEC,0x20,0x48 };
+static const uint8_t s_sigReadField[16]  = { 0x40,0x53,0x48,0x83,0xEC,0x20,0x45,0x8B,0xD1,0x45,0x8B,0xC8,0x48,0x8B,0xD9,0x84 };
 
 /* ---------------------------------------------------------------- struct offsets */
 #define T_FLAGS        0x20       /* Task_t: 0x100 kill */
@@ -168,6 +180,11 @@ static const uint8_t s_sigOutfitTail[11] = { 0x48,0x89,0x6C,0x24,0x18,0x48,0x89,
 #define R_X            192
 #define R_Y            196
 #define R_ROOM_AWAY    871        /* the schedule's "not on any map" room (NpcSchedule_Tick skips it) */
+#define R_STATE        17         /* u8 the schedule state applied today (Npc_ApplyScheduleState writes it; 0..15) */
+#define R_FLAGS52      52         /* u32: 0x1000 engaged / conversation state (Npc_ApplyScheduleState's first branch) */
+#define R_MOVE_DELAY   212        /* u16 frames before the schedule steps again (the greeting gesture sets 60) */
+#define R_REACTION     216        /* u8 2 = turned toward the player after a greeting gesture */
+#define R_FLAGS228     228        /* u8: bit 0 (Npc_ApplyScheduleState's second branch, with a walkability test) */
 
 #define CTX_VM         0x08
 #define CTX_INTERACT   0x20
@@ -313,7 +330,9 @@ static uint32_t  s_ownersSentAt;
 #define NEV_SENDS       3         /* each event rides in this many NK_STATES in a row */
 #define NEV_QUEUE       16
 #define NEV_STALE       60        /* ticks: older events are dropped (authority: unsent; mirror: behind the play clock) */
-static int       s_okChat, s_okCap, s_okHere;
+static int       s_okChat, s_okCap, s_okHere, s_okGreetLocal, s_okReplan, s_okSpouse;
+static uint8_t  *s_greetLocal;        /* mirror: the record whose greeting runs for this PC's own player (gesture skipped) */
+static uint32_t  s_greetLocalN;
 static uint8_t  *s_capRec;            /* authority: the record whose greeting/chat runs now (its sounds and emotes are sent) */
 static struct { NpcEvent e; uint8_t sends; } s_aev[NEV_QUEUE];
 static int       s_naev;
@@ -1035,7 +1054,9 @@ static void on_states(int from, const uint8_t *msg, int len)
  * turns; its voices and emote balloons do not.
  * Mirror: for a villager in FOLLOW or HIDE the four calls are skipped (the chat ones return 0 with
  * record +2 = 0: their own "nobody near" path), so nothing starts locally; in PASS (this player talks
- * with it, a scene here, a stale stream, not a mirror) they run as before.
+ * with it, a scene here, a stale stream, not a mirror) they run as before. Exception (greet_hook): the
+ * proximity greeting of this PC's own player runs for a FOLLOW villager the authority has not busy, minus
+ * its gesture.
  * Authority: while one of the four runs (s_capRec), its Sfx_PlayAtWorldPos calls (k_sfxSites) and
  * Actor_ShowEmote calls (k_emoteSites) are queued as NpcEvents (voice id, emote icon) and ride in the
  * next NEV_SENDS NK_STATES; a mirror plays each once, when its play clock reaches the event's tick, on
@@ -1059,10 +1080,51 @@ static int chat_quiet(const uint8_t *rec)
 
 #define CAP_RUN(call) do { uint8_t *prev_ = s_capRec; s_capRec = rec; call; s_capRec = prev_; } while (0)
 
+/* mirror: the authority has this villager busy with a player (a talk or a hold: NSF_BUSY), or no sample */
+static int streamed_busy(int c)
+{
+    NpcState s;
+    float at;
+    uint32_t st;
+    int br;
+    return !sample(c, &s, &at, &st, &br) || (s.flags & NSF_BUSY);
+}
+
+/* The proximity greeting is the one of the four that is about this PC's own player (Monster_DistanceToTarget
+ * from the villager to g_playerActor < 0x40): a mirror's player walking up to a followed villager was greeted
+ * nowhere (the authority greets only its own player). Mirror, FOLLOW, not busy on the authority: the greeting
+ * runs here for this PC's player with its voice and emote balloon (Sfx_PlayAtWorldPos, Actor_ShowEmote: local,
+ * nothing is sent) but without its gesture: Npc_PlayActionId (call at +0x22C9D3, greet_act) would start an
+ * action the stream overwrites on the next post-tick, and the reaction it leaves in the record (+216 = 2 turn
+ * toward the player, +212 = 60 frames of no stepping) is put back. The latches it sets (record +48 bit 2 "in
+ * range", 0x20000 "greeted this approach", +52 0x4000 "daily emote shown") are the game's own, as when this PC
+ * drives the villager. */
 static void __fastcall greet_hook(uint8_t *rec)
 {
-    if (chat_quiet(rec)) return;
-    CAP_RUN(((RecFn)RF4(NPC_RVA_NpcAi_TickProximityGreeting))(rec));
+    Hook *h;
+    uint16_t delay;
+    uint8_t react, *prev;
+    uint32_t was;
+    if (!chat_quiet(rec)) { CAP_RUN(((RecFn)RF4(NPC_RVA_NpcAi_TickProximityGreeting))(rec)); return; }
+    h = hook_of(AT(uint8_t *, rec, R_ACTOR));
+    if (!s_okGreetLocal || !h || h->orphan || h->mode != MODE_FOLLOW || streamed_busy(h->chr)) return;
+    delay = AT(uint16_t, rec, R_MOVE_DELAY);
+    react = rec[R_REACTION];
+    was = AT(uint32_t, rec, R_FLAGS48);
+    prev = s_greetLocal;
+    s_greetLocal = rec;
+    ((RecFn)RF4(NPC_RVA_NpcAi_TickProximityGreeting))(rec);
+    s_greetLocal = prev;
+    AT(uint16_t, rec, R_MOVE_DELAY) = delay;
+    rec[R_REACTION] = react;
+    if (!(was & 2) && (AT(uint32_t, rec, R_FLAGS48) & 2)) s_greetLocalN++;   /* this PC's player came into range */
+}
+
+typedef int64_t (__fastcall *ActFn)(uint32_t c, int64_t act, uint32_t flag);
+static int64_t __fastcall greet_act(uint32_t c, int64_t act, uint32_t flag)
+{
+    if (s_greetLocal) return 0;   /* mirror: the stream drives this villager's body */
+    return ((ActFn)RF4(NPC_RVA_Npc_PlayActionId))(c, act, flag);
 }
 static void __fastcall npc_greet_hook(uint8_t *rec)
 {
@@ -1146,10 +1208,10 @@ static void events_tick(int fok)
         } __except (EXCEPTION_EXECUTE_HANDLER) { s_evSkipped++; }
     }
     s_nmev = n;
-    if (s_tick - s_evLogAt >= 1800 && (s_evPlayed || s_evSkipped || s_chatQuiet)) {
-        mp_log("npcs: greetings/chats: %u of the authority's played here, %u dropped, %u local starts skipped (last 30 s)",
-               s_evPlayed, s_evSkipped, s_chatQuiet);
-        s_evPlayed = s_evSkipped = s_chatQuiet = 0;
+    if (s_tick - s_evLogAt >= 1800 && (s_evPlayed || s_evSkipped || s_chatQuiet || s_greetLocalN)) {
+        mp_log("npcs: greetings/chats: %u of the authority's played here, %u dropped, %u local starts skipped, %u greetings of my player here (last 30 s)",
+               s_evPlayed, s_evSkipped, s_chatQuiet, s_greetLocalN);
+        s_evPlayed = s_evSkipped = s_chatQuiet = s_greetLocalN = 0;
         s_evLogAt = s_tick;
     }
 }
@@ -1164,7 +1226,9 @@ static void events_tick(int fok)
  * original, a result of 1 becomes 0 when a villager it asked about is hidden here. Only while no scene of
  * this PC's own runs (mp_local_scene(0): a plain villager talk, primary banks < 48 or > 224): a scene here
  * puts every villager into PASS (shown), so there they count as before. Only 1 -> 0, never the reverse;
- * id 0 (the spouse, GF_REG_WIFE_ID) is not looked at; the map-id queries (226-228, 339) are unchanged. */
+ * id 0 is the spouse in 257/258/338 (resolved as they do, spouse_id) and no villager in 240/241/282. The
+ * map-id answers (op 338's vm +68, ops 226-228 and 339) are unchanged: the right answer for a villager
+ * hidden here is the authority's room for it, which is not streamed. */
 typedef char (__fastcall *OpFn)(void *ctx, uint8_t *vm);
 static OpFn s_hereOrig[sizeof k_hereOps / sizeof k_hereOps[0]];
 static uint32_t s_hereLogAt;
@@ -1181,13 +1245,26 @@ static int op_arg(const uint8_t *vm, uint32_t k, uint32_t *out)
     return 1;
 }
 
+/* id 0 in ops 257/258/338 is the spouse: GameFlags_ReadField(GF_REG_WIFE_ID 0xC6, 5 bits), as the handlers
+ * read it (NpcAi_AllNpcsEligibleForFlavorComment, Script_VMOp_GetNpcScheduleMatchAndId); 0 = not married */
+typedef char (__fastcall *ReadFieldFn)(int *out, char sel, int bit, int width);
+static uint32_t spouse_id(void)
+{
+    int v = 0;
+    if (!s_okSpouse || (gsf() & GSF_NOT_GAME)) return 0;
+    if (!((ReadFieldFn)RF4(NPC_RVA_GameFlags_ReadField))(&v, 0, NPC_GF_REG_WIFE_ID, 5)) return 0;
+    return (uint32_t)v;
+}
+
 static char here_call(int i, void *ctx, uint8_t *vm, uint32_t first)
 {
     char r = s_hereOrig[i](ctx, vm);
     uint32_t k, c;
+    int spouse0 = k_hereOps[i].op == 257 || k_hereOps[i].op == 258 || k_hereOps[i].op == 338;   /* 240/241/282: id 0 = no villager */
     if (!s_okHere || !vm || AT(uint32_t, vm, 64) != 1 || !mp_others_present() || mp_local_scene(0)) return r;
     __try {
         for (k = first; op_arg(vm, k, &c); k++) {
+            if (c == 0 && spouse0) c = spouse_id();
             if (c == 0 || c >= NPC_CHARS || !npcs_villager_hidden((uint16_t)c)) continue;
             AT(uint32_t, vm, 64) = 0;
             if (s_tick - s_hereLogAt >= 60) {
@@ -1222,6 +1299,9 @@ static void chat_install(void)
     for (i = 0; i < nc; i++) ok += hook_call(calls[i].site, calls[i].target, calls[i].fn);
     s_okChat = ok == nc;
     if (ok != nc) mp_log("npcs: greeting/chat hooks %d/%d; villagers' greetings and chats may run on every PC", ok, nc);
+    /* without the gesture hook a mirror's own greeting stays off (greet_hook returns, as before 2026-10-21) */
+    s_okGreetLocal = s_okChat && hook_call(NPC_SITE_GreetAct, NPC_RVA_Npc_PlayActionId, (void *)greet_act);
+    if (s_okChat && !s_okGreetLocal) mp_log("npcs: greeting gesture hook failed; a mirror's player is not greeted by followed villagers");
     if (memcmp(RF4(NPC_RVA_Sfx_PlayAtWorldPos), sigSfx, sizeof sigSfx) || memcmp(RF4(NPC_RVA_Actor_ShowEmote), sigEmote, sizeof sigEmote)) {
         mp_log("npcs: Sfx_PlayAtWorldPos / Actor_ShowEmote have unexpected bytes; the authority's greetings and chats are not sent");
     } else {
@@ -1241,8 +1321,10 @@ static void chat_install(void)
     }
     s_okHere = ok > 0;
     if (ok != (int)(sizeof k_hereOps / sizeof k_hereOps[0])) mp_log("npcs: \"is X here\" op hooks %d/%d", ok, (int)(sizeof k_hereOps / sizeof k_hereOps[0]));
-    mp_log("npcs: greetings/chats %s, sent %s, \"is X here\" checks %s", s_okChat ? "local off on mirrors" : "unchanged",
-           s_okCap ? "on" : "off", s_okHere ? "on" : "off");
+    s_okSpouse = !memcmp(RF4(NPC_RVA_GameFlags_ReadField), s_sigReadField, sizeof s_sigReadField);
+    mp_log("npcs: greetings/chats %s, sent %s, mirror player's own greeting %s, \"is X here\" checks %s (spouse id 0 %s)",
+           s_okChat ? "local off on mirrors" : "unchanged", s_okCap ? "on" : "off", s_okGreetLocal ? "on" : "off",
+           s_okHere ? "on" : "off", s_okSpouse ? "resolved" : "not looked at");
 }
 
 /* ---------------------------------------------------------------- authority: capture and send */
@@ -1597,6 +1679,73 @@ static void unforce_all(const char *why)
     for (c = 1; c < NPC_CHARS; c++) unforce(c, why);
 }
 
+/* ---------------------------------------------------------------- take-over: re-plan from the streamed spot
+ * A followed villager stands where the authority's stream put it, but this PC's schedule state is its own:
+ * the slice index (+22/+23), the path buffer (+120, heap: Nav_BuildPathFromAToB), the move command
+ * (+72..+91), the "locked in place" spot (+172/+174 with +48 bit 0x2000, which NpcSchedule_TickActorBehavior
+ * writes into the actor every tick), all made from this PC's timing and RNG (the route variant +256 at a
+ * spawn, the depart jitter +132). When this PC starts to drive it (the authority left the place, the stream
+ * stopped, nobody shares the world), that state walked it toward a stale target or put it back on a spot
+ * from before: a jump. The schedule state is not streamed instead: it holds heap pointers and per-PC RNG
+ * results, and the shared clock already gives both PCs the same time slices.
+ * So the game's own re-plan runs once, from where the villager stands: Npc_ApplyScheduleState (+0x226960,
+ * as script op ApplyNpcScheduleState / Script_VMOp_ApplyNpcScheduleState +0x20CEF0 and the rain change in
+ * NpcSchedule_FinalizeDailyResetAndDispatchNavigation do) with the state it has (record +17). Its third
+ * branch, the only one let through here: Npc_StreamInById(c, actor room) (record room = the actor's,
+ * +48 bits 0x2000 / 0x80000 off), the move command and +144.. cleared, +48 |= 0x10. The next schedule tick
+ * then runs NpcSchedule_RebuildForCurrentTimeSlice (+0x22EC60: slice for the current time, path freed, +48
+ * 0x20 depart) and NpcSchedule_BeginNavigationToCurrentSlice (+0x22D330: a path from the actor's position
+ * and room), and the villager walks on from its spot. Not let through: record +52 bit 0x1000 (the first
+ * branch, an engaged villager), +228 bit 0, or room 40 at y below 0xE8000 with zone-2 flag 73 (the second branch,
+ * NpcSchedule_ResetParsePlanAndApplyCalendar with a smoke effect at the villager); word +20 bit 4 (being
+ * removed: Npc_StreamInById's NpcSchedule_TickActorSpawnAndPlace would kill g_currentTask), recruited or
+ * script-hidden records, a parked schedule tick, an actor on another room, a scene of this PC's own, this
+ * player's talk. A villager try_spawn put here for the stream is then this PC's own (record room = here,
+ * x/y = its spot, re-planned): it stays instead of being removed by unforce. */
+typedef void (__fastcall *ApplyStateFn)(uint16_t c, uint8_t state);
+
+static int fest_branch(const uint8_t *a)   /* Npc_ApplyScheduleState's second-branch test at +0x2269E8 */
+{
+    uint8_t *gb;
+    const uint32_t *bits;
+    uint32_t bit;
+    if (AT(uint32_t, a, 84) != 40 || AT(int32_t, a, A_Y) >= 0xE8000 || (gsf() & GSF_NOT_GAME)) return 0;
+    gb = RF4V(uint8_t *, NPC_RVA_g_gameFlagsBuffer);
+    if (!gb || !(bits = AT(const uint32_t *, gb, 8))) return 1;   /* unknown: no re-plan */
+    bit = AT(uint32_t, gb, 0) + 0x49;
+    return (bits[bit >> 5] >> (bit & 31)) & 1;
+}
+
+static int replan(int c, const char *why)
+{
+    uint8_t *r = record(c), *a = town_actor(c), *t;
+    void *tick;
+    uint8_t st;
+    if (!s_okReplan || !r || !a || !field_ok() || mp_local_scene(0) || remote_party(c) || s_busyChar == c) return 0;
+    if (AT(uint32_t, a, 84) != room_id()) return 0;
+    if (AT(uint16_t, r, R_FLAGS20) & 4) return 0;
+    if (AT(uint32_t, r, R_FLAGS48) & (4u | 0x20000000u)) return 0;
+    if ((AT(uint32_t, r, R_FLAGS52) & 0x1000) || (r[R_FLAGS228] & 1) || (st = r[R_STATE]) > 15) return 0;
+    t = AT(uint8_t *, r, R_TASK);
+    if (!t || AT(uint8_t *, t, T_WORK) != r || (AT(uint32_t, t, T_FLAGS) & TF_KILL)) return 0;
+    tick = AT(void *, t, T_TICK);
+    if (tick != RF4(NPC_RVA_NpcSchedule_Tick) && tick != RF4(NPC_RVA_NpcSchedule_TickActorBehavior)) return 0;
+    __try {
+        if (fest_branch(a)) return 0;
+        AT(int32_t, r, R_X) = AT(int32_t, a, A_X);   /* the record position too (no actor: the schedule steps it) */
+        AT(int32_t, r, R_Y) = AT(int32_t, a, A_Y);
+        ((ApplyStateFn)RF4(NPC_RVA_Npc_ApplyScheduleState))((uint16_t)c, st);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        s_okReplan = 0;
+        mp_log("npcs: fault in the take-over re-plan of villager %d; turned off", c);
+        return 0;
+    }
+    mp_log("npcs: villager %d: this PC drives it now (%s); its schedule re-planned from where it stands%s", c, why,
+           s_chr[c].forced ? " (it was spawned here for the stream: it stays)" : "");
+    s_chr[c].forced = 0;   /* the record is this PC's own again: nothing for unforce to put back */
+    return 1;
+}
+
 /* scene: a scene of this PC's own runs (mp_local_scene(0): g_currentScene, or the scene VM busy with
  * anything but a plain villager talk). Its villagers are the local game's: a story map scene that
  * teleports a villager in and walks it to the player (Forte's "Are you going somewhere?" at the castle
@@ -1651,6 +1800,11 @@ static void modes_tick(int role, int fok, uint16_t room)
             if (!h && mode == MODE_PASS && !isNear) continue;   /* nothing to do: leave the actor untouched */
             if (!h) h = hook_actor(a, c);
             if (!h) continue;
+            /* from the stream to this PC's own schedule (not for this player's talk or a scene here, which
+             * hand it back to the stream afterwards): re-planned from where it stands. Not while the stream
+             * runs and only this villager left its roster (the authority's left this map: unforce, ABSENT_HIDE) */
+            if (h->mode == MODE_FOLLOW && mode == MODE_PASS && !follow && !scene && s_busyChar != c)
+                replan(c, role != 2 ? "this PC is no longer a mirror here" : "the stream stopped");
             set_mode(h, mode, holdFor);
             set_near(h, isNear);
             if (mode == MODE_FOLLOW) { __try { outfit_sync(h, a); } __except (EXCEPTION_EXECUTE_HANDLER) { s_okOutfit = 0; mp_log("npcs: fault in the outfit sync; outfits follow the local schedule from now on"); } }
@@ -1705,6 +1859,8 @@ int npcs_install(uint8_t msg_type)
         s_okOutfit = (o[0] == 0x48 || o[0] == 0xE9) && !memcmp(o + 5, s_sigOutfitTail, sizeof s_sigOutfitTail);
         if (!s_okOutfit) mp_log("npcs: Actor_ApplyNpcOutfitVariant at +%X has unexpected bytes; villagers' outfits follow the local schedule", NPC_RVA_Actor_ApplyNpcOutfitVariant);
     }
+    s_okReplan = !memcmp(RF4(NPC_RVA_Npc_ApplyScheduleState), s_sigApplyState, sizeof s_sigApplyState);
+    if (!s_okReplan) mp_log("npcs: Npc_ApplyScheduleState at +%X has unexpected bytes; villagers keep this PC's old schedule state when it takes over", NPC_RVA_Npc_ApplyScheduleState);
     if (GetEnvironmentVariableA("RF4MP_NPC_NOSPAWN", v, sizeof v) > 0) s_spawnOn = 0;
     s_msgType = msg_type;
     memset(s_hook, 0, sizeof s_hook);
@@ -1743,6 +1899,9 @@ void npcs_tick(void)
     party_tick(session);
     if (!session) {
         int i, any = 0;
+        for (i = 0; i < MAX_HOOK; i++)
+            if (s_hook[i].actor && !s_hook[i].orphan && s_hook[i].mode == MODE_FOLLOW && town_actor(s_hook[i].chr) == s_hook[i].actor)
+                replan(s_hook[i].chr, "nobody shares the world");
         for (i = 0; i < MAX_HOOK; i++) any |= s_hook[i].actor && !s_hook[i].orphan;
         if (any) unhook_all("nobody shares the world");
         unforce_all("nobody shares the world");
@@ -1756,12 +1915,15 @@ void npcs_tick(void)
         mp_log("npcs: room %u villager role %s", room, role == 1 ? "authority" : role == 2 ? "mirror" : "off");
         s_role = role;
     }
-    if (role != 2) unforce_all(role == 1 ? "this PC runs the room now" : "no villager role");
     if (role != 2 || streamFrom != s_src) { if (s_src >= 0 || s_haveNewest) stream_reset(role == 2 ? streamFrom : -1); }
     fok = field_ok();
     busy_tick(role, streamFrom);
     if (role == 2) advance_clock();
     modes_tick(role, fok, room);
+    /* after modes_tick: a followed villager spawned here for the stream was re-planned there and is this PC's
+     * own now (replan); the rest go back to this PC's schedule (during a fade modes_tick changes nothing:
+     * wait for the field, a room change unforces on its own) */
+    if (role != 2 && fok) unforce_all(role == 1 ? "this PC runs the room now" : "no villager role");
     if (role == 2) events_tick(fok);
     else s_nmev = 0;
     minimap_tick(1);
