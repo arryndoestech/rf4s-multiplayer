@@ -61,7 +61,8 @@ typedef struct {
     uint8_t  char_id;    /* record index 1..47 = actor +0x08 */
     uint8_t  flags;      /* NSF_* */
     uint8_t  busy_with;  /* player index (NSF_BUSY), else NPC_NOBODY */
-    uint8_t  reserved;
+    uint8_t  outfit;     /* actor +0x1E8 outfit variant + 1 (Actor_ApplyNpcOutfitVariant +0xA49B0), 0 = not sent
+                            (was reserved and 0 before 2026-10-21: an older sender's villagers keep the local outfit) */
     int32_t  x, y;       /* actor +0x58 / +0x5C, Q12 */
     int32_t  z;          /* actor +0x50 height, Q12 */
     int32_t  depth;      /* actor +0x60, Q12 */
@@ -72,7 +73,7 @@ typedef struct {
     float    anim_time;  /* model +392 */
     int16_t  rate_q8;    /* model +384 x 256 */
     uint16_t scale;      /* actor +0x88 (informational) */
-    uint16_t model_res;  /* actor +0x1D8 (informational: outfits follow the local schedule) */
+    uint16_t model_res;  /* actor +0x1D8 (informational: the outfit travels as `outfit`) */
     uint16_t held_item;  /* item id the villager holds (actor +0x108 an item actor: its record +380 & 0x7FF), 0 none */
 } NpcState;              /* 40 bytes */
 
