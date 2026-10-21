@@ -38,7 +38,8 @@ typedef struct {
     int32_t  z;              /* actor +0x50 height (Q12, negative = up) */
     int32_t  depth;          /* actor +0x60 */
     uint8_t  gone;           /* FLK_END: 1 = it vanished (no ground item follows), 0 = landed */
-    uint8_t  pad[3];
+    uint8_t  furn;           /* FLK_POS: 1 = a thrown piece of furniture, fid = its registry slot (grounditems.c) */
+    uint8_t  pad[2];
 } FlightRec;                 /* 24 bytes */
 #pragma pack(pop)
 typedef char flight_hdr_size_check[(sizeof(MsgFlightHdr) == 12) ? 1 : -1];
