@@ -2,7 +2,7 @@
 
 Branch `state-sync` (committed, not pushed; see `git log`). All agent branches are merged and
 their worktrees removed. Build clean, all offline tests pass (`tests\build_tests.bat`,
-`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-21-e2e9f38-ed955e6e.zip` (NOT installed; the game folder runs
+`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-21-e2e9f38-ed955e6e.zip` (installed 2026-10-21; before it the game folder ran
 `bc11b55`). e2e9f38 adds the whole cutscene-safety round and the bug reports after bc11b55: Volkanon/Clorica
 (story-locked villagers, kept story prompts), scene cast (scenes own their villagers, claims, talk refusal,
 unlock re-plan, emote balloons, nav path guard), scene gating (one-shot triggers kept, item scenes parked, town
