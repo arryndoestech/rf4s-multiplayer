@@ -122,6 +122,13 @@ static int      others(void) { return mp_session_running() || (s_testBusy && mp_
 static int      active(void) { return mp_is_host() || others(); }   /* the host keeps its table even alone */
 
 int mp_world_ready(void);   /* mp.c */
+int mp_guest_link_up(void);
+int mp_guest_in_host_world(void);
+/* Guest in the host's world, connected, not synced yet (its join or a resync): the full snapshot on
+ * its way replaces every box here, so a box edited now loses the change (an item taken out stays in
+ * the bag and comes back in the box). Boxes it does not hold stay hidden and closed, deposits go to
+ * the host, quest takes wait; a box it already holds stays its (locks_player_reloaded). */
+static int      resyncing(void) { return !mp_is_host() && !mp_session_running() && mp_guest_link_up() && mp_guest_in_host_world(); }
 static uint8_t *item_db(void) { return RF4V(uint8_t *, RVA_g_itemDatabase); }
 static void    *page_of(int c)
 {
@@ -327,7 +334,6 @@ static char open_now(OpFn orig, void *ctx, void *vm)
 #define OPENMENU_SAVE        1
 #define RVA_Player_OpenMenuByKind 0x16CEB0
 #define SITE_FMENU_OPEN      0xDE268
-int mp_guest_in_host_world(void);
 static void diary_refused(void) { toast("Only the host can write in the diary."); mp_log("locks: diary refused (a guest plays the host's world)"); }
 static void __fastcall open_menu_kind_hook(void *player, int kind)
 {
@@ -343,12 +349,20 @@ static char menu_op(OpFn orig, void *ctx, void *vm, int argk)
     if (!vm_arg((const uint8_t *)vm, argk, &id)) return orig(ctx, vm);
     id &= 0xFF;
     if (argk == 1 && id == OPENMENU_SAVE && mp_guest_in_host_world()) { diary_refused(); return 0; }   /* op done, nothing opened */
-    if (!active()) return orig(ctx, vm);
+    if (!active() && !resyncing()) return orig(ctx, vm);
     if (!(need = mask_for_menu(id, &any))) return orig(ctx, vm);
     if (s_menu.phase == MS_OPENING && s_menu.id == id) return open_now(orig, ctx, vm);
     if (s_menu.phase != MS_NONE) {   /* an older screen never reported closing: hand it back first */
         schedule_release(s_menu.mask);
         s_menu.phase = MS_NONE;
+    }
+    if (resyncing()) {   /* no new boxes until the snapshot is in; a craft station opens with the bag only */
+        if (!any) { toast("Waiting for the host's world - try again in a moment."); return 0; }
+        s_menu.phase = MS_OPENING;
+        s_menu.id = id;
+        s_menu.mask = 0;
+        s_menu.t = now();
+        return open_now(orig, ctx, vm);
     }
     res = acquire_step(need, any ? LK_ACQUIRE_ANY : LK_ACQUIRE, &got);
     if (res == AQ_WAIT) return 1;                  /* the script waits; the game keeps running */
@@ -374,7 +388,11 @@ static char __fastcall take_any_hook(void *ctx, void *vm)
     int res;
     uint16_t got;
     char r;
-    if (!others()) return s_origTake(ctx, vm);
+    if (resyncing()) {   /* the boxes here are about to be replaced: wait for the host's */
+        if (!s_takeNoticed) { toast("Waiting for the host's world."); s_takeNoticed = 1; }
+        return 1;
+    }
+    if (!others()) { s_takeNoticed = 0; return s_origTake(ctx, vm); }
     if (s_takeRetryAt && !due(s_takeRetryAt)) return 1;
     res = acquire_step(TAKE_MASK, LK_ACQUIRE, &got);
     if (res == AQ_WAIT) return 1;
@@ -396,7 +414,7 @@ static uint64_t __fastcall collect_hook(void **pages)
 {
     uint64_t r = s_origCollect(pages);
     int n = (int)(r & 0xFFFF), i, k = 0;
-    if (!others() || n > 16) return r;
+    if ((!others() && !resyncing()) || n > 16) return r;
     for (i = 0; i < n; i++) {
         int c = container_of(pages[i]);
         if (c >= LK_FRIDGE && !(s_held & LK_BIT(c))) continue;
@@ -459,7 +477,7 @@ static void host_deposit(int c, int from, const uint8_t *item)
 static char __fastcall deposit_hook(uint8_t *slot, void *page)
 {
     int c;
-    if (!slot || !others() || (c = container_of(page)) < LK_FRIDGE || !item_count(slot) || (private_mask() & LK_BIT(c)))
+    if (!slot || (!others() && !resyncing()) || (c = container_of(page)) < LK_FRIDGE || !item_count(slot) || (private_mask() & LK_BIT(c)))
         return s_origAdd(slot, page);
     if (mp_is_host()) {
         if (s_owner[c] < 0 || s_owner[c] == 0) return s_origAdd(slot, page);
@@ -579,6 +597,22 @@ void locks_player_left(int peer)
     host_release(peer, LK_ALL);
     for (i = 0; i < 8; i++) if (s_replies[i].used && s_replies[i].peer == peer) s_replies[i].used = 0;
     /* its queued deposits stay: the items already left that player's hand */
+}
+
+/* M_LOADED from a guest. At the title (atTitle) its world is gone: everything it held is free. With a
+ * world loaded it is a resync (data dropped, a lone night) or a fresh load. A fresh load holds nothing
+ * here (its M_LOADED -1 at the unload freed it, and the guest's locks_reset forgot it), so what the
+ * table still gives that player is a box open on its PC right now, or an acquire whose reply is still
+ * queued. Both stay its: freed, another player could open a box the guest still has open (the guest
+ * releases only when its screen closes, and its s_held survives a resync). */
+void locks_player_reloaded(int peer, int atTitle)
+{
+    uint16_t kept = 0;
+    int c;
+    if (!mp_is_host() || peer <= 0) return;
+    if (atTitle) { locks_player_left(peer); return; }
+    for (c = LK_FRIDGE; c <= LK_SHOPBOX; c++) if (s_owner[c] == peer) kept |= LK_BIT(c);
+    if (kept) mp_log("locks: player %d re-syncs holding boxes %03X; they stay its", peer + 1, kept);
 }
 
 void locks_reset(void)

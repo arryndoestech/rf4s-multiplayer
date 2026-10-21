@@ -43,6 +43,7 @@ void locks_tick(void);          /* every frame from the tick hook, after pump_ne
 /* Feed M_LOCK / M_LOCKREPLY / M_DEPOSIT / M_DEPOSITBACK here. Returns 1 if it was one of them. */
 int  locks_on_message(int peer, const uint8_t *msg, int len);
 void locks_player_left(int peer);   /* host: peer disconnected or went back to the title */
+void locks_player_reloaded(int peer, int atTitle);   /* host: peer's M_LOADED (atTitle: slotFile < 0); a resync keeps what it holds */
 void locks_reset(void);             /* this PC's world unloaded, or the session ended (guest: host left) */
 
 /* Pieces of locks_on_message, for mp.c if it prefers to call them itself. */
