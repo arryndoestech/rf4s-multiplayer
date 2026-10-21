@@ -26,7 +26,7 @@
 #pragma once
 #include <stdint.h>
 
-#define COMP_VER        1
+#define COMP_VER        2       /* 2: CSF_KO, CompState.emote */
 #define COMP_MAX        3       /* party slots 1, 2 + a mount outside the party */
 #define COMP_SEND_EVERY 2       /* sender ticks between messages (30 Hz) */
 
@@ -40,6 +40,11 @@
 #define CSF_LOOP        0x02    /* model flags 0x4: clip loops */
 #define CSF_MOUNT       0x04    /* the sender rides this actor (rider +0x10 bit 0x4000, rider +0x108 == it) */
 #define CSF_VILLAGER    0x08    /* char id < 48 */
+#define CSF_KO          0x10    /* stats +0 (HP) <= 0: knocked out (the pose itself is the streamed clip) */
+
+/* CompState.emote: the actor's speech-bubble icon (+320, written by Actor_ShowEmote +0xA52E0) */
+#define CEMO_ICON(e)    ((e) & 0x1F)    /* 0 = none / cleared, 1..28 */
+#define CEMO_SEQ(e)     ((e) >> 5)      /* +1 (mod 8) each time the sender sees a new nonzero icon */
 
 #pragma pack(push, 1)
 typedef struct {
@@ -67,7 +72,7 @@ typedef struct {
     uint8_t  equip_hide;    /* PEQ_* (puppet.h) of the actor's three held models */
     int8_t   tile_x, tile_y;/* actor +0xCC / +0xD0 */
     uint8_t  farm_slot_p1;  /* barn monsters: g_MonsterFarmTable record (actor +486) + 1; 0 = none (villager, wild) */
-    uint8_t  reserved;
+    uint8_t  emote;         /* CEMO_ICON | CEMO_SEQ << 5 */
 } CompState;                /* 56 bytes */
 
 typedef struct {
@@ -94,6 +99,10 @@ int  companions_capture(MsgCompanions *m);
 void companions_on_message(int peer, const MsgCompanions *m, int len);
 /* Every frame on the game thread, AFTER puppet_tick() (also in mode=local). */
 void companions_tick(void);
+/* The live companion puppet in CSLOT_* `slot` (0..COMP_MAX-1) of player-puppet `peer` (1..PUPPET_MAX_PEERS),
+ * or NULL (none, despawned / dying, task killed, companion puppets off). NULL from the despawn on; a
+ * pointer is good for the rest of the frame (companions_tick runs before monsters_tick). */
+void *companions_actor(int peer, int slot);
 /* Wherever puppet_world_unloading() is called: forget everything, touch nothing. */
 void companions_world_unloading(void);
 /* Wherever puppet_forget_peer() is called. */
