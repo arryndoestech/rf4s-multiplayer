@@ -87,6 +87,24 @@ static const uint8_t k_sysFlagsOwn[20] = {
  * bit of the word is this PC's own state (fades, menus, arrival, title mode). */
 static const uint8_t k_gsfOwn[4] = { 0xFF, 0x3F, 0xFF, 0xFF };
 
+/* GameFlags bits that are this PC's own (byte = bit >> 3, mask = 1 << (bit & 7); GameFlags_ReadField
+ * +0x1D74B0 reads bit n from dword n >> 5, bit n & 31):
+ *   zone-2 flag 99 (bit 4195): the fight barriers (see the region below);
+ *   REG_FES_2ND / REG_FES_3RD (bits 1105..1114) and FLG_FES_ENTRY / REG_FES_WORK / _U6 / _U9 /
+ *   REG_FES_1ST (1201..1230): a festival entry's own result and work registers. Each player runs its
+ *   own contest (events.c festival lobby): the contest writes the placings at its end
+ *   (SceneEvent_TickLifecycleStateMachine +0x1DC540 state 4: packed 17610/17489/17494), and the results
+ *   scene (map bank 48, type 25) reads REG_FES_1ST..3RD again to pick the prize (GiveRewardItems); the
+ *   quiz counts its questions in REG_FES_WORK, Volkanon's entry talk (bank 3 type 4) stores the
+ *   submitted crop / dish / weapon there for the judging scene, and a fishing tournament counts the
+ *   catches of an entered player (FLG_FES_ENTRY, global bank type 9). Shared, another player's result,
+ *   entry or catch arriving in between picked this player's prize. */
+static const uint8_t k_gameFlagsOwn[832] = {
+    [138] = 0xFE, [139] = 0x07,                              /* REG_FES_2ND, REG_FES_3RD */
+    [150] = 0xFE, [151] = 0xFF, [152] = 0xFF, [153] = 0x7F,  /* FLG_FES_ENTRY, REG_FES_WORK, _U6, _U9, REG_FES_1ST */
+    [524] = 0x08,                                            /* zone-2 flag 99 */
+};
+
 static const ss_region_t g_state_regions[] = {
     /* ---- story / event / game flags ---- */
     /* GameFlags: g_gameFlagsBuffer -> {u32 0x1000, u32 0xA00, ptr bits = block+16} + 832 B of
@@ -99,7 +117,7 @@ static const ss_region_t g_state_regions[] = {
      * defeat scene clears it, and 33 maps' barriers (MOBJ type 48, f13 = 99) stand while it is set.
      * Shared, one player's fight raised the barriers in the other players' rooms and its leave
      * dropped them under a fight (2026-10-20). */
-    { "game_flags", 0xE9E4B0, 1, SS_BITS, 0, 0, 0, 1, 0, 16, 832, 1, 0, 832, 524, 0x08, 0 },
+    { "game_flags", 0xE9E4B0, 1, SS_BITS, 0, 0, 0, 1, 0, 16, 832, 1, 0, 832, 0, 0, k_gameFlagsOwn },
 
     /* ---- calendar / clock / weather ---- */
     /* Clock: g_calendarTask (Task_t*) -> work buffer at +0xB0 (Game_BootMainWorld +0x82EBB spawns
