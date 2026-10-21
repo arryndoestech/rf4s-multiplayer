@@ -45,7 +45,7 @@
 #pragma once
 #include <stdint.h>
 
-#define MON_VER        8       /* 3: MonMsgHdr.place, bosses (ids 12..15), maze floors, MonPresence.cell;
+#define MON_VER        9       /* 3: MonMsgHdr.place, bosses (ids 12..15), maze floors, MonPresence.cell;
                                   4: MK_VIS, MonEvent.flags, MHF_GRAB, maze run numbers (MonMazeRun.run, MsgPlace.in_*);
                                   5: MonState.ailments (status conditions), MK_ITEM (thrown items' own effect);
                                   6: MK_NUMBER (damage numbers over shared monsters);
@@ -53,7 +53,9 @@
                                      MonItem.flags (MIF_GIVEN: hand-fed items);
                                   8: MonHit.proj_char (bind / drain projectiles), the MHF_GRAB hold (MonHit.crit_q12 =
                                      the slam pulse range, MonHit.aux), MonResult.procs (status-skill XP), MK_ACTION
-                                     (op 42 actions), more MK_EFFECT sources (boss scripted actions, 241's spikes) */
+                                     (op 42 actions), more MK_EFFECT sources (boss scripted actions, 241's spikes);
+                                  9: MK_WANT + MHOF_ASKED (the PC of a town-event / quest / story scene simulates
+                                     its fight), MonPresence.busy (the authority's room-clear count for the doors) */
 #define MON_IDS        16      /* 0..9 = kill-list monsters, 10..11 = gates, 12..15 = bosses */
 #define MON_GATE_ID0   10
 #define MON_BOSS_ID0   12
@@ -66,8 +68,10 @@ enum { MK_STATES = 1, MK_EVENT, MK_HIT, MK_ATTACK, MK_RESULT,
        MK_EFFECT,                  /* a tracked monster cast an effect (MonEffect): projectiles on mirrors */
        MK_ITEM,                    /* v5: this player's thrown item hit a mirror (MonItem): used on the real monster */
        MK_NUMBER,                  /* v6: a damage number over a tracked monster on the authority (MonNumber) */
-       MK_ACTION };                /* v8: a tracked monster's attack timeline spawned an action (op 42): MonEffect,
+       MK_ACTION,                  /* v8: a tracked monster's attack timeline spawned an action (op 42): MonEffect,
                                       kind = the action id, level 0 */
+       MK_WANT };                  /* v9 (to = the authority, hdr only, reliable): "my town-event / quest / story
+                                      scene spawned a fight on this place: hand it to me" (monsters_want_place) */
 
 #pragma pack(push, 1)
 /* MK_EFFECT: Effect_ApplyByKindAndSpawn(monster, kind, level) on the authority, replayed on the mirror */
@@ -220,7 +224,10 @@ typedef struct {
     uint8_t  flags;      /* MPF_* */
     uint8_t  stream;     /* player index whose monsters this PC shows (itself when MPF_AUTH), 0xFF none */
     uint8_t  cell;       /* v3, maze: 0x80 | the low nibble (cell type) of the sender's current maze cell */
-    uint8_t  reserved[5];
+    uint8_t  busy;       /* v9, from the authority: its room-clear count as the seal doors and the room-clear
+                            check see it (live gates + kill list + event monsters, 254 at most), 255 = not
+                            countable (gate_mng +100 countdown running); 0 = clear */
+    uint8_t  reserved[4];
 } MonPresence;           /* 8 bytes */
 
 /* MK_GATES = hdr + u32 epoch + count x MonGate, every 30 authority ticks (unreliable) and reliably at a
@@ -245,9 +252,11 @@ typedef struct {
  * and MK_GATES: "I stop simulating this room now (paused); you continue epoch `epoch`". */
 typedef struct {
     uint32_t epoch;
-    uint8_t  flags;      /* MPF_SPAWNED */
+    uint8_t  flags;      /* MPF_SPAWNED, MHOF_ASKED */
     uint8_t  reserved[3];
 } MonHandoff;            /* 8 bytes */
+#define MHOF_ASKED      0x80   /* v9: the receiver asked for the place (MK_WANT): it adopts at once, whoever
+                                  else is on the place */
 
 /* MK_TAME (to = the authority) = hdr + MonTame, reliable: a mirror PC fed/petted a mirror. */
 typedef struct {
@@ -391,6 +400,9 @@ int  monsters_place_role(int *stream_from);
 /* monspawn.c, every tick: on a mirror, a plain mirror of a scene's monster (MSF_EVENT) gives way to
  * this PC's own copy (monspawn_own_event_monsters) once one exists and no scene runs here. */
 void monsters_event_tick(void);
+/* v9, monspawn.c, every tick on a mirror while this PC's town-event / quest / story scene has a live
+ * fight here (monspawn_scene_fight): asks the authority for the place (MK_WANT, at most every 60 ticks). */
+void monsters_want_place(void);
 
 /* ---------------------------------------------------------------- needed from mp.c (existing) */
 int  mp_map_authority(void);    /* 1: no lower player index on this map (v2: only RF4MP_MON_FORCE_MIRROR uses it) */

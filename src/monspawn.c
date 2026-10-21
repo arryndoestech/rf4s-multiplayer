@@ -13,6 +13,12 @@
  *     mirror once no scene runs here (event_bind), or shows a plain mirror; a plain mirror gives way to
  *     an own copy that appears later (monsters_event_tick). An own copy without a streamed counterpart
  *     stays this PC's (the scene ran only here).
+ * Town-event, quest/request and story scenes (primary banks 48..224) run on ONE PC (events.c). Their
+ * monsters (and bosses) are shared from that PC: on the authority they are tracked like map-scene
+ * monsters (the other PCs have no copy and show plain mirrors); on a mirror PC their appearance asks
+ * the authority to hand the place over (monsters_want_place), so the scene's PC simulates them; and
+ * while they live (or such a scene runs) the authority does not hand the place away when paused
+ * (monspawn_scene_fight). Monsters of other primary-bank scenes (villager banks) stay per PC.
  * The seal doors (MonsterGate_TickSealDoorUntilClear +0x14E900 -> MonsterGate_TickSpawnUntilClearedThenSetFlag
  * +0x14EB20) count the kill list (KillAggregate_CountLiveTargets +0x1E6130, KillAggregate_CountActiveExclude141_142
  * +0x1E60B0) plus mng +1284; mirrors are in the kill list and bound own copies stay in the mng, so each
@@ -32,15 +38,16 @@
  *     peaceful prop (Actor_ResetToTameAndLeaveParty's mark); +0x234 bit 0x80: Script_VMOp_SetEventActorInScriptFlag
  *     (op 173, +0x215BF0), under script control. Neither is shared.
  *   scene VM = *(g_currentSceneContext +0xE3CB10 + 8): +0x70 state (2..4 running), +0x20 bank slot
- *     (+8 kind: 0 global, 1 primary, 2 map). Monsters that appear while a primary-bank scene runs
- *     (town events, quests, story: one PC's scene, events.c) are not shared: their scene drives them
- *     on that PC only. */
+ *     (MycfBankSlot_t +8 kind: 0 global, 1 primary, 2 map; +0xC bank index). Monsters that appear while
+ *     a primary-bank scene of 48..224 runs (town events, quests, story: one PC's scene, events.c) are
+ *     shared from the authority only (that scene's PC); other primary banks' monsters stay per PC. */
 #include <windows.h>
 #include <string.h>
 #include "rf4s.h"
 #include "patch.h"
 #include "monsters.h"
 #include "monspawn.h"
+#include "scenefight.h"
 
 #define AT(T, p, off) (*(T *)((uint8_t *)(p) + (off)))
 
@@ -86,10 +93,13 @@ static uint16_t  s_room;
 static struct { uint8_t *actor; int slot; } s_ins[10];   /* authority: what we put into the kill list */
 static int       s_nIns;
 static int       s_fullLogged;
-/* per event record: the actor last seen there, the frame it appeared, and whether it may be shared
- * (it did not appear while a primary-bank scene ran) */
-static struct { uint8_t *actor; uint32_t since; uint8_t share; } s_seen[EM_MAX];
-static uint32_t  s_lastPrimary = 0x80000000u;   /* frame a primary-bank scene last ran here */
+/* per event record: the actor last seen there, the frame it appeared, and the class of the scene that
+ * ran when it appeared (SC_*) */
+static struct { uint8_t *actor; uint32_t since; uint8_t cls; } s_seen[EM_MAX];
+#define SC_MAP  SF_SC_MAP         /* map / global bank, or no scene: every PC runs its own copy */
+#define SC_ONE  SF_SC_ONE         /* primary bank 48..224 (town event, quest, story): this PC's alone */
+#define SC_TALK SF_SC_TALK        /* another primary bank (villager talk banks): never shared */
+static uint32_t  s_lastCls[3] = { 0, 0x80000000u, 0x80000000u };   /* frame a scene of that class last ran here */
 #define SEEN_SETTLE 10            /* frames a scene monster exists before it is shared (props get op 181 at once) */
 
 static uint8_t *event_mng(void) { return RF4V(uint8_t *, MS_RVA_g_eventActorMng); }
@@ -129,41 +139,74 @@ static uint8_t *rec_raw(uint8_t *mng, int i)
     if (!AT(uint16_t, r, ER_KEY) || (AT(uint16_t, r, ER_FLAGS) & 2)) return NULL;
     return AT(uint8_t *, r, ER_ACTOR);
 }
-/* ... and only once classified as shareable and settled */
-static uint8_t *rec_actor(uint8_t *mng, int i)
+/* ... and only once settled and of a class that may be shared from this side: map-scene monsters
+ * both ways (auth 0: a mirror binds its own copy), one-PC scenes' monsters only from the authority */
+static uint8_t *rec_actor(uint8_t *mng, int i, int auth)
 {
     uint8_t *a = rec_raw(mng, i);
-    if (!a || s_seen[i].actor != a || !s_seen[i].share || mp_tick() - s_seen[i].since < SEEN_SETTLE) return NULL;
-    return a;
+    if (!a || s_seen[i].actor != a || mp_tick() - s_seen[i].since < SEEN_SETTLE) return NULL;
+    return sf_share_class(s_seen[i].cls, auth) ? a : NULL;
 }
 
-static int primary_scene_now(void)
+/* the class of the scene running here now (SC_*; SC_MAP also when none runs) */
+static int scene_class_now(void)
 {
     uint8_t *vm = AT(uint8_t *, RF4(MS_RVA_g_currentSceneContext), 8), *slot;
     uint32_t st;
-    if (!vm) return 0;
+    if (!vm) return SC_MAP;
     st = AT(uint32_t, vm, 0x70);
-    if (st < 2 || st > 4) return 0;
+    if (st < 2 || st > 4) return SC_MAP;
     slot = AT(uint8_t *, vm, 0x20);
-    return slot && AT(int32_t, slot, 8) == 1;
+    return slot ? sf_scene_class(st, AT(int32_t, slot, 8), AT(int32_t, slot, 0xC)) : SC_MAP;
+}
+
+/* a monster or boss a scene could make the player fight: monsters.c's char ranges (bosses included),
+ * not a chest, not a talkable prop / companion / player, alive (script control allowed: an intro) */
+static int fightable(const uint8_t *a)
+{
+    uint32_t c = AT(uint32_t, a, A_CHAR), f = AT(uint32_t, a, A_FLAGS);
+    uint8_t *st = AT(uint8_t *, a, A_STATS);
+    if (!st || actor_gone(a) || AT(int32_t, st, S_HP) <= 0) return 0;
+    if (!((c >= 48 && c <= 253) || (c >= 359 && c < 392)) || (c >= 141 && c <= 143)) return 0;
+    return !(f & (1 | 2 | 0x200));
 }
 
 /* every frame: classify the actors that appeared in the records since the last frame */
 static void classify(uint8_t *mng)
 {
     uint32_t now = mp_tick();
-    int i, n = rec_count(mng), primary;
-    if (primary_scene_now()) s_lastPrimary = now;
-    primary = now - s_lastPrimary <= 2;   /* the op runs inside the task chain, after this tick */
+    int i, n = rec_count(mng), c = scene_class_now(), cls;
+    if (c != SC_MAP) s_lastCls[c] = now;
+    /* the op runs inside the task chain, after this tick; a villager-bank scene wins (never shared) */
+    cls = sf_appear_class(now, s_lastCls[SC_ONE], s_lastCls[SC_TALK]);
     for (i = 0; i < EM_MAX; i++) {
         uint8_t *a = i < n ? rec_raw(mng, i) : NULL;
         if (a == s_seen[i].actor) continue;
         s_seen[i].actor = a;
         s_seen[i].since = now;
-        s_seen[i].share = (uint8_t)(a && !primary);
-        if (a && primary && hostile(a))
-            mp_log("monspawn: scene monster char %u appeared in a town-event/story scene: stays this PC's", AT(uint32_t, a, A_CHAR));
+        s_seen[i].cls = (uint8_t)(a ? cls : SC_MAP);
+        if (a && cls == SC_ONE && fightable(a))
+            mp_log("monspawn: scene monster char %u appeared in a town-event/quest/story scene: this PC simulates it for the place", AT(uint32_t, a, A_CHAR));
+        else if (a && cls == SC_TALK && hostile(a))
+            mp_log("monspawn: scene monster char %u appeared in a villager-bank scene: stays this PC's", AT(uint32_t, a, A_CHAR));
     }
+}
+
+int monspawn_scene_fight(int strict)
+{
+    uint8_t *mng;
+    int i, n;
+    if (s_ok != 1 || !mp_world_ready() || !(mng = event_mng())) return 0;
+    for (i = 0, n = rec_count(mng); i < n; i++) {
+        uint8_t *a = rec_raw(mng, i);
+        uint32_t c;
+        if (!a || s_seen[i].actor != a || s_seen[i].cls != SC_ONE || mp_tick() - s_seen[i].since < SEEN_SETTLE || !fightable(a))
+            continue;
+        c = AT(uint32_t, a, A_CHAR);
+        /* strict (asking for the place): a hostile one as monsters.c shares it, or a boss */
+        if (!strict || hostile(a) || (c >= 200 && c <= 253 && (AT(uint32_t, a, A_FLAGS) & 0x800))) return 1;
+    }
+    return 0;
 }
 
 int monspawn_track(const uint8_t *actor)
@@ -172,7 +215,7 @@ int monspawn_track(const uint8_t *actor)
     int i, n;
     if (s_ok != 1 || !actor || !(mng = event_mng())) return 0;
     for (i = 0, n = rec_count(mng); i < n; i++)
-        if (rec_actor(mng, i) == actor) return hostile(actor);
+        if (rec_actor(mng, i, 1) == actor) return hostile(actor);
     return 0;
 }
 
@@ -182,7 +225,7 @@ int monspawn_own_event_monsters(uint8_t **out, int max)
     int i, n, k = 0;
     if (s_ok != 1 || !(mng = event_mng())) return 0;
     for (i = 0, n = rec_count(mng); i < n && k < max; i++) {
-        uint8_t *a = rec_actor(mng, i);
+        uint8_t *a = rec_actor(mng, i, 0);
         if (a && hostile(a)) out[k++] = a;
     }
     return k;
@@ -242,7 +285,7 @@ static void auth_insert(uint8_t *gm, uint8_t *mng)
 {
     int i, n, s;
     for (i = 0, n = rec_count(mng); i < n && s_nIns < 10; i++) {
-        uint8_t *a = rec_actor(mng, i);
+        uint8_t *a = rec_actor(mng, i, 1);
         if (!a || !hostile(a) || kill_slot_of(gm, a) >= 0) continue;
         if ((s = kill_slot_of(gm, NULL)) < 0) {
             if (!s_fullLogged) mp_log("monspawn: kill list full; scene monster char %u stays this PC's", AT(uint32_t, a, A_CHAR));
@@ -284,5 +327,7 @@ void monspawn_tick(void)
         if (mp_map_others() > 0) auth_insert(gm, mng);
     } else if (role == R_MIRROR) {
         monsters_event_tick();
+        /* this PC's town-event / quest / story scene spawned a fight here: its PC must simulate it */
+        if (mp_map_others() > 0 && monspawn_scene_fight(1)) monsters_want_place();
     }
 }
