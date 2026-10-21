@@ -291,6 +291,15 @@ static const ss_region_t g_state_regions[] = {
      * showed different random pages. Its only reader is Game_GetPlayTimeSeconds (+0x3B170, the shop's
      * callback); it is not saved. Host-only: the host's day start is the world's. */
     SSR_DIRECT("shop_seed", 0xE94F28, 4, SS_HOST_WINS, 0, SSF_HOST_ONLY),
+    /* The day's visitor offer (+0xE9B190..+0xE9B19A: offer item of category 0 and 52, wanted item, its
+     * villager, price tier, alternative item, quantity), not saved: Daily_RollRandomVisitor (+0x1ECA80)
+     * rolls it with the gameplay RNG in Day_OnAdvance_EventChecks (host) and in Schedule_RefreshKeyNpcs
+     * at every load (each PC its own). Read by op 534 GetDailyVisitor (+0x2186F0): the Request Box's
+     * daily "Ship: X" / "X needs Y x N" requests (bank 210). Host-only, as the host's daily roll. */
+    SSR_DIRECT("daily_visitor", 0xE9B190, 11, SS_HOST_WINS, 0, SSF_HOST_ONLY),
+    /* +0xE9B19B: which of those daily requests are still open; set by the roll, cleared by
+     * Quest_OnComplete (+0x218060, records 99..102) and op 534 on the PC that runs the scene */
+    SSR_DIRECT("daily_visitor_bits", 0xE9B19B, 1, SS_BITS, 0, 0),
 };
 
 #define STATE_REGION_COUNT ((int)(sizeof g_state_regions / sizeof g_state_regions[0]))
