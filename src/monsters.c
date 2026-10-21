@@ -30,6 +30,7 @@
 #include "puppet.h"
 #include "monsters.h"
 #include "monspawn.h"
+#include "charmodel.h"
 #include "adaptdelay.h"
 
 /* pvp.c (export, see DESIGN.md section 7): the pair-handler callback. The callback returns
@@ -467,7 +468,8 @@ typedef void    (__fastcall *AttackEntryFn)(void *actor, uint16_t row);
 #define MIRROR_STALE   120        /* authority ticks without a state for a mirror: remove it */
 #define IN_TIMEOUT     90         /* ticks a queued hit / tame may wait */
 #define KEEP_CLIPS     8
-#define MAX_MIR        24         /* mirror entries (live + waiting for their destroy) */
+#define MAX_MIR        32         /* mirror entries (16 live + the killed ones waiting for their destroy: a
+                                     pack of 10 dies, the next wave spawns before the countdowns end) */
 #define OUT_Q          32
 #define IN_Q           16
 #define CULL_X         200        /* Actor_RecomputePerFrameVisibilityFlags window (world units) */
@@ -762,11 +764,26 @@ static uint32_t place_now(void)
 
 /* ---------------------------------------------------------------- messages */
 
+/* effects, actions and damage numbers only show something; kills, hits, attacks, tames and items change
+ * the game. One boss barrage (26 scripted-action sites, op 42 actions, numbers) can fill the queue in a
+ * frame: the visual kinds stop at 3/4, and a full queue gives up its oldest visual entry first */
+static int out_visual(uint8_t kind) { return kind == MK_EFFECT || kind == MK_ACTION || kind == MK_NUMBER; }
 static void out_push(const void *msg, int len, int reliable)
 {
     OutMsg *o;
+    int visual = len >= (int)sizeof(MonMsgHdr) && out_visual(((const MonMsgHdr *)msg)->kind);
     if (len > (int)sizeof s_out[0].b) return;
-    if (s_outN == OUT_Q) { s_outHead = (s_outHead + 1) % OUT_Q; s_outN--; }
+    if (visual && s_outN >= OUT_Q * 3 / 4) return;
+    if (s_outN == OUT_Q) {
+        int i, k = -1;
+        for (i = 0; i < s_outN && k < 0; i++)
+            if (out_visual(((const MonMsgHdr *)s_out[(s_outHead + i) % OUT_Q].b)->kind)) k = i;
+        if (k < 0) { s_outHead = (s_outHead + 1) % OUT_Q; s_outN--; }   /* only real messages queued: the oldest goes */
+        else {
+            for (i = k; i < s_outN - 1; i++) s_out[(s_outHead + i) % OUT_Q] = s_out[(s_outHead + i + 1) % OUT_Q];
+            s_outN--;
+        }
+    }
     o = &s_out[(s_outHead + s_outN) % OUT_Q];
     memcpy(o->b, msg, len);
     o->len = len;
@@ -955,6 +972,7 @@ static uint8_t *slot_actor(uint8_t *gm, int s)
 static Mir *mir_live(int id);
 static void tame_reaction_show(const MonTameResult *r);
 static void tame_reaction_tick(void);
+static void tame_reaction_reset(void);
 
 /* ---------------------------------------------------------------- monster effects (projectiles)
  * A monster's ranged attack is its attack timeline's op 43 (AnimEvent_Op43_TriggerEffectKind +0xAC940)
@@ -1065,6 +1083,7 @@ static int64_t __fastcall action_hook(void *task, uint16_t kind, void *payload)
 static void on_effect(const uint8_t *msg, int len, int act)
 {
     if (len < (int)(sizeof(MonMsgHdr) + sizeof(MonEffect)) || s_fxN >= FX_Q) return;
+    if (!act && !s_okFx) return;   /* op 43's call site did not verify here: the effect function is not trusted */
     if (act && !act_replayable(((const MonEffect *)(msg + sizeof(MonMsgHdr)))->kind)) return;
     s_fxq[s_fxN].e = *(const MonEffect *)(msg + sizeof(MonMsgHdr));
     s_fxq[s_fxN].at = s_tick + FX_DELAY;
@@ -1091,8 +1110,8 @@ static void __fastcall number_cb(void *actor, int value, int x, int y, char kind
     MonNumber *n = (MonNumber *)(buf + sizeof(MonMsgHdr));
     int id;
     if (!s_ok || s_role != ROLE_AUTH || !value || (id = trk_id_of((uint8_t *)actor)) < 0) return;
-    /* the queue (s_out, 32, oldest dropped when full) also carries kills, hits and effects: an area attack
-     * on a pack makes many numbers in one frame, which must never push a kill out */
+    /* the queue (s_out, 32) also carries kills, hits and effects: an area attack on a pack makes many
+     * numbers in one frame, which must never push a kill out (out_push also stops them at 3/4) */
     if (!s_echo && s_outN >= OUT_Q * 3 / 4) return;
     fill_hdr((MonMsgHdr *)buf, MK_NUMBER, MON_NOBODY, me_player());
     memset(n, 0, sizeof *n);
@@ -1206,7 +1225,7 @@ static int boss_scan(uint8_t **out, int max)
         if (boss_candidate(a)) out[n++] = a;
     }
     cnt = mng ? AT(uint32_t, mng, 1280) : 0;
-    if (cnt > 31) cnt = 31;
+    if (cnt > 32) cnt = 32;   /* 32 records of 40 bytes end at the count (+1280) */
     for (i = 0; i < (int)cnt && n < max; i++) {
         uint8_t *a = AT(uint8_t *, mng, 32 + 40 * i);
         int dup = 0;
@@ -1724,8 +1743,11 @@ static void puppets_update(void)
             now = (c && !task_dying(c)) ? c : NULL;
         }
         if (old && old != now) {
+            /* only actors provably alive: this runs before trk_update, so an entry the reaper cleared in the
+             * last tick chain (a task killed with flag 0x100 is freed in that frame) is still tracked here;
+             * a reported one still in its slot (a boss's seconds-long defeat) is scrubbed too */
             for (k = 0; k < MON_IDS; k++)
-                if (s_trk[k].actor && !s_trk[k].killSent && !s_trk[k].gone) scrub_actor(s_trk[k].actor, old);
+                if (trk_in_slot(k)) scrub_actor(s_trk[k].actor, old);
             for (k = 0; k < MAX_MIR; k++)
                 if (s_mir[k].actor && !s_mir[k].released && !actor_gone(s_mir[k].actor)) scrub_actor(s_mir[k].actor, old);
             s_hurtOf[i] = NULL;
@@ -2219,6 +2241,13 @@ static void install_hooks(Mir *m)
         AT(void *, task, T_DESTROY) = (void *)mir_destroy;
     }
     AT(void *, m->actor, A_CB_ANIM_END) = (void *)mir_noop;
+    /* an AI script task started on the actor after it became a mirror (a scene op on a bound copy, op 183's
+     * script) would drive it here: AI ops spawn minions into the kill list, alerts, effects. Parked like
+     * the original one; promote_restore restarts the newest (its work is the actor's ctx) */
+    if (s_okAdopt) {
+        uint8_t *st = child_task(task, RF4(MON_RVA_MonsterScript_RunnerTick), NULL);
+        if (st) { AT(void *, st, T_TICK) = (void *)mir_noop; m->scriptTask = st; }
+    }
     /* skip the camera-range test: Actor_PreTickFrameCleanupAndDecay destroys an actor that is outside
      * the range (0x20000000) with its +56 timer at 0 and no control 0x200 */
     AT(uint32_t, m->actor, A_CONTROL) |= 0x40;
@@ -2351,6 +2380,11 @@ static void mir_enter_kill_list(Mir *m, int pref)
     uint8_t *gm = gate_mng();
     int i, slot = -1;
     if (!gm || m->inKill) return;
+    /* an own copy can still sit in a slot (this PC's monspawn put it there during an earlier authority
+     * term, or a promoted copy is bound again): take that slot. A second entry would leave a dangling
+     * slot behind once mir_destroy clears only killSlot */
+    for (i = 0; i < 10; i++)
+        if (AT(uint8_t *, gm, GM_KILL + 8 * i) == m->actor) { m->inKill = 1; m->killSlot = i; return; }
     if (pref >= 0 && pref < 10 && !AT(uint8_t *, gm, GM_KILL + 8 * pref)) slot = pref;
     for (i = 0; i < 10 && slot < 0; i++) if (!AT(uint8_t *, gm, GM_KILL + 8 * i)) slot = i;
     if (slot < 0) return;
@@ -2735,6 +2769,10 @@ static void grab_hold_end(int thrown)
     uint8_t *v = s_hold.victim;
     s_hold.on = 0;
     if (!v || thrown) return;
+    /* only a victim that is still one of this player's party actors (a companion that left the party,
+     * or a party rebuilt by a room change, may be freed: writing to it would corrupt the heap) */
+    if ((v != party(0) && v != party(1) && v != party(2)) || task_dying(v)
+        || (uint16_t)AT(uint32_t, v, A_CHAR) != s_hold.victimChar) return;
     __try {
         AT(uint16_t, v, A_HITSTOP + 2) = 1;
         AT(uint32_t, v, A_CONTROL) &= ~0x24u;
@@ -2750,7 +2788,7 @@ static void grab_hold_tick(void)
     m = mir_live(s_hold.id);
     if (!v || !field_ok() || (v != party(0) && v != party(1) && v != party(2)) || task_dying(v)
         || (uint16_t)AT(uint32_t, v, A_CHAR) != s_hold.victimChar
-        || !m || m->gen != s_hold.gen || !(a = m->actor) || actor_gone(a)) { grab_hold_end(0); return; }
+        || !m || m->gen != s_hold.gen || !(a = m->actor) || actor_gone(a)) { grab_hold_end(0); return; }   /* (ends without touching a victim that went) */
     if (actor_paused(v)) return;
     if (!((BoolActorFn)RF4(MON_RVA_Actor_IsInBusyOrStunnedState))(v)) { grab_hold_end(0); return; }
     __try {
@@ -3043,7 +3081,8 @@ static void mir_apply(Mir *m, double play)
     /* animation, as puppet.c: load the new clip before releasing the old, pre-subtract the rate */
     model = AT(uint8_t *, a, A_MODEL);
     if (!model) return;
-    if (c.anim && c.anim < 0x8000 && c.anim != (uint16_t)AT(uint32_t, a, A_ANIM_ID)) {
+    /* the streamed id indexes the file table unchecked in nsFileArchive_Load: only a real clip (.bfskl) file */
+    if (c.anim && c.anim < 0x8000 && c.anim != (uint16_t)AT(uint32_t, a, A_ANIM_ID) && charmodel_is_clip_file(c.anim)) {
         uint32_t cur = AT(uint32_t, a, A_ANIM_ID);
         void *arc = ((LoadFn)RF4(MON_RVA_nsFileArchive_Load))(c.anim, 0x40, 0, 0);
         if (arc) {
@@ -3816,6 +3855,13 @@ static void set_role_raw(int r, const char *why)
     s_roleSince = s_tick;
     s_yieldTo = -1;
     if (r == ROLE_MIRROR) { s_playValid = 0; s_newest = 0; }   /* stamps are per authority */
+    /* per mirror term: a boss state that waited for its own actor (s_newest restarts at 0, so an old one
+     * never looks stale and was bound from a former term's state), a tame success that arrived just before
+     * an adoption (finish_tames, back on a mirror later, promoted whatever mirror then had that id and gen
+     * and tamed it here) and the reaction timers of those mirrors */
+    memset(s_bossPend, 0, sizeof s_bossPend);
+    s_tameOkN = 0;
+    tame_reaction_reset();
 }
 
 static void go_off(const char *why)
@@ -4092,12 +4138,15 @@ static void handle(int from, const uint8_t *msg, int len, int echoSide)
  * does all of it there; the mirror here showed nothing. */
 #define MON_RVA_Actor_ShowEmote 0xA52E0
 #define TAME_FAIL_SFX           0x10022CBu
+/* IDB name Npc_StopAnimAndClearOutfitOverride: (actor, emote) spawns action 0x8F with the emote, 0 clears */
+static const uint8_t k_sigEmote[10] = { 0x48,0x89,0x5C,0x24,0x10,0x57,0x48,0x81,0xEC,0xB0 };
+static int s_okEmote;
 static struct { uint8_t id, gen, fail, on; uint32_t at; } s_tameShow[4];
 static void tame_reaction_show(const MonTameResult *r)
 {
     Mir *m = r->id < MON_IDS ? mir_live(r->id) : NULL;
     int i;
-    if (!m || m->gen != r->gen || !m->actor || actor_gone(m->actor)) return;
+    if (!s_okEmote || !m || m->gen != r->gen || !m->actor || actor_gone(m->actor)) return;
     __try { ((void (__fastcall *)(void *, int))RF4(MON_RVA_Actor_ShowEmote))(m->actor, 27); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     for (i = 0; i < 4; i++) if (!s_tameShow[i].on) break;
     if (i == 4) return;
@@ -4105,6 +4154,7 @@ static void tame_reaction_show(const MonTameResult *r)
     s_tameShow[i].fail = r->roll <= 180;
     s_tameShow[i].at = s_tick + (r->roll < 24 ? 24 : r->roll);
 }
+static void tame_reaction_reset(void) { memset(s_tameShow, 0, sizeof s_tameShow); }
 static void tame_reaction_tick(void)
 {
     int i;
@@ -4683,6 +4733,8 @@ int monsters_install(uint8_t msg_type, int pvp_ok)
                s_okEffGrab ? "on" : "off", s_okHold ? "on" : "off", s_okProcXp ? "on" : "off", s_okAct ? "on" : "off",
                n, (int)(sizeof k_fxSites / sizeof k_fxSites[0]));
     }
+    s_okEmote = !memcmp(RF4(MON_RVA_Actor_ShowEmote), k_sigEmote, sizeof k_sigEmote);
+    if (!s_okEmote) mp_log("monsters: Actor_ShowEmote at +%X has unexpected bytes; a fed mirror shows no tame reaction", MON_RVA_Actor_ShowEmote);
     s_okWarp = 1;
     for (i = 0; i < (int)(sizeof s_sigWarp / sizeof s_sigWarp[0]); i++)
         if (memcmp(RF4(s_sigWarp[i].rva), s_sigWarp[i].b, sizeof s_sigWarp[i].b)) s_okWarp = 0;
@@ -4732,7 +4784,8 @@ void monsters_tick(void)
         s_spawned = 0;
         s_settle = 0;
         s_echoAdoptAt = 0;
-        s_inTameN = s_tameOkN = 0;
+        if (s_hold.on) grab_hold_end(0);   /* v8: its grabber went with the room (the victim is let go) */
+        s_inTameN = s_tameOkN = s_inItemN = 0;
         memset(s_bossPend, 0, sizeof s_bossPend);
         s_bossKilledN = s_bossDefeatedN = 0; s_bossDone = 0;
         s_placeStream = 0;
@@ -4846,7 +4899,9 @@ void monsters_world_unloading(void)
     s_placeStream = 0;
     memset(s_bossPend, 0, sizeof s_bossPend);
     s_bossKilledN = s_bossDefeatedN = 0; s_bossDone = 0;
-    s_inHitN = s_inAtkN = s_outN = s_inTameN = s_tameOkN = 0;
+    s_inHitN = s_inAtkN = s_outN = s_inTameN = s_tameOkN = s_inItemN = 0;
+    s_fxN = s_numN = 0;
+    tame_reaction_reset();
 }
 
 void monsters_forget_player(int player)
