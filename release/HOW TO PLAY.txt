@@ -36,6 +36,9 @@ HOST (the player whose save is the world)
 3. Press F9 in game. The panel shows your "Join address". Give it to the guest.
    - If it says the router did not open the port, forward UDP port 47774 to the
      PC shown there in your router's settings.
+   - If the port cannot be opened at all, give the guest the "Join code" from
+     the same panel instead (Copy button). The guest's join window then shows
+     a "reply code": paste it into the panel's field and press "Let in".
 4. Play. Only the host's saves keep the world. Save as usual; the guests'
    characters are saved alongside your save.
 
@@ -45,6 +48,9 @@ GUEST (joining a friend)
 1. In rf4mp.ini set:   mode=guest
                        host=<the host's join address, without the :47774>
                        name=<your name>
+   (or host=<the host's join code>: then send the host the reply code your
+    join window shows, with its Copy button, and wait while the host lets
+    you in)
 2. Wait until the host is in their world, then start rf4mp.exe.
    The game downloads the host's saves while it starts (your own saves are not
    touched - the guest plays on a copy in the game folder's rf4mp\guest folder).
@@ -66,6 +72,17 @@ taking turns at one PC). The rf4mp.ini settings stay as they are; the two
 Only the window in front receives the keyboard; click a window to control it.
 The guest plays on a copy of the host's saves, so your own saves are only ever
 written by the host window.
+
+
+IF NOTHING CONNECTS: THE RELAY
+------------------------------
+Some routers (and mobile or "carrier-grade" internet) cannot be punched
+through. Then one of you, or a friend with a server, runs rf4mp_relay.exe
+(or rf4mp_relay on Linux) on a machine both can reach, with UDP port 47775
+open there. Both players put relay=<that machine's address>:47775 in
+rf4mp.ini; the guest joins with the host's join code as above and the game
+goes through the relay by itself when nothing else works (no reply code
+needed). The F9 panel shows each link: direct, UPnP, punched or relayed.
 
 
 IN GAME
