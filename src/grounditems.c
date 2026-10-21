@@ -54,6 +54,9 @@
 #define GI_RVA_Player_TickHoldingItem    0x1725C0
 #define GI_RVA_g_mmixRandomState         0xE980A8  /* u64 gameplay LCG */
 #define GI_RVA_g_itemDiscoveredBitset    0xE94110  /* u32[]: Item_SpawnVisualTask sets the bit of ids 1025..1082 */
+#define GI_RVA_SearchItem_RollSpots      0x231FF0  /* SearchItem_RollSpotsAndSpawnFromArchive(mng work, spots, archive) */
+#define GI_RVA_SearchSpawnSite           0x231F33  /* E8 of it in SearchItemMng_TickRollAndSpawnDailySpots */
+#define GI_RVA_g_calendarDailyRandomSeed 0xE94F98  /* u32, rolled at the day change (host-only synced region) */
 
 static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; } s_sig[] = {
     { GI_RVA_ItemDrop_SpawnInWorld,    16, {0x40,0x53,0x55,0x56,0x48,0x83,0xEC,0x30,0x41,0x0F,0xB6,0xD9,0x41,0x8B,0xF0,0x8B}, "ItemDrop_SpawnInWorld" },
@@ -530,12 +533,111 @@ static void refused(uint64_t id, int why)
 
 static int live(void) { return s_ok && s_active && tick() - s_lastTick <= 2; }
 
+/* ---------------------------------------------------------------- search spots
+ * SearchItemMng (task made in GameSystems_Init; tick SearchItemMng_TickRollAndSpawnDailySpots +0x231E80)
+ * puts up to two items on a map when the player enters it (SearchItem_RollSpotsAndSpawnFromArchive
+ * +0x231FF0): spots and items come from Calendar_DerivedDailyRandStream, so every PC picks the same
+ * ones on a day; the entry roll itself (50 %) is the gameplay RNG and differs. Work +220 = the map id,
+ * +224 / +232 = the two item actors (Item_SpawnVisualTask, x/y at actor +0x58 / +0x5C, flag +568 bit 4
+ * until picked up). Only the per-map "taken today" bit is saved, and it is a synced region; the item
+ * actors are each PC's own, so an item one player picked up still lay on the other player's map and
+ * could be taken again. Now a pickup of one of them (the pickup site above) is sent to every player
+ * (GI_SPOT: map, x, y, the day's seed), and every PC removes the item at that spot from its manager's
+ * slots, now and whenever it spawns one there later that day. Two players picking up the same item
+ * in the same moment both get it (no arbitration for these). */
+#define SPOT_MAX 64
+static uint8_t *s_spotMng;
+static struct { uint32_t seed; uint16_t map; int32_t x, y; } s_spot[SPOT_MAX];
+static int s_spotN, s_spotNext;
+typedef void *(__fastcall *RollSpotsFn)(void *mng, void *spots, void *archive);
+
+static uint32_t day_seed(void) { return RF4V(uint32_t, GI_RVA_g_calendarDailyRandomSeed); }
+
+static int spot_taken(uint16_t map, int32_t x, int32_t y)
+{
+    int i;
+    uint32_t seed = day_seed();
+    for (i = 0; i < s_spotN; i++)
+        if (s_spot[i].seed == seed && s_spot[i].map == map && s_spot[i].x == x && s_spot[i].y == y) return 1;
+    return 0;
+}
+
+static void spot_note(uint32_t seed, uint16_t map, int32_t x, int32_t y)
+{
+    if (seed != day_seed() || spot_taken(map, x, y)) return;
+    s_spot[s_spotNext].seed = seed; s_spot[s_spotNext].map = map; s_spot[s_spotNext].x = x; s_spot[s_spotNext].y = y;
+    s_spotNext = (s_spotNext + 1) % SPOT_MAX;
+    if (s_spotN < SPOT_MAX) s_spotN++;
+}
+
+/* the manager's live item in slot k (0/1), or NULL */
+static uint8_t *spot_item(int k)
+{
+    uint8_t *a;
+    if (!s_spotMng) return NULL;
+    a = AT(uint8_t *, s_spotMng, 224 + 8 * k);
+    if (!a || dying(a) || !(AT(uint32_t, a, 568) & 4)) return NULL;
+    return a;
+}
+
+/* remove this PC's items on spots taken elsewhere today */
+static void spot_sweep(void)
+{
+    int k;
+    uint16_t map;
+    if (!s_spotMng || !s_spotN) return;
+    __try {
+        map = AT(uint16_t, s_spotMng, 220);
+        for (k = 0; k < 2; k++) {
+            uint8_t *a = spot_item(k);
+            if (a && !AT(void *, a, A_CARRIER) && spot_taken(map, AT(int32_t, a, A_X), AT(int32_t, a, A_Y))) {
+                kill_actor(a);
+                mp_log("ground items: search spot on map %u (%d, %d) was picked up by another player; removed here",
+                       map, AT(int32_t, a, A_X) >> 12, AT(int32_t, a, A_Y) >> 12);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { s_spotMng = NULL; }
+}
+
+static void *__fastcall spot_roll_hook(void *mng, void *spots, void *archive)
+{
+    void *r = ((RollSpotsFn)RF4(GI_RVA_SearchItem_RollSpots))(mng, spots, archive);
+    s_spotMng = (uint8_t *)mng;
+    spot_sweep();
+    return r;
+}
+
+/* my player is picking up `target`: a search-spot item goes out to everyone */
+static void spot_pickup(const void *target)
+{
+    MsgGround m;
+    int k;
+    if (!s_spotMng || !target) return;
+    for (k = 0; k < 2; k++) {
+        uint8_t *a = spot_item(k);
+        if (a != (const uint8_t *)target) continue;
+        msg_init(&m, GI_SPOT, 0);
+        m.room = AT(uint16_t, s_spotMng, 220);
+        m.place = day_seed();
+        m.x = AT(int32_t, a, A_X);
+        m.y = AT(int32_t, a, A_Y);
+        memcpy(m.item, a + A_RECORD, sizeof m.item);
+        spot_note(m.place, m.room, m.x, m.y);
+        if (mp_is_host()) { int p; for (p = 1; p < 4; p++) if (mp_peer_synced(p)) mp_ground_send(p, &m, sizeof m); }
+        else mp_ground_send(0, &m, sizeof m);
+        mp_log("ground items: picked up the search spot item %u on map %u (%d, %d); sent to everyone",
+               AT(uint16_t, a, A_RECORD) & 0x7FF, m.room, m.x >> 12, m.y >> 12);
+        return;
+    }
+}
+
 /* E8 at +0x1673BB: the game decided to pick up `target`. A shared item asks the host first. */
 static void __fastcall pickup_hook(void *pl, void *target)
 {
     PickFn orig = (PickFn)RF4(GI_RVA_Player_PickUpOrCarry);
     Copy *c;
     uint8_t *stats;
+    if (s_ok && s_active && tick() - s_lastTick <= 2 && pl == (void *)player()) __try { spot_pickup(target); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     if (!s_ok || tick() - s_lastTick > 2 || pl != (void *)player() || !(c = copy_by_actor((uint8_t *)target))) { orig(pl, target); return; }
     if (!s_active) { hud_toast("Reconnecting to the host - try again in a moment"); return; }   /* paused: no arbitration */
     if (mp_is_host()) {
@@ -836,6 +938,8 @@ int grounditems_install(void)
         if (hook_call(s_dropSite[i].site, GI_RVA_ItemDrop_SpawnInWorld, (void *)drop_hook)) n++;
         else mp_log("ground items: drop site +%X (%s) not hooked; those items stay local", s_dropSite[i].site, s_dropSite[i].what);
     }
+    if (!hook_call(GI_RVA_SearchSpawnSite, GI_RVA_SearchItem_RollSpots, (void *)spot_roll_hook))
+        mp_log("ground items: search spot hook failed; a search spot item can be picked up on every PC");
     s_serial = GetTickCount() << 8;
     s_ok = 1;
     mp_log("ground items: installed (%d/%d drop sites)", n, (int)(sizeof s_dropSite / sizeof s_dropSite[0]));
@@ -867,6 +971,7 @@ void grounditems_tick(int local_echo)
     /* a newer request replaces an unanswered one; one asking for every place keeps that scope */
     if (!mp_is_host() && (s_allWanted || !s_enterValid || s_enterRoom != s_room || s_enterPlace != s_place))
         send_enter(s_allWanted || s_allPending);
+    spot_sweep();
     scan_copies();
     scan_hand();
     scan_watches();
@@ -918,10 +1023,21 @@ int grounditems_on_message(int peer, const uint8_t *msg, int len)
         case GI_TAKEN:   host_taken(peer, id); break;
         case GI_RELEASE: host_release(peer, id); break;
         case GI_GONE:    host_gone(peer, id); break;
+        case GI_SPOT: {  /* a search-spot pickup: for me and every other guest */
+            int p;
+            spot_note(m->place, m->room, m->x, m->y);
+            spot_sweep();
+            r = *m;
+            r.from = (uint8_t)peer;
+            for (p = 1; p < 4; p++) if (p != peer && mp_peer_synced(p)) mp_ground_send(p, &r, sizeof r);
+            break;
+        }
         }
         return 1;
     }
-    if (peer != 0 || !s_active) return 1;
+    if (peer != 0) return 1;
+    if (m->kind == GI_SPOT) { spot_note(m->place, m->room, m->x, m->y); spot_sweep(); return 1; }   /* also while paused */
+    if (!s_active) return 1;
     switch (m->kind) {
     case GI_SPAWN: {   /* a copy I have is still live; a new one is spawned when it lies on my place */
         Copy *c = copy_live(id, 0);

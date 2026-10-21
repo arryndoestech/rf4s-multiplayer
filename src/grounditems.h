@@ -14,7 +14,9 @@
  * Pickup is arbitrated by the host: the pickup press on a shared item asks the host first (the host's
  * own press is answered at once); the first claim wins, the winner's PC runs the game's pickup, and
  * every other copy is removed. Expiry or any other loss of a copy on the PC that has it removes it
- * everywhere. Monster drops, map-load items and scripted drops are not shared (each PC keeps its own).
+ * everywhere. Search spots (the daily items SearchItemMng puts on a map) are each PC's own items at the
+ * same spots; one picked up anywhere is removed on every PC (GI_SPOT). Other map-load items, monster
+ * drops and scripted drops are not shared (each PC keeps its own).
  * All entry points run on the game thread. */
 #pragma once
 #include <stdint.h>
@@ -33,7 +35,9 @@ enum {
     GI_TAKEN,       /* guest -> host: picked up (the host removes it everywhere else) */
     GI_RELEASE,     /* guest -> host: granted but not picked up (the player moved on); the item is free again */
     GI_GONE,        /* guest -> host: my copy vanished on its own (expiry, water, eaten); remove it everywhere */
-    GI_DESPAWN      /* host -> guests: remove your copy (arg = GID_*) */
+    GI_DESPAWN,     /* host -> guests: remove your copy (arg = GID_*) */
+    GI_SPOT         /* player -> host -> every other player: I picked up today's search-spot item at (x, y) on map
+                       `room` (SearchItemMng's map id); place = the day's g_calendarDailyRandomSeed */
 };
 enum { GIG_GONE = 0, GIG_GRANTED = 1, GIG_CLAIMED = 2 };          /* GI_GRANT.arg */
 enum { GIE_PLACE = 0, GIE_ALL = 1 };                               /* GI_ENTER.arg */
