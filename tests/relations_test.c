@@ -62,6 +62,12 @@ int main(void)
     CHECK(!rel_var_guarded(198, 0), "width 0");
     CHECK(rel_var_guarded(0, 4096), "a whole-range write");
 
+    /* the host's town events */
+    CHECK(rel_hosts_town_bank(107) && rel_hosts_town_bank(118) && rel_hosts_town_bank(125) && rel_hosts_town_bank(143),
+          "EV_SUBEV_MRG_<candidate>, MRG_n and JUST_MARRIED banks");
+    CHECK(!rel_hosts_town_bank(106) && !rel_hosts_town_bank(144) && !rel_hosts_town_bank(48) && !rel_hosts_town_bank(212),
+          "the other town events, the requests and the story");
+
     /* the invite menu */
     pc = build_bank(REL_OP_CHOICE, 5, 1, 0);
     CHECK(rel_type_entry_pc(bank, sizeof bank, T_SLOTS, 46) == E_PC, "type-46 entry pc");

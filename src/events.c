@@ -13,6 +13,9 @@
 /* monsters.c (v4): is another player's boss fight running on this PC's place? (1 / 2 yes, 3 the authority here already won it and stayed, 0 no, -1 unknown yet) */
 int monsters_boss_fight_state(void);
 int mp_player_index(void);   /* mp.c */
+/* relations.c (task hearts): the wedding, married-life and newlywed town events (banks 107..143) are the host's */
+int  relations_hosts_town_event(int bank);
+void relations_town_event_refused(int bank);
 
 /* hud_toast may not exist yet: without a definition the linker uses the fallback below. */
 #pragma comment(linker, "/alternatename:hud_toast=events_toast_fallback")
@@ -371,6 +374,7 @@ static int classify(const uint8_t *vm, EvClass *c)
         } else if (c->bank >= 48 && c->bank <= 210) {   /* town event / quest bank */
             c->key = EVK_SUBEV(c->bank); c->policy = POL_REFUSE; c->why = "town-event bank";
             if (bank_has(slot, 62, (uint32_t)c->pc, NULL)) { c->hostOnly = 1; c->why = "town-event morning scene"; }
+            else if (relations_hosts_town_event(c->bank)) { c->hostOnly = 1; c->why = "the host's marriage / family town event"; }
         } else if (bank_has(slot, 50, (uint32_t)c->pc, NULL)) {   /* NPC bank: special thrown item (ring) */
             c->key = EVK_STORY; c->policy = POL_REFUSE; c->why = "special-item reaction";
         }
@@ -1129,7 +1133,8 @@ static int gate(uint8_t *vm, int site)
         return V_RUN;
     }
     if (c.hostOnly && !mp_is_host()) {
-        mp_log("events: %s is the host's (town-event morning scene); skipped here", key_name(c.id, k, sizeof k));
+        mp_log("events: %s is the host's (%s); skipped here", key_name(c.id, k, sizeof k), c.why);
+        if (c.kind == 1 && relations_hosts_town_event(c.bank)) relations_town_event_refused(c.bank);
         return V_DENY;
     }
     if (s_def.on && s_def.c.id == c.id) {   /* the deferred scene itself (or its natural retrigger) */

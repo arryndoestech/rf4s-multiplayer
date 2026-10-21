@@ -25,6 +25,8 @@
  *      romance fields (relations_rules.h k_relVars, through SceneState_WriteGameFlagField's call of
  *      GameFlags_WritePackedBits at +0x1F4363) are dropped, except in the town-event and story banks
  *      (primary 48..224), whose scenes events.c gives to one PC and whose flags must all arrive.
+ * The wedding, married-life and newlywed town events (banks 107..143, relations_rules.h) are the host's:
+ * events.c asks relations_hosts_town_event and refuses them on a guest (as its type-62 morning scenes).
  * Children: besides the above, a guest's map entry does not run the daily child friendship bump
  * (Child_DailyRolloverBumpFriendshipIfSeen +0x23B420, called at +0x1EE96E): the host's does it once,
  * counting the "seen today" bits the guests' talks set (synced in guest_roster). */
@@ -227,6 +229,18 @@ static void __fastcall child_bump(void)
         return;
     }
     ((VoidFn)RF4(REL_RVA_Child_DailyBump))();
+}
+
+/* ---------------------------------------------------------------- the host's town events (events.c asks) */
+int relations_hosts_town_event(int bank) { return rel_hosts_town_bank(bank); }
+void relations_town_event_refused(int bank)
+{
+    uint32_t now = GetTickCount();
+    if (now - s_toastAt > 4000) {
+        s_toastAt = now;
+        mp_log("relations: town event of bank %d is the host's marriage / family event", bank);
+        hud_toast("That event belongs to the host's marriage and family.");
+    }
 }
 
 /* ---------------------------------------------------------------- install */

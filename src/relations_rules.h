@@ -87,6 +87,16 @@ static int rel_var_guarded(uint32_t off, uint32_t width)
     return 0;
 }
 
+/* ---- the host's town events ----
+ * Town-event slot i = em.bin entry 166 + i = primary bank 48 + i (docs/50). Entries 225..261 (banks
+ * 107..143) are the marriage ones: EV_SUBEV_MRG_<candidate> (107..118: the wedding event; its scene
+ * runs op 620 MarkSpouseCleared +0x21CF80 -> Marriage_FinalizeOnceAndBroadcastWedding +0x228E60, the
+ * marriage itself), EV_SUBEV_MRG_1..11 / DUM1..2 (119..131: married life, the child) and
+ * EV_SUBEV_<spouse>_JUST_MARRIED (132..143, the newlywed events). events.c gives them to the host only. */
+#define REL_TOWN_FIRST   107
+#define REL_TOWN_LAST    143
+static int rel_hosts_town_bank(int bank) { return bank >= REL_TOWN_FIRST && bank <= REL_TOWN_LAST; }
+
 /* ---- the villagers' invite menu (rf3.mc type 46 InviteMenuTalk) ----
  * Every villager bank that has one (29 in the shipped rf3.mc: the 23 villagers, the children's banks
  * 22 / 23, travellers) starts it as "CALL <body>; RET"; the body sets the five rows' visibility with
