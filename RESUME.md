@@ -2,7 +2,7 @@
 
 Branch `state-sync` (committed, not pushed; see `git log`). All agent branches are merged and
 their worktrees removed. Build clean, all offline tests pass (`tests\build_tests.bat`,
-`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-21-597cd4f-9b6bd054.zip` (NOT installed; the game folder runs
+`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-21-597cd4f-9b6bd054.zip` (installed into the game folder 2026-10-21; before it the game ran
 `ec95f8c`, the brainstorm round: scene fights, romance host-only, shops/requests, festivals, puzzles/barn).
 597cd4f adds the leftovers round and session/network (5 agents, merged): shared-purse debt instead of a
 lost overspend, Shop Box sales under the box lock; travellers follow the host's roll, no festival-eve invite
