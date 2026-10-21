@@ -172,7 +172,9 @@ typedef struct {         /* an AttackInfo, both directions: player -> monster (M
                             MHF_GRAB: the grabber's stats+16 + stats+28 (each slam pulse is rand(that) + 1) */
     int16_t  anchor_x, anchor_y;   /* attack volume +0xB0 / +0xB2 (whole units) */
     uint8_t  target;     /* v7, MK_ATTACK: the victim's actor: 0 = its player, 1 / 2 = its companion
-                            g_playerActor[1] / [2] (the authority hit that companion's puppet); MK_HIT: 0 */
+                            g_playerActor[1] / [2] (the authority hit that companion's puppet); MK_HIT: 0, or
+                            with MHF_COMPANION 1 / 2 = which of the sender's companions landed it (the
+                            authority measures range and knockback from that companion's puppet) */
     uint8_t  aux;        /* v8, MK_ATTACK with MHF_GRAB: MHA_* */
     int32_t  att_x, att_y;         /* attacker world position Q12 (sanity check only) */
     uint32_t atk_flags;  /* AttackInfo +320 */
