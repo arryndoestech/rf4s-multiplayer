@@ -39,6 +39,14 @@ extern void pvp_set_monster_hit_cb(MonPairCb cb);
 typedef void (__fastcall *MonNumberCb)(void *actor, int value, int x, int y, char kind, char a6, uint8_t a7);
 extern void pvp_set_number_cb(MonNumberCb cb);
 
+/* companions.c (v7): the live companion puppet of puppet slot `peer` (1..3) in companion slot `slot`
+ * (CSLOT_PARTY1 / CSLOT_PARTY2 = that player's g_playerActor[1] / [2]), NULL when there is none or it
+ * is being despawned. Until companions.c exports it, the fallback below links instead and remote
+ * companions stay untargetable (the same /alternatename pattern companions.c uses for npcs.c). */
+void *companions_actor(int peer, int slot);
+void *monsters_companions_actor_fallback(int peer, int slot) { (void)peer; (void)slot; return NULL; }
+#pragma comment(linker, "/alternatename:companions_actor=monsters_companions_actor_fallback")
+
 /* ---------------------------------------------------------------- RF4S.exe RVAs */
 #define MON_RVA_g_playerActor            0xE15078
 #define MON_RVA_g_gameMainTask           0xE12878
@@ -130,6 +138,7 @@ extern void pvp_set_number_cb(MonNumberCb cb);
 #define MON_RVA_Npc_IsBusyOrInaccessible          0xA6AB0   /* (actor) -> u16: hurt, knockdown, airborne, carried, dying ticks */
 #define MON_RVA_MonsterTame_TickReaction          0x15E8A0  /* MonsterTame_TickReactionAndFinalize (a tame reaction running) */
 #define MON_RVA_Actor_TickFallingDeathAnim        0xA9F60
+#define MON_RVA_GiveSite_UseItem                  0x166DCE  /* v7: E8 -> Item_UseOnActor in Player_TickFieldInteraction (give in hand) */
 
 static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sig[] = {
     { MON_RVA_Encounter_TickMonsterSpawnSlots,  {0x40,0x56,0x41,0x56,0x48,0x83,0xEC,0x68,0x33,0xF6}, "Encounter_TickMonsterSpawnSlots" },
@@ -545,11 +554,17 @@ static InTame    s_inTame[IN_Q]; static int s_inTameN;               /* authorit
 static InItem    s_inItem[IN_Q]; static int s_inItemN;               /* authority: thrown items (v5) */
 static MonTameResult s_tameOk[4]; static int s_tameOkN;              /* giver: successful tames to finish */
 
-static uint8_t  *s_pup[PUPPET_MAX_PEERS + 1];      /* puppet bodies seen last tick (by puppet slot) */
-static int32_t   s_pupX[PUPPET_MAX_PEERS + 1], s_pupY[PUPPET_MAX_PEERS + 1];
-static uint8_t   s_pupMoving[PUPPET_MAX_PEERS + 1];
-static __declspec(align(16)) uint8_t s_hurt[PUPPET_MAX_PEERS + 1][VOL_BYTES];   /* puppets' ch0 hurt volumes */
-static uint8_t  *s_hurtOf[PUPPET_MAX_PEERS + 1];   /* puppet the volume was built for */
+/* Remote bodies the authority's monsters can target and hit, by index 1..RB_N: 1..3 = the player
+ * puppet of puppet slot i, 4..9 (v7) = the companion puppets of slot rb_peer(i), party slot
+ * rb_target(i) (companions.c; same ch0 hurt volume, same notice law, same forwarding). */
+#define RB_N           (PUPPET_MAX_PEERS * 3)
+static int rb_peer(int i)   { return i <= PUPPET_MAX_PEERS ? i : (i - PUPPET_MAX_PEERS - 1) / 2 + 1; }
+static int rb_target(int i) { return i <= PUPPET_MAX_PEERS ? 0 : 1 + (i - PUPPET_MAX_PEERS - 1) % 2; }   /* MonHit.target */
+static uint8_t  *s_pup[RB_N + 1];      /* remote bodies seen last tick (index above) */
+static int32_t   s_pupX[RB_N + 1], s_pupY[RB_N + 1];
+static uint8_t   s_pupMoving[RB_N + 1];
+static __declspec(align(16)) uint8_t s_hurt[RB_N + 1][VOL_BYTES];   /* their ch0 hurt volumes */
+static uint8_t  *s_hurtOf[RB_N + 1];   /* body the volume was built for */
 static __declspec(align(16)) uint8_t s_atk[VOL_BYTES];
 static __declspec(align(16)) uint8_t s_acc[272];
 static uint32_t  s_serial = 0x4D4F4E00;
@@ -588,6 +603,7 @@ static int       s_okThrow;           /* thrown food reaches mirrors */
 static uint8_t   s_okVisFn[8];        /* per species post-tick (VISF_*) */
 static int       s_okIcon;            /* v5: status-condition icons on mirrors */
 static int       s_okItem;            /* v5: thrown items' own effect applied on the authority */
+static int       s_okGive;            /* v7: hand-fed items too (give_use_hook at +0x166DCE) */
 enum { VISF_PHASE, VISF_BONES, VISF_TINT, VISF_FLY, VISF_MOTION, VISF_N };
 #define VIS_EVERY      10             /* authority ticks between MK_VIS */
 static int       s_testBossHp = -1;   /* RF4MP_TEST_BOSS_HP */
@@ -1331,7 +1347,7 @@ static void trk_near_puppets(void)
         Trk *t = &s_trk[i];
         int isNear = 0;
         if (!t->actor || t->killSent || t->gone) continue;
-        for (k = 1; k <= PUPPET_MAX_PEERS && !isNear; k++) {
+        for (k = 1; k <= RB_N && !isNear; k++) {   /* v7: companion puppets too */
             int32_t dx, dy;
             if (!s_pup[k]) continue;
             dx = (AT(int32_t, t->actor, A_X) - AT(int32_t, s_pup[k], A_X)) >> 12;
@@ -1567,8 +1583,18 @@ static void scrub_actor(uint8_t *a, uint8_t *old)
 static void puppets_update(void)
 {
     int i, k;
-    for (i = 1; i <= PUPPET_MAX_PEERS; i++) {
-        uint8_t *now = (uint8_t *)puppet_actor(i), *old = s_pup[i];
+    for (i = 1; i <= RB_N; i++) {
+        uint8_t *now = (uint8_t *)puppet_actor(rb_peer(i)), *old = s_pup[i];
+        if (now && i > PUPPET_MAX_PEERS) {
+            /* v7: a companion puppet exists only while its player's puppet does (companions.c). One that
+             * the player puppet rides (puppet_set_mount seats it: body +0x10 bit 0x4000, +0x108 = it) is
+             * not offered: in the game the rider is the one monsters hit. companions.c despawns with task
+             * flag 0x100 in companions_tick, which runs before this, so a despawned one is NULL here and
+             * its pointers are scrubbed before the tick chain frees it. */
+            uint8_t *c = (uint8_t *)companions_actor(rb_peer(i), rb_target(i) - 1);
+            if (c && ((AT(uint32_t, now, A_FLAGS) & 0x4000) && AT(uint8_t *, now, A_HELD) == c)) c = NULL;
+            now = (c && !task_dying(c)) ? c : NULL;
+        }
         if (old && old != now) {
             for (k = 0; k < MON_IDS; k++)
                 if (s_trk[k].actor && !s_trk[k].killSent && !s_trk[k].gone) scrub_actor(s_trk[k].actor, old);
@@ -1583,11 +1609,14 @@ static void puppets_update(void)
 }
 
 /* the remote players' puppets get a ch0 hurt volume (only monster weapons/spells and bodies test ch0
- * against it; the pair callback forwards tracked monsters' AttackInfos and runs their body push) */
+ * against it; the pair callback forwards tracked monsters' AttackInfos and runs their body push).
+ * v7: their companion puppets too: a party companion's body is ch0 like the player's
+ * (Companion_FinalizeInPartyAllocStatsAndGauge +0x15AFD8: body +0x8A = 1), and companions.c gives the
+ * puppet no registered volume of its own (render-sync post-tick). */
 static void register_hurt_volumes(void)
 {
     int i;
-    for (i = 1; i <= PUPPET_MAX_PEERS; i++) {
+    for (i = 1; i <= RB_N; i++) {
         uint8_t *p = s_pup[i], *v = s_hurt[i], *body, *node;
         if (!p || task_dying(p)) continue;
         node = AT(uint8_t *, p, A_NODE);
@@ -1616,9 +1645,11 @@ static void register_hurt_volumes(void)
     }
 }
 
-/* a volume touched puppet i's hurt volume (inside HitTask_Tick) */
-static int auth_puppet_hit(uint8_t *a, uint8_t *b, int slot)
+/* a volume touched remote body i's hurt volume (inside HitTask_Tick; i as s_pup: v7 companion puppets
+ * forward with MonHit.target = their party slot, so the owner's PC applies it to its real companion) */
+static int auth_puppet_hit(uint8_t *a, uint8_t *b, int i)
 {
+    int slot = rb_peer(i);
     uint8_t buf[sizeof(MonMsgHdr) + sizeof(MonHit)];
     MonHit *h = (MonHit *)(buf + sizeof(MonMsgHdr));
     uint8_t *src = AT(uint8_t *, a, HV_OWNER), *owner, *puppet = AT(uint8_t *, b, HV_OWNER);
@@ -1637,10 +1668,16 @@ static int auth_puppet_hit(uint8_t *a, uint8_t *b, int slot)
     h->id = (uint8_t)id;
     h->gen = s_trk[id].gen;
     h->crit_q12 = 0;                     /* the victim uses its mirror's own crit chance */
+    h->target = (uint8_t)rb_target(i);
+    if (h->target) h->target_char = (uint16_t)AT(uint32_t, puppet, A_CHAR);
     fill_hdr((MonMsgHdr *)buf, MK_ATTACK, victim, me_player());
     send_msg(buf, sizeof buf, 1, 1);
     hit_feedback(src, a, b, puppet);
-    mp_log("monsters: id %d hit player %d (base %d, flags %X, serial %X)", id, victim, h->base_atk, h->atk_flags, h->serial);
+    if (h->target)
+        mp_log("monsters: id %d hit player %d's companion %d (char %u; base %d, flags %X, serial %X)", id, victim, h->target,
+               h->target_char, h->base_atk, h->atk_flags, h->serial);
+    else
+        mp_log("monsters: id %d hit player %d (base %d, flags %X, serial %X)", id, victim, h->base_atk, h->atk_flags, h->serial);
     return 1;
 }
 
@@ -1661,7 +1698,7 @@ static void grab_scan(void)
         if (!a || t->killSent || t->gone) continue;
         if (tick_of(a) != RF4(MON_RVA_Actor_TickGrabSlamAndThrow)) { t->grabbing = 0; continue; }
         v = AT(uint8_t *, a, A_HELD);
-        for (k = 1, pup = NULL; k <= PUPPET_MAX_PEERS && !pup; k++) if (v && v == s_pup[k]) pup = v;
+        for (k = 1, pup = NULL; k <= RB_N && !pup; k++) if (v && v == s_pup[k]) pup = v;   /* v7: or a companion puppet */
         if (!pup) continue;
         k--;
         if (!t->grabbing) {
@@ -1690,10 +1727,12 @@ static void grab_scan(void)
             h->proc[0] = h->proc[1] = h->proc[2] = pr;
             h->proc[4] = h->proc[5] = (uint16_t)(pr >> 1);
             h->serial = ++s_serial;
-            fill_hdr((MonMsgHdr *)buf, MK_ATTACK, player_of_slot(k), me_player());
+            h->target = (uint8_t)rb_target(k);
+            if (h->target) h->target_char = (uint16_t)AT(uint32_t, pup, A_CHAR);
+            fill_hdr((MonMsgHdr *)buf, MK_ATTACK, player_of_slot(rb_peer(k)), me_player());
             send_msg(buf, sizeof buf, 1, 0);
-            mp_log("monsters: id %d (char %u) grabbed player %d: grab forwarded as one hit (base %d), grab ended here",
-                   i, t->chr, player_of_slot(k), h->base_atk);
+            mp_log("monsters: id %d (char %u) grabbed player %d%s: grab forwarded as one hit (base %d), grab ended here",
+                   i, t->chr, player_of_slot(rb_peer(k)), h->target ? "'s companion" : "", h->base_atk);
             t->grabbing = 1;
         }
         /* end it here (Actor_TickGrabSlamAndThrow's own invalid-target exit) */
@@ -1725,7 +1764,10 @@ static void *__fastcall pick_target_hook(uint8_t *ctx)
     if (sight == 0xFFFF) sight = 0xFFFFFFFFu;
     fov = AT(uint16_t, stats, S_FOV);
     bestD = best ? dist_units(me, best) : sight;
-    for (i = 1; i <= PUPPET_MAX_PEERS; i++) {
+    /* v7: companion puppets (i > 3) by the same law: the original tests g_playerActor[1..2] like slot 0
+     * (flag 0x10000000, sight, FOV, moving or near); its scene rule (type 0 or 7 for companions) is the
+     * test above */
+    for (i = 1; i <= RB_N; i++) {
         uint8_t *p = s_pup[i], *node;
         uint32_t d;
         if (!p || task_dying(p) || (AT(uint32_t, p, A_FLAGS) & 0x10000000)) continue;
@@ -2424,10 +2466,13 @@ static void vis_apply(Mir *m)
 }
 
 /* victim side: mirror h->id's attack lands on my slot 0 through Combat_ResolveHit. 1 = finished. */
+/* v7: h->target 1 / 2 = the authority's monster hit this player's companion g_playerActor[1] / [2]
+ * through its companion puppet there: the same call on that companion's body (its own defence, faint
+ * and knockback are the game's). Dropped when that slot now holds another char or nothing. */
 static int apply_monster_attack(const InHit *e)
 {
     const MonHit *h = &e->h;
-    uint8_t *me = party(0), *mystats, *body, *a, *astats;
+    uint8_t *me = party(0), *tgt, *mystats, *body, *a, *astats;
     uint8_t snapA[ACTOR_BYTES], snapS[STATS_BYTES];
     void *myLast;
     Mir *m;
@@ -2439,18 +2484,27 @@ static int apply_monster_attack(const InHit *e)
     if (!m || m->gen != h->gen) return (s_deadGen[h->id].valid && s_deadGen[h->id].gen == h->gen) ? 1 : 0;
     a = m->actor;
     if (actor_gone(a)) return 1;
-    mystats = AT(uint8_t *, me, A_STATS);
-    body = AT(uint8_t *, me, A_BODY_VOL);
+    tgt = me;
+    if (h->target) {
+        tgt = h->target <= 2 ? party(h->target) : NULL;
+        if (!tgt || tgt == me || task_dying(tgt) || (uint16_t)AT(uint32_t, tgt, A_CHAR) != h->target_char) {
+            mp_log("monsters: id %d hit my companion %d (char %u), which is not here any more: dropped", h->id, h->target, h->target_char);
+            return 1;
+        }
+        if (actor_paused(tgt)) return 0;
+    }
+    mystats = AT(uint8_t *, tgt, A_STATS);
+    body = AT(uint8_t *, tgt, A_BODY_VOL);
     if (!mystats || !body) return 1;
-    dx = (AT(int32_t, a, A_X) - AT(int32_t, me, A_X)) >> 12;
-    dy = (AT(int32_t, a, A_Y) - AT(int32_t, me, A_Y)) >> 12;
+    dx = (AT(int32_t, a, A_X) - AT(int32_t, tgt, A_X)) >> 12;
+    dy = (AT(int32_t, a, A_Y) - AT(int32_t, tgt, A_Y)) >> 12;
     if (dx < -400 || dx > 400 || dy < -400 || dy > 400) return 1;
 
     volume_from_hit(h, a);
     astats = AT(uint8_t *, a, A_STATS);
     memcpy(snapA, a, sizeof snapA);
     if (astats) memcpy(snapS, astats, sizeof snapS);
-    myLast = AT(void *, me, A_LAST_ATTACKER);
+    myLast = AT(void *, tgt, A_LAST_ATTACKER);
     AT(uint32_t, a, A_CONTROL) &= ~0x40000020u;
     if (h->flags & MHF_OWNER_BOOST) AT(uint32_t, a, A_MISC) |= 0x10000; else AT(uint32_t, a, A_MISC) &= ~0x10000u;
     AT(int32_t, a, A_Z) = 0;
@@ -2459,26 +2513,26 @@ static int apply_monster_attack(const InHit *e)
     hp1 = AT(int32_t, mystats, S_HP);
     memcpy(a, snapA, sizeof snapA);
     if (astats) memcpy(astats, snapS, sizeof snapS);
-    AT(void *, me, A_LAST_ATTACKER) = myLast;           /* no pointer to a mirror left in slot 0 */
+    AT(void *, tgt, A_LAST_ATTACKER) = myLast;          /* no pointer to a mirror left in the victim */
     /* v4: a carry grab (attack flag 0x8000 of Marionetta, char 231: Combat_ResolveHit ran
      * Actor_OnGrabbedByMount, so my player now follows the mirror while the mirror's action state
      * +460 is 17/18). The stream shows that state 6 ticks late: hold it at 17 until it arrives. */
-    if (s_okGrab && (h->atk_flags & 0x8000) && tick_of(me) == RF4(MON_RVA_Actor_TickWhileCarriedByMount)
-        && AT(uint8_t *, me, A_CARRIER) == a) {
+    if (s_okGrab && (h->atk_flags & 0x8000) && tick_of(tgt) == RF4(MON_RVA_Actor_TickWhileCarriedByMount)
+        && AT(uint8_t *, tgt, A_CARRIER) == a) {
         uint32_t st = AT(uint32_t, a, A_ANIM_ORD);
         m->carryHold = 1;
         m->carryUntil = s_tick + 90;
         if (st != 17 && st != 18) AT(uint32_t, a, A_ANIM_ORD) = 17;
-        mp_log("monsters: id %d carries me (grab)", h->id);
+        mp_log("monsters: id %d carries %s (grab)", h->id, h->target ? "my companion" : "me");
     }
-    mp_log("monsters: id %d %s me: %s, HP %d -> %d (base %d, flags %X)", h->id, (h->flags & MHF_GRAB) ? "grabbed" : "hit",
-           rc ? "rejected by Combat_ResolveHit" : "applied", hp0, hp1, h->base_atk, h->atk_flags);
+    mp_log("monsters: id %d %s %s: %s, HP %d -> %d (base %d, flags %X)", h->id, (h->flags & MHF_GRAB) ? "grabbed" : "hit",
+           h->target ? "my companion" : "me", rc ? "rejected by Combat_ResolveHit" : "applied", hp0, hp1, h->base_atk, h->atk_flags);
     return 1;
 }
 
 static int  mirror_for_tame(uint8_t *mon, Mir **out);
 static void send_tame(Mir *m, uint8_t kind, uint16_t item, uint8_t ilevel);
-static void send_item(Mir *m, const uint8_t *item);
+static void send_item(Mir *m, const uint8_t *item, uint8_t flags);
 
 /* a local volume touched mirror m's body volume (inside HitTask_Tick) */
 static int mirror_hit(uint8_t *a, uint8_t *b, Mir *m)
@@ -2514,7 +2568,7 @@ static int mirror_hit(uint8_t *a, uint8_t *b, Mir *m)
          * the item untouched, and an item whose work (+296) +63 is 3 is not used (both: nothing spent) */
         if (s_okItem && ((AT(uint32_t, m->actor, A_AILMENTS) & 8) || (ictx && AT(uint8_t, ictx, 63) == 3))) return 1;
         ((SfxFn)RF4(MON_RVA_Sfx_PlayAtWorldPos))(0x100224Bu, AT(int32_t, m->actor, A_X), AT(int32_t, m->actor, A_Y), 1.0f);
-        if (s_okItem) send_item(m, src);
+        if (s_okItem) send_item(m, src, 0);
         else if (mirror_for_tame(m->actor, &tm)) send_tame(tm, MT_ITEM, (uint16_t)(rec[0] & 0x7FF), *((uint8_t *)rec + 4));
         else mp_log("monsters: item %u thrown at mirror id %d (not tameable here)", rec[0] & 0x7FF, m->id);
         if (rec[0] >= 0x800) ((DecChargesFn)RF4(MON_RVA_InventorySlot_DecCharges))(rec, 1);
@@ -3036,7 +3090,7 @@ static int __fastcall mon_pair_cb(void *av, void *bv)
     Mir *m;
     int i, proj;
     if (!s_ok || s_role == ROLE_OFF || !a || !b || !mp_world_ready()) return 0;
-    for (i = 1; i <= PUPPET_MAX_PEERS; i++) if (b == s_hurt[i]) return auth_puppet_hit(a, b, i);
+    for (i = 1; i <= RB_N; i++) if (b == s_hurt[i]) return auth_puppet_hit(a, b, i);
     if ((m = mir_by_actor(AT(uint8_t *, b, HV_OWNER))) != NULL && AT(uint8_t *, m->actor, A_BODY_VOL) == b)
         return mirror_hit(a, b, m);
     /* anything a mirror owns (its own volumes, spells it might spawn) never lands locally */
@@ -3078,8 +3132,9 @@ static void send_tame(Mir *m, uint8_t kind, uint16_t item, uint8_t ilevel)
            m->id, item, ilevel);
 }
 
-/* v5: a thrown item touched mirror m: the item's record goes to the authority (inside HitTask_Tick: queued) */
-static void send_item(Mir *m, const uint8_t *item)
+/* v5: a thrown item touched mirror m: the item's record goes to the authority (inside HitTask_Tick: queued).
+ * v7: also a hand-fed item (flags MIF_GIVEN, from give_use_hook inside the player's tick: queued). */
+static void send_item(Mir *m, const uint8_t *item, uint8_t flags)
 {
     uint8_t buf[sizeof(MonMsgHdr) + sizeof(MonItem)];
     MonItem *t = (MonItem *)(buf + sizeof(MonMsgHdr));
@@ -3091,8 +3146,10 @@ static void send_item(Mir *m, const uint8_t *item)
     t->giver_level = st ? AT(uint16_t, st, S_LEVEL) : 1;
     t->innate = AT(uint32_t, item, A_AILMENTS);
     memcpy(t->rec, item + A_ITEM_REC, sizeof t->rec);
+    t->flags = flags;
     send_msg(buf, sizeof buf, 1, 1);
-    mp_log("monsters: item %u thrown at mirror id %d sent to the authority", AT(uint16_t, item, A_ITEM_REC) & 0x7FF, m->id);
+    mp_log("monsters: item %u %s mirror id %d sent to the authority", AT(uint16_t, item, A_ITEM_REC) & 0x7FF,
+           (flags & MIF_GIVEN) ? "given to" : "thrown at", m->id);
 }
 
 static int mirror_for_tame(uint8_t *mon, Mir **out)
@@ -3114,6 +3171,27 @@ static int16_t __fastcall tame_roll_hook(uint8_t *mon, uint8_t *item)
         return -1;
     }
     return ((RollFn)RF4(MON_RVA_MonsterTame_Roll))(mon, item);
+}
+
+/* v7: Player_TickFieldInteraction's give in hand (+0x166DC4..+0x166E2E) calls Item_UseOnActor(target,
+ * held item actor +0x108) at +0x166DCE, then rolls the tame (+0x166E0F, tame_roll_hook) unless the
+ * target is busy, the call returned 2, the target has flag 0x8000 or the game state has 0x401000, and
+ * spends the item (Player_DecrementItemStackAfterUse +0x166E2E) in every case. On a mirror the item's
+ * effect would land on the local copy (healed HP is overwritten by the stream, but a status condition
+ * or HP 0 could start the faint sequence on it), and only the roll went to the authority (MK_TAME).
+ * Now the item goes to the authority as a thrown one does (MK_ITEM, MIF_GIVEN: Item_UseOnActor and the
+ * roll on the real monster, MK_TAME_RESULT back) and 2 is returned, so the caller skips its local roll
+ * and spends the item as usual. The give's checks before the call (not busy, not asleep +0xB4 bit 0x08,
+ * not in the falling-death tick) ran on the mirror here; the authority repeats them on its monster. */
+static uint16_t __fastcall give_use_hook(uint8_t *victim, uint8_t *item)
+{
+    Mir *m;
+    if (s_ok && s_okItem && victim && item && mp_world_ready() && (s_role == ROLE_MIRROR || s_echo)
+        && (m = mir_by_actor(victim)) != NULL && !m->released && !m->parked) {
+        send_item(m, item, MIF_GIVEN);
+        return 2;
+    }
+    return ((ItemUseFn)RF4(MON_RVA_Item_UseOnActor))(victim, item);
 }
 
 /* Player_TickBrushOrShearPet: petting a wild mirror bumps the authority's counter */
@@ -3188,7 +3266,7 @@ static int apply_item(const InItem *e)
     uint8_t *a, *me = party(0), fake[ACTOR_BYTES];
     MonTame r;
     uint32_t fl;
-    int tameable = t->id < MON_GATE_ID0;
+    int tameable = t->id < MON_GATE_ID0, given = (t->flags & MIF_GIVEN) != 0;
     uint16_t used;
     int32_t hp0;
     memset(&r, 0, sizeof r);
@@ -3203,8 +3281,10 @@ static int apply_item(const InItem *e)
     a = k->actor;
     if (!field_ok() || actor_paused(a) || !me) return 0;
     fl = AT(uint32_t, a, A_FLAGS);
+    /* v7: a hand-fed item (MIF_GIVEN) has the give path's checks (Player_TickFieldInteraction before
+     * +0x166DCE: busy, asleep, falling death); flags 0x10080 / no flag 4 are the throw branch's */
     if (actor_gone(a) || hp_of(a) <= 0 || (AT(uint32_t, a, A_AILMENTS) & 8) || tick_of(a) == RF4(MON_RVA_Actor_TickFallingDeathAnim)
-        || (fl & 0x10080) || !(fl & 4) || ((ActorU16Fn)RF4(MON_RVA_Npc_IsBusyOrInaccessible))(a)) {
+        || (!given && ((fl & 0x10080) || !(fl & 4))) || ((ActorU16Fn)RF4(MON_RVA_Npc_IsBusyOrInaccessible))(a)) {
         mp_log("monsters: item %u from player %d on id %d not used (asleep, busy, dying or not a plain monster)", r.item, e->from, t->id);
         if (tameable) send_tame_result(e->from, &r, -1);
         return 1;
@@ -3215,10 +3295,13 @@ static int apply_item(const InItem *e)
     memcpy(fake + A_ITEM_REC, t->rec, sizeof t->rec);
     hp0 = hp_of(a);
     used = ((ItemUseFn)RF4(MON_RVA_Item_UseOnActor))(a, fake);
-    ((SfxFn)RF4(MON_RVA_Sfx_PlayAtWorldPos))(0x100224Bu, AT(int32_t, a, A_X), AT(int32_t, a, A_Y), 1.0f);
-    mp_log("monsters: player %d's item %u used on id %d: result %u, HP %d -> %d", e->from, r.item, t->id, used, hp0, hp_of(a));
+    if (!given) ((SfxFn)RF4(MON_RVA_Sfx_PlayAtWorldPos))(0x100224Bu, AT(int32_t, a, A_X), AT(int32_t, a, A_Y), 1.0f);   /* the throw's hit sound */
+    mp_log("monsters: player %d's item %u %s id %d: result %u, HP %d -> %d", e->from, r.item, given ? "given to" : "used on",
+           t->id, used, hp0, hp_of(a));
     if (!tameable) return 1;
-    if (tick_of(a) != RF4(MON_RVA_MonsterTame_TickReaction) && !((ActorU16Fn)RF4(MON_RVA_Npc_IsBusyOrInaccessible))(a)
+    /* the roll's conditions: the give path's after +0x166DCE (not busy, result != 2, no flag 0x8000,
+     * game state without 0x401000); the throw branch also skips a monster whose tame reaction runs */
+    if ((given || tick_of(a) != RF4(MON_RVA_MonsterTame_TickReaction)) && !((ActorU16Fn)RF4(MON_RVA_Npc_IsBusyOrInaccessible))(a)
         && used != 2 && !(gsf() & 0x401000) && !(AT(uint32_t, a, A_FLAGS) & 0x8000) && AT(uint8_t *, me, A_STATS)) {
         uint8_t rec[28];
         memcpy(rec, t->rec, sizeof rec);
@@ -4170,6 +4253,9 @@ int monsters_install(uint8_t msg_type, int pvp_ok)
         }
         s_okIcon = ok5[0] && ok5[1] && ok5[2] && ok5[3] && ok5[4] && ok5[5];
         s_okItem = s_okThrow && ok5[6] && ok5[7] && ok5[8] && ok5[9];
+        /* v7: hand-fed items (only with the thrown path: same message and authority code) */
+        s_okGive = s_okItem && hook_call(MON_RVA_GiveSite_UseItem, MON_RVA_Item_UseOnActor, (void *)give_use_hook);
+        if (s_okItem && !s_okGive) mp_log("monsters: give-in-hand call site not hooked; a hand-fed item still acts on the mirror");
     }
     s_okWarp = 1;
     for (i = 0; i < (int)(sizeof s_sigWarp / sizeof s_sigWarp[0]); i++)
@@ -4181,11 +4267,11 @@ int monsters_install(uint8_t msg_type, int pvp_ok)
     memset(s_mir, 0, sizeof s_mir);
     s_ok = 1;
     mp_log("monsters: installed v%d (state %u B, gate %u B; adoption %s, solid mirrors %s, taming %s, maze %s, bosses %s;"
-           " defeat routing %s, grabs %s, thrown food %s, visuals %d%d%d%d%d; status icons %s, thrown items %s)", MON_VER,
+           " defeat routing %s, grabs %s, thrown food %s, visuals %d%d%d%d%d; status icons %s, thrown items %s, hand-fed items %s)", MON_VER,
            (unsigned)sizeof(MonState), (unsigned)sizeof(MonGate), s_okAdopt ? "on" : "off", s_okPush ? "on" : "off",
            s_okTame ? "on" : "off", s_okMaze ? "on" : "off", s_okBoss ? "on" : "off", s_okDefeat ? "on" : "off",
            s_okGrab ? "on" : "off", s_okThrow ? "on" : "off", s_okVisFn[0], s_okVisFn[1], s_okVisFn[2], s_okVisFn[3], s_okVisFn[4],
-           s_okIcon ? "on" : "off", s_okItem ? "on" : "off");
+           s_okIcon ? "on" : "off", s_okItem ? "on" : "off", s_okGive ? "on" : "off");
     return 1;
 }
 
