@@ -6,8 +6,8 @@
 #include <stdint.h>
 
 #define PUPPET_MAX_PEERS   3        /* peer index 1..3 (0 = this PC, never a puppet) */
-#define PUPPET_STATE_VER   4        /* 2: carried item, held models, riding; 3: mount_char (companions.c seats the rider);
-                                       4: carried = the whole record word (id + quantity) */
+#define PUPPET_STATE_VER   5        /* 2: carried item, held models, riding; 3: mount_char (companions.c seats the rider);
+                                       4: carried = the whole record word (id + quantity); 5: carrier */
 
 /* PuppetState.flags */
 #define PST_IN_FIELD   0x01   /* sender is in the field on `map` (not loading, no fade): show a body */
@@ -55,7 +55,9 @@ typedef struct {
     uint16_t accessory;    /* stats +184 tertiary held-model item id (category 0x23, head-bone model) */
     uint8_t  equip_hide;   /* PEQ_* */
     uint16_t mount_char;   /* v3: char id (actor +0x08) of the ridden monster (actor +0x108) while PST_RIDING, else 0 */
-    uint8_t  reserved[3];  /* zero */
+    uint8_t  carrier;      /* v5: player index + 1 of the player whose puppet carries the sender (glove grab: actor
+                              +0x110 is that puppet and the tick is Actor_TickWhileCarriedByMount), 0 = none */
+    uint8_t  reserved[2];  /* zero */
 } PuppetState;
 #pragma pack(pop)
 
@@ -79,6 +81,14 @@ int  puppet_player_of(void *actor);                  /* Actor_t* -> peer index 1
 void puppet_set_mount(int peer, void *mount);
 /* The mount actor is being destroyed: unseat every body that sits on it (call from its destroy). */
 void puppet_mount_gone(void *mount);
+
+/* The local player's carry pose while it holds another player (pvp_grab.inc, DESIGN.md section 11):
+ * HOLD_ON lifts and then shows the carry clips over the game's idle / walk / run, HOLD_THROW plays the
+ * throw clip once and ends, HOLD_OFF puts the game's clip back. Applied in puppet_capture. */
+#define PUPPET_HOLD_OFF   0
+#define PUPPET_HOLD_ON    1
+#define PUPPET_HOLD_THROW 2
+void puppet_set_hold_pose(int mode);
 
 /* Blob shadows (DESIGN.md section 7, "Shadows"). puppet_sync_node = Actor_SyncSceneNodeTransformAndAnim for
  * an actor we tick ourselves, keeping at most one entry in the game's shadow list (shadow = 1) or none

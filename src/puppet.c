@@ -258,6 +258,7 @@ typedef struct {
     int      hide;             /* sender hidden, or a scene runs here */
     uint32_t spawnFails;
     uint8_t *mountWant;        /* companions.c: this peer's mount puppet (puppet_set_mount), NULL = none */
+    uint8_t  carrier;          /* PuppetState.carrier of the state shown (player index + 1 of the carrier, 0 none) */
 } Peer;
 
 static int      s_ok;              /* puppet_install passed */
@@ -383,6 +384,35 @@ void puppet_shadow_forget(void *actor)
         if (AT(void *, sh, SH_LIST + 8 * i) == actor) AT(void *, sh, SH_LIST + 8 * i) = NULL;
 }
 
+/* ---------------------------------------------------------------- carried by another player
+ * A glove grab (pvp_grab.inc) attaches the victim's own player to the attacker's puppet on the victim's
+ * PC with Actor_OnGrabbedByMount (+0xAA020); its tick Actor_TickWhileCarriedByMount (+0xAA1C0) then
+ * copies the carrier's x/y/depth and sets the victim's node translation to the carrier's signal-slot
+ * R hand (+0x250 -> +0x64). Only x/y/depth reach the stream, so everywhere else the victim's puppet stood
+ * inside the carrier. PuppetState.carrier names the carrier (player index + 1); its body here is this
+ * PC's own player (the attacker's PC) or that player's puppet (a third PC), and the puppet's node gets
+ * the same R hand translation after its sync, as the carried tick does. The slot is written by the
+ * draw-list walk (CalculateWorld), so this is the last frame's hand, as in the game. */
+int mp_player_index(void);   /* mp.c */
+
+static uint8_t *carrier_body(int code)
+{
+    int me = mp_player_index(), pl = code - 1;
+    if (code <= 0 || pl > PUPPET_MAX_PEERS) return NULL;
+    if (pl == me) return (uint8_t *)party()[0];
+    return (uint8_t *)puppet_actor(pl == 0 ? me : pl);   /* on a guest the host's puppet has the guest's own index */
+}
+
+static void follow_carrier(uint8_t *a, uint8_t *node, int code)
+{
+    uint8_t *c = carrier_body(code), *slot;
+    int i;
+    if (!c || c == a || !(slot = AT(uint8_t *, c, A_SIGNAL_SLOT)) || AT(int32_t, slot, SS_IDX_R) < 0) return;
+    for (i = 1; i <= PUPPET_MAX_PEERS; i++)   /* two bodies carrying each other (stale states): neither moves */
+        if (s_peer[i].body >= 0 && s_body[s_peer[i].body].actor == c && carrier_body(s_peer[i].carrier) == a) return;
+    memcpy(node + NODE_TRANS, slot + SS_HAND_R + MTX_T, 12);
+}
+
 /* ---------------------------------------------------------------- puppet task hooks */
 
 static void __fastcall puppet_noop(void *actor) { (void)actor; }
@@ -408,9 +438,11 @@ static void __fastcall puppet_posttick(void *actor)
     puppet_sync_node(actor, 1);   /* one shadow even while the shadow list is frozen (quick menu) */
     {
         int i;
-        for (i = 1; i <= PUPPET_MAX_PEERS; i++)
-            if (s_peer[i].body >= 0 && s_body[s_peer[i].body].actor == a && s_peer[i].hide)
-                AT(uint32_t, node, N_FLAGS) |= 1;   /* the sync cleared it; the renderer runs after the tick */
+        for (i = 1; i <= PUPPET_MAX_PEERS; i++) {
+            if (s_peer[i].body < 0 || s_body[s_peer[i].body].actor != a) continue;
+            if (s_peer[i].hide) AT(uint32_t, node, N_FLAGS) |= 1;   /* the sync cleared it; the renderer runs after the tick */
+            if (s_peer[i].carrier) follow_carrier(a, node, s_peer[i].carrier);
+        }
     }
 }
 
@@ -1083,6 +1115,134 @@ int puppet_install(void)
     return 1;
 }
 
+/* ---------------------------------------------------------------- the local player's hold pose
+ * While this player holds another player (a glove grab, pvp_grab.inc) it shows the game's carry clips
+ * without entering the game's hold: Player_AttachHeldItem (+0x172170) needs a real held actor at +0x108
+ * and its throw runs Item_ApplyThrowVelocity on it. The game picks every carry clip only from stats +178
+ * != 0 (the held item id), at state changes:
+ *   lift      anim base + 17, state 18 (Player_AttachHeldItem, not looped; Player_TickHoldingItem ends it)
+ *   hold idle anim base + 13, state 14 (Player_AnimEndTransition +0x16F8C0)
+ *   carry walk / run  anim base + 14 / + 15, states 15 / 16 (Player_TickWalking +0x170770, the same
+ *             choice as walk 3 / run 4)
+ *   throw     anim base + 19, state 20 (Player_TickThrowAction_BranchOnHeldFlagsAndScene +0x172890)
+ * Here only the clip is swapped (+0x1D0 and the model's bound clip, as the game's own changes do); the
+ * action state +0x1CC stays the game's: Player_TickMovementStep (+0x171010) sends state 15/16 without
+ * stats +178 straight back to Player_AnimEndTransition every frame, and Player_TickIdle (+0x1701A0) does
+ * the same for 14. The game changes the clip only at a state change (always through
+ * Actor_ClearCurrentAnimAndReset +0x9FA10, which releases +0x1D0, so the refcounts stay right); the
+ * next step then swaps again. Runs from puppet_capture (before the tick chain), so the stream always
+ * carries the carry clip; on this PC the frame of a state change shows the game's clip once. Only the
+ * idle (1, 2 stretch, 26/27 low HP), walk (3) and run (4) states are covered: an attack, a hurt or a
+ * roll shows the game's clip, and the carry clip comes back when the game is back in one of them. */
+#define HP_LIFT   17
+#define HP_IDLE   13
+#define HP_WALK   14
+#define HP_RUN    15
+#define HP_THROW  19
+#define A_CARRIER 0x110   /* the actor carrying this one (Actor_OnGrabbedByMount) */
+#define SF_NO_CLIPS 0x40  /* actor +0x10: the game binds no clips (Actor_ClearCurrentAnimAndReset) */
+#define PUP_RVA_Actor_TickWhileCarriedByMount 0xAA1C0
+
+enum { HPP_NONE, HPP_LIFTING, HPP_HOLDING, HPP_THROWING };
+static int      s_hpMode;        /* PUPPET_HOLD_* (pvp_grab.inc) */
+static int      s_hpPhase;
+static uint8_t *s_hpActor;       /* the body the phase belongs to */
+static uint32_t s_hpClip;        /* the clip we bound and still bound (0 = the game's clip is on) */
+static uint32_t s_hpGameClip;    /* the game's clip it replaced, put back at the end */
+static int      s_hpGameLoop;
+static int      s_hpState;       /* +0x1CC when it was bound */
+
+void puppet_set_hold_pose(int mode)
+{
+    if (mode == PUPPET_HOLD_THROW && s_hpMode == PUPPET_HOLD_OFF) return;   /* nothing held: nothing to throw */
+    if (mode != s_hpMode) mp_log("puppet: hold pose %s", mode == PUPPET_HOLD_ON ? "on" : mode == PUPPET_HOLD_THROW ? "throw" : "off");
+    if (mode != s_hpMode) s_hpPhase = HPP_NONE;
+    s_hpMode = mode;
+}
+
+static int hold_clip_for(int st)
+{
+    switch (st) {
+    case 1: case 2: case 26: case 27: return HP_IDLE;
+    case 3: return HP_WALK;
+    case 4: return HP_RUN;
+    }
+    return -1;
+}
+
+static int bind_own_clip(uint8_t *a, uint32_t id, int loop)
+{
+    uint8_t *model = AT(uint8_t *, a, A_MODEL);
+    uint32_t cur = AT(uint32_t, a, A_ANIM_ID);
+    void *arc;
+    if (!model || !id || id >= 0x8000 || !charmodel_is_clip_file(id)) return 0;
+    arc = ((LoadFn)RF4(PUP_RVA_nsFileArchive_Load))((int)id, 0x40, 0, 0);
+    if (!arc) return 0;
+    AT(uint32_t, a, A_ANIM_ID) = id;
+    ((ApplyAnimFn)RF4(PUP_RVA_Actor_ApplyAnimArchiveToWidget))(model, arc);   /* time 0, clears "ended" */
+    if (cur) ((ReleaseFn)RF4(PUP_RVA_nsFileArchive_Release))((int)cur, 0);
+    if (loop) AT(uint32_t, model, N_FLAGS) |= M_FLAG_LOOP;
+    else AT(uint32_t, model, N_FLAGS) &= ~M_FLAG_LOOP;
+    return 1;
+}
+
+/* put the game's clip back if ours is still on */
+static void hold_restore(uint8_t *a)
+{
+    if (s_hpClip && AT(uint32_t, a, A_ANIM_ID) == s_hpClip && s_hpGameClip) bind_own_clip(a, s_hpGameClip, s_hpGameLoop);
+    s_hpClip = 0;
+}
+
+static void hold_pose_step(uint8_t *a)
+{
+    uint8_t *model, *task;
+    uint32_t cur, want;
+    int st, rel, loop = 1, ended;
+    uint16_t base;
+    if (a != s_hpActor) { s_hpActor = a; s_hpClip = 0; s_hpPhase = HPP_NONE; }   /* a new body: the old one took our clip */
+    if (!a || !(model = AT(uint8_t *, a, A_MODEL)) || model != AT(uint8_t *, a, A_NODE)) return;
+    cur = AT(uint32_t, a, A_ANIM_ID);
+    st = AT(int32_t, a, A_ACTION_STATE);
+    ended = (AT(uint32_t, model, N_FLAGS) & 8) != 0;
+    if (s_hpClip && cur != s_hpClip) s_hpClip = 0;   /* the game bound its own clip (a state change) and released ours */
+    if (s_hpMode == PUPPET_HOLD_OFF) { hold_restore(a); s_hpPhase = HPP_NONE; return; }
+    base = AT(uint16_t, a, A_ANIM_BASE);
+    task = AT(uint8_t *, a, A_TASK);
+    if (!base || (AT(uint32_t, a, A_STATUS_FLAGS) & (SF_NO_CLIPS | SF_RIDING)) || AT(void *, a, A_CARRIER)
+        || (AT(uint32_t, a, A_CONTROL_FLAGS) & CF_DYING) || RF4V(void *, PUP_RVA_g_currentScene) || !task) {
+        hold_restore(a);   /* riding, carried, a scene: the game's clip */
+        if (s_hpMode == PUPPET_HOLD_THROW) s_hpMode = PUPPET_HOLD_OFF;
+        s_hpPhase = HPP_NONE;
+        return;
+    }
+    rel = hold_clip_for(st);
+    if (s_hpMode == PUPPET_HOLD_THROW) {
+        if (s_hpPhase == HPP_THROWING) {
+            if (s_hpClip == (uint32_t)(base + HP_THROW) && !ended && st == s_hpState) return;   /* still throwing */
+            hold_restore(a);
+            s_hpMode = PUPPET_HOLD_OFF; s_hpPhase = HPP_NONE;
+            return;
+        }
+        if (rel < 0) { hold_restore(a); s_hpMode = PUPPET_HOLD_OFF; s_hpPhase = HPP_NONE; return; }
+        rel = HP_THROW; loop = 0; s_hpPhase = HPP_THROWING;
+    } else {
+        if (s_hpPhase == HPP_LIFTING) {
+            if (s_hpClip == (uint32_t)(base + HP_LIFT) && !ended && st == s_hpState) return;   /* still lifting */
+            s_hpPhase = HPP_HOLDING;
+        }
+        if (s_hpPhase == HPP_NONE) {   /* the lift first, only from standing */
+            s_hpPhase = HPP_HOLDING;
+            if (rel == HP_IDLE) { rel = HP_LIFT; loop = 0; s_hpPhase = HPP_LIFTING; }
+        }
+        if (rel < 0) { hold_restore(a); return; }   /* a state the pose does not cover: the game's clip */
+    }
+    want = base + (uint32_t)rel;
+    if (s_hpClip == want && cur == want) return;
+    if (!s_hpClip) { s_hpGameClip = cur; s_hpGameLoop = (AT(uint32_t, model, N_FLAGS) & M_FLAG_LOOP) != 0; }
+    if (bind_own_clip(a, want, loop)) { s_hpClip = want; s_hpState = st; }
+    else if (s_hpPhase == HPP_THROWING) { s_hpMode = PUPPET_HOLD_OFF; s_hpPhase = HPP_NONE; }
+}
+
 int puppet_capture(PuppetState *o)
 {
     uint8_t *a = (uint8_t *)party()[0], *model, *node, *stats;
@@ -1091,6 +1251,8 @@ int puppet_capture(PuppetState *o)
     o->version = PUPPET_STATE_VER;
     o->seq = ++s_capSeq;
     if (!a || !world_ok()) return 0;
+    __try { hold_pose_step(a); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { s_hpMode = PUPPET_HOLD_OFF; s_hpClip = 0; mp_log("puppet: fault in the hold pose; off"); }
     o->map = room_id();
     if (field_ok()) o->flags |= PST_IN_FIELD;
     if (RF4V(void *, PUP_RVA_g_currentScene)) o->flags |= PST_BUSY;
@@ -1122,6 +1284,12 @@ int puppet_capture(PuppetState *o)
     o->outfit = AT(uint16_t, a, A_OUTFIT);
     o->scale = (uint16_t)AT(int32_t, a, A_SCALE_X);
     if (((char (__fastcall *)(void *))RF4(0xA6AB0))(a)) o->flags |= PST_STUNNED;   /* Npc_IsBusyOrInaccessible */
+    {   /* carried by another player's puppet here (a glove grab): who, so the others draw it in those hands */
+        uint8_t *cr = AT(uint8_t *, a, A_CARRIER), *t = AT(uint8_t *, a, A_TASK);
+        int k = cr ? puppet_player_of(cr) : 0, me = mp_player_index();
+        if (k && t && AT(void *, t, P_TASK_TICK) == RF4(PUP_RVA_Actor_TickWhileCarriedByMount))
+            o->carrier = (uint8_t)(((me > 0 && k == me) ? 0 : k) + 1);
+    }
     if (AT(uint32_t, a, A_STATUS_FLAGS) & SF_RIDING) {
         uint8_t *m = AT(uint8_t *, a, A_HELD_ENTITY);
         o->flags |= PST_RIDING;
@@ -1253,7 +1421,7 @@ void puppet_tick(void)
         int want = fieldNow && nw && (s_tick - p->rxTick) < STALE_TICKS && (nw->flags & PST_IN_FIELD) && nw->map == room;
 
         if (p->body >= 0 && (!want || p->room != room)) despawn_peer(p, !fieldNow ? "field not ready" : "peer elsewhere / stale");
-        if (!want) { p->playValid = 0; continue; }
+        if (!want) { p->playValid = 0; p->carrier = 0; continue; }
         advance_clock(p);
         if (!sample(p, &c, &animTime)) continue;
         if (p->body < 0) {
@@ -1279,6 +1447,7 @@ void puppet_tick(void)
         AT(uint16_t, a, A_FACING) = c.facing;
         AT(uint16_t, a, A_MODEL_YAW) = c.model_yaw;
         apply_anim(p, &s_body[p->body], a, &c, animTime);
+        p->carrier = c.carrier;
         apply_equipment(&s_body[p->body], a, &c);
         apply_carried(&s_body[p->body], a, (c.flags & PST_RIDING) ? 0 : c.carried);
         place_hands(&s_body[p->body]);
