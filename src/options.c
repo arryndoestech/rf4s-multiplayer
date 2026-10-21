@@ -52,6 +52,7 @@ void options_load(const char *ini, int isGuest)
     for (i = 0; i < OPT_COUNT; i++)   /* a guest: the defaults until the host's M_OPTIONS, never its own ini */
         s_val[i] = (isGuest && s_desc[i].session) ? s_desc[i].def
                  : GetPrivateProfileIntA("options", s_desc[i].key, s_desc[i].def, s_ini) != 0;
+    s_val[OPT_SHOW_PLAYERS] = 1;   /* always on (options_hidden): an old ini's show_players=0 is ignored */
     s_model = GetPrivateProfileIntA("mp", "model", 0, s_ini);
     for (i = 0; i < UI_COUNT; i++) s_ui[i] = ui_clamp(GetPrivateProfileIntA("ui", s_uiKey[i], 100, s_ini));
     if (GetEnvironmentVariableA("RF4MP_MODEL", env, sizeof env)) s_model = atoi(env);
@@ -138,7 +139,7 @@ const char *options_key(int id) { return id >= 0 && id < OPT_COUNT ? s_desc[id].
 void options_set(int id, int on)
 {
     char v[4];
-    if (id < 0 || id >= OPT_COUNT || s_val[id] == (on != 0)) return;
+    if (id < 0 || id >= OPT_COUNT || s_val[id] == (on != 0) || options_hidden(id)) return;
     s_val[id] = on != 0;
     if (!(s_isGuest && s_desc[id].session)) {   /* a guest never stores the host's choices */
         snprintf(v, sizeof v, "%d", on != 0);
@@ -163,3 +164,7 @@ void options_apply_session_bits(uint32_t b)
 }
 
 const char *options_label(int id) { return id >= 0 && id < OPT_COUNT ? s_desc[id].label : "?"; }
+
+/* Options that are no longer offered and stay at their default: "show the other players on my map" is
+ * always on (the user, 2026-10-21: switched off, the other players vanished and it looked like a bug). */
+int options_hidden(int id) { return id == OPT_SHOW_PLAYERS; }

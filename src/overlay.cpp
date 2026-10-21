@@ -485,7 +485,7 @@ static void draw_panel(void)
     ImGui::TextDisabled(guest ? "Session (set by the host)" : "Session (sent to every player)");
     for (i = 0; i < OPT_COUNT; i++) {
         bool v;
-        if (!options_is_session(i)) continue;
+        if (!options_is_session(i) || options_hidden(i)) continue;
         v = options_get(i) != 0;
         ImGui::BeginDisabled(guest != 0);
         if (ImGui::Checkbox(options_label(i), &v)) options_set(i, v);
@@ -496,7 +496,7 @@ static void draw_panel(void)
     if (ImGui::BeginTabItem("This PC")) {
         for (i = 0; i < OPT_COUNT; i++) {
             bool v;
-            if (options_is_session(i)) continue;
+            if (options_is_session(i) || options_hidden(i)) continue;
             v = options_get(i) != 0;
             if (ImGui::Checkbox(options_label(i), &v)) options_set(i, v);
         }

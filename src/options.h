@@ -28,6 +28,7 @@ const char *options_key(int id);
 uint32_t options_session_bits(void);
 void options_apply_session_bits(uint32_t bits);
 const char *options_label(int id);
+int  options_hidden(int id);          /* not offered in the panel; fixed at its default */
 
 /* this PC's character model (charmodel.c): rf4mp.ini [mp] model=<char id>, 0 = the save's own;
  * RF4MP_MODEL overrides the ini like every [mp] key */
