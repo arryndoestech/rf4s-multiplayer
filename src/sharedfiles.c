@@ -15,7 +15,7 @@
  * in with their cache paths, so they replace Bundle/** files and the .mbundles of the same name (only
  * bundlePatch1/2 mount ahead of Bundle/**, and those hold rf3.mc and Chinese textures). The build runs
  * from MFFileSystemExtension_Windows vslot 78 (+0x26E990, call at +0x26E999) and the Standard vtable
- * slot (+0x4539A0); it runs lazily on the first lookup, after the join, and again when the resource
+ * slot (+0x453C10); it runs lazily on the first lookup, after the join, and again when the resource
  * scale changes. A guest that did not join, the host and solo play keep the game's index as it is. */
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
@@ -33,7 +33,7 @@ void mp_send(int peer, int reliable, const void *msg, int len);   /* mp.c */
 /* ------------------------------------------------------------------ RF4S.exe addresses (IDB 2026-10-21) */
 #define RVA_FSStandard_BuildIndex      0x279C30   /* MFFileSystemExtension_Standard vslot 78 (this) */
 #define SITE_FSWindows_BuildIndex      0x26E999   /* E8 in MFFileSystemExtension_Windows vslot 78 */
-#define RVA_FSStandard_vtbl_slot78     0x4539A0   /* ??_7MFFileSystemExtension_Standard@@6B@ + 78*8 */
+#define RVA_FSStandard_vtbl_slot78     0x453C10   /* ??_7MFFileSystemExtension_Standard@@6B@ (+0x4539A0) + 78*8 */
 #define RVA_MFDictionary_InsertCopied  0x2554B0   /* (dict, MFString *value, MFString *key) */
 #define FS_ROOT_PATH                   0x78       /* MFString: "<bundle dir>/**" for Bundle/** */
 #define FS_INDEX_DICT                  0xB8

@@ -12,6 +12,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
+#include <intrin.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -788,14 +789,24 @@ static void storage_settle(uint8_t *engine, void *out)
         }
     }
     if (game[0]) {
+        /* in the game's own form: MFPath_Join (+0x24B830) turns every '\' into '/', and the data:/
+         * mount's root (BundleManager_LoadManifest) must be a prefix of every data:/ path joined
+         * onto it. With backslashes left in, no mount took data:/rf4_sys.sav: the boot read failed,
+         * the title "formatted" the save data and crashed writing it (2026-10-21). */
+        for (n = 0; game[n]; n++) if (game[n] == '\\') game[n] = '/';
         __try { set_storage(engine, out, game); } __except (EXCEPTION_EXECUTE_HANDLER) { mp_log("could not set the save folder; the game uses %s", real); }
+        mp_log("save folder for the game: %s", game);
     }
 }
 
 static void *__fastcall storage_path_hook(void *engine, void *out)
 {
-    static int settled;
+    static int settled, logged;
     void *r = ((GetStoragePathFn)RF4(RVA_MageEngine_GetStoragePath))(engine, out);
+    if (logged < 8) {   /* which code asks first, and from which thread (diagnostics) */
+        logged++;
+        mp_log("save folder asked at +%X (thread %lu)", (uint32_t)((uint8_t *)_ReturnAddress() - g_base - 5), GetCurrentThreadId());
+    }
     if (!settled) { settled = 1; storage_settle((uint8_t *)engine, out); }
     return r;
 }
