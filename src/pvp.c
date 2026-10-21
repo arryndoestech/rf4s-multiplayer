@@ -541,12 +541,34 @@ static const uint8_t s_sigPush[10] = {0x48,0x89,0x5C,0x24,0x18,0x48,0x89,0x7C,0x
 static int s_okPush, s_solid;
 
 /* a: a body volume whose own handler is the push (slot 0's, or one pairs_hook gave ch7); b: a puppet's */
+/* The player number of a puppet body (slot k is player k, except this guest's own slot, which holds
+ * the host): both PCs order a pair of players the same way. */
+int mp_player_index(void);
+static int puppet_player_number(void *puppet)
+{
+    int slot = puppet_player_of(puppet), me = mp_player_index();
+    return slot == me ? 0 : slot;
+}
+
+/* Two players standing on the same spot: Actor_CollideAndPushPairApart has no direction to push in,
+ * so it pushed both PCs' players the same way (to the left) and each followed the other's puppet for
+ * good (2026-10-21). Within 2 units, this PC's player is nudged first, by player number (the lower one
+ * to the left, the higher to the right: both PCs agree), and the push then separates them. */
+#define SOLID_TIE_Q12 (2 << 12)
+static void solid_tie_break(uint8_t *mine, uint8_t *puppet)
+{
+    int32_t dx = AT(int32_t, mine, A_X) - AT(int32_t, puppet, A_X), dy = AT(int32_t, mine, A_Y) - AT(int32_t, puppet, A_Y);
+    if (dx <= -SOLID_TIE_Q12 || dx >= SOLID_TIE_Q12 || dy <= -SOLID_TIE_Q12 || dy >= SOLID_TIE_Q12) return;
+    AT(int32_t, mine, A_X) += mp_player_index() < puppet_player_number(puppet) ? -SOLID_TIE_Q12 : SOLID_TIE_Q12;
+}
+
 static int16_t solid_push(uint8_t *a, uint8_t *b)
 {
     uint8_t *owner = AT(uint8_t *, a, HV_OWNER), *puppet = AT(uint8_t *, b, HV_OWNER);
     uint8_t drift[8];
     int16_t r;
     if (!puppet || !owner || AT(uint8_t *, owner, A_CARRIED_BY)) return 1;
+    if (owner == local_actor()) solid_tie_break(owner, puppet);
     memcpy(drift, puppet + A_DRIFT_PVP, sizeof drift);
     r = ((PairFn)RF4(RVA_Actor_CollideAndPushPairApart))(a, b);
     memcpy(puppet + A_DRIFT_PVP, drift, sizeof drift);   /* a push never moves a puppet */
@@ -840,6 +862,32 @@ void pvp_set_enabled(int on)
 
 int pvp_enabled(void) { return s_on; }
 
+/* Arrival spread: players who join or enter a map together are put on the same spot by the game (the
+ * same door, the same save position). When an arrival ends (GSF_ARRIVING 1 -> 0) with another player's
+ * puppet within 4 units, this PC's player steps aside by player number: the host stays, player 2 goes
+ * 8 units right, player 3 8 left, player 4 16 right. */
+static void arrival_spread(uint8_t *me)
+{
+    static int wasArriving;
+    int arriving = (gsf() & GSF_ARRIVING_) != 0, k, idx = mp_player_index();
+    int32_t off;
+    if (!(wasArriving && !arriving)) { wasArriving = arriving; return; }
+    wasArriving = arriving;
+    if (!s_solid || !me || idx <= 0) return;
+    for (k = 1; k <= 3; k++) {
+        uint8_t *p = (uint8_t *)puppet_actor(k);
+        int32_t dx, dy;
+        if (!p || task_dying(p)) continue;
+        dx = AT(int32_t, me, A_X) - AT(int32_t, p, A_X);
+        dy = AT(int32_t, me, A_Y) - AT(int32_t, p, A_Y);
+        if (dx > -(4 << 12) && dx < (4 << 12) && dy > -(4 << 12) && dy < (4 << 12)) break;
+    }
+    if (k > 3) return;
+    off = (int32_t)((idx + 1) / 2) * (8 << 12);
+    AT(int32_t, me, A_X) += (idx & 1) ? off : -off;
+    mp_log("pvp: arrived on another player's spot; stepped %s %d units", (idx & 1) ? "right" : "left", off >> 12);
+}
+
 void pvp_tick(void)
 {
     uint8_t *me, *atk, *body;
@@ -848,6 +896,7 @@ void pvp_tick(void)
     if (!s_ok) return;
     me = local_actor();
     s_solid = s_okPush && options_get(OPT_SOLID_PLAYERS);
+    __try { arrival_spread(me); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     if (field_ok()) {
         /* solid players: slot 0's body volume tests ch7 (only puppet volumes are ever in it) */
         body = AT(uint8_t *, me, A_BODY_VOL);
