@@ -47,6 +47,7 @@
 #include "hud.h"
 #include "charmodel.h"
 #include "npcs.h"
+#include "relations.h"
 #include "adaptdelay.h"
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs */
@@ -2063,6 +2064,7 @@ int npcs_install(uint8_t msg_type)
     int i;
     char v[8];
     s_ok = 0;
+    relations_install();   /* romance and family are the host's on a guest (relations.c); independent of the sync below */
     for (i = 0; i < (int)(sizeof s_sig / sizeof s_sig[0]); i++) {
         if (memcmp(RF4(s_sig[i].rva), s_sig[i].b, s_sig[i].n)) {
             mp_log("npcs: %s at +%X has unexpected bytes; villager sync disabled", s_sig[i].name, s_sig[i].rva);

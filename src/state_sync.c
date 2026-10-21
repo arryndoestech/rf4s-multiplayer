@@ -204,6 +204,7 @@ ss_ctx *ssx_create(int is_host, uint8_t *image_base, const ss_region_t *table, i
         if (r->count > 1 && r->stride < r->size) return NULL;
         if ((r->rule == SS_SUM || r->rule == SS_MAX) && (!(w == 1 || w == 2 || w == 4) || r->size % w))
             return NULL;
+        if (r->rule == SS_HOST_WINS && (!(w == 1 || w == 2 || w == 4) || r->size % w)) return NULL;
         if (r->rule == SS_MAX_LEX && r->size % 4) return NULL;
         if (r->rule > SS_MAX_LEX) return NULL;
         if (r->ign_pat && !r->ign_period) return NULL;
@@ -225,7 +226,8 @@ ss_ctx *ssx_create(int is_host, uint8_t *image_base, const ss_region_t *table, i
         s->block_bytes = r->count * r->size;
         s->lsize = r->ptr_count * s->block_bytes;
         s->unit = r->rule == SS_MAX_LEX ? r->size
-                : (r->rule == SS_SUM || r->rule == SS_MAX) ? r->width : 1;
+                : (r->rule == SS_SUM || r->rule == SS_MAX) ? r->width
+                : (r->rule == SS_HOST_WINS && r->width > 1) ? r->width : 1;
         s->live = (uint8_t *)calloc(s->lsize, 1);
         s->present = (uint8_t *)calloc(r->ptr_count, 1);
         s->lastptr = (uintptr_t *)calloc(r->ptr_count, sizeof(uintptr_t));
@@ -572,21 +574,21 @@ static void apply_run(ss_ctx *c, int peer, int i, uint32_t off, uint32_t n,
             if (greater) { memcpy(live + a, pl + k, u); TOUCH(a, a + u); }
             if (!host || !crossing) memcpy(snap + a, pl + k, u);
         }
-    } else { /* SS_HOST_WINS */
-        for (k = 0; k < n; k++) {
+    } else { /* SS_HOST_WINS: per byte, or per element with a width (taken or refused whole) */
+        for (k = 0; k < n; k += u) {
             uint32_t a = off + k;
             if (!unit_present(s, a)) continue;
             if (host) {
-                if (live[a] == snap[a]) {
-                    if (live[a] != pl[k]) { live[a] = pl[k]; TOUCH(a, a + 1); }
-                } else if (pl[k] != snap[a]) {
+                if (!memcmp(live + a, snap + a, u)) {
+                    if (memcmp(live + a, pl + k, u)) { memcpy(live + a, pl + k, u); TOUCH(a, a + u); }
+                } else if (memcmp(pl + k, snap + a, u)) {
                     c->st.conflicts++;
                     s->t_conf++;
                 }
-                if (!crossing) snap[a] = pl[k];
+                if (!crossing) memcpy(snap + a, pl + k, u);
             } else {
-                if (live[a] != pl[k]) { live[a] = pl[k]; TOUCH(a, a + 1); }
-                snap[a] = pl[k];
+                if (memcmp(live + a, pl + k, u)) { memcpy(live + a, pl + k, u); TOUCH(a, a + u); }
+                memcpy(snap + a, pl + k, u);
             }
         }
     }
