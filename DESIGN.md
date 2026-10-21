@@ -542,7 +542,7 @@ Not shared (each PC keeps its own, as before): kill drops in the default loot ru
 
 **Vanishing.** A copy (or the sharer's own item) destroyed here while the field is up (expiry, water, eaten) is reported `GI_GONE` 10 ticks later if the field is still up; the host removes it everywhere, unless another player holds a grant for it (then that pickup decides). Items outlive a map change: an item actor is a child of `g_gameMainTask` and keeps its room in actor +84; `Actor_RecomputePerFrameVisibilityFlags` (+0x9FA70) sets +568 bit 0x40000000 while the player is in another room, `Scene_FinalizeMajorTransition` only moves the carried item to the new room, and nothing at the day change or in `Player_SleepInBed` removes ground items, so a dropped item is still there when the player comes back, also after a night (the 2026-10-20 two-PC test: the guest's weed stayed on its PC while the host's table had dropped it). So leaving a place reports and removes nothing: copies and the player's own items stay tracked with their place (watches go, except the carried item), and the host keeps every entry until it is taken, gone, or its owner leaves the session (no purge of empty places). A loss is counted while the field is up, on any place (an own item expiring in another room is gone for everyone, as on its owner's PC); one behind a fade or a world unload is only forgotten: the host still lists it, and the PC gets a copy back when it enters that place. A copy that is still alive is never spawned twice (a returning player's own items are its originals, not copies).
 
-**Session changes.** A guest that disconnects: its items, on every place, are removed everywhere (its PC keeps them as plain items); its grants are freed. `M_LOADED`: only its place and grants are forgotten. On a guest whose sync drops for a moment (a resync, a lone night) sharing pauses for up to 600 ticks: tracked items cannot be picked up ("Reconnecting to the host - try again in a moment"); when the sync is back it enters again, else sharing ends. The host pauses the same way while no guest is synced (its table is kept, its own pickups are decided at once; before, it ended at once, and the only guest's resync then dropped every host item from that guest); drops made during a pause are shared when it ends. Sharing ends on any PC on Shift+F10 or when the host leaves (`grounditems_session_end`): copies of other players' items are destroyed, this PC's own items stay as plain items. A world unload forgets everything.
+**Session changes.** A guest that disconnects: its items, on every place, are removed everywhere (its PC keeps them as plain items); its grants are freed. `M_LOADED`: only its place and grants are forgotten; its items stay (after a resync it re-announces the ones it still has; after a reload its PC has none, the host's list puts them back there and they are its own items again: they expire on its PC and are re-announced). On a guest whose sync drops for a moment (a resync, a lone night) sharing pauses for up to 600 ticks: tracked items cannot be picked up ("Reconnecting to the host - try again in a moment"); when the sync is back it enters again, else sharing ends (its own items stay as plain items there, and are reported `GI_GONE` when it shares again: the host still listed them, so every other PC kept a copy next to the plain item). The host pauses the same way while no guest is synced (its table is kept, its own pickups are decided at once; before, it ended at once, and the only guest's resync then dropped every host item from that guest); drops made during a pause are shared when it ends. Sharing ends on any PC on Shift+F10 or when the host leaves (`grounditems_session_end`): copies of other players' items are destroyed, this PC's own items stay as plain items. A world unload forgets everything.
 
 **Echo test** (`mode=local` + `RF4MP_GI_ECHO`): this PC is the host, and every item it shares gets a second copy 32 units to the right, as a guest would see it. Picking up either one removes the other; the original expiring removes the copy.
 
@@ -1012,7 +1012,7 @@ A shared box can be open on one PC at a time. The host owns the table `s_owner[p
 
 **Deposits** (held item thrown at a box) never wait and are never refused. A guest sends `M_DEPOSIT` and clears its hand as a success does (`Item_PackSlotFields(slot, 0, 0, 0)`, slot +24 kept). The host applies it with `Inventory_AddItemToPage` (+0x46640), or queues it (up to 128) while another player holds that box. What does not fit returns in `M_DEPOSITBACK` to the depositor's bag; anything left is logged as lost. So two deposits into the bin never overwrite each other.
 
-**Players leaving.** `locks_player_left(peer)` (disconnect, `M_LOADED`) frees its boxes and drops its replies; its queued deposits are kept. `locks_reset()` on world unload, Shift+F10, and when a guest's host leaves. A guest without a session passes everything through. The host keeps its table even when alone, so a guest who joins while the host is in a box finds it locked.
+**Players leaving.** `locks_player_left(peer)` (disconnect, `M_LOADED` from the title) frees its boxes and drops its replies; its queued deposits are kept. An `M_LOADED` with a world loaded (a resync, a lone night, a fresh load) keeps what the table gives that guest: a fresh load holds nothing there (its unload sent `M_LOADED` -1), so that is a box still open on its PC, which stays its until the screen closes. While a guest in the host's world is connected but not synced (its join or a resync: the snapshot on its way replaces every box), boxes it does not hold stay closed ("Waiting for the host's world - try again in a moment."; a craft station opens with the bag only), deposits go to the host, and op 428 waits. `locks_reset()` on world unload, Shift+F10, and when a guest's host leaves. A guest without a session passes everything through. The host keeps its table even when alone, so a guest who joins while the host is in a box finds it locked.
 
 Side effect in a session: unequipping with a full bag no longer falls back into the boxes, and crafting sees only the boxes it got.
 
@@ -1108,7 +1108,7 @@ The clock stays shared: a scene that moves the time (`SetTime` / `SkipToTime` / 
 - *Each PC's own contest scenes.* While this PC's contest runs (from the GO until `g_currentScene` has been gone, the VM idle and no phase scene pending for 12 frames), its map-bank type 24 / 25 scenes run without a token (the results scene has reward ops and would otherwise take a per-scene token: the second player's results scene was refused and that player got no prize). Then `EV_FES_DONE` tells the host; when every contestant is done the lobby closes.
 - *Its own phase.* The phase scene is chosen by the shared `REG_FES_STATUS` (type 23 + status); a faster player's contest ending first set it to 2 on the others, so a slower PC's next quiz or monster-contest round (state 3 asks again for the phase-1 scene) would have played the results ceremony and its prize early, and again at its own end. While a contest that is not a replay runs here with other players in the session, the two reads in `NpcAi_PerFrameTick` (+0x1F0561 the resolver, +0x1F0592 `GameFlags_ReadField(REG_FES_STATUS)` before using up the held item) use the contest's own phase (work +533 >> 4: 1 from state 1, 2 from state 4), as the game itself does for replays (+533 bit 3); the flag stays shared for the NPCs' lines.
 - *Per-PC results.* `game_flags` (§5) keeps as this PC's own (`k_gameFlagsOwn`, never sent, never overwritten): `REG_FES_2ND` / `REG_FES_3RD` (bits 1105..1114), `FLG_FES_ENTRY`, `REG_FES_WORK`, `_U6`, `_U9` and `REG_FES_1ST` (bits 1201..1230). The results scene reads `REG_FES_1ST..3RD` long after its contest wrote them (the announcements), and the quiz counts its questions in `REG_FES_WORK` and its score in `_U6`; shared, another player's values arriving in between picked this player's prize or question. The same registers hold Volkanon's submitted crop / dish / weapon for the judging scene (bank 3 type 4, then the map-48 warp-arrival results) and the fishing tournament's catch count of an entered player (global bank type 9, `FLG_FES_ENTRY`), which were just as racy. Each player's villagers talk about that player's own result. The host's save keeps the host's values.
-- *Shared and harmless.* `REG_FES_STATUS` (every contestant writes 1, then 2), `REG_FESTA`, the best-placing records `REG_RESULT_FES_*` (bits 776..809, written by `RecordFestivalPlacement` and the cleanup callbacks only when better; two different placings written in one delta window can merge bitwise), `FLG_FES_1ST_*` (last winner), friendship from `RecordFestivalPlacement` (host-wins bytes: two in one window lose one increment). Each contest's crowd and rival monsters are this PC's own (a cutscene here: villagers local, puppets hidden, §9/§13); monsters.c's handling of the PET / MOKO contest monsters on a shared map was not traced.
+- *Shared and harmless.* `REG_FES_STATUS` (every contestant writes 1, then 2), `REG_FESTA`, the best-placing records `REG_RESULT_FES_*` (bits 776..809, written by `RecordFestivalPlacement` and the cleanup callbacks only when better; two different placings written in one delta window can merge bitwise), `FLG_FES_1ST_*` (last winner), friendship from `RecordFestivalPlacement` (host-wins bytes: two in one window lose one increment). Each contest's crowd and rival monsters are this PC's own (a cutscene here: villagers local, puppets hidden, as in Cutscenes on one PC above); monsters.c's handling of the PET / MOKO contest monsters on a shared map was not traced.
 - *Test knob.* `RF4MP_EVENTTEST=busy=festlobby` (host): player 4 "stands on the lobby's map and never joins", so a solo host sees the lobby wait its 60 s.
 - Not verified in game.
 
@@ -1298,7 +1298,7 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | Item | RF4S.exe+RVA | Offsets / bytes used | File |
 |---|---|---|---|
 | **Globals** | | | |
-| `g_playerActor[3]` | +0xE15078 | `Actor_t*[3]` inline; [0] = this PC's player, [1..2] companions | mp.c, puppet.c, pvp.c, world.c, monsters.c, companions.c, charmodel.c, hud.cpp |
+| `g_playerActor[3]` | +0xE15078 | `Actor_t*[3]` inline; [0] = this PC's player, [1..2] companions | mp.c, puppet.c, pvp.c, world.c, monsters.c, companions.c, charmodel.c, hud.cpp, chests.c |
 | party ActorInner array `g_partyInner` | +0xE15090 | `ActorInner_t*[3]`, adjacent to `g_playerActor` (creator's index 3); saved/restored | puppet.c |
 | `g_gameMainTask` | +0xE12878 | `Task_t*`; parent of puppets, mirrors, companion puppets; work (+0xB0) +8 bits 1, 4 (transition running), 0x10 (a save was loaded), +16 transition child running | puppet.c, world.c, locks.c, monsters.c, companions.c, events.c, quickjoin.c |
 | `g_currentMapTask` | +0xE15188 | non-NULL in the field | mp.c, puppet.c, pvp.c, world.c, monsters.c, companions.c, charmodel.c, hud.cpp |
@@ -1329,12 +1329,12 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | npc_bonus records (`g_saveBuffer_npcsBlock`) | +0xE729B0 | 27 × 100 B | world.c, state_regions.h |
 | monster_bonus records | +0xE7343C | 200 × 100 B | world.c, state_regions.h |
 | request word (`g_npcDailyRequestArray` slot 0) | +0xE9AC50 | u16 bit 0x4 | world.c, state_regions.h |
-| `g_gameFlagsBuffer` | +0xE9E4B0 | → header; REG_SUBEV_NOW bit 162 / REG_SUBEV_RSV bit 153, width 9, via `GameFlags_ReadField` | world.c, events.c, state_regions.h |
+| `g_gameFlagsBuffer` | +0xE9E4B0 | → header; REG_SUBEV_NOW bit 162 / REG_SUBEV_RSV bit 153, width 9, via `GameFlags_ReadField` | world.c, events.c, state_regions.h, chests.c |
 | `g_calendarTask` | +0xE96008 | `Task_t*` → work +0xB0: +4 minute .. +20 year (written by `clock_write_hook`) | state_regions.h, mp.c |
 | `g_weather` | +0xE96010 | → +0x38, +0x40..+0x53, +0x70..+0x77, +0x778, +0x781 | state_regions.h |
-| `g_calendarDailyRandomSeed` | +0xE94F98 | u32; keys the maze runs | monsters.c, state_regions.h |
+| `g_calendarDailyRandomSeed` | +0xE94F98 | u32; keys the maze runs | monsters.c, state_regions.h, grounditems.c |
 | other shared-world bases | +0xE94F76, +0xE9C498, +0xE90F61, +0xE914FC, +0xE94218, +0xE9E3B0, +0xE9B308, +0xE3CBB7, +0xE9AC52, +0xE98DE4, +0xE9AC08, +0xE9AC10, +0xE9AC28, +0xE9ABF8, +0xE9AC40, +0xE956A0, +0xE92F94, +0xE6F100, +0xE943B4, +0xE98F88, +0xE942AC, +0xE942F4, +0xE956B0 | as in §5 | state_regions.h |
-| `g_activeKillAggregateList` | +0xE9ABE8 | → gate_mng work (below); NULL outside a world | monsters.c |
+| `g_activeKillAggregateList` | +0xE9ABE8 | → gate_mng work (below); NULL outside a world | monsters.c, chests.c |
 | `g_minimapTask` | +0xE95C50 | → task, work (+0xB0): +52 u8 encounter zone; +56 → 52-byte room records (+4/+8 origin, +28/+32 scale), +72 icon parent task, +80 flags (1 built, 0x400 icons hidden), +168 own icon widget, +920 u8 lerp index | monsters.c, puppet.c |
 | `g_shadowTaskWorkBuf` | +0xE95D00 | → "shadow" task work: +0 u16 count (< 32), +0x20 `Actor_t*[32]` (NULL entries skipped); emptied by `ShadowTask_Tick` (class 2), NULL outside a world | puppet.c (`puppet_sync_node`, `puppet_shadow_forget`; used by companions.c, monsters.c) |
 | `g_minimapLerpTable` | +0x4C6AC8 | float[], indexed by minimap work +920 | puppet.c |
@@ -1343,13 +1343,14 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | `g_currentBossState_modeFlag` | +0xE95CF8 | u16 dungeon area | monsters.c |
 | `g_mmixRandomState` | +0xE980A8 | u64 gameplay LCG, seeded and restored around the maze generator; saved and restored around a ground-item copy's spawn | monsters.c, grounditems.c |
 | `g_eventActorMng` | +0xE98E08 | → "c_event_mng" work: 40-byte records (+0 u16 event key, +2 u16 char, +10 u16 flags: 1 spawn pending, 2 remove; +32 actor*), +1280 u32 count, +1284 u32 live chars 48..253 | monsters.c, monspawn.c, npcs.c |
-| `g_currentSceneContext` | +0xE3CB10 | +0 SceneState (+0xB8 entry-type count, +0xD8 → map bank slot), +8 VM, +0x10 pending pc, +25 interaction id, +56 & 7 op state (ops 375/376), +0x74 control (0x300200), +0x78 aux bit 0, byte 161 bed sequence state | locks.c, sleep.c, events.c |
+| `g_currentSceneContext` | +0xE3CB10 | +0 SceneState (+0xB8 entry-type count, +0xD8 → map bank slot), +8 VM, +0x10 pending pc, +25 interaction id, +56 & 7 op state (ops 375/376), +0x74 control (0x300200), +0x78 aux bit 0, byte 161 bed sequence state, byte 165 (+0xE3CBB5) a festival contest asks for its next phase scene | locks.c, sleep.c, events.c |
 | `g_gameEventQueue` | +0xE3CCB0 | 32 × 8 B, u16 kind at +0 (0 = empty); head written with kind 14 | events.c |
 | `g_currentCameraSettings` | +0xE6E8E8 | GfxCTR camera: +752 view (48 B), +848 projection (64 B) | hud.cpp |
 | `CameraState` | +0xE980C0 | +0x10/+0x14 drawn centre Q12 (debug log only) | hud.cpp |
 | `g_playerNameBuffer` | +0xE94E60 | char[19] UTF-8 | hud.cpp |
 | `g_playerAppearanceCharId` | +0xE9AC38 | u32 the save's appearance change | charmodel.c |
 | `g_fileArchivePathTable` | +0x57AD30 | 18,179 × 256 B UTF-16 paths by file index | charmodel.c, puppet.c (via charmodel.c) |
+| `g_currentFileArchive` | +0xE9E538 | → the archive index: +16 TOC (UTF-16 paths, 256 B each), +24 entries (24 B, +0 → data) | scriptsync.c |
 | `"furniture"` task name string | +0x4E5528 | compared with a task's name | world.c |
 | pad block | +0xE98D10..+0xE98DD8 | +0x00..+0x0B edges, +0x28 high bits, +0x38 held key bits (`BTN_CANCEL` 0x800), +0x38..+0x4B key/analog/sticks cleared while the panel is open | mp.c, sleep.c |
 | `g_lastFrameTime` | +0xDEF550 | double | fixes.c |
@@ -1393,7 +1394,7 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | `Player_CreatePlayerActorTask(parent)` | +0x164980 | `41 56 48 83 EC 40 B2 3E E8 43` | puppet.c |
 | `Player_DestroyPlayerActorTask` | +0x164FE0 | `48 89 5C 24 08 57 48 83 EC 20` | puppet.c |
 | `Actor_PreTickFrameCleanupAndDecay` | +0x9FC90 | `48 89 5C 24 18 48 89 74 24 20` | puppet.c, companions.c |
-| `Actor_SyncSceneNodeTransformAndAnim` | +0xA0F60 | `40 55 56 57 48 8D 6C 24 E0 48` | puppet.c, monsters.c, companions.c |
+| `Actor_SyncSceneNodeTransformAndAnim` | +0xA0F60 | `40 55 56 57 48 8D 6C 24 E0 48` | puppet.c, monsters.c, companions.c, chests.c |
 | `Actor_ShouldDrawShadowThisTick` | +0x17D1C0 | read only: `48 89 5C 24 08 57 48 83 EC 20`, +0x0A `48 8B 1D 2F 8B D1 00` (load of +0xE95D00), +0x19 `66 83 3B 20 73 31` (cap 32), +0x45 `0F B7 03 48 89 7C C3 20 66 FF 03` (append at +0x20) | puppet.c |
 | `Actor_ApplyAnimArchiveToWidget` | +0x1B6390 | `48 85 C9 0F 84 6B 03 00 00 55` | puppet.c, monsters.c, companions.c, charmodel.c |
 | `nsFileArchive_Load` / `nsFileArchive_Release` | +0x241A50 / +0x241B80 | `48 89 5C 24 08 48 89 6C 24 10` / `40 53 57 41 56 48 83 EC 40 48` | puppet.c, monsters.c, companions.c, charmodel.c |
@@ -1419,16 +1420,16 @@ Every RF4S.exe data structure, function and code site the mod uses. Offsets are 
 | `Actor_DestroyAndFreeResources` | +0x9EDC0 | default task +0x50 (fallback destroy) | monsters.c, companions.c |
 | `Combat_ResolveHit` | +0xA2A50 | `48 89 5C 24 18 55 56 57 41 54` | pvp.c, monsters.c |
 | `HitTask_RegisterChildTaskInChannels` | +0x243000 | `4C 8B 05 71 B7 C5 00 4C 8B D1` | pvp.c, monsters.c |
-| `Action_TriggerAttacker` | +0xB55B0 | `48 89 6C 24 10 48 89 74 24 20` | pvp.c, monsters.c |
+| `Action_TriggerAttacker` | +0xB55B0 | `48 89 6C 24 10 48 89 74 24 20` | pvp.c, monsters.c, chests.c |
 | `DamageNumber_Spawn` | +0xB57F0 | `85 D2 0F 84 1A 03 00 00 53 55` | pvp.c, monsters.c |
 | `Player_CheckStatusFlag` | +0xB24C0 | `40 53 48 83 EC 20 8B DA 48 85` | pvp.c, monsters.c |
-| `Sfx_PlayAtWorldPos` | +0xA4770 | `48 89 5C 24 10 48 89 6C 24 18` | pvp.c, monsters.c, companions.c |
+| `Sfx_PlayAtWorldPos` | +0xA4770 | `48 89 5C 24 10 48 89 6C 24 18` | pvp.c, monsters.c, companions.c, chests.c |
 | `Encounter_TickMonsterSpawnSlots` | +0x1E6240 | `40 56 41 56 48 83 EC 68 33 F6`; gate_mng tick (wrapped by pointer) | monsters.c |
 | `Monster_PickClosestVisibleTargetFromParty` | +0x1C6A70 | `40 55 41 55 41 56 41 57 48 83` | monsters.c |
 | `Actor_AdvanceLevelByDays` | +0xB32D0 | `66 44 89 44 24 18 48 89 4C 24` | monsters.c |
-| `Task_MarkForDestruction` | +0xA17A0 | `48 85 C9 0F 84 A5 00 00 00 53` | world.c, monsters.c, grounditems.c |
+| `Task_MarkForDestruction` | +0xA17A0 | `48 85 C9 0F 84 A5 00 00 00 53` | world.c, monsters.c, grounditems.c, chests.c |
 | `Actor_OnDefeatedCleanup` | +0xA8E00 | `40 55 53 48 8D 6C 24 D8 48 81` | monsters.c |
-| `Actor_TickPendingDestroyCountdown` (compared) | +0xA1850 | `0F B7 41 36 66 85 C0 74 08 66`; dying test | world.c, monsters.c, grounditems.c |
+| `Actor_TickPendingDestroyCountdown` (compared) | +0xA1850 | `0F B7 41 36 66 85 C0 74 08 66`; dying test | world.c, monsters.c, grounditems.c, chests.c |
 | `Monster_TickExpandThenFadeAwayDeath` (compared) | +0xA97C0 | `40 53 48 83 EC 20 0F B7 81 40` | monsters.c |
 | `Monster_DistanceToTarget` / `Math_Atan2_Q12` | +0x23AA70 / +0x1B1900 | `44 8B 01 4C 8B CA 8B 02 C1 F8` / `45 33 D2 85 C9 7E 5E 85 D2 7E` | monsters.c |
 | `Monster_PlaySpawnEntryFxAndSfx` | +0x15C970 | `40 53 48 81 EC A0 00 00 00 48` | monsters.c |
