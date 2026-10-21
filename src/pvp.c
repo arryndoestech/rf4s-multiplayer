@@ -18,6 +18,7 @@
 #include "rf4s.h"
 #include "patch.h"
 #include "pvp.h"
+#include "options.h"
 
 /* puppet.c accessors (declared in puppet.h; repeated here so pvp.c does not depend on its other contents) */
 extern void *puppet_actor(int peer);          /* live body of peer 1..3, NULL if none or despawning */
@@ -290,6 +291,66 @@ static void __fastcall throw_hook(void *item, void *vel, char status20)
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
+/* ---------------------------------------------------------------- spells with their own masks
+ * Spells copy the caster's AttackInfo masks into their attack volume (EffectTask_BindDescriptorAndApply
+ * +0xED450), but two dispatch slots overwrite a volume's test mask after that bind, so slot 0's ch7 bit
+ * was lost and they never met a puppet (g_magicEffectSpawnDispatchTable +0x4CDBA0, called through
+ * MagicEffect_TriggerByDispatchIndex +0xED210):
+ * - slot 166 (MagicEffect_Slot166_Archive1988 +0x124C90; effect kind 314, Effect_Kind314_Slot166
+ *   +0x1249B0 calls it directly at +0x124BA7): a mine. Its body volume (+0xE8) is the contact trigger,
+ *   test mask 5 (ch0 / ch2), whose handler (+0x124BE0) counts only the other side; a counted pair
+ *   (+0x8C & 0x404) arms the explosion volume (+0xF0, the caster's copied masks) in its tick (+0x124F40).
+ * - slot 192 (MagicEffect_Slot192 +0x12BAC0; kind 357, Effect_TriggerDisp192 +0x12BA50): a burst whose
+ *   attack volume (+0xF0) is set to test 5 after the bind.
+ * When the spell's owner (through the projectile parent chain) is slot 0 and friendly fire is on, that
+ * volume also tests ch7, as every other spell of slot 0 does; nothing else changes (the game's channels
+ * stay, so what they hit otherwise is the same). The two other slots with fixed masks need nothing:
+ * slot 83 (+0x10E760, kind 451) fixes only its body volume (ch4, handler +0x10E5A0: a press that moves
+ * bodies and always returns 1, never a hit), slot 90 (+0x114FF0, kinds 204..209) is a target player
+ * weapons hit (tests ch1, MagicEffect_Slot90_OnHitScoreAndRicochet). */
+#define RVA_MagicEffectSpawnDispatchTable 0x4CDBA0   /* g_magicEffectSpawnDispatchTable: 8 B per slot */
+#define RVA_MagicEffect_Slot166           0x124C90
+#define RVA_MagicEffect_Slot192           0x12BAC0
+#define RVA_Slot166_DirectCall            0x124BA7   /* E8 in Effect_Kind314_Slot166 */
+typedef int64_t (__fastcall *SpellSpawnFn)(void *work, void *payload);
+
+static void spell_add_ch7(uint8_t *work, int volOff)
+{
+    __try {
+        uint8_t *me = local_actor(), *v;
+        int proj;
+        if (!s_on || !work || !me || resolve_owner(work, &proj) != me) return;
+        if ((v = AT(uint8_t *, work, volOff)) != NULL) AT(uint8_t, v, HV_TESTMASK) |= CH_PVP;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+static int64_t __fastcall spell166_hook(void *work, void *payload)
+{
+    int64_t r = ((SpellSpawnFn)RF4(RVA_MagicEffect_Slot166))(work, payload);
+    spell_add_ch7((uint8_t *)work, A_BODY_VOL);      /* the trigger; the explosion volume has ch7 already */
+    return r;
+}
+static int64_t __fastcall spell192_hook(void *work, void *payload)
+{
+    int64_t r = ((SpellSpawnFn)RF4(RVA_MagicEffect_Slot192))(work, payload);
+    spell_add_ch7((uint8_t *)work, A_ATTACK_VOL);
+    return r;
+}
+static void spells_install(void)
+{
+    static const struct { int slot; uint32_t rva; void *hook; } k[] = {
+        { 166, RVA_MagicEffect_Slot166, (void *)spell166_hook },
+        { 192, RVA_MagicEffect_Slot192, (void *)spell192_hook },
+    };
+    int i, n = 0;
+    for (i = 0; i < 2; i++) {
+        uint64_t expect = (uint64_t)(uintptr_t)RF4(k[i].rva), with = (uint64_t)(uintptr_t)k[i].hook;
+        n += patch_bytes(RVA_MagicEffectSpawnDispatchTable + 8u * k[i].slot, (const uint8_t *)&expect,
+                         (const uint8_t *)&with, 8, k[i].slot == 166 ? "spell slot 166 (pvp mask)" : "spell slot 192 (pvp mask)");
+    }
+    n += hook_call(RVA_Slot166_DirectCall, RVA_MagicEffect_Slot166, (void *)spell166_hook);
+    if (n != 3) mp_log("pvp: %d/3 fixed-mask spell entries wrapped; the others do not hit players", n);
+}
+
 /* attacker: my thrown item a's owner touched puppet volume b. 1 = handled */
 static int item_hit(uint8_t *a, uint8_t *b)
 {
@@ -441,6 +502,37 @@ static int item_incoming(const InHit *e, uint8_t *me, uint8_t *p)
 static PvpMonsterHitCb s_monCb;
 void pvp_set_monster_hit_cb(PvpMonsterHitCb cb) { s_monCb = cb; }
 
+/* ---------------------------------------------------------------- solid players
+ * A villager or monster body volume (ch2, +0x98 = Actor_CollideAndPushPairApart +0xA1AC0, as
+ * Widget_AllocWorkBufferAndInitMinimal +0xA19A0 sets every body up) pushes the player because the
+ * player's body volume tests ch2 and its own handler is that push: it moves both owners' drift
+ * accumulators (+0x7C / +0x80) half the overlap apart, and needs the other volume's +0x98 to be set.
+ * A puppet's body is not registered by the game (puppet.c replaces the post-tick), so the player
+ * walked through it. With the session option solid_players on, the puppet's ch7 volume (the same one
+ * friendly fire uses) carries that handler and slot 0's body volume also tests ch7: the pair comes
+ * here and runs the game's push. Only slot 0's own body volume is pushed this way (nothing else tests
+ * ch7 but slot 0's attacks, spells and thrown items, which go to friendly fire); the puppet's drift is
+ * put back at once, so the puppet never moves (its position is the stream's) and the player gives way
+ * by the push's half every frame, as before a mirror (monsters.c). No push while this player is
+ * carried (+0x110: a glove grab or Marionetta's carry holds it against its carrier). */
+#define RVA_Actor_CollideAndPushPairApart 0xA1AC0
+#define A_DRIFT_PVP      0x07C      /* i32 x, y push accumulators */
+#define A_CARRIED_BY     0x110      /* +272: the actor carrying this one */
+static const uint8_t s_sigPush[10] = {0x48,0x89,0x5C,0x24,0x18,0x48,0x89,0x7C,0x24,0x20};
+static int s_okPush, s_solid;
+
+static int16_t solid_push(uint8_t *a, uint8_t *b)
+{
+    uint8_t *me = local_actor(), *puppet = AT(uint8_t *, b, HV_OWNER);
+    uint8_t drift[8];
+    int16_t r;
+    if (!puppet || AT(uint8_t *, me, A_CARRIED_BY)) return 1;
+    memcpy(drift, puppet + A_DRIFT_PVP, sizeof drift);
+    r = ((PairFn)RF4(RVA_Actor_CollideAndPushPairApart))(a, b);
+    memcpy(puppet + A_DRIFT_PVP, drift, sizeof drift);   /* a push never moves a puppet */
+    return r;                                            /* 1: not a hit, nothing recorded */
+}
+
 static int16_t __fastcall pvp_pair_cb(uint8_t *a, uint8_t *b)
 {
     PairFn fn;
@@ -448,6 +540,9 @@ static int16_t __fastcall pvp_pair_cb(uint8_t *a, uint8_t *b)
      * the channel (not on this tick's list) also covers a stale pool entry left from a tick in which
      * HitTask_Tick did not run, even after PvP was switched off: Combat_ResolveHit never sees a puppet. */
     if (AT(uint8_t, b, HV_CHANNEL) == CH_PVP) {
+        uint8_t *me = local_actor();
+        if (me && a == AT(uint8_t *, me, A_BODY_VOL))   /* slot 0's body: solid players, never a hit */
+            return s_solid ? solid_push(a, b) : 1;
         if (s_on && !item_hit(a, b)) on_puppet_hit(a, b);
         return 0;       /* counted: the target's ring records this hit window, the attacker gets 0x408 */
     }
@@ -459,7 +554,7 @@ static int16_t __fastcall pvp_pair_cb(uint8_t *a, uint8_t *b)
     return fn ? fn(a, b) : 0;
 }
 
-/* Put the puppet's body volume into channel 7 for this frame's HitTask_Tick. */
+/* Put the puppet's body volume into channel 7 for this frame's HitTask_Tick (friendly fire, solid players). */
 static void register_puppet_volume(uint8_t *puppet)
 {
     uint8_t *vol = AT(uint8_t *, puppet, A_BODY_VOL), *node = AT(uint8_t *, puppet, A_NODE);
@@ -472,7 +567,9 @@ static void register_puppet_volume(uint8_t *puppet)
     AT(uint8_t, vol, HV_CHANNEL) = CH_PVP;
     AT(uint8_t, vol, HV_TESTMASK) = 0;                               /* never an attacker */
     AT(uint8_t *, vol, HV_OWNER) = puppet;
-    AT(void *, vol, HV_CB_ATTACKER) = NULL;
+    /* never called (it tests nothing); Actor_CollideAndPushPairApart pushes only against a volume
+     * whose +0x98 is set */
+    AT(void *, vol, HV_CB_ATTACKER) = s_solid ? RF4(RVA_Actor_CollideAndPushPairApart) : NULL;
     AT(void *, vol, HV_CB_ATTACKER + 8) = NULL;                      /* +0xA0 target-side handler */
     AT(uint32_t, vol, HV_FLAGS) = (AT(uint32_t, vol, HV_FLAGS) | 1) & ~0x40000002u;
     /* what Actor_PostTickEnvironmentalAndStatusDamage (+0xA0A02..) does for the body volumes */
@@ -612,6 +709,9 @@ int pvp_install(void)
     memcpy(with + 11, nop6, 6);
     if (!patch_bytes(PVP_RVA_PairCallSite, s_siteOld, with, 17, "pvp pair handler call")) return 0;
     s_ok = 1;
+    s_okPush = !memcmp(RF4(RVA_Actor_CollideAndPushPairApart), s_sigPush, sizeof s_sigPush);
+    if (!s_okPush) mp_log("pvp: Actor_CollideAndPushPairApart at +%X has unexpected bytes; players are not solid", RVA_Actor_CollideAndPushPairApart);
+    spells_install();
     {   /* thrown items meet the puppets (throw_hook) */
         int k, n = 0;
         for (k = 0; k < (int)(sizeof s_throwSites / sizeof s_throwSites[0]); k++)
@@ -642,20 +742,31 @@ int pvp_enabled(void) { return s_on; }
 
 void pvp_tick(void)
 {
-    uint8_t *me, *atk;
+    uint8_t *me, *atk, *body;
     int i, n;
     s_nreg = 0;                      /* volumes from the last tick were tested by the last HitTask_Tick */
-    if (!s_ok || !s_on) return;
+    if (!s_ok) return;
     me = local_actor();
+    s_solid = s_okPush && options_get(OPT_SOLID_PLAYERS);
+    if (field_ok()) {
+        /* solid players: slot 0's body volume tests ch7 (only puppet volumes are ever in it) */
+        body = AT(uint8_t *, me, A_BODY_VOL);
+        if (body) {
+            if (s_solid) AT(uint8_t, body, HV_TESTMASK) |= CH_PVP;
+            else AT(uint8_t, body, HV_TESTMASK) &= (uint8_t)~CH_PVP;
+        }
+    }
+    if (!s_on && !s_solid) return;
     if (field_ok()) {
         /* slot 0's weapon (and every spell cast from now on, which copies these masks) tests ch7 */
         atk = AT(uint8_t *, me, A_ATTACK_VOL);
-        if (atk) AT(uint8_t, atk, HV_TESTMASK) |= CH_PVP;
+        if (atk && s_on) AT(uint8_t, atk, HV_TESTMASK) |= CH_PVP;
         for (i = 1; i <= 3; i++) {
             uint8_t *p = (uint8_t *)puppet_actor(i);
             if (p) register_puppet_volume(p);
         }
     }
+    if (!s_on) return;
     grab_tick(me);
     /* incoming hits, oldest first; an entry that cannot be applied yet waits up to IN_TIMEOUT ticks */
     n = s_inN;
