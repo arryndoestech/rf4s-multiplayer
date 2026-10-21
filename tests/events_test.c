@@ -17,6 +17,8 @@ int mp_player_room(int i) { (void)i; return -1; }
 int monsters_boss_fight_state(void) { return 0; }
 void mp_lock_send(int p, const void *m, int l) { (void)p; (void)m; (void)l; }
 void hud_toast(const char *s) { (void)s; }
+int relations_hosts_town_event(int bank) { (void)bank; return 0; }   /* relations.c (host-only banks 107..143) */
+void relations_town_event_refused(int bank) { (void)bank; }
 #include "../src/events.c"
 
 static int fails;
