@@ -44,7 +44,7 @@ typedef char ea_hdr_size_check[(sizeof(EaHdr) == 8) ? 1 : -1];
 
 #define EAF_HIDDEN     0x01   /* actor control +0x238 bit 4 (op 171 alpha 0, a hidden actor) or flags +0x10 0x10000000 */
 #define EAF_LOOP       0x02   /* node +8 bit 4: the clip loops (op 167's loop argument) */
-#define EAF_PROP       0x04   /* actor +0x10 bit 2: op 181 made it a talkable prop (informational) */
+#define EAF_PROP       0x04   /* actor +0x10 bit 2, NPC class (on a monster char: op 181 made it a talkable prop; informational) */
 #define EAF_SCRIPT     0x08   /* actor +0x234 bit 0x80: under script control (op 173; informational) */
 #define EAF_ALPHA      0x10   /* alpha is valid (a model node with its resource) */
 #define EAF_SALPHA     0x20   /* salpha is valid (a sprite actor) */
@@ -68,6 +68,17 @@ static __inline int ea_char_ok(uint32_t c)
     return (c >= 1 && c < 349) || (c >= 359 && c < 392);
 }
 
+/* ... and no spawn side effect a copy cannot undo: Actor_SpawnByCharId starts effects / actions for the
+ * boss chars 202 / 203 (kind 0x1C2), 225 (0x1C3), 238 (action 0xC6), 240 / 241 (0xA5 / 0xA6) and 242..245
+ * (0xC2 / 0xC3) in the actor's task subtree (their volumes could hit this PC's player; companions.c filters
+ * them for its puppets), Npc_SpawnCharEventActor (+0x15CA10) action 0x6C for 297..299 */
+static __inline int ea_copy_char_ok(uint32_t c)
+{
+    if (!ea_char_ok(c)) return 0;
+    if (c == 202 || c == 203 || c == 225 || c == 238 || c == 240 || c == 241 || (c >= 242 && c <= 245)) return 0;
+    return !(c >= 297 && c <= 299);
+}
+
 /* the monster char range of monsters.c (share_filter), chests (141..143) left out */
 static __inline int ea_monster_char(uint32_t c)
 {
@@ -81,7 +92,7 @@ static __inline int ea_monster_char(uint32_t c)
 static __inline int ea_stream_ok(uint32_t c, uint32_t aflags, uint32_t ctl, int hasStats, int32_t hp,
                                  int shared, int gone, int hasNode)
 {
-    if (gone || !hasNode || shared || !ea_char_ok(c)) return 0;
+    if (gone || !hasNode || shared || !ea_copy_char_ok(c)) return 0;
     if (aflags & (1 | 0x200)) return 0;                       /* a player / companion class actor */
     if (ea_monster_char(c) && hasStats) {
         if (hp <= 0) return 0;

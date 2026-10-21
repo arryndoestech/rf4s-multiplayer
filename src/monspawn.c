@@ -328,6 +328,10 @@ static void auth_insert(uint8_t *gm, uint8_t *mng)
 #define MS_RVA_g_npcStreamingController   0xE12D70  /* Task_t*: work +0x30 bit 1 is set around EventActorMng_Tick's spawn */
 #define MS_RVA_g_playerActor              0xE15078  /* inline Actor_t*[3] */
 #define MS_RVA_g_globalGameStateFlags     0xE94F6C
+#define MS_RVA_g_currentBossState         0xE95CF0  /* -> the maze's "dung" work, NULL elsewhere; +200 = boss BGM id playing */
+#define MS_RVA_g_currentPlayerTaskForCamera 0xE12D68 /* Task_t*: work +40 / +48 = the kill aggregate's attacker slots */
+#define MS_RVA_BossBgmTest                0x15B63A  /* in Actor_SpawnByCharId: test rdx,rdx; jz; cmp [rdx+0C8h], r12d */
+#define MS_RVA_BossKillAggregateCall      0x15C372  /* test [rdi+10h],800h; jz; cmp [rdi+8],0EDh; jz; mov rcx,rdi; call KillAggregate_SetOrClearAttacker */
 #define MS_RVA_Actor_SpawnAtPos           0x15A4E0  /* (parent, char, mode, x_q12, y_q12) -> Task_t* */
 #define MS_RVA_Task_MarkForDestruction    0xA17A0   /* (actor) */
 #define MS_RVA_Actor_DestroyAndFree       0x9EDC0   /* Actor_DestroyAndFreeResources: Actor_AllocTask's default task +0x50 */
@@ -356,6 +360,7 @@ static void auth_insert(uint8_t *gm, uint8_t *mng)
 #define A_FACING_TGT    0x09E
 #define A_MODEL_YAW     0x0A2
 #define A_ANIM_ORD      0x1CC
+#define A_SLOT486       0x1E6     /* i16 +486: farm slot / Actor_SpawnByCharId's event slot, -1 = none */
 #define A_ANIM_ID       0x1D0
 #define A_CONTROL       0x238     /* 4 hidden (op 171 alpha 0), 0x10 scene-controlled, 0x40 skip the camera-range cull,
                                      0x100, 0x60000000 culled / dying */
@@ -388,6 +393,11 @@ typedef void    (__fastcall *EaAlphaFn)(void *node, float alpha);
  * EventActorMng_Tick's load of g_npcStreamingController (48 8B 05 rel32 -> +0xE12D70) */
 static const uint8_t k_setAlpha[10] = { 0x8B,0x11,0x83,0xEA,0x01,0x74,0x27,0x83,0xFA,0x01 };
 static const uint8_t k_eaSite[7]    = { 0x48,0x8B,0x05,0xF7,0xF5,0xC3,0x00 };
+/* the boss branch of Actor_SpawnByCharId (as companions.c checks it): a mismatch leaves boss chars without a copy */
+static const uint8_t k_bossBgm[16]  = { 0x48,0x85,0xD2,0x0F,0x84,0xDA,0x00,0x00,0x00,0x44,0x39,0xA2,0xC8,0x00,0x00,0x00 };
+static const uint8_t k_bossAggr[26] = { 0xF7,0x47,0x10,0x00,0x08,0x00,0x00,0x74,0x11,0x81,0x7F,0x08,0xED,0x00,0x00,0x00,0x74,0x08,
+                                        0x48,0x8B,0xCF,0xE8,0x44,0x09,0xF4,0xFF };
+static int s_okBossSpawn = -1;
 
 #define EA_COPIES       32
 #define EA_KEEP         4
@@ -574,6 +584,13 @@ static void ea_hooks(EaCopy *c)
     }
     AT(void *, a, A_CB_ANIM_END) = (void *)ea_noop;
     AT(uint32_t, a, A_CONTROL) |= 0x40;
+    /* as companions.c's receiver: status without 0x2 (NPC class), 0x4 (wild), 0x200 (party), 0x4000 and farm /
+     * event slot +486 = -1, so Save_SerializePlayerEquipment (+0xAE750, run by Task_MarkForDestruction and
+     * Actor_DestroyAndFreeResources) writes nothing (a copy of a villager char would overwrite
+     * g_saveBuffer_npcsBlock[char], one with slot >= 0 a farm monster's record), and the trigger-zone code of
+     * Actor_PreTickFrameCleanupAndDecay ((status & 0x2A) == 0xA) never fires a map event for it */
+    AT(uint32_t, a, A_FLAGS) &= ~(0x2u | 0x4u | 0x200u | 0x4000u);
+    AT(int16_t, a, A_SLOT486) = -1;
     for (ch = first = AT(uint8_t *, task, T_FIRST_CHILD), n = 0; ch && n < 64; n++) {
         if (AT(void *, ch, T_TICK) == RF4(MS_RVA_MonsterScript_RunnerTick)) AT(void *, ch, T_TICK) = (void *)ea_noop;
         ch = AT(uint8_t *, ch, T_CHILD_NEXT);
@@ -581,17 +598,37 @@ static void ea_hooks(EaCopy *c)
     }
 }
 
-/* spawn a copy as EventActorMng_Tick spawns the record's actor (+0x1D3772..+0x1D38FF): Actor_SpawnAtPos(g_gameMainTask,
+/* spawn a copy as EventActorMng_Tick spawns the record's actor (+0x1D3772..+0x1D38E7): Actor_SpawnAtPos(g_gameMainTask,
  * char, 0, x, y) with the streaming controller's work +0x30 bit 1 set around it, position, depth 0, room = the player's
  * +0x54, facing, control without 0x100 (and without 0x10 for chars < 48 and 309); no MonsterScript (the record path
  * starts one for 48..253), no level scaling */
 static int ea_spawn(EaCopy *c, const EaState *s, int32_t dx)
 {
     uint8_t *ctl = RF4V(uint8_t *, MS_RVA_g_npcStreamingController), *w = ctl ? AT(uint8_t *, ctl, T_WORK) : NULL;
-    uint8_t *task, *a, *p = player0();
+    uint8_t *task, *a, *p = player0(), *bs = NULL, *cw = NULL;
+    void *slot40 = NULL, *slot48 = NULL;
+    int boss = s->char_id >= 200 && s->char_id <= 253, held = 0;
+    if (boss) {
+        /* Actor_SpawnByCharId's (+0x15B510) boss branch has two side effects outside the actor, undone as
+         * companions.c does for a boss companion: the boss BGM (+0x15B63A: BGM_SwitchWithCrossfade and
+         * g_currentBossState +200 = its id, only while the maze's "dung" work exists and its +200 is 0; +200 is
+         * held nonzero for the call) and KillAggregate_SetOrClearAttacker (+0x9CCD0, called at +0x15C387: the
+         * actor goes into g_currentPlayerTaskForCamera +0xE12D68 work +40 / +48; both are put back). Not with
+         * the co-op flag 0x1000 (its other branch) or when those bytes differ */
+        uint8_t *ct = RF4V(uint8_t *, MS_RVA_g_currentPlayerTaskForCamera);
+        if (s_okBossSpawn != 1 || (RF4V(uint32_t, MS_RVA_g_globalGameStateFlags) & 0x1000)) return 0;
+        bs = RF4V(uint8_t *, MS_RVA_g_currentBossState);
+        cw = ct ? AT(uint8_t *, ct, T_WORK) : NULL;
+        slot40 = cw ? AT(void *, cw, 40) : NULL;
+        slot48 = cw ? AT(void *, cw, 48) : NULL;
+        held = bs && !AT(int32_t, bs, 200);
+        if (held) AT(int32_t, bs, 200) = 1;
+    }
     if (w) AT(uint32_t, w, 0x30) |= 1;
     task = (uint8_t *)((EaSpawnFn)RF4(MS_RVA_Actor_SpawnAtPos))(RF4V(void *, MS_RVA_g_gameMainTask), s->char_id, 0, s->x + dx, s->y);
     if (w) AT(uint32_t, w, 0x30) &= ~1u;
+    if (held) AT(int32_t, bs, 200) = 0;
+    if (cw) { AT(void *, cw, 40) = slot40; AT(void *, cw, 48) = slot48; }
     a = task ? AT(uint8_t *, task, T_WORK) : NULL;
     if (!a) return 0;
     c->actor = a;
@@ -730,7 +767,7 @@ void monspawn_on_actors(int from, const uint8_t *msg, int len, int echo)
         const EaState *s = &st[i];
         EaCopy *c = NULL, *f = NULL;
         EaRingEnt *r;
-        if (!ea_char_ok(s->char_id)) continue;
+        if (!ea_copy_char_ok(s->char_id)) continue;
         for (j = 0; j < EA_COPIES; j++) {
             EaCopy *e = &s_cp[j];
             if (e->used && !e->released && e->key == s->key && e->chr == s->char_id && e->echo == (uint8_t)echo) { c = e; break; }
@@ -823,7 +860,10 @@ static void ea_tick(void)
     if (s_okEa < 0) {
         s_okEa = s_ok == 1 && memcmp(RF4(MS_RVA_SceneNode_SetAlpha), k_setAlpha, sizeof k_setAlpha) == 0
               && memcmp(RF4(MS_RVA_EaSpawnSite), k_eaSite, sizeof k_eaSite) == 0;
-        mp_log(s_okEa ? "monspawn: event actors are shown on every PC of the place" : "monspawn: event-actor stream off (code bytes differ)");
+        s_okBossSpawn = memcmp(RF4(MS_RVA_BossBgmTest), k_bossBgm, sizeof k_bossBgm) == 0
+                     && memcmp(RF4(MS_RVA_BossKillAggregateCall), k_bossAggr, sizeof k_bossAggr) == 0;
+        mp_log(s_okEa ? "monspawn: event actors are shown on every PC of the place%s" : "monspawn: event-actor stream off (code bytes differ)%s",
+               s_okBossSpawn ? "" : " (no copies of boss chars: Actor_SpawnByCharId's boss branch differs)");
     }
     if (s_okEa != 1) return;
     if (!mp_world_ready() || !(mng = event_mng())) { ea_drop_all(NULL, 0); s_eaLastN = -1; memset(s_src, 0, sizeof s_src); s_rxRoom = 0; return; }

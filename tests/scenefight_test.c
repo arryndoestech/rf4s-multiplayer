@@ -88,6 +88,9 @@ int main(void)
     CHECK(ea_char_ok(309) && ea_char_ok(269) && ea_char_ok(272) && ea_char_ok(348), "char_event actors (Pico, Search, Save Point)");
     CHECK(ea_char_ok(149) && ea_char_ok(235) && ea_char_ok(376), "monster-range figures (Soldier 149, Ventuswill 235, 376)");
     CHECK(!ea_char_ok(0) && !ea_char_ok(349) && !ea_char_ok(358) && !ea_char_ok(392), "player, companion-type specials, unknown");
+    CHECK(ea_copy_char_ok(235) && !ea_copy_char_ok(240) && !ea_copy_char_ok(242) && !ea_copy_char_ok(245) && !ea_copy_char_ok(225)
+          && !ea_copy_char_ok(298) && ea_copy_char_ok(296) && ea_copy_char_ok(300), "chars whose spawn starts effects / actions: no copy");
+    CHECK(!ea_stream_ok(240, 4 | 0x800, 0x80, 1, 500, 0, 0, 1), "not even under script control");
     /* what a PC streams */
     CHECK(ea_stream_ok(309, 108, 0, 1, 100, 0, 0, 1), "Pico (char_event) is streamed");
     CHECK(ea_stream_ok(27, 10, 0, 1, 100, 0, 0, 1), "a Traveler figure (char_npc) is streamed");
