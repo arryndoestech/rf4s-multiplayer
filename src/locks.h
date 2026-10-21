@@ -9,6 +9,7 @@
  *   - container menus and craft stations (script op 375/376) wait in the script for the grant
  *     (the op returns "not done" for a few frames) and are refused when another player holds the box;
  *   - quest item takes (script op 428) wait until every shared box is free;
+ *   - a villager buying from the Shop Box (script op 659 sub-op 1..7) holds the shop box for the sale;
  *   - "throw the held item into a box" deposits are executed by the host (guests forward them);
  *   - Inventory_CollectAllPages only lists boxes this PC holds, so crafting and the bag-full
  *     unequip fallback never touch a box someone else has open.
