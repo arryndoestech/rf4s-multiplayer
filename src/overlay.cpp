@@ -35,6 +35,7 @@ extern "C" {
 #include "charmodel.h"
 void mp_log(const char *fmt, ...);
 void *mp_hook_import(const char *dll, const char *func, void *dest);
+void mp_on_quit(void);                         /* the game is closing: leave the session now */
 int  mp_status(char *buf, int n);                 /* session summary for the panel */
 int  mp_player_row(int i, char *buf, int n);      /* 0 = no such player */
 int  mp_join_line(char *buf, int n);              /* host: join address */
@@ -62,6 +63,7 @@ static int     s_chatUp;                  /* frames with the closing keys up (s_
 
 static LRESULT CALLBACK overlay_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
+    if (m == WM_CLOSE) mp_on_quit();   /* the game thread pumps this window: leave the session now */
     if (s_ready && (s_open || s_chat) && ImGui_ImplWin32_WndProcHandler(h, m, wp, lp)) return 1;
     return CallWindowProcW(s_origWndProc, h, m, wp, lp);
 }
@@ -531,6 +533,7 @@ static int poll_hook(void *event)
         uint32_t type;
         if (!r || !event) return r;
         type = *(uint32_t *)event;
+        if (type == 0x100) mp_on_quit();   /* SDL_QUIT: the window is closing; say goodbye while all is alive */
         if (s_open) {
             if ((type >= 0x300 && type <= 0x303) || (type >= 0x400 && type <= 0x403)) continue;   /* the panel has them */
             return r;

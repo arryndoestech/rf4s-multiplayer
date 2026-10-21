@@ -2420,6 +2420,25 @@ void mp_init(void)
     mp_log("hooks installed");
 }
 
+/* The game is closing (the window's X, Alt+F4: SDL_QUIT through overlay.cpp's SDL_PollEvent hook, or
+ * WM_CLOSE): leave the session now, on the game thread. From DllMain's process detach (mp_shutdown) the
+ * goodbye did not reach anyone: by then every other thread is gone and Winsock is shutting down, so the
+ * others only noticed after 30 s of silence (a guest stayed in the host's world, 2026-10-21). A guest's
+ * character goes to the host first, and the reliable queue gets up to 1 s to drain. */
+void mp_on_quit(void)
+{
+    if (!s_netUp) return;
+    mp_log("the game is closing: leaving the session");
+    upload_self(1);
+    if (cfg.mode == MODE_GUEST && s_peer[0].connected) {
+        DWORD start = GetTickCount();
+        NetStats st;
+        while (GetTickCount() - start < 1000 && net_stats(0, &st) && (st.queuedBytes || st.inFlight)) Sleep(5);
+    }
+    net_shutdown();
+    s_netUp = 0;
+}
+
 void mp_shutdown(void)
 {
     upnp_stop();
