@@ -289,6 +289,77 @@ static void test_own_bits(void)
     ssx_destroy(h.c); ssx_destroy(g1.c); ssx_destroy(g2.c);
 }
 
+/* ---- host-wins numbers (width 4, task hearts 2026-10-21): a villager's friendship points changed on
+ * two PCs in one delta window. Per byte, the guest's carried byte joined the host's low byte
+ * (0xF8 +4 on the host, +15 on a guest gave 0x1FC); per element, the host's whole value wins. ---- */
+enum { HU_BYTES, HU_UNITS, HU_N };
+static const ss_region_t THU[] = {
+    SSR_DIRECT("fp_bytes", 0x100, 8, SS_HOST_WINS, 0, 0),
+    SSR_DIRECT("fp_units", 0x200, 8, SS_HOST_WINS, 4, 0),
+};
+typedef struct { uint8_t img[0x400]; ss_ctx *c; } huside_t;
+static uint32_t *hu(huside_t *s, int r) { return (uint32_t *)(s->img + (r == HU_BYTES ? 0x100 : 0x200)); }
+static int hupump(huside_t *h, huside_t *g1, huside_t *g2)
+{
+    int r, n, moved = 1, rounds = 0;
+    for (r = 0; r < 20 && moved; r++) {
+        moved = 0;
+        if ((n = ssx_collect_for_peer(g1->c, 0, buf, sizeof buf)) > 0) { moved++; CHECK(ssx_apply_from_peer(h->c, 0, buf, n) == 0, "hu: host apply g1"); }
+        if ((n = ssx_collect_for_peer(g2->c, 0, buf, sizeof buf)) > 0) { moved++; CHECK(ssx_apply_from_peer(h->c, 1, buf, n) == 0, "hu: host apply g2"); }
+        if ((n = ssx_collect_for_peer(h->c, 0, buf, sizeof buf)) > 0) { moved++; CHECK(ssx_apply_from_peer(g1->c, 0, buf, n) == 0, "hu: g1 apply"); }
+        if ((n = ssx_collect_for_peer(h->c, 1, buf, sizeof buf)) > 0) { moved++; CHECK(ssx_apply_from_peer(g2->c, 0, buf, n) == 0, "hu: g2 apply"); }
+        if (moved) rounds++;
+    }
+    return rounds;
+}
+static void test_hw_units(void)
+{
+    static huside_t h, g1, g2;
+    static const ss_region_t bad[] = { SSR_DIRECT("odd", 0x100, 6, SS_HOST_WINS, 4, 0) };
+    static const ss_region_t bad3[] = { SSR_DIRECT("w3", 0x100, 6, SS_HOST_WINS, 3, 0) };
+    huside_t *all[3] = { &h, &g1, &g2 };
+    int i, n;
+    CHECK(!ssx_create(1, h.img, bad, 1, NULL, NULL), "host-wins width 4 needs a size that is a multiple of 4");
+    CHECK(!ssx_create(1, h.img, bad3, 1, NULL, NULL), "host-wins width 3 is refused");
+    for (i = 0; i < 3; i++) {
+        memset(all[i]->img, 0x5A + i, sizeof all[i]->img);      /* garbage before the full */
+        all[i]->c = ssx_create(i == 0, all[i]->img, THU, HU_N, NULL, NULL);
+    }
+    CHECK(h.c && g1.c && g2.c, "hu: create");
+    if (!h.c || !g1.c || !g2.c) return;
+    hu(&h, HU_BYTES)[0] = 0xF8; hu(&h, HU_BYTES)[1] = 0x100;
+    hu(&h, HU_UNITS)[0] = 0xF8; hu(&h, HU_UNITS)[1] = 0x100;
+    for (i = 1; i < 3; i++) {
+        ssx_peer_join(h.c, i - 1);
+        n = ssx_full_snapshot_for_peer(h.c, i - 1, buf, sizeof buf);
+        CHECK(n > 0 && ssx_apply_from_peer(all[i]->c, 0, buf, n) == 0, "hu: full for g%d", i);
+        CHECK(hu(all[i], HU_UNITS)[0] == 0xF8 && hu(all[i], HU_UNITS)[1] == 0x100, "hu: full applied whole on g%d", i);
+    }
+    CHECK(hupump(&h, &g1, &g2) == 0, "hu: quiet after the full");
+
+    /* one window: the host +4 (talk), g1 +15 (gift) */
+    hu(&h, HU_BYTES)[0] += 4;  hu(&g1, HU_BYTES)[0] += 15;
+    hu(&h, HU_UNITS)[0] += 4;  hu(&g1, HU_UNITS)[0] += 15;
+    hupump(&h, &g1, &g2);
+    for (i = 0; i < 3; i++)
+        CHECK(hu(all[i], HU_UNITS)[0] == 0xFC, "hu: element wins whole on side %d (%X)", i, hu(all[i], HU_UNITS)[0]);
+    CHECK(hu(&h, HU_BYTES)[0] == 0x1FC, "per byte the carried byte joins the host's (the old hazard, %X)", hu(&h, HU_BYTES)[0]);
+
+    /* a guest's change nobody else made is taken; a byte-1-only change still moves the whole element */
+    hu(&g2, HU_UNITS)[1] = 0x200;
+    hupump(&h, &g1, &g2);
+    for (i = 0; i < 3; i++) CHECK(hu(all[i], HU_UNITS)[1] == 0x200, "hu: g2's change reached side %d (%X)", i, hu(all[i], HU_UNITS)[1]);
+
+    /* the host and a guest change different elements in one window: both are kept */
+    hu(&h, HU_UNITS)[0] = 0x1234; hu(&g1, HU_UNITS)[1] = 0x3456;
+    hupump(&h, &g1, &g2);
+    for (i = 0; i < 3; i++)
+        CHECK(hu(all[i], HU_UNITS)[0] == 0x1234 && hu(all[i], HU_UNITS)[1] == 0x3456, "hu: both elements kept on side %d", i);
+    n = hupump(&h, &g1, &g2);
+    CHECK(n == 0, "hu: quiet at the end (%d rounds)", n);
+    for (i = 0; i < 3; i++) ssx_destroy(all[i]->c);
+}
+
 int main(void)
 {
     int n, before;
@@ -611,6 +682,7 @@ int main(void)
     }
 
     test_own_bits();
+    test_hw_units();
 
     /* global API smoke test */
     {

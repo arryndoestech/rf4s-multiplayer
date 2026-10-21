@@ -204,7 +204,11 @@ static const ss_region_t g_state_regions[] = {
      * Synced fields only; +188/+192/+196 (room, x, y) are local NPC positions, +20/+48/+72..+88
      * runtime state, +64 the actor pointer. */
     SSR_VILLAGER("npc_6",          6,   2, SS_HOST_WINS),
-    SSR_VILLAGER("npc_friendship", 12,  8, SS_HOST_WINS),  /* +12 u32 friendship pts, +16 line cursor, +17, +18 */
+    /* +12 u32 friendship points, one host-wins unit (width 4): a guest's gift and the host's talk in
+     * one delta window kept the bytes of both (0xF8 +4 on one PC, +15 on the other gave 0x1FC);
+     * now one whole value wins. Npc_AddFriendshipXpAndProcessLevelUp (+0x225EA0) writes it.
+     * +16..+19 (line cursor, +17, +18) are the appended "npc_talk_line" (task hearts). */
+    SSR_PTR2("npc_friendship", 0xE9C490, 8, 23, 8, 12, 4, 1, 0, SS_HOST_WINS, 4, 0),
     SSR_VILLAGER("npc_26",         26,  1, SS_HOST_WINS),  /* the serializer saves byte +26 only; +27 is runtime */
     SSR_VILLAGER("npc_daily",      52,  4, SS_BITS),       /* talked/gift-today/dating/date-state bits */
     SSR_VILLAGER("npc_56",         56,  3, SS_HOST_WINS),
@@ -313,6 +317,9 @@ static const ss_region_t g_state_regions[] = {
     /* +0xE9B19B: which of those daily requests are still open; set by the roll, cleared by
      * Quest_OnComplete (+0x218060, records 99..102) and op 534 on the PC that runs the scene */
     SSR_DIRECT("daily_visitor_bits", 0xE9B19B, 1, SS_BITS, 0, 0),
+    /* ---- task hearts (2026-10-21): villager record +16..+19 (talk line cursor +16, +17, +18), per byte
+     * as before; split from "npc_friendship", whose friendship points are now one host-wins unit ---- */
+    SSR_VILLAGER("npc_talk_line", 16, 4, SS_HOST_WINS),
 };
 
 #define STATE_REGION_COUNT ((int)(sizeof g_state_regions / sizeof g_state_regions[0]))

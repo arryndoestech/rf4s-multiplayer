@@ -40,7 +40,9 @@
 /* merge rules */
 enum {
     SS_HOST_WINS = 0,  /* bytes; a guest change is accepted unless the host (or another guest)
-                          changed the same byte since this guest last saw it */
+                          changed the same byte since this guest last saw it. With width 2 or 4
+                          the unit is the element (a number): it is taken or refused whole, so two
+                          changes of one number never mix bytes (a carry from 0x00FF) */
     SS_BITS      = 1,  /* bit-level 3-way merge: only the bits the sender changed are applied;
                           host wins per bit on a conflict. Handles set AND clear. */
     SS_SUM       = 2,  /* counters: the sender's signed delta per element (width 1/2/4) is added */
@@ -65,7 +67,8 @@ typedef struct ss_region {
     uint32_t base_rva;
     uint8_t  deref;
     uint8_t  rule;
-    uint8_t  width;      /* element width for SS_SUM / SS_MAX (1, 2, 4); 4 for SS_MAX_LEX */
+    uint8_t  width;      /* element width for SS_SUM / SS_MAX (1, 2, 4); 4 for SS_MAX_LEX; SS_HOST_WINS:
+                            0/1 per byte, 2/4 per element (size a multiple of it) */
     uint8_t  flags;
     uint32_t ptr_off;
     uint32_t ptr_count;
