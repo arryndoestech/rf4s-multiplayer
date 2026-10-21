@@ -889,6 +889,32 @@ static uint8_t *s_mmTask, *s_mmWork;            /* the minimap the widgets belon
 static struct { uint8_t *w; uint16_t icon; } s_mark[PUPPET_MAX_PEERS + 1];
 static int      s_mmFails;
 
+/* the player's HUD colour (hud.cpp: name tag and list) on the marker. A sprite's tint is the RGB floats
+ * at +816/+820/+824 (Sprite_SetTintFromPacked555 +0x1B8BF0 and Sprite_SetColorTintFromU32_RGBA
+ * +0x1B8C70 write them with +880 |= 0x8000), multiplied into the four corner colours by
+ * Sprite_RefreshCornerColorsIfDirty (+0x1BB9D0) while the sprite is shown; +880 bit 0x100000 makes
+ * that refresh use white instead. Puppet slot -> network player as mp.c's puppet_slot: on a guest its
+ * own index is the host's (player 0). */
+uint32_t hud_player_color(int player);   /* hud.cpp: ImU32, R in the low byte */
+int      mp_player_index(void);          /* mp.c */
+#define SP_TINT          816    /* float r, g, b */
+static void mm_tint(uint8_t *sp, int slot)
+{
+    static int logged;
+    int me = mp_player_index(), player = (me > 0 && slot == me) ? 0 : slot;
+    uint32_t c = hud_player_color(player);
+    float r = (float)(c & 0xFF) / 255.0f, g = (float)((c >> 8) & 0xFF) / 255.0f, b = (float)((c >> 16) & 0xFF) / 255.0f;
+    if (AT(float, sp, SP_TINT) == r && AT(float, sp, SP_TINT + 4) == g && AT(float, sp, SP_TINT + 8) == b) return;
+    AT(float, sp, SP_TINT) = r;
+    AT(float, sp, SP_TINT + 4) = g;
+    AT(float, sp, SP_TINT + 8) = b;
+    AT(uint32_t, sp, SP_DIRTY) |= 0x8000u;
+    if (!logged && (AT(uint32_t, sp, SP_DIRTY) & 0x100000u)) {
+        logged = 1;
+        mp_log("puppet: minimap marker sprite has +880 bit 0x100000 (drawn white): no player colour");
+    }
+}
+
 static void mm_forget(void)
 {
     memset(s_mark, 0, sizeof s_mark);
@@ -1018,6 +1044,7 @@ static void mm_tick(void)
         AT(float, sp, SP_PIVOT + 4) = pivot;
         AT(float, sp, SP_SCALE) = AT(float, pis, SP_SCALE);
         AT(float, sp, SP_SCALE + 4) = AT(float, pis, SP_SCALE + 4);
+        mm_tint(sp, i);
         AT(uint32_t, sp, SP_FLAGS) &= ~1u;
     }
 }

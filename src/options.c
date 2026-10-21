@@ -45,8 +45,9 @@ void options_load(const char *ini, int isGuest)
     char env[16];
     strncpy(s_ini, ini, sizeof s_ini - 1);
     s_isGuest = isGuest;
-    for (i = 0; i < OPT_COUNT; i++)
-        s_val[i] = GetPrivateProfileIntA("options", s_desc[i].key, s_desc[i].def, s_ini) != 0;
+    for (i = 0; i < OPT_COUNT; i++)   /* a guest: the defaults until the host's M_OPTIONS, never its own ini */
+        s_val[i] = (isGuest && s_desc[i].session) ? s_desc[i].def
+                 : GetPrivateProfileIntA("options", s_desc[i].key, s_desc[i].def, s_ini) != 0;
     s_model = GetPrivateProfileIntA("mp", "model", 0, s_ini);
     for (i = 0; i < UI_COUNT; i++) s_ui[i] = ui_clamp(GetPrivateProfileIntA("ui", s_uiKey[i], 100, s_ini));
     if (GetEnvironmentVariableA("RF4MP_MODEL", env, sizeof env)) s_model = atoi(env);
