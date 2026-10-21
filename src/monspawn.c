@@ -411,7 +411,7 @@ typedef struct {
     uint8_t   spawnFails;
     uint8_t  *actor;
     uint16_t  key, chr;
-    uint32_t  born, lastSeen, releasedAt, appliedStamp, ringPos;
+    uint32_t  born, lastSeen, releasedAt, appliedStamp, ringPos, spawnedAt;
     uint16_t  keep[EA_KEEP];
     int       nkeep;
     EaRingEnt ring[EA_RING];
@@ -422,6 +422,27 @@ static struct { uint8_t *actor; EaDestroyFn orig; } s_dtor[EA_DTORS];   /* kept 
 static int       s_okEa = -1;
 static uint16_t  s_rxRoom;
 static uint32_t  s_rxSettle;
+/* (key, char) whose copy could not be spawned or that the game removed at once: not again for EA_BLOCK ticks
+ * on this room (no spawn / destroy churn every message) */
+#define EA_BLOCKS       16
+#define EA_BLOCK        600
+static struct { uint16_t key, chr; uint32_t until; } s_block[EA_BLOCKS];
+static int ea_blocked(uint16_t key, uint16_t chr)
+{
+    int i;
+    for (i = 0; i < EA_BLOCKS; i++)
+        if (s_block[i].until && s_block[i].key == key && s_block[i].chr == chr && (int32_t)(s_block[i].until - mp_tick()) > 0) return 1;
+    return 0;
+}
+static void ea_block(uint16_t key, uint16_t chr, const char *why)
+{
+    int i, k = 0;
+    for (i = 1; i < EA_BLOCKS; i++) if ((int32_t)(s_block[i].until - s_block[k].until) < 0) k = i;
+    s_block[k].key = key;
+    s_block[k].chr = chr;
+    s_block[k].until = mp_tick() + EA_BLOCK;
+    mp_log("monspawn: event-actor copy key %u char %u %s; not again for %d ticks here", key, chr, why, EA_BLOCK);
+}
 /* sender */
 static EaState   s_eaLast[EM_MAX];
 static int       s_eaLastN = -1;  /* records in the last set sent; -1 = nothing announced to the place */
@@ -782,7 +803,7 @@ void monspawn_on_actors(int from, const uint8_t *msg, int len, int echo)
             c->appliedStamp = 0;
         }
         if (!c) {
-            if (!f) continue;
+            if (!f || ea_blocked(s->key, s->char_id)) continue;
             memset(f, 0, sizeof *f);
             c = f;
             c->used = 1;
@@ -819,6 +840,7 @@ static void ea_copies_tick(uint8_t *mng)
         /* the transition destroyed the old room's actors (their destroys cleared the entries); a survivor goes */
         ea_drop_all("room changed", 1);
         s_rxRoom = room;
+        memset(s_block, 0, sizeof s_block);
         s_rxSettle = 0;
     }
     if (player0() && !(gsf & (0x800000u | 0x401000u))) s_rxSettle++;   /* GSF arriving / not in the game */
@@ -843,12 +865,18 @@ static void ea_copies_tick(uint8_t *mng)
             int br;
             if (!ea_spawn_ok(0, settled, localScene) || !ea_sample(c->ring, EA_RING, s_src[c->from].play, &s, &sa, &br)) continue;
             if (!ea_spawn(c, &s, dx)) {
-                if (++c->spawnFails >= 3) { mp_log("monspawn: event-actor copy of char %u could not be spawned", c->chr); memset(c, 0, sizeof *c); }
+                if (++c->spawnFails >= 3) { ea_block(c->key, c->chr, "could not be spawned"); memset(c, 0, sizeof *c); }
                 continue;
             }
+            c->spawnedAt = now;
             mp_log("monspawn: event-actor copy key %u char %u of player %d shown%s", c->key, c->chr, c->from, c->echo ? " (echo)" : "");
         }
-        if (actor_gone(c->actor)) { c->released = 1; c->releasedAt = now; continue; }   /* the game removed it */
+        if (actor_gone(c->actor)) {   /* the game removed it (not a stream removal: those set released first) */
+            c->released = 1;
+            c->releasedAt = now;
+            if (now - c->spawnedAt < 120) ea_block(c->key, c->chr, "was removed by the game right after its spawn");
+            continue;
+        }
         ea_hooks(c);
         ea_apply(c, localScene, dx);
     }
