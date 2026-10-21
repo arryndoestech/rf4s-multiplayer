@@ -78,7 +78,10 @@ void grounditems_tick(int local_echo);
 /* Feed every message here first (host: peer = the guest 1..3; guest: 0). Returns 1 if it was M_GROUND. */
 int  grounditems_on_message(int peer, const uint8_t *msg, int len);
 /* Host: a guest left the place it was on (M_LOADED: disconnected = 0) or the session (disconnected = 1:
- * its own items, on every place, are removed everywhere; its PC keeps them as plain local items). */
+ * its own items, on every place, are removed everywhere; its PC keeps them as plain local items).
+ * M_LOADED keeps its items: after a resync it re-announces the ones it still has (those a long pause
+ * left as plain items are reported gone first); after a reload its PC has none, the host's list puts
+ * them back there and they are that player's own items again (the host's world decides). */
 void grounditems_player_left(int peer, int disconnected);
 /* Guest: a full snapshot of the host's world was applied (join, resync, the host's morning, a day
  * change). Its own items are announced again and the host's whole list is asked for; every tracked
