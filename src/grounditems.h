@@ -24,8 +24,9 @@
 #include <stdint.h>
 
 #define M_GROUND   27      /* message type; clear of proto.h (1..15, 23, 25, 26), locks.h (16..19), events.h (20..22), world.h (24) */
-#define GI_VER     3       /* 2: entries outlive map changes (no purge), GI_ENTER carries GIE_ALL and a serial;
-                              3: search-spot pickups are host-arbitrated (GI_SPOT_CLAIM / _GRANT / _RELEASE) */
+#define GI_VER     4       /* 2: entries outlive map changes (no purge), GI_ENTER carries GIE_ALL and a serial;
+                              3: search-spot pickups are host-arbitrated (GI_SPOT_CLAIM / _GRANT / _RELEASE);
+                              4: carried furniture (GI_FURN_*) */
 
 /* MsgGround.kind */
 enum {
@@ -43,7 +44,12 @@ enum {
                        `room` (SearchItemMng's map id); place = the day's g_calendarDailyRandomSeed */
     GI_SPOT_CLAIM,  /* guest -> host: may I pick up the search-spot item at (room, place, x, y) as in GI_SPOT? */
     GI_SPOT_GRANT,  /* host -> guest: the answer (arg = GIG_*), same fields */
-    GI_SPOT_RELEASE /* guest -> host: granted but not picked up; the spot is free again */
+    GI_SPOT_RELEASE,/* guest -> host: granted but not picked up; the spot is free again */
+    /* furniture (registry slot in `serial`): */
+    GI_FURN_CLAIM,  /* guest -> host: may I lift it? (arg 1: I lifted it already, by another path: no answer) */
+    GI_FURN_GRANT,  /* host -> guest: the answer (arg 1 granted, 0 someone else holds it) */
+    GI_FURN_HELD,   /* host -> every guest: owner = who holds it now (0xFF free; then arg 1: put down at room / x / y) */
+    GI_FURN_DOWN    /* holder -> host: my carry ended (arg 1: it rests at room / x / y; 0: never lifted) */
 };
 enum { GIG_GONE = 0, GIG_GRANTED = 1, GIG_CLAIMED = 2 };          /* GI_GRANT.arg */
 enum { GIE_PLACE = 0, GIE_ALL = 1 };                               /* GI_ENTER.arg */
@@ -95,7 +101,12 @@ void grounditems_reset(void);
 /* barnsync.c: share an item actor this PC just dropped (a barn produce roll that ran on this PC only)
  * once it rests, like a maze floor item. Does nothing while nobody shares the world. */
 void grounditems_share_item(void *itemActor);
+/* pvp.c's throw_hook, right after Item_ApplyThrowVelocity: this player threw the item actor. Its flight
+ * is shown on the other players' PCs (M_FLIGHT 53, flight_logic.h; a visual-only item there), and where
+ * it comes to rest it is shared like the carried item. Does nothing while nobody shares the world. */
+void grounditems_on_throw(void *itemActor);
 
 /* ---- provided by mp.c ---- */
 void mp_ground_send(int peer, const void *msg, int len);   /* reliable, ordered (guest: peer 0 = host) */
+void mp_ground_send_unreliable(int peer, const void *msg, int len);   /* the same, unreliable (items in flight) */
 int  mp_peer_synced(int peer);                             /* that player shares this PC's world right now */

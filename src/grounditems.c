@@ -44,6 +44,8 @@
 #include "monsters.h"
 #include "options.h"
 #include "hud.h"
+#include "puppet.h"        /* puppet_sync_node / puppet_shadow_forget for the flight visuals */
+#include "flight_logic.h"
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs */
 #define GI_RVA_ItemDrop_SpawnInWorld     0xE9840   /* (u16 *record, x, y, char exact) -> item task; exact: no jitter, no RNG */
@@ -213,9 +215,11 @@ static void kill_actor(uint8_t *a)   { if (a && !dying(a)) ((ActorFn)RF4(GI_RVA_
 
 /* ---------------------------------------------------------------- lifetime (destroy wrapper) */
 
+static void flight_forget(const uint8_t *a);
 static void forget_actor(uint8_t *a)
 {
     int i;
+    flight_forget(a);
     for (i = 0; i < MAX_WATCH; i++) if (s_watch[i].used && s_watch[i].actor == a) s_watch[i].used = 0;
     for (i = 0; i < MAX_COPIES; i++)
         if (s_copy[i].used && s_copy[i].actor == a) {
@@ -438,10 +442,12 @@ static int host_spawn(int from, const MsgGround *m)
 /* Player p arrived on (room, place): every live item there goes to it (p = 0: this PC's copies).
  * all (a guest after a full snapshot): every live item of every place, so it can drop the ones the
  * host no longer has. */
+static void furn_send_all(int p);
 static void host_enter(int p, uint16_t room, uint32_t place, int all)
 {
     int i;
     if (p > 0 && p < 4) { s_pOn[p] = room != 0xFFFF; s_pRoom[p] = room; s_pPlace[p] = place; }
+    if (p > 0 && p < 4) furn_send_all(p);   /* who carries which furniture (it may have spawned their actors) */
     if (room == 0xFFFF && !all) return;
     for (i = 0; i < MAX_ENTRIES; i++) {
         MsgGround m;
@@ -971,6 +977,716 @@ static void scan_watches(void)
     }
 }
 
+/* ---------------------------------------------------------------- items in flight
+ * An item this player throws flies only on this PC: the other players saw nothing until the shared
+ * copy appeared where it landed. The player's five throw calls of Item_ApplyThrowVelocity (+0xEA960,
+ * pvp.c's throw_hook) report the item here (grounditems_on_throw); every tick of its flight
+ * (task tick Projectile_TickPhysicsAndLanding +0xEB040) its x / y / height / depth go to the players
+ * on this place (M_FLIGHT FLK_POS, unreliable; a guest's through the host, which relays to the guests
+ * whose last GI_ENTER names that place), and when the tick changes (landed: the game snapped x/y to the
+ * tile grid and installed the resting tick) or the actor goes (used up on a target, water, a wall)
+ * FLK_END says so once (reliable). The item is also watched like the carried item (watch_add), so
+ * where it comes to rest it is shared as before: one item, the thrower's.
+ *
+ * A watching PC draws each flight with an item actor of its own: Item_SpawnVisualTask (+0xE9A20) under
+ * g_gameMainTask with the record word (the icon sprite, as the game draws a flying item), its task tick
+ * a no-op (not Actor_ReleaseHeldEntityAsProjectile: no landing, no resting tick, no RNG), the anim-end
+ * callback (+0x48) a no-op, the post-tick only the scene-node sync (no hit volumes: it touches
+ * nobody, nobody can pick it up), the destroy wrapped. Its position is the newest received one (carried
+ * on by the last step for up to FL_EXTRAP ticks when one is late). A landed one lies at the landing
+ * spot until the shared ground copy of that thrower's item with that id spawns within FL_MATCH_Q12
+ * (run_pending: then it goes at once, so the item is never there twice for longer than a tick) or
+ * FL_HOLD ticks pass; a gone one goes at once. A scene, a fade or another place removes every
+ * visual. The pure rules are flight_logic.h (tests/flight_test.c). */
+typedef struct { uint8_t *actor; uint16_t fid, word; uint32_t at; int32_t last[4]; uint8_t used; } FlOut;
+static FlOut    s_flOut[FL_MAX];      /* thrower: this player's items in flight */
+static uint16_t s_flSerial;
+static FlWatch  s_flw;                /* watcher: the other players' items in flight, drawn here */
+static int      s_flLogged;
+
+#define A_ROOM_ID      0x54       /* u16 room of an actor (Actor_RecomputePerFrameVisibilityFlags hides other rooms) */
+#define A_Z            0x50       /* height (Q12, negative = up) */
+#define A_DEPTH        0x60
+#define A_PREV_POS     0x64       /* x, y, depth of the previous tick */
+#define A_NODE         0x18
+#define A_CB_ANIM_END  0x48       /* Item_SpawnVisualTask: Actor_ReleaseHeldEntityAsProjectile */
+#define A_MISC_FLAGS   0x23C      /* bit 4: culled this frame */
+#define T_FLAGS        0x20       /* Task_t: 0x100 kill */
+#define T_POST         0x40
+#define N_FLAGS        0x08       /* node bit 0: hidden */
+
+/* the destroy wrapper (forget_actor): a followed item of this player is gone */
+static void flight_forget(const uint8_t *a)
+{
+    int i;
+    for (i = 0; i < FL_MAX; i++) if (s_flOut[i].used && s_flOut[i].actor == a) s_flOut[i].actor = NULL;
+}
+
+static void __fastcall fl_noop(void *actor) { (void)actor; }
+
+static void __fastcall fl_post(void *actor)
+{
+    if (AT(uint32_t, actor, A_MISC_FLAGS) & 4) return;
+    if (AT(void *, actor, A_NODE)) puppet_sync_node(actor, 1);   /* one blob shadow, as a flying item has */
+}
+
+static void __fastcall fl_destroy(void *actor, void *arg)
+{
+    int i;
+    for (i = 0; i < FL_VIS_MAX; i++) if (s_flw.v[i].actor == actor) { s_flw.v[i].actor = NULL; s_flw.v[i].state = FLV_DEAD; }
+    puppet_shadow_forget(actor);
+    ((DestroyFn)RF4(GI_RVA_ItemDestroy))(actor, arg);
+}
+
+/* A visual-only item actor for a flight (NULL: none could be made; ids >= 0x454 have no icon). */
+static uint8_t *fl_spawn(uint16_t word)
+{
+    uint8_t rec[32], *task, *a, *p = player();
+    uint32_t *disc, discSave;
+    uint16_t id = word & 0x7FF;
+    if (!id || id >= 0x454 || !p || !RF4V(void *, RVA_g_gameMainTask)) return NULL;
+    memset(rec, 0, sizeof rec);
+    *(uint16_t *)rec = word;
+    disc = (uint32_t *)RF4(GI_RVA_g_itemDiscoveredBitset) + (id >> 5);   /* ids 1025..1082 are marked discovered */
+    discSave = *disc;
+    task = (uint8_t *)((VisualFn)RF4(GI_RVA_Item_SpawnVisualTask))(RF4V(void *, RVA_g_gameMainTask), rec);
+    *disc = discSave;
+    if (!task) return NULL;
+    a = AT(uint8_t *, task, TASK_WORK_BUFFER);
+    if (!a || !AT(void *, a, A_NODE) || AT(void *, task, T_DESTROY) != RF4(GI_RVA_ItemDestroy)) {
+        AT(uint32_t, task, T_FLAGS) |= 0x100;
+        return NULL;
+    }
+    AT(void *, task, T_TICK)    = (void *)fl_noop;      /* non-NULL, or the scheduler skips pre/post too */
+    AT(void *, task, T_POST)    = (void *)fl_post;
+    AT(void *, task, T_DESTROY) = (void *)fl_destroy;
+    AT(void *, a, A_CB_ANIM_END) = (void *)fl_noop;
+    AT(uint16_t, a, A_ROOM_ID) = AT(uint16_t, p, A_ROOM_ID);
+    return a;
+}
+
+static void fl_kill(uint8_t *a)
+{
+    uint8_t *task, *node;
+    if (!a) return;
+    if ((node = AT(uint8_t *, a, A_NODE)) != NULL) AT(uint32_t, node, N_FLAGS) |= 1;
+    if ((task = AT(uint8_t *, a, 0)) != NULL) AT(uint32_t, task, T_FLAGS) |= 0x100;   /* fl_destroy runs in the destroy phase */
+    puppet_shadow_forget(a);
+}
+
+/* every visual goes (destroy = 0: the world is gone, only forget) */
+static void flight_clear(int destroy)
+{
+    int i;
+    for (i = 0; i < FL_VIS_MAX; i++)
+        if (s_flw.v[i].state != FLV_FREE) {
+            if (destroy) fl_kill((uint8_t *)s_flw.v[i].actor);
+            s_flw.v[i].actor = NULL;
+            s_flw.v[i].state = FLV_FREE;
+        }
+    memset(s_flOut, 0, sizeof s_flOut);
+}
+
+/* a shared ground copy spawned here (run_pending): the landed visual of that item goes */
+static void flight_copy_spawned(int owner, uint16_t word, int32_t x, int32_t y)
+{
+    int i = fl_on_copy(&s_flw, owner, word, x, y);
+    if (i >= 0) { fl_kill((uint8_t *)s_flw.v[i].actor); s_flw.v[i].actor = NULL; s_flw.v[i].state = FLV_FREE; }
+}
+
+static void fl_send(int kind, const uint8_t *buf, int n)
+{
+    int len = (int)sizeof(MsgFlightHdr) + n * (int)sizeof(FlightRec), p;
+    if (mp_is_host()) {
+        for (p = 1; p < 4; p++)
+            if (peer_on(p, s_room, s_place)) { if (kind == FLK_END) mp_ground_send(p, buf, len); else mp_ground_send_unreliable(p, buf, len); }
+    } else if (mp_peer_synced(0)) {
+        if (kind == FLK_END) mp_ground_send(0, buf, len); else mp_ground_send_unreliable(0, buf, len);
+    }
+}
+
+static void furn_fly(int from, const FlightRec *r);
+/* the records of one tick, as received (from, place checked by the caller) */
+static void fl_take(int kind, int from, const FlightRec *r, int n, int32_t dx)
+{
+    int i;
+    for (i = 0; i < n; i++) {
+        FlightRec c = r[i];
+        c.x += dx;
+        if (c.furn) { if (kind == FLK_POS && !dx) furn_fly(from, &c); continue; }
+        if (kind == FLK_POS) fl_on_pos(&s_flw, from, &c, tick());
+        else fl_on_end(&s_flw, from, &c, tick());
+    }
+}
+
+/* thrower: one tick of each followed item */
+static void flight_send_tick(void)
+{
+    struct { MsgFlightHdr h; FlightRec r[FL_MAX]; } pos, end;
+    int i, np = 0, ne = 0;
+    for (i = 0; i < FL_MAX; i++) {
+        FlOut *o = &s_flOut[i];
+        uint8_t *a = o->actor;
+        int alive = a && !dying(a), st;
+        FlightRec r;
+        if (!o->used) continue;
+        if (alive) {
+            o->last[0] = AT(int32_t, a, A_X); o->last[1] = AT(int32_t, a, A_Y);
+            o->last[2] = AT(int32_t, a, A_Z); o->last[3] = AT(int32_t, a, A_DEPTH);
+        }
+        st = fl_sender_step(alive, alive && tick_of(a) == RF4(GI_RVA_ItemFlightTick), tick() - o->at);
+        memset(&r, 0, sizeof r);
+        r.fid = o->fid; r.word = o->word;
+        r.x = o->last[0]; r.y = o->last[1]; r.z = o->last[2]; r.depth = o->last[3];
+        if (st == FLS_POS) { pos.r[np++] = r; continue; }
+        r.gone = (uint8_t)(st == FLS_END_GONE);
+        end.r[ne++] = r;
+        o->used = 0;
+        o->actor = NULL;
+    }
+    if (!s_haveRoom) return;
+    if (np) {
+        memset(&pos.h, 0, sizeof pos.h);
+        pos.h.type = M_FLIGHT; pos.h.kind = FLK_POS; pos.h.from = (uint8_t)s_me; pos.h.n = (uint8_t)np;
+        pos.h.room = s_room; pos.h.ver = FL_VER; pos.h.place = s_place;
+        if (s_echo) fl_take(FLK_POS, s_me, pos.r, np, ECHO_DX);   /* drawn here too, 32 units to the right */
+        else fl_send(FLK_POS, (const uint8_t *)&pos, np);
+    }
+    if (ne) {
+        memset(&end.h, 0, sizeof end.h);
+        end.h.type = M_FLIGHT; end.h.kind = FLK_END; end.h.from = (uint8_t)s_me; end.h.n = (uint8_t)ne;
+        end.h.room = s_room; end.h.ver = FL_VER; end.h.place = s_place;
+        if (s_echo) fl_take(FLK_END, s_me, end.r, ne, ECHO_DX);
+        else fl_send(FLK_END, (const uint8_t *)&end, ne);
+    }
+}
+
+/* watcher: spawn, place and remove the visuals */
+static void flight_draw_tick(void)
+{
+    int i, show = s_settled && field_ok() && !in_scene();
+    uint8_t *p = player();
+    fl_tick(&s_flw, tick());
+    for (i = 0; i < FL_VIS_MAX; i++) {
+        FlVis *e = &s_flw.v[i];
+        uint8_t *a;
+        int32_t q[4];
+        if (e->state == FLV_FREE) continue;
+        if (e->state == FLV_DEAD || !show) {
+            fl_kill((uint8_t *)e->actor);
+            e->actor = NULL;
+            e->state = FLV_FREE;
+            continue;
+        }
+        if (!e->actor) {
+            if (e->state != FLV_FLYING || !(e->actor = fl_spawn(e->word))) {   /* nothing to draw: not again for this flight */
+                fl_note_ended(&s_flw, e->from, e->fid);
+                e->state = FLV_FREE;
+                continue;
+            }
+            if (!s_flLogged) { s_flLogged = 1; mp_log("ground items: drawing player %d's thrown item %u in flight", e->from + 1, e->word & 0x7FF); }
+        }
+        a = (uint8_t *)e->actor;
+        fl_pos_at(e, tick(), q);
+        memcpy(a + A_PREV_POS, a + A_X, 12);
+        AT(int32_t, a, A_X) = q[0];
+        AT(int32_t, a, A_Y) = q[1];
+        AT(int32_t, a, A_Z) = q[2];
+        AT(int32_t, a, A_DEPTH) = q[3];
+        if (p) AT(uint16_t, a, A_ROOM_ID) = AT(uint16_t, p, A_ROOM_ID);
+    }
+}
+
+static void flight_on_message(int peer, const uint8_t *msg, int len)
+{
+    const MsgFlightHdr *h = (const MsgFlightHdr *)msg;
+    const FlightRec *r = (const FlightRec *)(h + 1);
+    int n, from, p;
+    if (!s_ok || len < (int)sizeof *h || h->ver != FL_VER || (h->kind != FLK_POS && h->kind != FLK_END)) return;
+    n = h->n;
+    if (n < 1 || n > FL_MAX || len < (int)sizeof *h + n * (int)sizeof *r) return;
+    len = (int)sizeof *h + n * (int)sizeof *r;
+    if (mp_is_host()) {
+        if (peer < 1 || peer > 3 || !mp_peer_synced(peer) || h->from != peer) return;
+        from = peer;
+        for (p = 1; p < 4; p++)   /* to the other guests on that place, on the channel it came on */
+            if (p != peer && peer_on(p, h->room, h->place)) {
+                if (h->kind == FLK_END) mp_ground_send(p, msg, len); else mp_ground_send_unreliable(p, msg, len);
+            }
+    } else {
+        if (peer != 0) return;
+        from = h->from;
+        if (from < 0 || from > 3 || from == s_me) return;
+    }
+    if (!s_active) return;
+    if (h->kind == FLK_POS && (!s_settled || h->room != s_room || h->place != s_place)) return;
+    fl_take(h->kind, from, r, n, 0);   /* an end is noted anywhere: a late position must not bring it back */
+}
+
+/* pvp.c's throw_hook, after Item_ApplyThrowVelocity: this player threw `item` */
+void grounditems_on_throw(void *item)
+{
+    uint8_t *a = (uint8_t *)item, *p = player();
+    int i, f = -1;
+    if (!live() || !a || !p || !s_active) return;
+    if (!(AT(uint32_t, a, A_STATUS) & SF_ITEM) || AT(uint8_t *, a, A_CARRIER) != p || tick_of(a) != RF4(GI_RVA_ItemFlightTick)) return;
+    if (!(AT(uint16_t, a, A_RECORD) & 0x7FF) || !hook_destroy(a)) return;
+    watch_add(a);   /* where it rests it is shared, like the carried item (also a Golden Bullet's extra four) */
+    for (i = 0; i < FL_MAX; i++) {
+        if (s_flOut[i].used && s_flOut[i].actor == a) return;
+        if (!s_flOut[i].used && f < 0) f = i;
+    }
+    if (f < 0) return;
+    memset(&s_flOut[f], 0, sizeof s_flOut[f]);
+    if (!++s_flSerial) ++s_flSerial;
+    s_flOut[f].used = 1;
+    s_flOut[f].actor = a;
+    s_flOut[f].fid = s_flSerial;
+    s_flOut[f].word = AT(uint16_t, a, A_RECORD);
+    s_flOut[f].at = tick();
+    mp_log("ground items: threw item %u; its flight is shown to the others", s_flOut[f].word & 0x7FF);
+}
+
+static void flight_tick(void)
+{
+    flight_send_tick();
+    flight_draw_tick();
+}
+
+/* ---------------------------------------------------------------- carried furniture
+ * Placed furniture is one record per registry slot (g_mapEntityRegistry +0xE95D60, 64 x 8 B, the
+ * synced entity_registry region; world.c keeps each PC's "furniture" actors in step with it). Its
+ * actor (TileObject_SpawnFurnitureVisualTask +0x191670: task name "furniture" +0x4E5528, slot at
+ * +560, tick +0x191A60 that writes the record's x/y every frame) is lifted from its own menu: script
+ * op 589 PickUpHostObject (Script_VMOp_PlayerPickupSceneObject1Tile +0x21AF80) calls
+ * Player_PickUpOrCarry(player, object) at +0x21AFEC. While carried its tick is the carry tick, so the
+ * record keeps the old spot, and every other PC left its own actor standing there, liftable again.
+ *
+ * Now (only while the world is shared):
+ *   - the lift goes through the host (furn_pick_hook on +0x21AFEC): the host decides its own press at
+ *     once and a guest's with GI_FURN_CLAIM / GI_FURN_GRANT (first claim wins; the guest lifts it
+ *     from its tick once granted, under the same gates as a granted item pickup);
+ *   - the host keeps who holds each slot and tells every player (GI_FURN_HELD: owner = holder, 0xFF
+ *     free), also in its answer to every GI_ENTER, so a player who arrives later knows;
+ *   - every other PC parks its actor of that slot (task tick a no-op, so it writes no record and
+ *     runs no landing; post-tick only the node sync, so it has no hit volumes and offers no menu) and
+ *     draws it in the holder's puppet's hands (the hand midpoint of the puppet's signal slot, 8 units
+ *     up, as CarriedItem_TickSpriteFollowCarrier places a carried object); hidden while that puppet is
+ *     not here; a thrown one is drawn where the holder's PC has it in flight (M_FLIGHT records with
+ *     `furn` set);
+ *   - the holder's PC follows its actor after the carry ends (put down or thrown): once the actor's
+ *     tick is the furniture tick again for 2 ticks (it has written the record), GI_FURN_DOWN {room,
+ *     x, y} goes to the host, which frees the slot and tells everyone (GI_FURN_HELD free + spot);
+ *     each PC moves its parked actor there and gives it its ticks back (another room: removed; the
+ *     synced record decides there, world.c). A holder that leaves frees its slots.
+ * The record stays one slot, so the furniture can be neither duplicated nor lost; the arbitration only
+ * decides who may lift it. */
+#define GI_RVA_PickUpHostObjectSite 0x21AFEC   /* E8 Player_PickUpOrCarry in Script_VMOp_PlayerPickupSceneObject1Tile (op 589) */
+#define GI_RVA_str_furniture        0x4E5528   /* "furniture": the furniture actor's task name */
+#define GI_RVA_FurnitureTick        0x191A60   /* the furniture actor's resting tick (writes its record) */
+#define FURN_SLOTS      64
+#define FURN_SLOT_OFF   560        /* u16 registry slot */
+#define FURN_PARK_MAX   8
+#define FURN_REST_TICKS 2
+#define FURN_FOLLOW_TTL 600
+#define FURN_GRANT_WAIT 120        /* the menu closes first */
+#define FURN_RANGE      (64 << 12)
+#define A_SIGNAL_SLOT   0x250
+#define FURN_FREE       0xFF
+
+static uint8_t s_fHolder[FURN_SLOTS];  /* who holds each slot (host: decides; guest: as told), FURN_FREE */
+static struct { int32_t x, y; uint16_t room; uint8_t valid; } s_fDown[FURN_SLOTS];   /* where it was put down */
+static struct { int32_t p[4]; uint32_t at; } s_fFly[FURN_SLOTS];                      /* thrown: the holder's in-flight spot */
+static struct { int active, granted, slot; uint8_t *actor; uint32_t sentAt, grantedAt; } s_fClaim;   /* guest */
+static struct { uint8_t *actor; int slot, following, rest; uint32_t since; } s_fMine;               /* my carried one */
+static struct { uint8_t *actor; int slot; void *tick, *post; int32_t x, y; } s_fPark[FURN_PARK_MAX];   /* x/y: where it stood */
+static DestroyFn s_fDestroyOrig;
+static int s_fOk;
+
+static int furn_slot(const uint8_t *a)
+{
+    uint8_t *t;
+    int k;
+    if (!s_fOk || !a || !(t = AT(uint8_t *, a, 0)) || AT(const char *, t, 0) != (const char *)RF4(GI_RVA_str_furniture)) return -1;
+    k = AT(uint16_t, a, FURN_SLOT_OFF);
+    return k < FURN_SLOTS ? k : -1;
+}
+
+static void furn_msg(MsgGround *m, int kind, int slot)
+{
+    msg_init(m, kind, 0);
+    m->serial = (uint32_t)slot;
+    m->owner = FURN_FREE;
+}
+
+/* host: tell every synced guest who holds the slot now (free: with the spot it was put down) */
+static void furn_announce(int slot)
+{
+    MsgGround m;
+    int p;
+    furn_msg(&m, GI_FURN_HELD, slot);
+    m.from = 0;
+    m.owner = s_fHolder[slot];
+    if (s_fDown[slot].valid) { m.room = s_fDown[slot].room; m.x = s_fDown[slot].x; m.y = s_fDown[slot].y; m.arg = 1; }
+    for (p = 1; p < 4; p++) if (mp_peer_synced(p)) mp_ground_send(p, &m, sizeof m);
+}
+
+/* host: p (0 = the host) holds the slot now; 1 = taken, 0 = someone else holds it */
+static int furn_take(int p, int slot)
+{
+    if (s_fHolder[slot] != FURN_FREE && s_fHolder[slot] != p) return 0;
+    if (s_fHolder[slot] == p) return 1;
+    s_fHolder[slot] = (uint8_t)p;
+    s_fDown[slot].valid = 0;
+    furn_announce(slot);
+    mp_log("ground items: player %d lifts furniture slot %d", p + 1, slot);
+    return 1;
+}
+
+/* host: the holder put it down (or never lifted it) */
+static void furn_free(int p, int slot, const MsgGround *spot)
+{
+    if (s_fHolder[slot] != p) return;
+    s_fHolder[slot] = FURN_FREE;
+    s_fDown[slot].valid = 0;
+    if (spot && spot->arg) { s_fDown[slot].room = spot->room; s_fDown[slot].x = spot->x; s_fDown[slot].y = spot->y; s_fDown[slot].valid = 1; }
+    furn_announce(slot);
+    mp_log("ground items: furniture slot %d free again%s", slot, s_fDown[slot].valid ? " (put down)" : "");
+}
+
+/* this player's carry ended: the spot goes to the host */
+static void furn_report_down(int slot, const uint8_t *a)
+{
+    MsgGround m;
+    furn_msg(&m, GI_FURN_DOWN, slot);
+    if (a) { m.arg = 1; m.room = AT(uint16_t, a, A_ROOM_ID); m.x = AT(int32_t, a, A_X); m.y = AT(int32_t, a, A_Y); }
+    if (mp_is_host()) furn_free(0, slot, &m);
+    else if (mp_peer_synced(0)) mp_ground_send(0, &m, sizeof m);
+}
+
+/* ---- parking the actors of slots another player holds */
+
+static void __fastcall furn_noop(void *actor) { (void)actor; }
+
+static int park_of(const uint8_t *a)
+{
+    int i;
+    for (i = 0; i < FURN_PARK_MAX; i++) if (a && s_fPark[i].actor == a) return i;
+    return -1;
+}
+
+int puppet_slot_of_player(int player);   /* mp.c */
+
+static void __fastcall furn_post(void *actor)
+{
+    uint8_t *a = (uint8_t *)actor, *node = AT(uint8_t *, a, A_NODE), *pp = NULL, *slot = NULL;
+    int i = park_of(a), k = i >= 0 ? s_fPark[i].slot : -1, h = k >= 0 ? s_fHolder[k] : FURN_FREE, show = 0;
+    if (k >= 0 && tick() - s_fFly[k].at < 10) {   /* thrown: where the holder's PC has it */
+        AT(int32_t, a, A_X) = s_fFly[k].p[0]; AT(int32_t, a, A_Y) = s_fFly[k].p[1];
+        AT(int32_t, a, A_Z) = s_fFly[k].p[2]; AT(int32_t, a, A_DEPTH) = s_fFly[k].p[3];
+        show = 1;
+    } else if (h != FURN_FREE && (pp = (uint8_t *)puppet_actor(puppet_slot_of_player(h))) != NULL) {
+        AT(int32_t, a, A_X) = AT(int32_t, pp, A_X); AT(int32_t, a, A_Y) = AT(int32_t, pp, A_Y);
+        AT(int32_t, a, A_DEPTH) = AT(int32_t, pp, A_DEPTH);
+        AT(int32_t, a, A_Z) = 0;
+        slot = AT(uint8_t *, pp, A_SIGNAL_SLOT);
+        show = AT(uint8_t *, pp, A_NODE) && !(AT(uint32_t, AT(uint8_t *, pp, A_NODE), N_FLAGS) & 1);
+    }
+    if (!node) return;
+    puppet_sync_node(a, 0);
+    if (slot) {   /* the carried pose: the midpoint of the R hand (+100) and L hand (+52) translations, 8 up */
+        AT(float, node, 80) = (AT(float, slot, 100) + AT(float, slot, 52)) * 0.5f;
+        AT(float, node, 84) = (AT(float, slot, 104) + AT(float, slot, 56)) * 0.5f - 8.0f;
+        AT(float, node, 88) = (AT(float, slot, 108) + AT(float, slot, 60)) * 0.5f;
+    }
+    if (!show) AT(uint32_t, node, N_FLAGS) |= 1;   /* the holder is not here */
+}
+
+static void __fastcall furn_destroy(void *actor, void *arg)
+{
+    int i = park_of((uint8_t *)actor);
+    if (i >= 0) s_fPark[i].actor = NULL;
+    if (s_fMine.actor == actor) s_fMine.actor = NULL;
+    if (s_fClaim.actor == actor) s_fClaim.actor = NULL;
+    puppet_shadow_forget(actor);
+    if (s_fDestroyOrig) s_fDestroyOrig(actor, arg);
+}
+
+static void park(uint8_t *a, int slot)
+{
+    uint8_t *t = AT(uint8_t *, a, 0);
+    int i, f = -1;
+    if (!t || park_of(a) >= 0 || dying(a)) return;
+    for (i = 0; i < FURN_PARK_MAX && f < 0; i++) if (!s_fPark[i].actor) f = i;
+    if (f < 0) return;
+    if (!s_fDestroyOrig) s_fDestroyOrig = AT(DestroyFn, t, T_DESTROY);
+    if (AT(DestroyFn, t, T_DESTROY) != s_fDestroyOrig) return;   /* someone else's destroy: leave it */
+    s_fPark[f].actor = a;
+    s_fPark[f].slot = slot;
+    s_fPark[f].tick = AT(void *, t, T_TICK);
+    s_fPark[f].post = AT(void *, t, T_POST);
+    s_fPark[f].x = AT(int32_t, a, A_X);
+    s_fPark[f].y = AT(int32_t, a, A_Y);
+    AT(void *, t, T_TICK) = (void *)furn_noop;   /* non-NULL, or the scheduler skips pre/post too */
+    AT(void *, t, T_POST) = (void *)furn_post;
+    AT(void *, t, T_DESTROY) = (void *)furn_destroy;
+    mp_log("ground items: furniture slot %d is carried by player %d; drawn in those hands here", slot, s_fHolder[slot] + 1);
+}
+
+/* back in play: at the spot it was put down (in this room), else removed; nothing known: where it stood */
+static void unpark(int i)
+{
+    uint8_t *a = s_fPark[i].actor, *t, *node;
+    int k = s_fPark[i].slot;
+    s_fPark[i].actor = NULL;
+    if (!a || !(t = AT(uint8_t *, a, 0)) || dying(a)) return;
+    if (AT(void *, t, T_TICK) == (void *)furn_noop) AT(void *, t, T_TICK) = s_fPark[i].tick;
+    if (AT(void *, t, T_POST) == (void *)furn_post) AT(void *, t, T_POST) = s_fPark[i].post;
+    if (AT(void *, t, T_DESTROY) == (void *)furn_destroy) AT(void *, t, T_DESTROY) = (void *)s_fDestroyOrig;
+    AT(int32_t, a, A_Z) = 0;
+    if ((node = AT(uint8_t *, a, A_NODE)) != NULL) AT(uint32_t, node, N_FLAGS) &= ~1u;
+    if (s_fDown[k].valid) {
+        if (s_fDown[k].room != AT(uint16_t, a, A_ROOM_ID)) {   /* put down in another room: not here (its tick would write this room back) */
+            kill_actor(a);
+            return;
+        }
+        AT(int32_t, a, A_X) = s_fDown[k].x;
+        AT(int32_t, a, A_Y) = s_fDown[k].y;
+    } else {
+        AT(int32_t, a, A_X) = s_fPark[i].x;
+        AT(int32_t, a, A_Y) = s_fPark[i].y;
+    }
+}
+
+static void furn_park_tick(void)
+{
+    uint8_t *root = RF4V(uint8_t *, RVA_g_gameMainTask), *first, *t, *mine = NULL, *p = player();
+    int i, any = 0, guard = 0;
+    for (i = 0; i < FURN_PARK_MAX; i++)
+        if (s_fPark[i].actor) {
+            int h = s_fHolder[s_fPark[i].slot];
+            if (h == FURN_FREE || h == s_me) unpark(i);
+        }
+    for (i = 0; i < FURN_SLOTS; i++) if (s_fHolder[i] != FURN_FREE && s_fHolder[i] != s_me) any = 1;
+    if (!any || !root || !(first = AT(uint8_t *, root, TASK_FIRST_CHILD))) return;
+    if (p) mine = AT(uint8_t *, p, A_CARRIER);
+    t = first;
+    do {
+        uint8_t *a = AT(uint8_t *, t, TASK_WORK_BUFFER);
+        int k = a ? furn_slot(a) : -1;
+        if (k >= 0 && a != mine && s_fHolder[k] != FURN_FREE && s_fHolder[k] != s_me) park(a, k);
+        t = AT(uint8_t *, t, TASK_CHILD_NEXT);
+    } while (t && t != first && ++guard < 8192);
+}
+
+static void furn_unpark_all(int restore)
+{
+    int i;
+    for (i = 0; i < FURN_PARK_MAX; i++)
+        if (s_fPark[i].actor) { if (restore) { s_fDown[s_fPark[i].slot].valid = 0; unpark(i); } else s_fPark[i].actor = NULL; }
+}
+
+/* ---- the lift */
+
+static void furn_lift(uint8_t *a)
+{
+    AT(int32_t, a, 136) = 4096;   /* what op 589 sets before its call */
+    AT(int32_t, a, 140) = 4096;
+    ((PickFn)RF4(GI_RVA_Player_PickUpOrCarry))(player(), a);
+}
+
+/* E8 at +0x21AFEC (op 589 PickUpHostObject): the furniture menu's "pick up" */
+static void __fastcall furn_pick_hook(void *pl, void *target)
+{
+    PickFn orig = (PickFn)RF4(GI_RVA_Player_PickUpOrCarry);
+    int k, h;
+    if (!s_ok || tick() - s_lastTick > 2 || !pl || pl != (void *)player() || (k = furn_slot((uint8_t *)target)) < 0
+        || !(s_active || s_paused)) { orig(pl, target); return; }
+    h = s_fHolder[k];
+    if (h != FURN_FREE && h != s_me) { hud_toast("Someone else is carrying that"); return; }
+    if (mp_is_host()) {
+        orig(pl, target);
+        if (AT(uint8_t *, pl, A_CARRIER) == (uint8_t *)target && furn_take(0, k)) { s_fMine.actor = (uint8_t *)target; s_fMine.slot = k; s_fMine.following = 0; }
+        return;
+    }
+    if (!s_active) { hud_toast("Reconnecting to the host - try again in a moment"); return; }
+    if (s_fClaim.active) return;
+    memset(&s_fClaim, 0, sizeof s_fClaim);
+    s_fClaim.active = 1;
+    s_fClaim.slot = k;
+    s_fClaim.actor = (uint8_t *)target;
+    s_fClaim.sentAt = tick();
+    {
+        MsgGround m;
+        furn_msg(&m, GI_FURN_CLAIM, k);
+        mp_ground_send(0, &m, sizeof m);
+    }
+}
+
+/* guest: a granted lift, from the tick once the menu has closed */
+static void furn_claim_tick(void)
+{
+    uint8_t *a = s_fClaim.actor, *p = player(), *pt, *stats, *inner;
+    void *tk;
+    int ok = 0;
+    if (!s_fClaim.active) return;
+    if (!s_fClaim.granted) { if (tick() - s_fClaim.sentAt > REPLY_WAIT) s_fClaim.active = 0; return; }
+    if (a && p && !dying(a) && furn_slot(a) == s_fClaim.slot && park_of(a) < 0 && tick_of(a) == RF4(GI_RVA_FurnitureTick)
+        && field_ok() && !in_scene() && (pt = AT(uint8_t *, p, 0)) != NULL
+        && !(AT(uint32_t, p, A_STATUS) & SF_RIDING) && (stats = AT(uint8_t *, p, ACTOR_STATS)) != NULL
+        && (inner = AT(uint8_t *, p, ACTOR_INNER)) != NULL && AT(uint16_t, stats, STATS_HELD) != 1108   /* not carrying another object */
+        && !(AT(uint32_t, inner, INNER_ACTION) & 0x108) && !inner[INNER_COOLDOWN]) {
+        int32_t dx = AT(int32_t, a, A_X) - AT(int32_t, p, A_X), dy = AT(int32_t, a, A_Y) - AT(int32_t, p, A_Y);
+        tk = AT(void *, pt, T_TICK);
+        ok = (tk == RF4(GI_RVA_Player_TickIdle) || tk == RF4(GI_RVA_Player_TickMovementStep) || tk == RF4(GI_RVA_Player_TickHoldingItem))
+            && dx >= -FURN_RANGE && dx <= FURN_RANGE && dy >= -FURN_RANGE && dy <= FURN_RANGE;
+    }
+    if (ok) {
+        int k = s_fClaim.slot;
+        s_fClaim.active = 0;
+        furn_lift(a);
+        if (AT(uint8_t *, p, A_CARRIER) == a) {
+            s_fMine.actor = a; s_fMine.slot = k; s_fMine.following = 0;
+            mp_log("ground items: lifted furniture slot %d", k);
+        } else furn_report_down(k, NULL);
+    } else if (tick() - s_fClaim.grantedAt > FURN_GRANT_WAIT) {
+        furn_report_down(s_fClaim.slot, NULL);
+        s_fClaim.active = 0;
+        mp_log("ground items: granted lift of furniture slot %d not possible any more; released", s_fClaim.slot);
+    }
+}
+
+/* this player's carried furniture: noticed however it was lifted, followed after the carry until it rests */
+static void furn_mine_tick(void)
+{
+    uint8_t *p = player(), *held = p ? AT(uint8_t *, p, A_CARRIER) : NULL, *a;
+    int k = held ? furn_slot(held) : -1;
+    if (k >= 0 && held != s_fMine.actor) {   /* lifted by a path the hook did not see: claim it now */
+        if (s_fMine.actor && s_fMine.following) furn_report_down(s_fMine.slot, s_fMine.actor);
+        s_fMine.actor = held; s_fMine.slot = k; s_fMine.following = 0;
+        if (s_fHolder[k] != s_me) {
+            if (mp_is_host()) furn_take(0, k);
+            else if (mp_peer_synced(0)) { MsgGround m; furn_msg(&m, GI_FURN_CLAIM, k); m.arg = 1; mp_ground_send(0, &m, sizeof m); }
+        }
+    }
+    if (!(a = s_fMine.actor)) {
+        if (s_fMine.slot >= 0 && s_fMine.following) { furn_report_down(s_fMine.slot, NULL); s_fMine.following = 0; }
+        s_fMine.slot = -1;
+        return;
+    }
+    if (held == a) return;
+    if (!s_fMine.following) { s_fMine.following = 1; s_fMine.rest = 0; s_fMine.since = tick(); }
+    if (dying(a)) { furn_report_down(s_fMine.slot, NULL); s_fMine.actor = NULL; s_fMine.slot = -1; return; }
+    if (tick_of(a) == RF4(GI_RVA_FurnitureTick)) {
+        if (++s_fMine.rest >= FURN_REST_TICKS || tick() - s_fMine.since > FURN_FOLLOW_TTL) {
+            furn_report_down(s_fMine.slot, a);
+            mp_log("ground items: furniture slot %d put down at (%d, %d) room %u", s_fMine.slot, AT(int32_t, a, A_X) >> 12,
+                   AT(int32_t, a, A_Y) >> 12, AT(uint16_t, a, A_ROOM_ID));
+            s_fMine.actor = NULL; s_fMine.slot = -1;
+        }
+        return;
+    }
+    s_fMine.rest = 0;
+    if (tick() - s_fMine.since > FURN_FOLLOW_TTL) { furn_report_down(s_fMine.slot, a); s_fMine.actor = NULL; s_fMine.slot = -1; return; }
+    if (tick_of(a) == RF4(GI_RVA_ItemFlightTick) && s_haveRoom) {   /* thrown: its flight to the others */
+        struct { MsgFlightHdr h; FlightRec r[1]; } f;
+        memset(&f, 0, sizeof f);
+        f.h.type = M_FLIGHT; f.h.kind = FLK_POS; f.h.from = (uint8_t)s_me; f.h.n = 1;
+        f.h.room = s_room; f.h.ver = FL_VER; f.h.place = s_place;
+        f.r[0].fid = (uint16_t)s_fMine.slot; f.r[0].furn = 1;
+        f.r[0].x = AT(int32_t, a, A_X); f.r[0].y = AT(int32_t, a, A_Y);
+        f.r[0].z = AT(int32_t, a, A_Z); f.r[0].depth = AT(int32_t, a, A_DEPTH);
+        fl_send(FLK_POS, (const uint8_t *)&f, 1);
+    }
+}
+
+/* a thrown piece's spot from the holder's PC (flight_on_message) */
+static void furn_fly(int from, const FlightRec *r)
+{
+    int k = r->fid;
+    if (k >= FURN_SLOTS || s_fHolder[k] != from) return;
+    s_fFly[k].p[0] = r->x; s_fFly[k].p[1] = r->y; s_fFly[k].p[2] = r->z; s_fFly[k].p[3] = r->depth;
+    s_fFly[k].at = tick();
+}
+
+static void furn_tick(void)
+{
+    if (!s_fOk) return;
+    furn_mine_tick();
+    if (!mp_is_host()) furn_claim_tick();
+    furn_park_tick();
+}
+
+/* host: every held slot to a guest that just entered a place (it may have spawned actors for them) */
+static void furn_send_all(int p)
+{
+    int k;
+    for (k = 0; k < FURN_SLOTS; k++)
+        if (s_fHolder[k] != FURN_FREE) {
+            MsgGround m;
+            furn_msg(&m, GI_FURN_HELD, k);
+            m.from = 0; m.owner = s_fHolder[k];
+            mp_ground_send(p, &m, sizeof m);
+        }
+}
+
+static void furn_on_message(int peer, const MsgGround *m)
+{
+    int k = (int)m->serial;
+    if (k < 0 || k >= FURN_SLOTS) return;
+    if (mp_is_host()) {
+        MsgGround r;
+        if (peer < 1 || peer > 3 || !mp_peer_synced(peer)) return;
+        switch (m->kind) {
+        case GI_FURN_CLAIM:
+            if (m->arg && s_fHolder[k] != FURN_FREE && s_fHolder[k] != peer)
+                mp_log("ground items: player %d lifted furniture slot %d that player %d holds (the record stays one; the later put-down wins)",
+                       peer + 1, k, s_fHolder[k] + 1);
+            furn_msg(&r, GI_FURN_GRANT, k);
+            r.from = 0;
+            r.arg = (uint8_t)furn_take(peer, k);
+            if (!m->arg) mp_ground_send(peer, &r, sizeof r);   /* arg 1: lifted already, no answer needed */
+            break;
+        case GI_FURN_DOWN:
+            furn_free(peer, k, m);
+            break;
+        }
+        return;
+    }
+    if (peer != 0) return;
+    switch (m->kind) {
+    case GI_FURN_GRANT:
+        if (!s_fClaim.active || s_fClaim.granted || s_fClaim.slot != k) break;
+        if (m->arg) { s_fClaim.granted = 1; s_fClaim.grantedAt = tick(); }
+        else { s_fClaim.active = 0; hud_toast("Someone else is carrying that"); }
+        break;
+    case GI_FURN_HELD:
+        s_fHolder[k] = m->owner;
+        s_fDown[k].valid = 0;
+        if (m->owner == FURN_FREE && m->arg) { s_fDown[k].room = m->room; s_fDown[k].x = m->x; s_fDown[k].y = m->y; s_fDown[k].valid = 1; }
+        break;
+    }
+}
+
+/* host: a guest left the session or reloaded: what it held is free (the synced record says where) */
+static void furn_player_left(int peer)
+{
+    int k;
+    for (k = 0; k < FURN_SLOTS; k++) if (s_fHolder[k] == peer) furn_free(peer, k, NULL);
+}
+
+static void furn_clear(int restore)
+{
+    furn_unpark_all(restore);
+    memset(s_fHolder, FURN_FREE, sizeof s_fHolder);
+    memset(s_fDown, 0, sizeof s_fDown);
+    memset(s_fFly, 0, sizeof s_fFly);
+    memset(&s_fClaim, 0, sizeof s_fClaim);
+    memset(&s_fMine, 0, sizeof s_fMine);
+    s_fMine.slot = -1;
+}
+
+
 static uint8_t *spawn_copy(const MsgGround *m, int32_t dx)
 {
     uint8_t rec[32], *task, *a;
@@ -1016,6 +1732,7 @@ static void run_pending(void)
         c->origin = (uint8_t)(!mp_is_host() && !q->echo && (int)(id >> 32) == s_me);
         mp_log("ground items: spawned %u/%u (item %u x%u)%s", (unsigned)(id >> 32), (unsigned)id, *(uint16_t *)q->m.item & 0x7FF,
                *(uint16_t *)q->m.item >> 11, q->echo ? " as the echo" : c->origin ? " (mine again)" : "");
+        flight_copy_spawned((int)(id >> 32), *(uint16_t *)q->m.item, q->m.x + (q->echo ? ECHO_DX : 0), q->m.y);   /* the landed flight visual goes */
     }
 }
 
@@ -1117,6 +1834,8 @@ static void track_place(void)
 static void end_sharing(int destroyCopies)
 {
     clear_local(destroyCopies);
+    flight_clear(destroyCopies);
+    furn_clear(destroyCopies);   /* parked furniture back in play (or forgotten with the world) */
     s_spotMng = NULL;   /* the manager is found again at its next spawn */
     memset(s_spotClaim, 0, sizeof s_spotClaim);
     memset(s_ent, 0, sizeof s_ent);
@@ -1150,6 +1869,12 @@ int grounditems_install(void)
         mp_log("ground items: kill drop site +%X not hooked; monster drops stay local", GI_RVA_KillDropSite);
     if (!hook_call(GI_RVA_FloorItemSite, GI_RVA_Item_SpawnVisualTask, (void *)floor_item_hook))
         mp_log("ground items: maze floor item site +%X not hooked; those items stay on the cell authority's PC", GI_RVA_FloorItemSite);
+    s_fOk = !memcmp(RF4(GI_RVA_str_furniture), "furniture", 10);
+    memset(s_fHolder, FURN_FREE, sizeof s_fHolder);
+    s_fMine.slot = -1;
+    if (!s_fOk) mp_log("ground items: furniture task name not found; carried furniture stays local");
+    else if (!hook_call(GI_RVA_PickUpHostObjectSite, GI_RVA_Player_PickUpOrCarry, (void *)furn_pick_hook))
+        mp_log("ground items: furniture lift (+%X) not hooked; lifts are told to the host after the fact", GI_RVA_PickUpHostObjectSite);
     s_serial = GetTickCount() << 8;
     s_ok = 1;
     mp_log("ground items: installed (%d/%d drop sites)", n, (int)(sizeof s_dropSite / sizeof s_dropSite[0]));
@@ -1164,7 +1889,7 @@ void grounditems_tick(int local_echo)
     s_echo = local_echo;
     active = mp_world_ready() && (local_echo || mp_session_running());
     if (!active) {
-        if (s_active) { s_active = 0; s_paused = 1; s_pauseTicks = 0; }
+        if (s_active) { s_active = 0; s_paused = 1; s_pauseTicks = 0; flight_clear(mp_world_ready()); }
         /* nobody shares this world for a moment (a guest's resync or lone night: its M_LOADED unsyncs it):
          * wait before the table and the copies go. The host ended at once before, so after the only
          * guest's resync its GIE_ALL found an empty table and dropped the copies of every host item,
@@ -1181,6 +1906,8 @@ void grounditems_tick(int local_echo)
     s_active = 1;
     s_me = mp_player_index();
     track_place();
+    flight_tick();   /* items in flight: this player's to the others, the others' drawn here */
+    furn_tick();     /* carried furniture: who holds what, parked in the holders' hands here */
     if (!s_settled) return;
     /* a newer request replaces an unanswered one; one asking for every place keeps that scope */
     if (!mp_is_host() && (s_allWanted || !s_enterValid || s_enterRoom != s_room || s_enterPlace != s_place))
@@ -1198,8 +1925,10 @@ int grounditems_on_message(int peer, const uint8_t *msg, int len)
 {
     const MsgGround *m = (const MsgGround *)msg;
     uint64_t id;
+    if (len >= 1 && msg[0] == M_FLIGHT) { flight_on_message(peer, msg, len); return 1; }
     if (len < 1 || msg[0] != M_GROUND) return 0;
     if (len < (int)sizeof(MsgGround) || m->ver != GI_VER || !s_ok) return 1;
+    if (m->kind >= GI_FURN_CLAIM && m->kind <= GI_FURN_DOWN) { if (s_fOk) furn_on_message(peer, m); return 1; }
     id = msg_id(m);
     if (mp_is_host()) {
         MsgGround r;
@@ -1312,6 +2041,7 @@ void grounditems_player_left(int peer, int disconnected)
             if (s_ent[i].used && (int)(s_ent[i].id >> 32) == peer)
                 remove_entry(&s_ent[i], peer, GID_OWNER_LEFT, 1);
     s_pOn[peer] = 0;
+    furn_player_left(peer);
     for (i = 0; i < MAX_ENTRIES; i++) if (s_ent[i].used && s_ent[i].claimBy == peer) s_ent[i].claimBy = -1;
     for (i = 0; i < SPOT_CLAIMS; i++) if (s_spotClaim[i].used && s_spotClaim[i].by == peer) s_spotClaim[i].used = 0;
 }
