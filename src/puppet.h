@@ -75,6 +75,13 @@ int   puppet_flags(int peer);                       /* peer 1..3 -> PST_* of its
 void *puppet_actor(int peer);                        /* peer 1..3 -> its live body (Actor_t*), or NULL */
 int  puppet_player_of(void *actor);                  /* Actor_t* -> peer index 1..3 whose body it is, or 0 */
 
+/* Spells and weapon-skill effects (companions.c v5, DESIGN.md section 7 "Spells"). Sender: the seq of the newest
+ * PuppetState captured (the state before this tick chain, so a cast made in it belongs to it). Receiver: 1 when
+ * peer 1..3 has a body here that is shown (not hidden, not dying), with *body = it and *past = how many sender
+ * ticks its playback clock is past the state `seq` (negative = not there yet); 0 otherwise. */
+uint16_t puppet_capture_seq(void);
+int  puppet_fx_clock(int peer, uint16_t seq, double *past, void **body);
+
 /* Mounts (companions.c owns the mount actor). While the peer's state says PST_RIDING and `mount` is
  * set (and its char id matches mount_char), the body is seated on it the way
  * Player_BeginMountTransitionAndInstallTickAndAnchor seats the player: body +0x10 |= 0x4000, body
