@@ -218,6 +218,8 @@ Reliable channel: one fragment sequence per direction and peer, a window of 512 
 
 The first byte of every message is its type. All little-endian, packed. Types 1..15, 23, 25, 26, 35 (`M_PVP_NUMBERS`), 40 (`M_NPC`) and 50 (`M_PEERLEFT`) are in `proto.h`, 16..19 in `locks.h`, 20..22 in `events.h`, 24 in `world.h`, 27 in `grounditems.h`, 30 `M_CHESTS` in `chests.c` (§5 Chests and crates), 31 `M_EMOTE` in `emotes.h` (§15), 36 `M_CHAT` in `chat.h` (§15), 42 `M_BARN` in `barnsync.h` (§8b), 47 `M_WOBJ` in `world.h` (§5 Puzzle switches, §8b Produce), 53 `M_FLIGHT` in `flight_logic.h` (§5 Items in flight), 28..29 in `scriptsync.h` (`M_FILEREQ` g->h, `M_FILE` h->g: custom scripts, §3), 32..34 in `sharedfiles.h` (`M_SHARELIST` h->g, `M_SHAREREQ` g->h, `M_SHAREFILE` h->g: shared files, §3). On the host, `from` is replaced by the actual sender before a relay; a relay goes to the synced guests other than the sender.
 
+**Not while a menu is open (2026-10-21).** A shared item copy or a flight visual is not spawned while this player is in a menu (`menu_up`: `GSF_FIELD_MENU` 0x800, or the player task's pool paused, pool +112 / +116): an item actor spawned then never ticks and its shadow was drawn over the menu (another player's dropped sword over this player's backpack). Copies wait in the pending list and appear when the menu closes; a flight seen during the menu is not drawn. Not verified in game.
+
 | Message | Direction | Channel | Body after the type byte |
 |---|---|---|---|
 | `JoinBlob` (CONNECT blob, 69 bytes) | g→h | — | u32 proto, u32 exe_stamp, u32 exe_size, u64 guest_id, u64 build (§3 Version check), u8 flags (0x01 `JF_IGNORE_VERSION`), char label[16], char name[24] (UTF-8) |

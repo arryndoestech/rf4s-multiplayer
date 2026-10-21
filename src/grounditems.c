@@ -204,6 +204,16 @@ static int field_ok(void)
         && mp_world_ready();
 }
 
+/* This player is in a menu: the field (bag/camp) menu flag, or its task pool paused (the camp menu, a talk).
+ * An item actor spawned then never runs a tick of its own and its shadow was drawn over the menu (a
+ * sword dropped by another player while this player's backpack was open, 2026-10-21): shared copies
+ * and flight visuals wait until it closes. */
+static int menu_up(void)
+{
+    uint8_t *p = player(), *task = p ? AT(uint8_t *, p, 0) : NULL, *pool = task ? AT(uint8_t *, task, 0x18) : NULL;
+    return (gsf() & GSF_FIELD_MENU) || !pool || AT(uint32_t, pool, 112) || AT(uint32_t, pool, 116);
+}
+
 static void *tick_of(const uint8_t *a)
 {
     uint8_t *t = AT(uint8_t *, a, 0);
@@ -1164,7 +1174,7 @@ static void flight_send_tick(void)
 /* watcher: spawn, place and remove the visuals */
 static void flight_draw_tick(void)
 {
-    int i, show = s_settled && field_ok() && !in_scene();
+    int i, show = s_settled && field_ok() && !in_scene() && !menu_up();
     uint8_t *p = player();
     fl_tick(&s_flw, tick());
     for (i = 0; i < FL_VIS_MAX; i++) {
@@ -1710,7 +1720,7 @@ static uint8_t *spawn_copy(const MsgGround *m, int32_t dx)
 static void run_pending(void)
 {
     int i, n = 0;
-    if (in_scene()) return;
+    if (in_scene() || menu_up()) return;   /* spawned after the menu closes (menu_up) */
     for (i = 0; i < MAX_PENDING && n < SPAWNS_PER_TICK; i++) {
         Pending *q = &s_pend[i];
         uint64_t id;
