@@ -10,6 +10,7 @@ int      patch_bytes(uint32_t rva, const uint8_t *expect, const uint8_t *with, i
 /* mp.c: session state for feature files */
 int      mp_session_running(void);   /* someone else shares this world right now */
 int      mp_others_present(void);    /* same as mp_session_running */
+int      mp_local_scene(int talkToo);   /* a scene runs on this PC (talkToo 0: not a plain villager talk) */
 int      mp_is_host(void);           /* this PC is the host (or local/solo) */
 uint32_t mp_tick(void);              /* frames since boot (local) */
 void     mp_set_in_bed(int on);      /* sleep.c: this player waits in bed */

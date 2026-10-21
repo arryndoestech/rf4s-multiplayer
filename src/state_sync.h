@@ -154,6 +154,10 @@ void ss_rebaseline(void);
 const ss_stats *ss_get_stats(void);
 /* runtime options: stop / resume syncing a region (the host then sends a full snapshot) */
 void ss_set_region_enabled(int region, int on);
+/* paused: not sent, not restored, not applied (a guest keeps the host's values as its baseline and
+ * restores them when the pause ends); used for scene weather (mp.c) */
+void ss_set_region_paused(int region, int on);
+void ssx_set_region_paused(ss_ctx *c, int region, int on);
 int  ss_region_index(const char *name);
 int  ss_region_count(void);
 const char *ss_region_name(int region);

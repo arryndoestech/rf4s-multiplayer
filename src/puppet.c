@@ -950,7 +950,7 @@ static void mm_tick(void)
     room = me ? AT(uint16_t, me, A_ROOM) : 0xFFFF;
     hideAll = !me || !pis || !recs || !field_ok() || (AT(uint32_t, pis, SP_FLAGS) & 1)
            || (AT(uint32_t, work, MM_W_FLAGS) & 0x400) || (uint16_t)(room - 442) <= 11   /* maze floors: grid map */
-           || RF4V(void *, PUP_RVA_g_currentScene) != NULL;
+           || mp_local_scene(0);
     L = ((const float *)RF4(PUP_RVA_g_minimapLerpTable))[AT(uint8_t, work, MM_W_LERP)];
     for (i = 1; i <= PUPPET_MAX_PEERS; i++) {
         Peer *p = &s_peer[i];
@@ -1249,8 +1249,8 @@ void puppet_tick(void)
             uint8_t *m = (c.flags & PST_RIDING) ? p->mountWant : NULL;
             if (m && c.mount_char && (uint16_t)AT(uint32_t, m, 0x08) != c.mount_char) m = NULL;
             if (m) seat(b, m); else unseat(b);
-            p->hide = (c.flags & PST_HIDDEN) || ((c.flags & PST_RIDING) && !b->mount)
-                   || RF4V(void *, PUP_RVA_g_currentScene) != NULL;
+            /* a cutscene here (not a plain talk): the other players are not in it */
+            p->hide = (c.flags & PST_HIDDEN) || ((c.flags & PST_RIDING) && !b->mount) || mp_local_scene(0);
         }
     }
     {   /* a fault in the marker code turns the markers off, never the puppets */

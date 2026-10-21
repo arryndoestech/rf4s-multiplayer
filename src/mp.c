@@ -1673,6 +1673,42 @@ static void log_zone2_changes(void)
     if (pos) mp_log("map flags changed (%s):%s", RF4V(void *, RVA_g_currentScene) ? "a scene runs here" : "no scene here", line);
 }
 
+/* A scene runs on this PC: a cutscene object (g_currentScene) or the scene VM (g_currentSceneContext
+ * +8 -> VM, +0x70 state 2..4). talkToo = 0 leaves out a plain villager talk (a primary bank below 48
+ * or above 224: villager and second banks; 48..224 are town events and story). */
+int mp_local_scene(int talkToo)
+{
+    uint8_t *vm;
+    uint32_t st;
+    if (RF4V(void *, RVA_g_currentScene)) return 1;
+    vm = *(uint8_t **)((uint8_t *)RF4(0xE3CB10) + 8);
+    if (!vm) return 0;
+    st = *(uint32_t *)(vm + 0x70);
+    if (st < 2 || st > 4) return 0;
+    if (!talkToo) {
+        uint8_t *slot = *(uint8_t **)(vm + 0x20);
+        if (slot && *(int32_t *)(slot + 8) == 1) {
+            int32_t bank = *(int32_t *)(slot + 0xC);
+            if (bank < 48 || bank > 224) return 0;
+        }
+    }
+    return 1;
+}
+
+/* Scene weather stays on the PC whose scene sets it (SetWeather in 121 scenes): while a scene runs
+ * here the weather regions are paused (ss_set_region_paused): the host does not send its scene
+ * weather, a guest keeps its own scene weather and gets the host's back when the scene ends. */
+static void scene_weather_tick(void)
+{
+    static const char *const names[] = { "weather_pack", "weather_state", "weather_code", "weather_storm", "weather_heavy" };
+    static int paused = -1;
+    int now = world_ready() && mp_others_present() && mp_local_scene(1), i;
+    if (now == paused) return;
+    paused = now;
+    for (i = 0; i < 5; i++) ss_set_region_paused(ss_region_index(names[i]), now);
+    if (now) mp_log("scene here: weather kept local until it ends");
+}
+
 /* Called every frame from the tick hook, before the game's tick. */
 static void session_frame(void)
 {
@@ -1682,6 +1718,7 @@ static void session_frame(void)
 
     pump_network();
     guest_leave_world_tick();
+    GUARDED("scene weather", scene_weather_tick());
     if (s_tick % 30 == 0) GUARDED("zone2 log", log_zone2_changes());
     GUARDED("locks", locks_tick());
     GUARDED("events", events_tick());

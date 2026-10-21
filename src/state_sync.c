@@ -14,6 +14,8 @@ typedef struct {
     uint8_t *present;      /* per block */
     uintptr_t *lastptr;    /* per block */
     int disabled;          /* not synced right now (ss_set_region_enabled) */
+    int paused;            /* ss_set_region_paused: this PC neither sends nor restores it; a guest still
+                              records the host's values (snap) and gets them back when it ends */
     uint8_t *snap[SS_MAX_PEERS];
     uint32_t stamp;
     uint32_t t_out, t_in, t_conf;   /* traffic: runs sent, runs applied, host conflicts */
@@ -399,7 +401,7 @@ int ssx_collect_for_peer(ss_ctx *c, int peer, uint8_t *out, int cap)
     for (i = 0; i < c->n; i++) {
         const ss_region_t *r = &c->tab[i];
         ss_rstate *s = &c->rs[i];
-        if (s->disabled) continue;
+        if (s->disabled || s->paused) continue;
         gather(c, i);
         if (!c->valid[peer]) continue;                  /* guest before any baseline */
         if (!c->is_host && (r->flags & SSF_HOST_ONLY)) {
@@ -451,7 +453,7 @@ int ssx_full_snapshot_for_peer(ss_ctx *c, int peer, uint8_t *out, int cap)
     for (i = 0; i < c->n; i++) {
         ss_rstate *s = &c->rs[i];
         uint32_t b = 0, nb = c->tab[i].ptr_count;
-        if (s->disabled) continue;
+        if (s->disabled || s->paused) continue;
         gather(c, i);
         while (b < nb) {
             uint32_t b0, start, len;
@@ -615,7 +617,12 @@ static int apply_msg(ss_ctx *c, int peer, const uint8_t *msg, int len)
         reg = (uint32_t)msg[pos] | ((uint32_t)msg[pos + 1] << 8);
         pos = get_varint(msg, len, pos + 2, &off);
         pos = get_varint(msg, len, pos, &n);
-        if (!c->rs[reg].disabled) apply_run(c, peer, (int)reg, off, n, msg + pos, kind == 1, crossing);
+        if (c->rs[reg].paused && !c->is_host) {
+            /* paused here: the host's value becomes the baseline, the live bytes stay as they are */
+            ss_rstate *ps = &c->rs[reg];
+            if (ps->stamp != c->stamp) gather(c, (int)reg);
+            if (kind == 1 || c->tab[reg].rule == SS_HOST_WINS) memcpy(ps->snap[peer] + off, msg + pos, n);
+        } else if (!c->rs[reg].disabled && !c->rs[reg].paused) apply_run(c, peer, (int)reg, off, n, msg + pos, kind == 1, crossing);
         pos += (int)((kind == 0 && c->tab[reg].rule == SS_BITS) ? 2 * n : n);
     }
     if (kind == 1) {
@@ -654,6 +661,12 @@ void ssx_set_region_enabled(ss_ctx *c, int region, int on)
         gather(c, region);
         for (p = 0; p < c->npeers; p++) memcpy(s->snap[p], s->live, s->lsize);
     }
+}
+
+void ssx_set_region_paused(ss_ctx *c, int region, int on)
+{
+    if (!c || region < 0 || region >= c->n) return;
+    c->rs[region].paused = on != 0;
 }
 
 int ssx_region_index(ss_ctx *c, const char *name)
@@ -724,6 +737,7 @@ int  ss_need_full(void) { return g_ss ? g_ss->need_full : 0; }
 void ss_rebaseline(void) { if (g_ss) ssx_rebaseline(g_ss); }
 const ss_stats *ss_get_stats(void) { return g_ss ? &g_ss->st : NULL; }
 void ss_set_region_enabled(int region, int on) { if (g_ss) ssx_set_region_enabled(g_ss, region, on); }
+void ss_set_region_paused(int region, int on) { if (g_ss) ssx_set_region_paused(g_ss, region, on); }
 int  ss_region_index(const char *name) { return ssx_region_index(g_ss, name); }
 int  ss_region_count(void) { return g_ss ? g_ss->n : 0; }
 const char *ss_region_name(int region) { return ssx_region_name(g_ss, region); }
