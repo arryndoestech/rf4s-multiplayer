@@ -142,7 +142,7 @@ void requests_on_message(int from, const uint8_t *msg, int len)
            msg[1] == EFF_TYPHOON_SOONER ? "typhoon sooner" : "typhoon later", was, w ? AT_U32(w, WEATHER_TYPHOON) : 0);
 }
 
-/* Once at load (mp.c). 0 = something not installed (unexpected code or data): that part behaves as before. */
+/* the kill-count hooks; 0 = not installed (unexpected code or data): kills count as before */
 static int install_kills(void)
 {
     static const uint8_t kRewardLog[9] = { 0x40, 0x56, 0x48, 0x83, 0xEC, 0x30, 0x8B, 0x71, 0x08 };
@@ -184,6 +184,7 @@ static int install_orders(void)
     return 1;
 }
 
+/* Once at load (mp.c). 0 = something not installed: that part behaves as before. */
 int requests_install(void)
 {
     int ok;
