@@ -45,9 +45,10 @@
 #pragma once
 #include <stdint.h>
 
-#define MON_VER        5       /* 3: MonMsgHdr.place, bosses (ids 12..15), maze floors, MonPresence.cell;
+#define MON_VER        6       /* 3: MonMsgHdr.place, bosses (ids 12..15), maze floors, MonPresence.cell;
                                   4: MK_VIS, MonEvent.flags, MHF_GRAB, maze run numbers (MonMazeRun.run, MsgPlace.in_*);
-                                  5: MonState.ailments (status conditions), MK_ITEM (thrown items' own effect) */
+                                  5: MonState.ailments (status conditions), MK_ITEM (thrown items' own effect);
+                                  6: MK_NUMBER (damage numbers over shared monsters) */
 #define MON_IDS        16      /* 0..9 = kill-list monsters, 10..11 = gates, 12..15 = bosses */
 #define MON_GATE_ID0   10
 #define MON_BOSS_ID0   12
@@ -58,11 +59,14 @@ enum { MK_STATES = 1, MK_EVENT, MK_HIT, MK_ATTACK, MK_RESULT,
        MK_PRESENCE, MK_GATES, MK_HANDOFF, MK_TAME, MK_TAME_RESULT,
        MK_VIS,                     /* v4: species visual state of tracked monsters (MonVis) */
        MK_EFFECT,                  /* a tracked monster cast an effect (MonEffect): projectiles on mirrors */
-       MK_ITEM };                  /* v5: this player's thrown item hit a mirror (MonItem): used on the real monster */
+       MK_ITEM,                    /* v5: this player's thrown item hit a mirror (MonItem): used on the real monster */
+       MK_NUMBER };                /* v6: a damage number over a tracked monster on the authority (MonNumber) */
 
 #pragma pack(push, 1)
 /* MK_EFFECT: Effect_ApplyByKindAndSpawn(monster, kind, level) on the authority, replayed on the mirror */
 typedef struct { uint8_t id, gen; uint16_t kind; int16_t level; uint16_t face9c, face9e; uint64_t rng; } MonEffect;
+/* MK_NUMBER: DamageNumber_Spawn(monster, value, x, y, kind, a6, a7) on the authority; x/y from the actor */
+typedef struct { uint8_t id, gen, kind, a6, a7, pad[3]; int32_t value, dx, dy; } MonNumber;
 #pragma pack(pop)
 
 /* MonState.flags */

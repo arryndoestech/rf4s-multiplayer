@@ -71,6 +71,10 @@ typedef char pvp_hit_size_check[(sizeof(PvpHit) == 112) ? 1 : -1];
 
 /* monsters.c: hits between players and shared monsters (0 not mine, 1 counted, 2 rejected) */
 typedef int (__fastcall *PvpMonsterHitCb)(void *atk_vol, void *target_vol);
+/* every damage number the game spawns (all DamageNumber_Spawn call sites), before it is spawned:
+ * monsters.c forwards the ones over shared monsters */
+typedef void (__fastcall *PvpNumberCb)(void *actor, int value, int x, int y, char kind, char a6, uint8_t a7);
+void pvp_set_number_cb(PvpNumberCb cb);
 void pvp_set_monster_hit_cb(PvpMonsterHitCb cb);
 
 int  pvp_install(void);                     /* verify bytes, patch the pair-handler call; once. 0 = PvP unavailable */

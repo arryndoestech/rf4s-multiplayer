@@ -36,6 +36,8 @@
  * ring entry + "connected" bit), 2 = handled and rejected (return 1: nothing recorded). */
 typedef int (__fastcall *MonPairCb)(void *atk_vol, void *target_vol);
 extern void pvp_set_monster_hit_cb(MonPairCb cb);
+typedef void (__fastcall *MonNumberCb)(void *actor, int value, int x, int y, char kind, char a6, uint8_t a7);
+extern void pvp_set_number_cb(MonNumberCb cb);
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs */
 #define MON_RVA_g_playerActor            0xE15078
@@ -938,6 +940,61 @@ static void on_effect(const uint8_t *msg, int len)
     s_fxq[s_fxN].e = *(const MonEffect *)(msg + sizeof(MonMsgHdr));
     s_fxq[s_fxN].at = s_tick + FX_DELAY;
     s_fxN++;
+}
+
+/* ---------------------------------------------------------------- damage numbers
+ * The game shows what a hit did to a monster (damage, misses, crits, poison ticks, heals) with
+ * DamageNumber_Spawn (+0xB57F0) on the PC that applies it, which for a shared monster is the authority:
+ * a mirror's hits are forwarded there (MK_ATTACK) and the mirror rejects its own, so only the player who
+ * entered the map first saw any number. pvp.c's hook on every call site of DamageNumber_Spawn hands each
+ * number to number_cb; on the authority one over a tracked monster goes to the room (MK_NUMBER: value,
+ * kind, the two style bytes, x/y from the monster), and each mirror spawns it over its copy when its
+ * playback reaches the moment (the playback delay, as the projectiles). Mirrors spawn no numbers of
+ * their own over monsters: their hits never land locally. */
+#define NUM_Q 32
+static struct { MonNumber n; uint32_t at; } s_numq[NUM_Q];
+static int s_numN;
+static int s_numFeed;   /* pvp.c's number hooks are in: every number comes from the authority */
+static void __fastcall number_cb(void *actor, int value, int x, int y, char kind, char a6, uint8_t a7)
+{
+    uint8_t buf[sizeof(MonMsgHdr) + sizeof(MonNumber)];
+    MonNumber *n = (MonNumber *)(buf + sizeof(MonMsgHdr));
+    int id;
+    if (!s_ok || s_role != ROLE_AUTH || !value || (id = trk_id_of((uint8_t *)actor)) < 0) return;
+    fill_hdr((MonMsgHdr *)buf, MK_NUMBER, MON_NOBODY, me_player());
+    memset(n, 0, sizeof *n);
+    n->id = (uint8_t)id; n->gen = s_trk[id].gen;
+    n->kind = (uint8_t)kind; n->a6 = (uint8_t)a6; n->a7 = a7;
+    n->value = value;
+    n->dx = x - AT(int32_t, actor, A_X);
+    n->dy = y - AT(int32_t, actor, A_Y);
+    send_msg(buf, sizeof buf, 1, 1);   /* inside the tick chain: queued */
+}
+
+static void on_number(const uint8_t *msg, int len)
+{
+    if (len < (int)(sizeof(MonMsgHdr) + sizeof(MonNumber)) || s_numN >= NUM_Q) return;
+    s_numq[s_numN].n = *(const MonNumber *)(msg + sizeof(MonMsgHdr));
+    s_numq[s_numN].at = s_tick + FX_DELAY;
+    s_numN++;
+}
+
+static void num_tick(void)
+{
+    int i, j = 0;
+    for (i = 0; i < s_numN; i++) {
+        const MonNumber *n = &s_numq[i].n;
+        Mir *m;
+        uint8_t *a;
+        if ((int32_t)(s_tick - s_numq[i].at) < 0) { s_numq[j++] = s_numq[i]; continue; }
+        m = n->id < MON_IDS ? mir_live(n->id) : NULL;
+        if (!m || m->gen != n->gen || !(a = m->actor) || actor_gone(a)) continue;
+        __try {
+            ((DmgNumFn)RF4(MON_RVA_DamageNumber_Spawn))(a, n->value, AT(int32_t, a, A_X) + n->dx, AT(int32_t, a, A_Y) + n->dy,
+                                                        (char)n->kind, (char)n->a6, n->a7);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
+    s_numN = j;
 }
 
 static void fx_tick(void)
@@ -2302,6 +2359,7 @@ static void on_result(const uint8_t *msg, int len)
         for (i = 0; i < MAX_MIR; i++) if (s_mir[i].actor && s_mir[i].id == r->id && s_mir[i].gen == r->gen) { m = &s_mir[i]; break; }
     }
     if (!m || actor_gone(m->actor)) return;
+    if (s_numFeed) return;   /* the authority's own numbers arrive as MK_NUMBER (all of them, every player) */
     ((DmgNumFn)RF4(MON_RVA_DamageNumber_Spawn))(m->actor, r->damage, AT(int32_t, m->actor, A_X), AT(int32_t, m->actor, A_Y), 0, 24, 0);
 }
 
@@ -2538,6 +2596,9 @@ static void mir_apply(Mir *m, double play)
             animTime = A->s.anim_time + (Bn->s.anim_time - A->s.anim_time) * t;
         else if (t >= 0.5f) animTime = Bn->s.anim_time;
     }
+    /* the previous position, as the game's movement leaves it: a damage number over an actor moves by
+     * x/y - this each frame (its task's tick +0xC5B20); stale, numbers over a mirror flew off at once */
+    memcpy(a + A_PREV, a + A_X, 8);
     AT(int32_t, a, A_X) = c.x;
     AT(int32_t, a, A_Y) = c.y;
     AT(int32_t, a, A_Z) = c.z;
@@ -3527,6 +3588,9 @@ static void handle(int from, const uint8_t *msg, int len, int echoSide)
     case MK_EFFECT:
         if (s_role == ROLE_MIRROR || echoSide) on_effect(msg, len);
         break;
+    case MK_NUMBER:
+        if (s_role == ROLE_MIRROR || echoSide) on_number(msg, len);
+        break;
     case MK_HANDOFF:
         /* the authority stopped (paused): it no longer streams; role_tick elects the successor now */
         if (!echoSide && len >= (int)(sizeof *h + sizeof(MonHandoff)) && from >= 0 && from < MON_PLAYERS) {
@@ -4111,6 +4175,8 @@ int monsters_install(uint8_t msg_type, int pvp_ok)
     for (i = 0; i < (int)(sizeof s_sigWarp / sizeof s_sigWarp[0]); i++)
         if (memcmp(RF4(s_sigWarp[i].rva), s_sigWarp[i].b, sizeof s_sigWarp[i].b)) s_okWarp = 0;
     pvp_set_monster_hit_cb(mon_pair_cb);
+    pvp_set_number_cb(number_cb);
+    s_numFeed = pvp_ok;
     memset(s_trk, 0, sizeof s_trk);
     memset(s_mir, 0, sizeof s_mir);
     s_ok = 1;
@@ -4181,7 +4247,7 @@ void monsters_tick(void)
     s_mazeHold = maze_room(room) && s_okMaze && !s_echo
               && (s_role == ROLE_OFF || (s_role == ROLE_MIRROR && !s_placeStream));
     if (fok && s_role == ROLE_MIRROR && maze_room(room)) maze_cell_sync();
-    if (fok && (s_role == ROLE_MIRROR || s_echo)) fx_tick(); else s_fxN = 0;
+    if (fok && (s_role == ROLE_MIRROR || s_echo)) { fx_tick(); num_tick(); } else s_fxN = s_numN = 0;
     if (fok) tame_reaction_tick();
     if (s_role == ROLE_AUTH && s_settle >= SETTLE_TICKS) { rearm_spawner(); s_spawned = 1; }
 

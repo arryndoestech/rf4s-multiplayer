@@ -339,12 +339,21 @@ static int item_hit(uint8_t *a, uint8_t *b)
  * item_incoming) is applied to this player, those calls are recorded (value, kind, the two style
  * bytes, x/y relative to the player) and sent to every player, whose PC spawns the same numbers over
  * this player's puppet. */
-static const uint32_t s_numSites[] = {   /* E8 calls of DamageNumber_Spawn */
+static const uint32_t s_numSites[] = {   /* every E8 call of DamageNumber_Spawn (IDB 2026-10-21) */
     0xB469A, 0xB46F0, 0xB4746, 0xB479C, 0xB4901, 0xB49FD, 0xB4AA3, 0xB4B48, 0xB4BDE, 0xB4C80, 0xB4D22,   /* Item_UseOnActor */
     0xA2E01,    /* Combat_ResolveHit */
     0xA2314,    /* Combat_ApplyDamageAndEffects */
     0x1DA2E7,   /* Combat_SpawnImmuneHitFeedback */
+    0xA09C8,    /* Actor_PostTickEnvironmentalAndStatusDamage */
+    0xA5AE2,    /* Actor_TickStatusConditionDamageAndIcon (poison, cold) */
+    0xB57DA,    /* DamageNumber_SpawnWithStyle */
+    0x114ECA,   /* MagicEffect_Slot90_OnHitScoreAndRicochet */
+    0x1DA154,   /* MagicProjectile_OnHitSpawnDamageNumberByRank */
+    0x1DA9B5,   /* DefluffContest_OnHitCloudyAddDamageAndSpawnWoolies */
+    0x1DABBC,   /* EatContest_ScoreEatenItem */
 };
+static PvpNumberCb s_numCb;
+void pvp_set_number_cb(PvpNumberCb cb) { s_numCb = cb; }
 static uint8_t   *s_numActor;            /* recording for this actor (item_incoming) */
 static PvpNumbers s_numRec;              /* being recorded */
 #define NUM_Q 8
@@ -352,6 +361,7 @@ static PvpNumbers s_numQ[NUM_Q];  static int s_numHead, s_numN;
 
 static void __fastcall num_hook(void *actor, int value, int x, int y, char kind, char a6, uint8_t a7)
 {
+    if (s_numCb) __try { s_numCb(actor, value, x, y, kind, a6, a7); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     if (actor && actor == s_numActor && s_numRec.count < PVP_NUM_MAX) {
         PvpNumber *n = &s_numRec.n[s_numRec.count++];
         n->value = value;
