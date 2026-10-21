@@ -3,7 +3,9 @@
  *
  * "player" below is the network player index 0..3 (0 = host; the panel shows it as "Player N+1").
  * "slot" is the puppet index 1..3 that puppet_actor() takes for that player on this PC
- * (mp.c: puppet_slot(player)). Everything here runs on the game thread (tick hook or swap hook). */
+ * (mp.c: puppet_slot(player)). Everything here runs on the game thread (tick hook or swap hook),
+ * except hud_toast / hud_toastf and overlay_note_text, which any thread may call (the host's accept
+ * callback toasts from the network thread). */
 #pragma once
 #include <stdint.h>
 

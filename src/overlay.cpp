@@ -60,6 +60,7 @@ static volatile LONG s_chat;              /* 0 closed, 1 typing, 2 closed but En
 static char    s_chatBuf[CHAT_TEXT_BYTES];
 static int     s_chatFocus;               /* frames to (re)focus the chat box's text field */
 static int     s_chatUp;                  /* frames with the closing keys up (s_chat 2) */
+static int     s_hadInput;                /* the last swap had the panel or the chat box open */
 
 static LRESULT CALLBACK overlay_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
@@ -493,7 +494,7 @@ static void swap_hook(void *window)
 {
     /* the panel, or the HUD (name tags, player list, toasts; hud.cpp). hud_wants_frame() is a few
      * memory reads, so with nothing to show the hook still does nothing but call the original. */
-    int panel = s_open != 0, chat;
+    int panel = s_open != 0, chat, input, fresh;
     if (s_chat == 2) {   /* closed: keep the keyboard until Enter, Escape and T are up for a few frames */
         int down = (GetAsyncKeyState(VK_RETURN) | GetAsyncKeyState(VK_ESCAPE) | GetAsyncKeyState('T')) & 0x8000;
         s_chatUp = down ? 0 : s_chatUp + 1;
@@ -501,7 +502,18 @@ static void swap_hook(void *window)
     }
     chat = s_chat == 1 && !panel;
     if (chat && !init_once()) { InterlockedExchange(&s_chat, 0); chat = 0; }   /* no ImGui: no box (it would hold the keyboard for good) */
+    if (panel && !init_once()) { s_open = 0; panel = 0; }   /* same for the panel (F9 cannot close it once s_failed is set) */
+    input = s_open || s_chat;   /* ImGui is fed the window's messages (overlay_wndproc) */
+    fresh = input && !s_hadInput;
+    s_hadInput = input;
     if ((panel || chat || (!s_failed && hud_wants_frame())) && init_once()) {
+        if (fresh) {
+            /* fed again after a pause: a key released while nothing was fed (Shift let go after Enter,
+             * a key held across the panel's close) would stay down in ImGui, and messages queued but
+             * never processed would be replayed. Start from a clean keyboard. */
+            ImGui::GetIO().ClearEventsQueue();
+            ImGui::GetIO().ClearInputKeys();
+        }
         if (s_fontFreePending && --s_fontFreePending == 0) {   /* the previous frame uploaded the first atlas */
             free_font_inputs();
             s_fontFreePending = 0;
@@ -560,7 +572,7 @@ static int poll_hook(void *event)
             if (type == 0x402 && bt) s_gameButton[bt] = 0;
             return r;
         }
-        if (type == 0x300 && !s_failed && !((uint8_t *)event)[13] && *(int32_t *)((uint8_t *)event + 16) == 23
+        if (type == 0x300 && s_origSwap && !s_failed && !((uint8_t *)event)[13]   /* no swap hook: nothing would draw or close the box */ && *(int32_t *)((uint8_t *)event + 16) == 23
             && !(*(uint16_t *)((uint8_t *)event + 24) & 0xFC0) && chat_input_free()) {
             s_chatBuf[0] = 0;
             s_chatFocus = 2;
