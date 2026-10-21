@@ -63,6 +63,12 @@ static uint8_t    s_have[SHARE_MAX];          /* guest: the cached copy is the h
 #define SENDQ_MAX 1024
 static struct { uint8_t peer; uint16_t index; } s_sendQ[SENDQ_MAX];
 static int s_sendHead, s_sendN;
+/* host: the list each guest was sent (its indexes name these files): another guest's connect rebuilds
+ * s_ent / s_path, and a queued index of the first guest then named another file there (refused by
+ * its hash check: the guest played with its own copy of that file) */
+#define SHARE_PEERS 4
+static char *s_peerPath[SHARE_PEERS][SHARE_MAX];
+static int   s_peerN[SHARE_PEERS];
 /* host: file hashes by path, size and last write (each connect lists every file; unchanged ones are
  * not read again) */
 static struct { char *path; uint32_t size; uint64_t mtime, hash; } s_hcache[SHARE_MAX];
@@ -188,6 +194,11 @@ void sharedfiles_host_list(int peer)
     m->type = M_SHARELIST;
     m->count = (uint16_t)s_n;
     memcpy(m + 1, s_ent, s_n * sizeof(ShareEntry));
+    if (peer >= 0 && peer < SHARE_PEERS) {   /* what this guest's indexes mean */
+        for (i = 0; i < s_peerN[peer]; i++) { free(s_peerPath[peer][i]); s_peerPath[peer][i] = NULL; }
+        for (i = 0; i < s_n; i++) s_peerPath[peer][i] = s_path[i] ? _strdup(s_path[i]) : NULL;
+        s_peerN[peer] = s_n;
+    }
     mp_send(peer, 1, m, len);
     free(m);
     for (i = 0; i < s_n; i++) total += s_ent[i].size;
@@ -223,6 +234,10 @@ void sharedfiles_peer_left(int peer)
     }
     if (j != s_sendN) mp_log("shared files: %d queued file(s) for player %d dropped (it left)", s_sendN - j, peer + 1);
     s_sendN = j;
+    if (peer >= 0 && peer < SHARE_PEERS) {
+        for (i = 0; i < s_peerN[peer]; i++) { free(s_peerPath[peer][i]); s_peerPath[peer][i] = NULL; }
+        s_peerN[peer] = 0;
+    }
 }
 
 void sharedfiles_session_end(void) { s_sendN = 0; }
@@ -236,7 +251,8 @@ static void send_one(int peer, int k)
         uint8_t *data, *packed;
         MsgShareFile *r;
         int n;
-        if (k >= s_n || !(data = read_all(s_path[k], &size))) {
+        const char *path = peer >= 0 && peer < SHARE_PEERS && k < s_peerN[peer] ? s_peerPath[peer][k] : NULL, *name;
+        if (!path || !(data = read_all(path, &size))) {
             MsgShareFile g;
             memset(&g, 0, sizeof g);
             g.type = M_SHAREFILE; g.index = (uint16_t)k; g.comp = SHARE_GONE;
@@ -244,6 +260,7 @@ static void send_one(int peer, int k)
             mp_log("shared files: player %d asked for file %d, which is not readable; told it", peer + 1, k);
             return;
         }
+        name = strrchr(path, '\\') ? strrchr(path, '\\') + 1 : path;
         packed = xpress_pack(data, size, &psize);
         n = (int)sizeof *r + (int)(packed ? psize : size);
         if ((r = (MsgShareFile *)malloc(n)) != NULL) {
@@ -252,7 +269,7 @@ static void send_one(int peer, int k)
             r->size = size; r->packed = packed ? psize : size; r->hash = fnv64(data, size);
             memcpy(r + 1, packed ? packed : data, r->packed);
             mp_send(peer, 1, r, n);
-            mp_log("shared files: %s sent to player %d (%u bytes%s)", s_ent[k].name, peer + 1, r->packed, packed ? ", packed" : "");
+            mp_log("shared files: %s sent to player %d (%u bytes%s)", name, peer + 1, r->packed, packed ? ", packed" : "");
             free(r);
         }
         free(packed);

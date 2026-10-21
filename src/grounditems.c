@@ -549,7 +549,8 @@ static void refused(uint64_t id, int why)
     else hud_toast("Someone else is picking that up");
 }
 
-static int live(void) { return s_ok && s_active && tick() - s_lastTick <= 2; }
+/* drops are watched while paused too: they are shared once sharing resumes */
+static int live(void) { return s_ok && (s_active || s_paused) && tick() - s_lastTick <= 2; }
 
 /* ---------------------------------------------------------------- search spots
  * SearchItemMng (task made in GameSystems_Init; tick SearchItemMng_TickRollAndSpawnDailySpots +0x231E80)
@@ -671,7 +672,10 @@ static int spot_same(int i, uint32_t seed, uint16_t map, int32_t x, int32_t y)
 static int host_spot_claim(int p, uint32_t seed, uint16_t map, int32_t x, int32_t y)
 {
     int i, fr = -1;
-    if (seed != day_seed() || spot_taken(map, x, y)) return GIG_GONE;
+    /* another day's spot (a guest whose day change has not arrived yet): "try again", not "taken", which
+     * would note it taken for the guest's day and remove its item */
+    if (seed != day_seed()) return GIG_CLAIMED;
+    if (spot_taken(map, x, y)) return GIG_GONE;
     for (i = 0; i < SPOT_CLAIMS; i++) {
         if (s_spotClaim[i].used && tick() - s_spotClaim[i].at > CLAIM_TIMEOUT) s_spotClaim[i].used = 0;
         if (!s_spotClaim[i].used) { if (fr < 0) fr = i; continue; }
@@ -752,8 +756,8 @@ static void __fastcall pickup_hook(void *pl, void *target)
     if (s_active) __try { spot = is_spot_item(target); } __except (EXCEPTION_EXECUTE_HANDLER) { s_spotMng = NULL; spot = 0; }
     if (spot) { spot_press(pl, (uint8_t *)target); return; }
     if (!(c = copy_by_actor((uint8_t *)target))) { orig(pl, target); return; }
-    if (!s_active) { hud_toast("Reconnecting to the host - try again in a moment"); return; }   /* paused: no arbitration */
-    if (mp_is_host()) {
+    if (!s_active && !mp_is_host()) { hud_toast("Reconnecting to the host - try again in a moment"); return; }   /* paused: no arbitration */
+    if (mp_is_host()) {   /* also while paused: the host's table decides */
         uint64_t id = c->id;
         int r = host_claim(0, id);
         if (r == GIG_GRANTED) { orig(pl, target); finish_pickup(id, (uint8_t *)target); }
@@ -1131,8 +1135,11 @@ void grounditems_tick(int local_echo)
     active = mp_world_ready() && (local_echo || mp_session_running());
     if (!active) {
         if (s_active) { s_active = 0; s_paused = 1; s_pauseTicks = 0; }
-        /* the host shares with nobody now; a guest waits a moment (a resync) before its copies go */
-        if (s_paused && (mp_is_host() || local_echo || !mp_world_ready() || ++s_pauseTicks > PAUSE_MAX)) {
+        /* nobody shares this world for a moment (a guest's resync or lone night: its M_LOADED unsyncs it):
+         * wait before the table and the copies go. The host ended at once before, so after the only
+         * guest's resync its GIE_ALL found an empty table and dropped the copies of every host item,
+         * which stayed unshared on the host */
+        if (s_paused && (local_echo || !mp_world_ready() || ++s_pauseTicks > PAUSE_MAX)) {
             end_sharing(mp_world_ready());
             s_paused = 0;
             mp_log("ground items: sharing stopped");

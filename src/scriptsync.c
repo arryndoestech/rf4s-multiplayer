@@ -318,7 +318,8 @@ static void *exchange(int id, void *mine)
                 result = install(id, cached, csize);
                 note(id, csize, 1);
                 mp_log("scripts: %s - the host's (cached copy, %u bytes)", name, csize);
-            } else if (r->kind == FILE_DATA && ev.len >= (int)sizeof *r + (int)r->packed) {
+            } else if (r->kind == FILE_DATA && r->packed <= (uint32_t)(ev.len - (int)sizeof *r) && r->size <= (64u << 20)
+                       && (r->comp || r->size == r->packed)) {   /* raw data: the hash below reads size bytes of the message */
                 uint8_t *raw = r->comp ? xpress_unpack((const uint8_t *)(r + 1), r->packed, r->size) : NULL;
                 const uint8_t *p = r->comp ? raw : (const uint8_t *)(r + 1);
                 if (p && fnv64(p, r->size) == r->hash) {

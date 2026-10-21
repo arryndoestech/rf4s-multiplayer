@@ -176,6 +176,7 @@ static int      s_eventBad;
 
 /* ------------------------------------------------------------------ helpers */
 
+int mp_world_ready(void);   /* mp.c */
 static int guest_in_session(void) { return !mp_is_host() && mp_session_running(); }
 
 static uint8_t *map_tiles(void) { return RF4V(uint8_t *, RVA_g_currentMapTiles); }
@@ -993,7 +994,8 @@ static void tick_day(void)
         if (mp_is_host() && mp_session_running()) mp_host_day_advanced();
     }
     if (s_dayPending) {
-        if (!guest_in_session()) { s_dayPending = 0; refresh_schedules("session ended"); }
+        if (!mp_world_ready()) s_dayPending = 0;   /* no world to refresh (its next load builds them) */
+        else if (!guest_in_session()) { s_dayPending = 0; refresh_schedules("session ended"); }
         else if (mp_tick() - s_dayPendingSince > 1800) { s_dayPending = 0; refresh_schedules("no host snapshot in 30 s"); }
     }
 }
@@ -1052,6 +1054,7 @@ void world_reset(void)
     s_cropPending = s_objPending = s_regPending = s_recPending = 0;
     s_forageRespawn = 0;
     s_hostDayPending = 0;
+    s_dayPending = 0;   /* a world load builds the schedules itself; left set, tick_day refreshed them at the title */
     s_eventBad = 0;
     memset(s_resv, 0, sizeof s_resv);
     memset(s_pool, 0, sizeof s_pool);
