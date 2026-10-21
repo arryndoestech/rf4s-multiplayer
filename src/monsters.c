@@ -29,6 +29,7 @@
 #include "patch.h"
 #include "puppet.h"
 #include "monsters.h"
+#include "monspawn.h"
 #include "adaptdelay.h"
 
 /* pvp.c (export, see DESIGN.md section 7): the pair-handler callback. The callback returns
@@ -1428,7 +1429,8 @@ static void trk_update(void)
         uint8_t *a = slot_actor(gm, s);
         int id;
         if (!a || trk_any_of(a) >= 0 || mir_by_actor(a)) continue;
-        if (actor_gone(a) || !share_filter(a) || (s < 10 && !all && !gate_member(gm, a))) continue;
+        /* monspawn.c: a scene-spawned (event) monster it put into the kill list is shared too */
+        if (actor_gone(a) || !share_filter(a) || (s < 10 && !all && !gate_member(gm, a) && !monspawn_track(a))) continue;
         if ((id = trk_alloc(s)) >= 0) trk_begin(id, a, s, 0);
     }
     for (i = 0; i < MON_IDS; i++) trk_tick(i);
@@ -1537,6 +1539,7 @@ static void capture_and_send(int reliable)
         if (is_boss_id(i)) o->flags |= MSF_BOSS;
         else if (i >= MON_GATE_ID0) o->flags |= MSF_GATE;
         else if (gm) { int g = gate_id_of_member(gm, a); o->gate = (uint8_t)(g >= 0 ? g - MON_GATE_ID0 + 1 : 0); }
+        if (i < MON_GATE_ID0 && monspawn_track(a)) o->flags |= MSF_EVENT;   /* monspawn.c: a scene's monster */
         if (node && (AT(uint32_t, node, N_FLAGS) & 1)) o->flags |= MSF_HIDDEN;
         if (stats && AT(int32_t, stats, S_HP) <= 0) o->flags |= MSF_DYING;
         /* control 0x20 or status 0x20 (invulnerable: intro phases, defeat): Combat_ResolveHit would
@@ -2425,6 +2428,51 @@ static Mir *boss_bind(const MonState *s, uint32_t epoch)
     return m;
 }
 
+/* monspawn.c (MSF_EVENT): this PC's own copy of a scene-spawned monster of the streamed char (the same
+ * map scene ran here), the nearest one not yet bound; NULL in echo mode or when there is none */
+static uint8_t *event_candidate(const MonState *s)
+{
+    uint8_t *own[32], *best = NULL;
+    int64_t bd = 0;
+    int n = s_echo ? 0 : monspawn_own_event_monsters(own, 32), i;
+    for (i = 0; i < n; i++) {
+        uint8_t *a = own[i];
+        int64_t dx, dy, d;
+        if (AT(uint32_t, a, A_CHAR) != s->char_id || hp_of(a) <= 0 || trk_any_of(a) >= 0 || mir_by_actor(a) || actor_gone(a)) continue;
+        dx = ((int64_t)AT(int32_t, a, A_X) - s->x) >> 12;
+        dy = ((int64_t)AT(int32_t, a, A_Y) - s->y) >> 12;
+        d = dx * dx + dy * dy;
+        if (!best || d < bd) { best = a; bd = d; }
+    }
+    return best;
+}
+/* bind it in place as the mirror of id, as boss_bind does: its scene's later ops still find the actor
+ * under its event key, a KILL runs this PC's own defeat on it, and removal makes it real again */
+static Mir *event_bind(const MonState *s, uint32_t epoch, uint8_t *a)
+{
+    uint8_t *task = AT(uint8_t *, a, A_TASK), *ctx;
+    Mir *m;
+    if (!task || !(m = mir_free())) return NULL;
+    memset(m, 0, sizeof *m);
+    m->actor = a;
+    m->id = s->id;
+    m->gen = s->gen;
+    m->chr = s->char_id;
+    m->epoch = epoch;
+    m->born = s_tick;
+    m->bound = 1;
+    mir_save_orig(m);
+    ctx = AT(uint8_t *, a, A_AI_CTX);
+    m->scriptTask = ctx ? child_task(task, NULL, ctx) : NULL;
+    if (m->scriptTask) AT(void *, m->scriptTask, T_TICK) = (void *)mir_noop;
+    install_hooks(m);
+    memset(a + A_VEL, 0, 20);
+    if (s->id < 10) mir_enter_kill_list(m, s->id);
+    mp_log("monsters: own scene monster char %u bound to the authority's id %d (demoted in place%s)", s->char_id, s->id,
+           m->inKill ? ", in kill list" : "");
+    return m;
+}
+
 static int streamer_alive(int p);
 
 static void on_states(int from, const uint8_t *msg, int len)
@@ -2493,7 +2541,12 @@ static void on_states(int from, const uint8_t *msg, int len)
         }
         if (!m) {
             if (s->flags & MSF_DYING) continue;
-            if (!(m = mir_spawn(s, dx, epoch))) continue;
+            if (s->flags & MSF_EVENT) {           /* monspawn.c: a scene's monster; this PC's own copy takes it */
+                uint8_t *own = event_candidate(s);
+                if (own && mp_local_scene(1)) continue;   /* after this PC's scene: its ops still drive the actor */
+                if (own) m = event_bind(s, epoch, own);
+            }
+            if (!m && !(m = mir_spawn(s, dx, epoch))) continue;
         }
         r = &m->ring[m->ringPos++ % RING];
         r->stamp = stamp;
@@ -3373,6 +3426,7 @@ static void demote_all(int parked)
         m->parked = (uint8_t)parked;
         m->born = s_tick;
         if (t->boss) { boss_unwrap(a); m->boss = 1; m->bound = 1; }   /* this PC's own boss */
+        else if (monspawn_track(a)) m->bound = 1;   /* monspawn.c: own scene monster, its scene may address it */
         mir_save_orig(m);
         if (t->forcedNear) m->had40 = t->hadNearBit;
         if (is_gate_id(i)) {                      /* the gate keeps its slot; its wave logic stops */
@@ -4392,6 +4446,31 @@ int monsters_place_role(int *stream_from)
     int on = s_ok && !s_echo && mp_world_ready();
     if (stream_from) *stream_from = (on && s_role == ROLE_MIRROR) ? s_streamFrom : -1;
     return on ? s_role : ROLE_OFF;
+}
+
+/* monspawn.c, every tick on a mirror: a plain mirror of a scene's monster (MSF_EVENT) gives way to this
+ * PC's own copy once one exists and no scene runs here (this player walked into the trigger after the
+ * authority did), as an own boss takes a plain boss mirror's place in boss_mirror_tick */
+void monsters_event_tick(void)
+{
+    int i;
+    if (!s_ok || s_echo || s_role != ROLE_MIRROR || !field_ok() || mp_local_scene(1)) return;
+    for (i = 0; i < MAX_MIR; i++) {
+        Mir *m = &s_mir[i], *b;
+        const MonState *ns;
+        MonState st;
+        uint8_t *own;
+        uint32_t ep;
+        if (!m->actor || m->boss || m->bound || m->released || m->parked || !(ns = mir_newest(m))) continue;
+        if (!(ns->flags & MSF_EVENT) || (ns->flags & MSF_DYING) || !(own = event_candidate(ns))) continue;
+        st = *ns;
+        ep = m->epoch;
+        mir_remove(m, "own copy of the scene monster appeared");
+        if ((b = event_bind(&st, ep, own)) != NULL) {
+            RingEnt *r = &b->ring[b->ringPos++ % RING];
+            r->stamp = s_newest; r->have = 1; r->s = st; b->lastStamp = s_newest;
+        }
+    }
 }
 
 uint32_t monsters_place_key(void)

@@ -84,6 +84,7 @@ typedef struct { uint8_t id, gen, kind, a6, a7, pad[3]; int32_t value, dx, dy; }
 #define MSF_UNTOUCHABLE 0x10   /* control_flags 0x20 (Combat_ResolveHit would reject hits) */
 #define MSF_FRESH       0x20   /* spawned in the last 30 authority ticks: play the spawn puff */
 #define MSF_BOSS        0x40   /* a boss (id 12..15, actor flag 0x800) */
+#define MSF_EVENT       0x80   /* a monster a map scene spawned (monspawn.c): a mirror PC binds its own copy */
 
 /* MonHit.flags */
 #define MHF_PROJECTILE  0x01   /* the attack volume belonged to a spell/projectile (owner flag 0x100) */
@@ -385,6 +386,9 @@ int  monsters_boss_fight_state(void);
  * fading, no world, echo test), 1 = authority, 2 = mirror; *stream_from = the player index a mirror
  * follows (-1 otherwise). */
 int  monsters_place_role(int *stream_from);
+/* monspawn.c, every tick: on a mirror, a plain mirror of a scene's monster (MSF_EVENT) gives way to
+ * this PC's own copy (monspawn_own_event_monsters) once one exists and no scene runs here. */
+void monsters_event_tick(void);
 
 /* ---------------------------------------------------------------- needed from mp.c (existing) */
 int  mp_map_authority(void);    /* 1: no lower player index on this map (v2: only RF4MP_MON_FORCE_MIRROR uses it) */
