@@ -109,6 +109,7 @@ static const uint8_t k_gameFlagsOwn[832] = {
     [154] = 0xFE, [155] = 0xFF, [156] = 0xFF,                /* FLG_*_FES_PRESENT */
     [158] = 0xC0,                                            /* FLG_FES_GROUP_TALK_HERO, _HEROINE */
     [524] = 0x08,                                            /* zone-2 flag 99 */
+    [556] = 0xF3, [557] = 0x03,                              /* zone-2 flags 352, 353, 356..361 (worldobj: hold-down switches) */
 };
 
 static const ss_region_t g_state_regions[] = {
@@ -130,6 +131,14 @@ static const ss_region_t g_state_regions[] = {
      * at a town event's end. Shared, the other player's next map entry cleared it on the scene's PC
      * (its gate then spawned during the story fight), and one player's scene stopped the gates on
      * another player's map (2026-10-21). */
+     * Per PC: zone-2 flags 352, 353 and 356..361 (bytes 556 0xF3, 557 0x03; worldobj 2026-10-21): two areas use them
+     * as hold-down switch flags with opposite rest states. The Sechs Territory pillar zones (MOBJ 63 on
+     * L43, L45..L49, L51..L54, L59) SET them every frame while nobody stands inside, the Floating Empire
+     * floor switches (MOBJ 46 on E43/E46/E72/E75/E92) CLEAR them every frame while nobody stands on them
+     * (Object_TickInteractiveFlagSyncAndScriptTrigger +0x14CE30), and entering E42/E45/E71/E73/E76/E90
+     * clears 352/353/356/357. 354 and 355 are chest-opened flags (L48 / L49) and stay shared. Shared, a player in one area and a player in the other rewrote each other's bits
+     * every frame. Each PC on a room computes them from every player's touch (world.c section 5), so
+     * the doors, blocks and pillars they gate still agree there. */
     { "game_flags", 0xE9E4B0, 1, SS_BITS, 0, 0, 0, 1, 0, 16, 832, 1, 0, 832, 0, 0, k_gameFlagsOwn },
 
     /* ---- calendar / clock / weather ---- */

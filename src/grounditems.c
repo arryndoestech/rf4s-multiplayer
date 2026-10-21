@@ -827,6 +827,15 @@ static void *__fastcall floor_item_hook(void *parent, void *rec)
     return task;
 }
 
+/* barnsync.c: a barn produce item this PC just rolled (MonsterFarm_TickDailyProduceDrop +0x1E2500, an
+ * Item_SpawnVisualTask item kept in the farm manager +352): the roll runs on one PC only (the host
+ * arbitrates it), so the item is shared like a maze floor item once it rests. */
+void grounditems_share_item(void *itemActor)
+{
+    uint8_t *a = (uint8_t *)itemActor;
+    __try { if (a && live() && (AT(uint32_t, a, A_STATUS) & SF_ITEM)) watch_add(a); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
 /* The granted pickup runs only from the states the game's own press accepts. A search-spot item is
  * this PC's own item where the spawner put it (not necessarily on the resting tick). */
 static int pickup_gates(uint8_t *a, int spot)

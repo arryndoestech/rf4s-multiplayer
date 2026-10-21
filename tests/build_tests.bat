@@ -11,6 +11,7 @@ cl /nologo /W4 scenefight_test.c /I..\src /Fo..\build\ /Fe:..\build\scenefight_t
 cl /nologo /W4 requests_test.c /I..\src /Fo..\build\ /Fe:..\build\requests_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 events_test.c /I..\src /Fo..\build\ /Fe:..\build\events_test.exe user32.lib || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 relations_test.c /I..\src /Fo..\build\ /Fe:..\build\relations_test.exe || (echo BUILD FAILED & exit /b 1)
+cl /nologo /W4 worldobj_test.c /I..\src /Fo..\build\ /Fe:..\build\worldobj_test.exe || (echo BUILD FAILED & exit /b 1)
 echo BUILT
 set "FAILED="
 ..\build\sidecar_test.exe || set "FAILED=1"
@@ -21,5 +22,6 @@ set "FAILED="
 ..\build\requests_test.exe || set "FAILED=1"
 ..\build\events_test.exe || set "FAILED=1"
 ..\build\relations_test.exe || set "FAILED=1"
+..\build\worldobj_test.exe || set "FAILED=1"
 if defined FAILED (echo TESTS FAILED & exit /b 1)
 echo TESTS PASSED
