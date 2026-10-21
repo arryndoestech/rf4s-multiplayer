@@ -473,6 +473,21 @@ static void new_character_record(void)
     mp_log("new character: level 1, HP %d, RP %u", *(int32_t *)rec, *(uint16_t *)(rec + 8));
 }
 
+/* A brand-new guest's weapon: a Broadsword (item 328, rf3ItemList category 15, which
+ * EquipInv_GetSlotPtrByCategory +0x453A0 puts in equipment slot 1, header +72), made the way the game
+ * makes a fresh item record: Item_PackSlotFields(slot, id, level 0, amount 1) (+0x41C10; the call
+ * Game_NewGame_InitWorldData and Item_ApplyCraftLevelRecordToSlot use), which zeroes the 28 bytes
+ * and writes id | 1 << 11 at +0. Actor_ReapplyEquipmentAndRecomputeStats then equips it. */
+#define RVA_Item_PackSlotFields 0x41C10   /* (Save_Item_t *slot, u16 id, u8 level, u8 amount) */
+#define ITEM_BROADSWORD         328
+static void give_starting_weapon(uint8_t *rec)
+{
+    static const uint8_t head[] = { 0x48, 0x89, 0x7C, 0x24, 0x08, 0x33, 0xC0, 0x41, 0x0F, 0xB6, 0xF9, 0x48 };
+    if (memcmp(RF4(RVA_Item_PackSlotFields), head, sizeof head)) { mp_log("new character: Item_PackSlotFields differs; no starting weapon"); return; }
+    ((void (__fastcall *)(void *, uint16_t, uint8_t, uint8_t))RF4(RVA_Item_PackSlotFields))(rec, ITEM_BROADSWORD, 0, 1);
+    mp_log("new character: a Broadsword in the weapon slot");
+}
+
 static void apply_self(const GuestPayload *g)
 {
     uint8_t *actor = (uint8_t *)party()[0], *stats, *skills, *inner, *pe = item_page(0), *pb = item_page(1), *pr = item_page(2);
@@ -532,6 +547,7 @@ static void apply_self(const GuestPayload *g)
             RF4V(uint32_t, RVA_g_runeMedals) = 0;   /* not a copy of the host's: medals convert to shared gold */
             new_character_record();                  /* level 1 with no skills, not the host's character */
             if (skills) memset(skills, 0, 320);
+            give_starting_weapon(pe + PAGE_HDR + SLOT_SIZE * 1);   /* not the host's weapon either */
         }
     }
     ((PreTickFn)RF4(RVA_Actor_ReapplyEquipmentAndRecomputeStats))(actor);   /* models, quick-slots, stats */
@@ -679,6 +695,13 @@ static int guest_join(const char *folder)
         snprintf(s_joinFailed, sizeof s_joinFailed, "%s", res == NET_REJECTED ? (r.why[0] ? r.why : "the host refused")
                  : res == NET_FULL ? "the session is full" : "the host did not answer");
         if (res == NET_REJECTED && !strncmp(r.why, "different", 9)) version_show_refusal(r.why);
+        return 0;
+    }
+    if (r.you < 1 || r.you >= MAX_PEERS) {   /* the player index sizes every per-player table */
+        mp_log("the host's reply named player index %u; not joining", r.you);
+        joinwin_close();
+        net_shutdown();
+        strcpy(s_joinFailed, "the host's reply was not understood");
         return 0;
     }
     if (r.build != version_id()) {
@@ -881,12 +904,16 @@ static uint64_t __fastcall continue_just_init_hook(uint64_t region)
     return ((RegionFn)RF4(RVA_rf3BackupContinueJustInit))(region);
 }
 
+static int s_guestSynced;              /* (defined below with the shared world) */
 static void upload_self(int force)
 {
     static uint64_t lastHash;
     MsgPayload m;
     uint64_t h;
-    if (cfg.mode != MODE_GUEST || !s_peer[0].connected || !s_selfApplied || !capture_self(&m.p)) return;
+    /* only while synced: a guest playing another slot file (the host refused the sync, its character
+     * applied by the 300-frame fallback) would otherwise hand the host a character of another world,
+     * which the host saves into its slot's sidecar and gives back at the next join */
+    if (cfg.mode != MODE_GUEST || !s_peer[0].connected || !s_guestSynced || !s_selfApplied || !capture_self(&m.p)) return;
     h = fnv(0xCBF29CE484222325ull, &m.p, sizeof m.p);
     if (h == lastHash && !force) return;
     lastHash = h;
@@ -1441,8 +1468,10 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             MsgPayload *m = (MsgPayload *)msg;
             if (m->p.version != GUEST_PAYLOAD_VERSION) break;   /* M_PAYLOAD: the current version only */
             if (cfg.mode == MODE_HOST) {
-                GuestPayload *k = known_payload(s_peer[peer].guestId, 1);
-                if (k) *k = m->p;
+                GuestPayload *k;
+                if (!s_peer[peer].synced) { mp_log("player %d sent its character while not in this world; ignored", peer + 1); break; }
+                if ((k = known_payload(s_peer[peer].guestId, 1)) != NULL) *k = m->p;
+                else mp_log("player %d: no room for another guest's character (8 kept); not saved", peer + 1);
             } else if (m->guestId == cfg.guest_id) {
                 s_hostPayload = m->p;
                 s_haveHostPayload = 1;
@@ -1485,8 +1514,9 @@ static void handle_msg(int peer, uint8_t *msg, int len)
     case M_PVP_RESULT:
         if (len >= (int)(msg[0] == M_PVP_HIT ? sizeof(MsgPvpHit) : sizeof(MsgPvpResult))) {
             uint8_t from = cfg.mode == MODE_HOST ? (uint8_t)peer : msg[1], to = msg[2];
+            if (from >= MAX_PEERS || from == s_me) break;   /* the slot indexes puppet and pvp tables */
             if (to != s_me) {   /* host: pass it on */
-                if (cfg.mode == MODE_HOST && to < MAX_PEERS && s_peer[to].synced) { msg[1] = from; send_to(to, 1, msg, len); }
+                if (cfg.mode == MODE_HOST && to < MAX_PEERS && to != peer && s_peer[to].synced) { msg[1] = from; send_to(to, 1, msg, len); }
                 break;
             }
             if (msg[0] == M_PVP_HIT) pvp_apply_incoming(&((MsgPvpHit *)msg)->h, puppet_slot(from));
@@ -1497,6 +1527,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
         if (len >= 8) {
             int from = cfg.mode == MODE_HOST ? peer : msg[2], i;
             uint16_t room = *(uint16_t *)(msg + 4);
+            if (from >= MAX_PEERS || from == s_me) break;
             if (cfg.mode == MODE_HOST) {   /* relay to the other guests on that room */
                 msg[2] = (uint8_t)peer;
                 for (i = 1; i < MAX_PEERS; i++)
@@ -1509,6 +1540,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
         if (len >= 12) {
             int from = cfg.mode == MODE_HOST ? peer : msg[2], i;
             uint16_t room = *(uint16_t *)(msg + 4);
+            if (from >= MAX_PEERS || from == s_me) break;
             if (cfg.mode == MODE_HOST) {
                 msg[2] = (uint8_t)peer;
                 for (i = 1; i < MAX_PEERS; i++)
@@ -1679,6 +1711,9 @@ static NetEvent s_deferred[DEFER_MAX];
 static int      s_deferredN;
 void mp_defer_event(const NetEvent *ev)
 {
+    /* unreliable messages (vitals, positions) are stale by then, and over a 3-minute script wait they
+     * would fill the queue and push out the reliable ones that follow */
+    if (ev->type == NET_EV_MSG && !ev->reliable) { net_free(ev->data); return; }
     if (s_deferredN < DEFER_MAX) s_deferred[s_deferredN++] = *ev;
     else { net_free(ev->data); mp_log("network: deferred queue full; a message was dropped"); }
 }
@@ -1860,6 +1895,8 @@ static void scene_weather_tick(void)
     if (now) mp_log("scene here: weather kept local until it ends");
 }
 
+static void night_reset(void);
+
 /* Called every frame from the tick hook, before the game's tick. */
 static void session_frame(void)
 {
@@ -1884,6 +1921,10 @@ static void session_frame(void)
             puppet_world_unloading(); monsters_world_unloading(); companions_world_unloading(); npcs_world_unloading();
             locks_reset(); events_reset(); grounditems_reset();
             ss_reset(); world_reset();
+            night_reset();
+            /* host: the guests' characters belong to the world just left (saved with it or lost with
+             * it); kept, the next world's send_full handed them out as "newer than your sidecar" */
+            if (cfg.mode == MODE_HOST) memset(s_known, 0, sizeof s_known);
             s_guestSynced = 0;
             for (i = 0; i < MAX_PEERS; i++) s_peer[i].synced = 0;
         } else {
@@ -2019,6 +2060,20 @@ static int s_loneNight;
 static int s_morningPending;          /* host: night done, morning not sent yet */
 static uint32_t s_morningSince;
 static uint8_t s_inBedAtNight;        /* host: guests (bit = player index) that were in bed */
+
+/* The world went away (title, a host that left, Shift+F10 then the title): a night or morning still
+ * pending belongs to it. Left set, a guest kept s_inNight (every later M_DELTA dropped, PF_IN_BED stuck
+ * in its player state) and an M_FULL held for the old world would be applied to the next one. */
+static void night_reset(void)
+{
+    struct Held *h = s_held, *n;
+    for (; h; h = n) { n = h->next; free(h->msg); free(h); }
+    s_held = NULL; s_heldTail = &s_held;
+    if (s_inNight || s_morningPending || s_loneNight) mp_log("world unloaded: the night in progress was dropped");
+    s_inNight = s_nightDoneLocal = s_loneNight = s_morningPending = 0;
+    s_inBedAtNight = 0;
+    s_myFlags &= (uint8_t)~(PF_IN_BED | PF_NIGHT | PF_BED_GO);
+}
 
 void mp_night_begin(void)
 {
@@ -2245,7 +2300,8 @@ static void local_frame(void)
     GUARDED("locks", locks_tick());
     GUARDED("events", events_tick());
     if (ready && options_get(OPT_SHOW_PLAYERS)) puppet_local_echo(30, 32 << 12);
-    else puppet_world_unloading();   /* not monsters_world_unloading: it ran every frame here and dropped every mirror */
+    else if (ready) puppet_forget_peer(1);   /* show_players off: despawn the echo (puppet_world_unloading only unlinks it, leaving it standing) */
+    else puppet_world_unloading();           /* not monsters_world_unloading: it ran every frame here and dropped every mirror */
     companions_local_echo(ready && options_get(OPT_SHOW_PLAYERS), 30, 32 << 12);
     GUARDED("puppet", puppet_tick());
     GUARDED("companions", companions_tick());
@@ -2310,7 +2366,21 @@ static void __fastcall tick_hook(void *block)
         upload_and_drain();   /* a guest's character up to the moment it leaves */
         net_shutdown();
         s_netUp = 0;
-        puppet_world_unloading(); monsters_world_unloading(); companions_world_unloading(); npcs_world_unloading();
+        /* the world keeps running here: every other player goes as on a disconnect. The *_world_unloading
+         * calls only forget bodies the game's teardown is about to destroy; in a running world they left
+         * the puppets, companion puppets and monster mirrors standing frozen for good. */
+        {
+            int j;
+            for (j = 0; j < MAX_PEERS; j++) {
+                if (j == s_me) continue;
+                if (cfg.mode == MODE_HOST) companions_return_monsters(puppet_slot(j));   /* the barn monsters a guest had out */
+                puppet_forget_peer(puppet_slot(j));
+                companions_forget_peer(puppet_slot(j));
+                monsters_forget_player(j);   /* their mirrors adopt here at once */
+                npcs_forget_player(j);
+            }
+        }
+        puppet_world_unloading(); companions_world_unloading();   /* nothing left to forget; resets their state */
         locks_reset(); events_reset(); grounditems_session_end();
         {   int j; for (j = 0; j < MAX_PEERS; j++) hud_player_left(j); }
         hud_toast("You left the session");
