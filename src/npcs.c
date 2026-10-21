@@ -418,7 +418,7 @@ static int       s_cValid;
 /* receivers: one clock per claimant's cast stream */
 typedef struct { uint32_t newest, lastRx, since; int haveNewest, playValid; double play; AdaptDelay ad; uint64_t roster; int rosterValid; } CastClk;
 static CastClk   s_cc[4];
-static uint8_t   s_peerBusy[4];       /* PST_BUSY seen (the "in a cutscene" toast once per scene) */
+static uint32_t  s_peerBusy[4];       /* ticks PST_BUSY seen in a row (the "in a cutscene" toast once per scene) */
 static uint32_t  s_talkToastAt;
 /* villager unlocks (gate_tick) */
 static uint8_t   s_gateKey[NPC_CHARS];
@@ -2302,7 +2302,8 @@ static void cast_send(int role)
     send_room(0, buf, (int)(sizeof *h + sizeof *hd) + n * (int)sizeof(NpcState));
 }
 
-/* "Player N is in a cutscene", once per scene, for a player on this map (PST_BUSY = its mp_local_scene(0)) */
+/* "Player N is in a cutscene", once per scene that lasts a second (map-entry scenes that only set flags run a
+ * few frames), for a player on this map (PST_BUSY = its mp_local_scene(0)) */
 static void busy_toast_tick(void)
 {
     int p;
@@ -2312,8 +2313,8 @@ static void busy_toast_tick(void)
         slot = slot_of_player(p);
         if (slot >= 1 && slot <= PUPPET_MAX_PEERS && (f = puppet_flags(slot)) >= 0)
             busy = (f & PST_BUSY) && puppet_actor(slot) != NULL;
-        if (busy && !s_peerBusy[p]) hud_toastf("Player %d is in a cutscene", p + 1);
-        s_peerBusy[p] = (uint8_t)busy;
+        s_peerBusy[p] = busy ? s_peerBusy[p] + 1 : 0;
+        if (s_peerBusy[p] == 60) hud_toastf("Player %d is in a cutscene", p + 1);
     }
 }
 
