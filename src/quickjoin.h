@@ -23,3 +23,4 @@ int  quickjoin_install(void);                   /* patches the title's Story Mod
 int  quickjoin_at_title(void);                  /* title screen up, no transition, load or save running */
 int  quickjoin_reload_system(void);             /* re-read rf4_sys.sav into the system buffer (title only) */
 void quickjoin_tick(void);                      /* every frame: join once a waited-for host becomes ready */
+void quickjoin_cancel(void);                    /* forget a Story Mode press that waits (the join was given up) */

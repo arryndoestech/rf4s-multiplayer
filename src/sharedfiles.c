@@ -445,3 +445,36 @@ int sharedfiles_guest_same_list(const uint8_t *msg, int len)
         if (strncmp(e[i].name, s_ent[i].name, SHARE_NAME - 1) || e[i].size != s_ent[i].size || e[i].hash != s_ent[i].hash) return 0;
     return 1;
 }
+
+/* Joining from the title after the boot join failed (mp.c): the game's index was built from this PC's
+ * own Bundle, with none of the host's files in it. That is the host's world only when the host shares
+ * nothing, or when each file it lists is in this PC's own shared folders ([mp] share_folders, walked as
+ * the host walks its own) with the same size and hash. Files of this PC's that the host does not list
+ * stay in its index, as after a boot join (the known gap in DESIGN.md section 3). Nothing is written. */
+int sharedfiles_guest_own_match(const uint8_t *msg, int len)
+{
+    const MsgShareList *m = (const MsgShareList *)msg;
+    const ShareEntry *e = (const ShareEntry *)(m + 1);
+    char folders[512], *tok, *ctx = NULL, dir[MAX_PATH];
+    int i, j, ok = 1;
+    if (len < (int)sizeof *m || m->count > SHARE_MAX || len < (int)sizeof *m + m->count * (int)sizeof *e) return 0;
+    if (!m->count) return 1;
+    if (s_listed) return 0;                      /* the boot join's list is in the index: sharedfiles_guest_same_list */
+    clear_list();
+    snprintf(folders, sizeof folders, "%s", s_folders);
+    for (tok = strtok_s(folders, ";", &ctx); tok; tok = strtok_s(NULL, ";", &ctx)) {
+        while (*tok == ' ' || *tok == '\\' || *tok == '/') tok++;
+        if (!*tok) continue;
+        snprintf(dir, sizeof dir, "%s\\Bundle\\%s", s_game, tok);
+        walk(dir);
+    }
+    for (i = 0; i < m->count && ok; i++) {
+        for (j = 0; j < s_n; j++)
+            if (!strncmp(e[i].name, s_ent[j].name, SHARE_NAME - 1)) break;
+        ok = j < s_n && e[i].size == s_ent[j].size && e[i].hash == s_ent[j].hash;
+        if (!ok) mp_log("shared files: the host's %.63s is %s on this PC", e[i].name, j < s_n ? "another file" : "not");
+    }
+    if (ok) mp_log("shared files: the host's %d file%s are this PC's own", m->count, m->count > 1 ? "s" : "");
+    clear_list();
+    return ok;
+}
