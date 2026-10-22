@@ -248,7 +248,6 @@ static void test_reader(ApSession *s)
         { "", "'{' expected" },
         { "{\"format\":1,\"revision\":1", "'}' expected" },
         { "{\"format\":1}", "no revision" },
-        { "{\"revision\":1}", "no format" },
         { "{\"format\":2,\"revision\":1}", "format 2" },
         { "{\"format\":1,\"revision\":1,\"format\":1}", "duplicate key" },
         { "{\"format\":1,\"revision\":-1}", "negative number" },
@@ -319,11 +318,40 @@ static void test_reader(ApSession *s)
         CHECK(r.skipped == 1 && r.applied == 0);
         free(st.rec);
     }
+    /* the AP client's first build: no "format" (read as 1), "rva_fixup" as one object, every inject appended twice */
+    CHECK(parse_str("{\"revision\":2,\"options\":{},\"apworld_version\":\"0.4.0\",\"injects\":["
+                    "{\"name\":\"f\",\"rva\":\"0x4000\",\"reg\":\"rax\",\"pad\":0,\"code\":\"48A10000000000000000C3\",\"rva_fixup\":{\"at\":2,\"rva\":\"0x10\"}},"
+                    "{\"name\":\"f\",\"rva\":\"0x4000\",\"reg\":\"rax\",\"pad\":0,\"code\":\"48A10000000000000000C3\",\"rva_fixup\":{\"at\":2,\"rva\":\"0x10\"}},"
+                    "{\"name\":\"g\",\"rva\":\"0x5000\",\"reg\":\"rax\",\"pad\":0,\"code\":\"C3\",\"rva_fixup\":null}]}", s, why));
+    CHECK(s->no_format && s->format == 1 && s->ninject == 2 && s->dups == 1 && s->inject[0].nfix == 1 && s->inject[0].fix[0].at == 2 && s->inject[1].nfix == 0);
+    {
+        ApEnv e = env();
+        ApState st;
+        ApResult r;
+        memset(&st, 0, sizeof st);
+        memset(disk, 0x90, IMG); memcpy(mem, disk, IMG);
+        /* a cave whose address is not listed (the host's own) and a save-folder patch: both left out here */
+        CHECK(parse_str("{\"format\":1,\"revision\":1,\"injects\":["
+                        "{\"name\":\"u\",\"rva\":\"0x4000\",\"reg\":\"rax\",\"pad\":0,\"code\":\"48A13412F6F77F000000C3\"}],"
+                        "\"patches\":[{\"name\":\"Savemod_1\",\"rva\":\"0x254E0A\",\"bytes\":\"E9D001000090\",\"host_only\":false}]}", s, why));
+        ap_sync(&st, s, &e, &r);
+        CHECK(r.applied == 0 && r.skipped == 1 && r.host_only == 1 && mem[0x4000] == 0x90 && mem[0x254E0A] == 0x90);
+        /* a patch in the code section holding an absolute address: left out; outside the code section: applied */
+        e.code_lo = 0x1000; e.code_hi = 0x8000;
+        CHECK(parse_str("{\"format\":1,\"revision\":1,\"patches\":["
+                        "{\"name\":\"p\",\"rva\":\"0x6000\",\"bytes\":\"48BA0003F6F77F00000090\"},"
+                        "{\"name\":\"d\",\"rva\":\"0x9000\",\"bytes\":\"48BA0003F6F77F00000090\"}]}", s, why));
+        ap_sync(&st, s, &e, &r);
+        CHECK(r.applied == 1 && r.skipped == 1 && mem[0x6000] == 0x90 && mem[0x9000] == 0x48);
+        ap_sync(&st, NULL, &e, &r);
+        free(st.rec);
+    }
 }
 
 int main(void)
 {
     ApSession *s = (ApSession *)malloc(sizeof *s);
+    setvbuf(stdout, NULL, _IONBF, 0);   /* a crash still shows the checks before it */
     mem = (uint8_t *)malloc(IMG);
     disk = (uint8_t *)malloc(IMG);
     if (!s || !mem || !disk) return 1;

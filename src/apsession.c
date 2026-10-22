@@ -189,8 +189,9 @@ static void host_poll(void)
         for (i = 0; i < s->npatch; i++) if (!s->patch[i].host_only) s_npatch++;
         s_ninject = s->ninject;
     }
-    mp_log("Archipelago: session %s revision %u: %d patches (%d host only), %d caves%s", s->seed, s->revision, s->npatch,
-           s->npatch - s_npatch, s->ninject, s->bp1_moved ? ", bundlePatch1 moved" : "");
+    mp_log("Archipelago: session %s revision %u: %d patches (%d host only), %d caves%s%s; %d repeated entries dropped", s->seed,
+           s->revision, s->npatch, s->npatch - s_npatch, s->ninject, s->bp1_moved ? ", bundlePatch1 moved" : "",
+           s->no_format ? ", no \"format\" (read as 1)" : "", s->dups);
     set_status("Archipelago: revision %u for the guests (%d patches, %d caves)", s_rev, s_npatch, s_ninject);
     free(s);
     broadcast();
@@ -294,6 +295,17 @@ static void make_env(ApEnv *e)
     memset(e, 0, sizeof *e);
     e->base = (uint64_t)(uintptr_t)g_base;
     e->image_size = nt_headers()->OptionalHeader.SizeOfImage;
+    {   /* the code section: patches there are checked for the host's absolute addresses (ap_abs_unmarked) */
+        IMAGE_NT_HEADERS *nt = nt_headers();
+        IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+        int i;
+        for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
+            if (sec[i].Characteristics & IMAGE_SCN_CNT_CODE) {
+                e->code_lo = sec[i].VirtualAddress;
+                e->code_hi = sec[i].VirtualAddress + sec[i].Misc.VirtualSize;
+                break;
+            }
+    }
     e->read = env_read; e->write = env_write; e->pristine = env_pristine; e->owned = env_owned;
     e->cave_get = env_cave_get; e->cave_put = env_cave_put; e->flush = env_flush; e->log = env_log;
 }

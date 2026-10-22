@@ -51,7 +51,7 @@ typedef struct {
     ApFixup  fix[AP_MAX_FIXUPS];
 } ApInject;
 typedef struct {
-    int      format, bp1_moved, npatch, ninject, dups;
+    int      format, bp1_moved, npatch, ninject, dups, no_format;   /* no_format: "format" was missing, read as 1 */
     uint32_t revision, blob_len;
     char     seed[AP_SEED];
     ApPatch  patch[AP_MAX_PATCHES];
@@ -364,8 +364,17 @@ static int ap_inject_field(ApRd *r, const char *k, void *vctx, uint32_t *seen)
         j->code_len = (uint16_t)n;
         return 1;
     }
-    if (!strcmp(k, "rva_fixups")) {
-        if (!ap_once(r, seen, 5) || !ap_expect(r, '[')) return 0;
+    if (!strcmp(k, "rva_fixups") || !strcmp(k, "rva_fixup")) {   /* "rva_fixup": the AP client's first build */
+        if (!ap_once(r, seen, 5)) return 0;
+        if (ap_peek(r) == 'n') return ap_word(r, "null");   /* no fixups */
+        if (ap_peek(r) == '{') {   /* one fixup as a bare object */
+            ApFixup f;
+            f.at = f.rva = 0xFFFFFFFFu;
+            if (!ap_object(r, ap_fixup_field, &f, 4)) return 0;
+            j->fix[j->nfix++] = f;
+            return 1;
+        }
+        if (!ap_expect(r, '[')) return 0;
         if (ap_peek(r) == ']') { r->p++; return 1; }
         for (;;) {
             ApFixup f;
@@ -456,7 +465,7 @@ static int ap_parse(const char *text, size_t len, ApSession *s, char *why, int w
     if (len >= 3 && (uint8_t)text[0] == 0xEF && (uint8_t)text[1] == 0xBB && (uint8_t)text[2] == 0xBF) r.p += 3;
     if (!ap_object(&r, ap_top_field, s, 1)) return 0;
     if (ap_peek(&r) != -1) return ap_fail(&r, "text after the object");
-    if (s->format < 0) return ap_fail(&r, "no format");
+    if (s->format < 0) { s->format = AP_FORMAT; s->no_format = 1; }   /* the AP client's first build wrote no "format" */
     if (s->format != AP_FORMAT) { snprintf(why, whyN, "format %d (this build reads format %d)", s->format, AP_FORMAT); return 0; }
     if (s->revision == 0xFFFFFFFFu) return ap_fail(&r, "no revision");
     /* identical repeats of a patch are dropped; any other overlap rejects the file */
@@ -482,6 +491,13 @@ static int ap_parse(const char *text, size_t len, ApSession *s, char *why, int w
         for (m = 0; m < i; m++) {
             ApInject *b = &s->inject[m];
             if (a->rva < b->rva + (uint32_t)ap_site_len(b->reg, b->pad) && b->rva < a->rva + al) {
+                if (a->rva == b->rva && a->reg == b->reg && a->pad == b->pad && a->code_len == b->code_len
+                    && a->nfix == b->nfix && !memcmp(a->fix, b->fix, sizeof a->fix[0] * (size_t)a->nfix)
+                    && !memcmp(s->blob + a->code, s->blob + b->code, a->code_len)) {
+                    memmove(a, a + 1, (size_t)(s->ninject - i - 1) * sizeof *a);
+                    s->ninject--; s->dups++; i--;
+                    goto next_inject;
+                }
                 snprintf(why, whyN, "injects \"%s\" and \"%s\" overlap", b->name, a->name);
                 return 0;
             }
@@ -493,6 +509,7 @@ static int ap_parse(const char *text, size_t len, ApSession *s, char *why, int w
                 return 0;
             }
         }
+    next_inject:;
     }
     return 1;
 }
@@ -505,6 +522,7 @@ typedef struct {
     void     *ctx;
     uint64_t  base;                                     /* the image base (rva_fixups add it) */
     uint32_t  image_size;
+    uint32_t  code_lo, code_hi;                         /* RF4S.exe's code section (rvas); 0, 0 = not known */
     int     (*read)(void *ctx, uint32_t rva, uint8_t *buf, int n);
     int     (*write)(void *ctx, uint32_t rva, const uint8_t *buf, int n);
     int     (*pristine)(void *ctx, uint32_t rva, uint8_t *buf, int n);
@@ -594,12 +612,53 @@ static ApRec *ap_add(ApState *st)
 
 static int ap_in_image(const ApEnv *env, uint32_t rva, uint32_t n) { return rva >= 0x1000 && n <= env->image_size && rva <= env->image_size - n; }
 
+/* MageEngine_GetStoragePath (+0x254D90 .. +0x255041): the save folder. The AP client's save-folder patches
+ * (Savemod_1 / Savemod_2) point it at a string in the host's own memory; on a guest they would make the
+ * game read a foreign address. Never applied here, whatever "host_only" says. */
+#define AP_RVA_STORAGEPATH     0x254D90u
+#define AP_RVA_STORAGEPATH_END 0x255041u
+
+/* An 8-byte absolute address in x64 code that the file does not mark: "mov r64, imm64" (48/49 B8..BF) or
+ * "mov rax, [moffs64]" / "mov [moffs64], rax" (48 A1 / 48 A3) whose operand is not a fixup and could be a
+ * user-mode address (0x10000 .. 0x7FFFFFFFFFFF; fiersome_sun's mov rax, 0xFFFEFEFEFEFEFF80 is a constant).
+ * Such an address is the host's (its image base or its own memory), so the code must not run here.
+ * 1 = found (*at = its offset). */
+static int ap_abs_unmarked(const uint8_t *b, int n, const ApFixup *fix, int nfix, int *at)
+{
+    int i, k;
+    for (i = 0; i + 10 <= n; i++) {
+        int op = (b[i] == 0x48 || b[i] == 0x49) && b[i + 1] >= 0xB8 && b[i + 1] <= 0xBF;
+        int mo = b[i] == 0x48 && (b[i + 1] == 0xA1 || b[i + 1] == 0xA3);
+        uint64_t v = 0;
+        if (!op && !mo) continue;
+        for (k = 7; k >= 0; k--) v = v << 8 | b[i + 2 + k];
+        if (v < 0x10000 || v > 0x00007FFFFFFFFFFFull) continue;
+        for (k = 0; k < nfix; k++) if (fix[k].at == (uint32_t)(i + 2)) break;
+        if (k < nfix) continue;
+        *at = i + 2;
+        return 1;
+    }
+    return 0;
+}
+
 static void ap_apply_patch(ApState *st, const ApSession *s, const ApPatch *p, const ApEnv *env, ApResult *res)
 {
     uint8_t cur[AP_MAX_PATCH], exp[AP_MAX_PATCH];
     const uint8_t *want = s->blob + p->bytes;
     ApRec *r;
+    int at;
     if (p->host_only) { res->host_only++; return; }
+    if (p->rva < AP_RVA_STORAGEPATH_END && AP_RVA_STORAGEPATH < p->rva + p->len) {
+        ap_logf(env, "Archipelago: patch %s at +%X changes the save folder (the host's own); left out here", p->name, p->rva);
+        res->host_only++;
+        return;
+    }
+    if (env->code_hi && p->rva < env->code_hi && env->code_lo < p->rva + p->len
+        && ap_abs_unmarked(s->blob + p->bytes, p->len, NULL, 0, &at)) {
+        ap_logf(env, "Archipelago: patch %s at +%X holds an absolute address (byte %d) of the host's game; skipped", p->name, p->rva, at);
+        res->skipped++;
+        return;
+    }
     if (!ap_in_image(env, p->rva, p->len)) { ap_logf(env, "Archipelago: patch %s at +%X is outside the game image; skipped", p->name, p->rva); res->skipped++; return; }
     if (!env->read(env->ctx, p->rva, cur, p->len)) { ap_logf(env, "Archipelago: patch %s at +%X is not readable; skipped", p->name, p->rva); res->skipped++; return; }
     if (!memcmp(cur, want, p->len)) { res->already++; return; }   /* the same bytes are there (e.g. the mod's own Return to Title fix) */
@@ -636,8 +695,13 @@ static void ap_apply_patch(ApState *st, const ApSession *s, const ApPatch *p, co
 static void ap_apply_inject(ApState *st, const ApSession *s, const ApInject *j, const ApEnv *env, ApResult *res)
 {
     uint8_t cur[16 + AP_MAX_PAD], exp[16 + AP_MAX_PAD], site[16 + AP_MAX_PAD], *cave;
-    int len = ap_site_len(j->reg, j->pad), i;
+    int len = ap_site_len(j->reg, j->pad), i, at;
     ApRec *r;
+    if (ap_abs_unmarked(s->blob + j->code, j->code_len, j->fix, j->nfix, &at)) {
+        ap_logf(env, "Archipelago: inject %s: its code holds an address (byte %d) not listed in rva_fixups; skipped", j->name, at);
+        res->skipped++;
+        return;
+    }
     if (!ap_in_image(env, j->rva, (uint32_t)len)) { ap_logf(env, "Archipelago: inject %s at +%X is outside the game image; skipped", j->name, j->rva); res->skipped++; return; }
     for (i = 0; i < j->nfix; i++)
         if (j->fix[i].rva >= env->image_size) { ap_logf(env, "Archipelago: inject %s: a fixup points outside the game image; skipped", j->name); res->skipped++; return; }
