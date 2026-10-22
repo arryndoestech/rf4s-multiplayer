@@ -16,6 +16,8 @@ enum {
     OPT_SHOW_STATUS,       /* this PC: the connection status line in the lower left (hud.cpp) */
     OPT_SOLID_PLAYERS,     /* session: the other players' puppets are solid: they push this PC's player (pvp.c) */
     OPT_THROW_ITEMS,       /* session: items thrown at another player reach it (food, medicine...), friendly fire or not (pvp.c) */
+    /* stats (session stats): */
+    OPT_SHOW_SESSION_STATS, /* this PC: the session stats window pops up when a session ends here (stats.c, overlay.cpp) */
     OPT_COUNT
 };
 

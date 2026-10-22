@@ -14,6 +14,7 @@
 #include "apsession.h"
 #include "fault.h"
 #include "desync.h"
+#include "stats.h"
 
 void mp_log(const char *fmt, ...);
 int  mp_player_row(int i, char *buf, int n);
@@ -102,6 +103,7 @@ static void gather(SrFacts *f)
         f->ds_busy = st.busy; f->ds_extra = st.extra_mismatches;
     }
     if (!apsession_status(f->archipelago, sizeof f->archipelago)) f->archipelago[0] = 0;
+    stats_format_lines(f->stats, sizeof f->stats, s_t0);   /* this record's session stats (stats.c) */
     n = mp_fault_count();
     for (i = 0; i < n; i++) {
         char line[SR_LINE];

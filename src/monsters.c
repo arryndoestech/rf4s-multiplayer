@@ -34,6 +34,7 @@
 #include "bossform.h"
 #include "charmodel.h"
 #include "adaptdelay.h"
+#include "stats.h"
 
 /* pvp.c (export, see DESIGN.md section 7): the pair-handler callback. The callback returns
  * 0 = not mine (pvp.c calls the original handler), 1 = handled and counted (return 0 to the game:
@@ -865,6 +866,9 @@ static void send_event_ex(int id, uint8_t gen, uint16_t chr, int killer, int32_t
     mp_log("monsters: %s id %d gen %u (char %u, killer %d%s%s%s)", kind == ME_KILL ? "KILL" : "DESPAWN",
            id, gen, chr, killer == MON_NOBODY ? -1 : killer, (flags & MEF_STORY) ? ", story defeat" : "",
            (flags & MEF_CHAIN) ? ", chain defeat" : "", (flags & MEF_FORCED) ? ", test key" : "");
+    /* stats.c: a kill by this PC's party on a monster simulated here (not a gate, not the test key) */
+    if (kind == ME_KILL && killer == me_player() && !s_echo && !(flags & MEF_FORCED) && (id < 10 || id >= MON_BOSS_ID0))
+        stats_on_defeat(id >= MON_BOSS_ID0);
 }
 static void send_event_raw(int id, uint8_t gen, uint16_t chr, int killer, int32_t x, int32_t y, uint8_t kind)
 {
@@ -1387,7 +1391,11 @@ static void trk_tick(int id)
         t->killSent = 1;
         return;
     }
-    t->hp = hp_of(t->actor);
+    {   /* stats.c: HP this PC's party took off it since the last tick (a remote player's hit points +288 at its puppet) */
+        int32_t hp1 = hp_of(t->actor);
+        if (hp1 < t->hp && t->hp > 0 && !s_echo && killer_of(t->actor) == me_player()) stats_on_damage_dealt(t->hp - (hp1 > 0 ? hp1 : 0));
+        t->hp = hp1;
+    }
     {   /* v10: the form the authority shows (bossform.h): actor +0x08 once no form-change cinematic holds
          * stats +172 bit 0x100 (ScriptedAction11 +0x8F3F0 swaps the model at its end), so states, KILL and
          * the mirrors' model change follow the model the players see */
@@ -2485,6 +2493,7 @@ static void mir_kill(Mir *m, int killer)
     uint8_t *a = m->actor, *stats = AT(uint8_t *, a, A_STATS);
     int reward = !s_killerOnly || killer == me_player();
     if (m->released) return;
+    if (killer == me_player() && !s_echo && (m->id < 10 || m->id >= MON_BOSS_ID0)) stats_on_defeat(m->boss);   /* stats.c: the authority credits my party */
     drop_carrier(a);
     if (m->boss && s_okBoss) { mir_kill_boss(m, killer); return; }
     m->released = 1;
@@ -2782,6 +2791,7 @@ static void on_result(const uint8_t *msg, int len)
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
         mp_log("monsters: my hit on id %d inflicted conditions %02X: status-skill XP", r->id, r->procs);
     }
+    if ((r->flags & MRF_APPLIED) && r->damage > 0 && !s_echo) stats_on_damage_dealt(r->damage);   /* stats.c: my hit on a remote monster */
     if (!(r->flags & MRF_APPLIED) || r->damage <= 0 || !field_ok()) return;
     m = mir_live(r->id);
     if (!m) {   /* killed meanwhile: the actor may still be fading */

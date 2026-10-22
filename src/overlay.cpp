@@ -40,6 +40,7 @@ extern "C" {
 #include "charmodel.h"
 #include "fault.h"
 #include "bugreport.h"
+#include "stats.h"
 void mp_log(const char *fmt, ...);
 void *mp_hook_import(const char *dll, const char *func, void *dest);
 void mp_on_quit(void);                         /* the game is closing: leave the session now */
@@ -493,6 +494,67 @@ static void draw_report_tab(void)
     if (line[0]) { overlay_note_text(line); ImGui::PushTextWrapPos(fs * 28); ImGui::TextDisabled("%s", line); ImGui::PopTextWrapPos(); }
 }
 
+/* ------------------------------------------------------------------ session stats (stats.c) */
+/* The "Session stats" window: one column per player of the session (this one or the last), one row per
+ * counter. Opened by the F9 panel's button (beside the panel), or by itself when a session ends here with
+ * "Show session stats when a session ends" on (stats_take_popup): then alone, with the panel's input
+ * (mouse cursor, the game's keys held back) until Close / Escape / F9. */
+static volatile LONG s_stats;       /* the window is shown (needs s_open: the input) */
+static volatile LONG s_statsOnly;   /* opened by itself: the panel is not drawn */
+
+static void stats_close(void)
+{
+    if (s_statsOnly) s_open = 0;
+    s_stats = 0;
+    s_statsOnly = 0;
+}
+
+static void draw_stats_window(void)
+{
+    ImGuiIO &io = ImGui::GetIO();
+    char buf[96];
+    int idx[4], n, i, k;
+    bool open = true;
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowBgAlpha(0.92f);
+    if (s_statsOnly) ImGui::SetNextWindowFocus();
+    if (!ImGui::Begin("Session stats", &open, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
+        ImGui::End();
+        if (!open) stats_close();
+        return;
+    }
+    if (!stats_have()) ImGui::TextDisabled("No session yet: the numbers start when you host or join.");
+    else {
+        ImGui::TextDisabled(stats_running() ? "This session so far (each player's own numbers, sent every few seconds)."
+                                            : "The last session (each player's own numbers).");
+        n = stats_columns(idx);
+        if (n > 0 && ImGui::BeginTable("##stats", n + 1, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit)) {
+            ImGui::TableSetupColumn("");
+            for (i = 0; i < n; i++) {
+                stats_header(idx[i], buf, sizeof buf);
+                overlay_note_text(buf);
+                ImGui::TableSetupColumn(buf);
+            }
+            ImGui::TableHeadersRow();
+            for (k = 0; k < stats_rows(); k++) {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::TextUnformatted(stats_label(k));
+                for (i = 0; i < n; i++) {
+                    ImGui::TableSetColumnIndex(i + 1);
+                    stats_cell(idx[i], k, buf, sizeof buf);
+                    ImGui::TextUnformatted(buf);
+                }
+            }
+            ImGui::EndTable();
+        }
+        ImGui::TextDisabled("\"-\": no numbers from that player yet (an older mod version sends none).");
+    }
+    if (ImGui::Button("Close") || (s_statsOnly && ImGui::IsKeyPressed(ImGuiKey_Escape))) open = false;
+    ImGui::End();
+    if (!open) stats_close();
+}
+
 static void draw_panel(void)
 {
     ImGuiIO &io = ImGui::GetIO();
@@ -516,6 +578,8 @@ static void draw_panel(void)
     if (apsession_status(line, sizeof line)) ImGui::TextDisabled("%s", line);
     for (i = 0; i < 4; i++) if (mp_player_row(i, line, sizeof line)) { overlay_note_text(line); ImGui::BulletText("%s", line); }
     if (events_busy_text(line, sizeof line)) ImGui::TextDisabled("%s", line);
+    if (ImGui::Button("Session stats")) { s_stats = 1; s_statsOnly = 0; }   /* stats.c: the table beside the panel */
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Monsters defeated, items shipped, fish caught... for every player of this session (or the last one).");
     if (mp_fault_header(line, sizeof line)) {   /* what switched itself off (mp.c fault guards), and why */
         int k, n = mp_fault_count();
         ImGui::Spacing();
@@ -608,8 +672,15 @@ static void swap_hook(void *window)
 {
     /* the panel, or the HUD (name tags, player list, toasts; hud.cpp). hud_wants_frame() is a few
      * memory reads, so with nothing to show the hook still does nothing but call the original. */
-    int panel = s_open != 0, chat, input, fresh;
-    bugreport_frame();   /* Ctrl+F12 and the screenshot: the game image, before the overlay draws */
+    int panel, chat, input, fresh;
+    bugreport_frame();
+    if (!s_open) { s_stats = 0; s_statsOnly = 0; }   /* the session stats window lives on the panel's input */
+    if (s_origSwap && !s_failed && stats_take_popup()) {   /* a session ended here with the option on (stats.c) */
+        if (s_chat == 1) chat_close();
+        if (!s_open) { s_open = 1; s_statsOnly = 1; }
+        s_stats = 1;
+    }
+    panel = s_open != 0;   /* Ctrl+F12 and the screenshot: the game image, before the overlay draws */
     if (s_chat == 2) {   /* closed: keep the keyboard until Enter, Escape and T are up for a few frames */
         int down = (GetAsyncKeyState(VK_RETURN) | GetAsyncKeyState(VK_ESCAPE) | GetAsyncKeyState('T')) & 0x8000;
         s_chatUp = down ? 0 : s_chatUp + 1;
@@ -643,7 +714,8 @@ static void swap_hook(void *window)
         ImGui::NewFrame();
         hud_draw();                              /* background draw list: under the panel */
         if (chat) draw_chat_box();
-        if (panel) draw_panel();
+        if (panel && !s_statsOnly) draw_panel();
+        if (panel && s_stats) draw_stats_window();
 
         ImGui::Render();
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
@@ -712,6 +784,7 @@ extern "C" void overlay_install(void)
 extern "C" void overlay_toggle(void)
 {
     if (!s_origSwap || s_failed) return;
+    if (s_statsOnly) { stats_close(); return; }   /* F9 over the session stats window alone: closes it */
     s_open = !s_open;
     if (s_open && s_chat == 1) chat_close();   /* the panel takes over (its "Chat" tab has a line too) */
 }
