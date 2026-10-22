@@ -88,6 +88,15 @@ static uint64_t __fastcall bed_op_hook(void *ctx, void *vm)
     arg = op_arg((uint8_t *)vm);
     kind = ctx ? sleep_hold_kind(arg, ((uint8_t *)ctx)[SCENE_STATE_BYTE] != 0, mp_others_present(), events_bed_scene(vm))
                : SLEEP_RUN;
+    if (kind != SLEEP_RUN && mp_bed_night_passed()) {
+        /* daybugs: the host's morning came while this player lay in bed: the night has passed for it too. The op is
+         * done (a bed goes on to its morning greeting, a scene to its next statement); sleeping now would add a day */
+        s_waiting = 0;
+        mp_set_in_bed(0);
+        mp_log("frame %u: the host's morning came while in bed; no second night here", mp_tick());
+        hud_toast("The night passed while you were in bed");
+        return 0;
+    }
     if (kind != SLEEP_RUN) {
         int cancel = kind == SLEEP_WAIT_CANCEL && (*(uint32_t *)((uint8_t *)RF4(RVA_PadBlock) + PAD_HELD_LO) & BTN_CANCEL) != 0;
         if (!s_waiting) {
@@ -134,6 +143,14 @@ static uint64_t __fastcall bed_op_hook(void *ctx, void *vm)
 static uint64_t __fastcall sleep_hook(uint64_t a, uint64_t b, uint64_t c, uint64_t d)
 {
     uint64_t r;
+    if (mp_bed_night_passed()) {
+        /* daybugs: a bed sequence that began before the host's morning reached its night after it (the morning did
+         * not wait for this guest): the clock is already the morning, Player_SleepInBed would make it the next day.
+         * The sequence goes on to its wake-up without a night */
+        mp_set_in_bed(0);
+        mp_log("frame %u: the host's morning is already here; this bed's night is skipped", mp_tick());
+        return 0;
+    }
     mp_night_begin();
     r = ((SleepFn)RF4(RVA_Player_SleepInBed))(a, b, c, d);
     mp_night_end();
@@ -153,6 +170,7 @@ void sleep_tick(void)
 {
     if (s_installed && s_waiting && mp_tick() - s_lastCall > 30) stop_waiting("bed scene ended");
     if (s_installed && s_after.vm && mp_tick() - s_lastCall > 30) s_after.vm = NULL;   /* that scene went away */
+    if (s_installed && sleep_bed_idle(s_waiting, s_after.vm != NULL, mp_tick() - s_lastCall)) mp_bed_idle();
 }
 
 void sleep_install(void)

@@ -319,6 +319,19 @@ static void test_sleep_rule(void)
     CHECK(sleep_hold_kind(1, 0, 1, 0) == SLEEP_WAIT_CANCEL, "sleep: a cinematic sleep keeps its cancel");
     CHECK(sleep_hold_kind(0, 0, 0, 0) == SLEEP_RUN && sleep_hold_kind(1, 0, 0, 1) == SLEEP_RUN, "sleep: alone: at once");
     CHECK(sleep_hold_kind(1, 1, 1, 1) == SLEEP_RUN, "sleep: a sequence already started runs on");
+    /* daybugs: the bed flags go down once the bed is left (a lone night left PF_IN_BED up: the host's next bed
+     * counted that player as in bed and did not wait for anyone) */
+    CHECK(!sleep_bed_idle(1, 0, 1000), "sleep: waiting in bed keeps the flag");
+    CHECK(!sleep_bed_idle(0, 0, 5), "sleep: the bed sequence (op called every frame) keeps the flag");
+    CHECK(!sleep_bed_idle(0, 1, 1000), "sleep: a scene held for the host's morning keeps the flag");
+    CHECK(sleep_bed_idle(0, 0, SLEEP_IDLE_FRAMES + 1), "sleep: no bed op for half a second: the flags go down");
+    /* daybugs: one night = one day. A guest whose bed began before the host's morning (night count 7) and reached
+     * its night after it (count 8) has slept: its own night would move the morning clock to the next day */
+    CHECK(sleep_night_passed(1, 1, 7, 8, 0), "sleep: the host's morning came while in bed: no second night");
+    CHECK(!sleep_night_passed(1, 1, 7, 7, 0), "sleep: the morning has not come yet: the night runs");
+    CHECK(!sleep_night_passed(1, 1, 7, 8, 1), "sleep: inside this PC's own night: nothing to skip");
+    CHECK(!sleep_night_passed(1, 0, 7, 8, 0), "sleep: not in bed (a new bed arms with the current count)");
+    CHECK(!sleep_night_passed(0, 1, 7, 8, 0), "sleep: the host's own nights are the world's");
 }
 
 /* a request's turn-in (op 525 / 458) is told from its offer (op 530); the active-request bit is g_npcQuestFlags +6 bit 1 */

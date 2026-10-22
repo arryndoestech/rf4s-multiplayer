@@ -1108,6 +1108,8 @@ static void __fastcall sys_save_hook(void *task, uint64_t region)
 static uint8_t *s_scratch;             /* region-delta / snapshot buffer */
 #define SCRATCH_BYTES (1 << 20)
 static uint32_t s_night;               /* nights passed this session (tags full snapshots) */
+static int      s_bedArmed;            /* daybugs: PF_IN_BED was raised by a bed here ... */
+static uint32_t s_bedNight;            /* ... while the host's night count was this */
 static int      s_inNight;             /* local night running, or waiting for the host's result */
 static int      s_nightDoneLocal;
 static int      s_guestSynced;         /* guest: playing the host's world with its snapshot applied */
@@ -1120,6 +1122,8 @@ static int s_applyingFull;
 /* guest: the resync after a lone night is on its way (sceneresults): its full also replaces this PC's
  * clock, which the night moved to the next morning and a scene may have moved on (SkipToTime) */
 static int s_loneResync;
+/* host (daybugs): the guests' messages held through the night are being applied (host_morning) */
+static int s_applyingHeld;
 
 /* The clock region (calendar work +4..+23: minute, hour, day, season, year; the later time wins).
  * A full snapshot copies it as is: the world arrives with it. A delta never jumps the clock across an
@@ -1142,6 +1146,14 @@ static int clock_write_hook(void *ctx, int region, uint32_t off, void *dst, cons
          * (the day's work) included; world.c then sends the new day to everyone. */
         uint32_t t[6];
         if (cfg.mode != MODE_HOST) return 0;
+        if (s_applyingHeld) {
+            /* daybugs: a guest's update held through the host's night carries the clock it had then; a later day
+             * in it (a night of its own) applied on top of the host's own morning advanced the world twice for
+             * one night. The morning's date is the host's. */
+            mp_log("clock: a held guest update's day (%u-%u-%u %u:%02u) ignored: the morning is the host's",
+                   want[4], want[3], want[2] + 1, want[1], want[0]);
+            return 1;
+        }
         t[0] = 0; memcpy(t + 1, want, sizeof want);
         ((void (__fastcall *)(uint32_t *))RF4(RVA_Calendar_SetAbsoluteDateTimeAndAdvance))(t);
         mp_log("clock: a guest's later day reached the host (%u-%u-%u %u:%02u)", want[4], want[3], want[2] + 1, want[1], want[0]);
@@ -1809,7 +1821,10 @@ static void handle_msg(int peer, uint8_t *msg, int len)
                  * next collect (the host's day change, a resync, the resync after a lone night) */
                 const ss_stats *st = ss_get_stats();
                 uint32_t kept = st ? st->kept : 0;
-                if (s_loneResync) ss_region_agree(ss_region_index("clock"));
+                /* daybugs: the clock is never kept over a full (as before sceneresults: a full's clock is copied
+                 * raw). Kept, a guest whose own night or a scene had moved it to a later day sent that day back
+                 * and the host ran a second day for one night; only the lone night's resync agreed it before */
+                ss_region_agree(ss_region_index("clock"));
                 ss_apply_full_keep_local(msg + sizeof *m, len - (int)sizeof *m);
                 if (st && st->kept != kept) mp_log("world: %u change(s) of yours kept over the host's snapshot", st->kept - kept);
             }
@@ -1820,8 +1835,12 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             ship_pending_bin();
             s_night = m->night;
             s_guestSynced = 1;
-            if (s_inNight) { s_inNight = 0; s_nightDoneLocal = 0; s_myFlags &= (uint8_t)~(PF_IN_BED | PF_NIGHT); mp_log("night %u: the host's morning applied", s_night); }
-            else mp_log("synced with the host's world (night %u)", s_night);
+            if (s_inNight) { s_inNight = 0; s_nightDoneLocal = 0; s_myFlags &= (uint8_t)~(PF_IN_BED | PF_NIGHT); s_bedArmed = 0; mp_log("night %u: the host's morning applied", s_night); }
+            else {
+                s_myFlags &= (uint8_t)~PF_NIGHT;   /* PF_IN_BED: sleep.c while its bed is still waiting (mp_bed_night_passed) */
+                mp_log("synced with the host's world (night %u)%s", s_night,
+                       s_bedArmed && s_night != s_bedNight ? "; the night passed while you were in bed" : "");
+            }
         }
         break;
     case M_DELTA:
@@ -2384,7 +2403,10 @@ static void session_frame(void)
 
 void mp_set_in_bed(int on)
 {
-    if (on) s_myFlags |= PF_IN_BED; else if (!s_inNight) s_myFlags &= (uint8_t)~PF_IN_BED;
+    if (on) {
+        if (!(s_myFlags & PF_IN_BED) || !s_bedArmed) { s_bedArmed = 1; s_bedNight = s_night; }
+        s_myFlags |= PF_IN_BED;
+    } else if (!s_inNight) { s_myFlags &= (uint8_t)~PF_IN_BED; s_bedArmed = 0; }
 }
 
 /* sleep.c (task scenegate): this PC's night is not over yet -- on a guest, the host's morning has not been
@@ -2426,7 +2448,7 @@ int mp_others_present(void)
  *  2. the host runs its night and keeps PF_NIGHT up, holding the morning back;
  *  3. each guest in bed sees PF_NIGHT, runs its own night (PF_NIGHT up until the morning arrives)
  *     and holds back any world update;
- *  4. once every guest that was in bed reports PF_NIGHT (or after 10 s), the host sends the morning
+ *  4. once every guest that was in bed reports PF_NIGHT (or after 30 s), the host sends the morning
  *     as a full snapshot; it replaces whatever the guests' own nights computed.
  * Deltas stop meanwhile. A night only a guest sleeps (a story sleep) is undone by fetching the host's
  * world again; the host's own story sleep is the world's night like any other. */
@@ -2434,6 +2456,7 @@ static int s_loneNight;
 static int s_morningPending;          /* host: night done, morning not sent yet */
 static uint32_t s_morningSince;
 static uint8_t s_inBedAtNight;        /* host: guests (bit = player index) that were in bed */
+#define MORNING_WAIT_MAX 1800         /* host: frames the morning waits for the guests that were in bed */
 
 /* The world went away (title, a host that left, Shift+F10 then the title): a night or morning still
  * pending belongs to it. Left set, a guest kept s_inNight (every later M_DELTA dropped, PF_IN_BED stuck
@@ -2448,15 +2471,42 @@ static void night_reset(void)
     s_loneResync = 0;
     s_inBedAtNight = 0;
     s_myFlags &= (uint8_t)~(PF_IN_BED | PF_NIGHT | PF_BED_GO);
+    s_bedArmed = 0;
+}
+
+/* sleep.c (daybugs): no bed op has run here for a while and this PC is not waiting in bed. PF_IN_BED (and a guest's
+ * PF_NIGHT) stayed up after every night that was not this PC's shared night -- a lone night, a morning that came
+ * while it was not in its night -- and the host's mp_all_in_bed then counted that player as in bed from then on:
+ * the host's next bed started the night at once, without waiting for anyone ("sleep does not wait for the
+ * others"), and the awake guest was handed the next morning. */
+void mp_bed_idle(void)
+{
+    uint8_t clear = (uint8_t)(PF_IN_BED | (cfg.mode == MODE_GUEST ? PF_NIGHT : PF_BED_GO));
+    if (s_inNight || s_loneNight || !(s_myFlags & clear)) return;
+    if (cfg.mode == MODE_HOST && s_morningPending) return;
+    s_myFlags &= (uint8_t)~clear;   /* the host's PF_BED_GO too: left up without a night, every guest bed slept at once */
+    s_bedArmed = 0;
+    mp_log("bed flags cleared (no bed and no night here)");
+}
+
+/* sleep.c (daybugs), guest: the host's morning came while this player was in bed (its bed wait or bed sequence
+ * began before that morning): this player's night has passed already. Its own night would start from that
+ * morning (Player_SleepInBed +0x1EF6E0 moves a clock at 6:00 or later to the next day) and wake it a day later
+ * than everyone else: Spring 9 -> 11. */
+int mp_bed_night_passed(void)
+{
+    return sleep_night_passed(cfg.mode == MODE_GUEST, s_bedArmed, s_bedNight, s_night, s_inNight);
 }
 
 void mp_night_begin(void)
 {
     int i;
     if (!mp_others_present()) return;
-    if (cfg.mode == MODE_GUEST && s_guestSynced && world_ready()) {
+    if (cfg.mode == MODE_GUEST && s_guestSynced && world_ready() && !s_inNight) {
         /* sceneresults: what changed since the last collect goes out before the night (a night of its
-         * own replaces this PC's world, and a lone night's results are never sent) */
+         * own replaces this PC's world, and a lone night's results are never sent). daybugs: not while a night
+         * already runs here: the world then holds that night's results (the next morning's date), which reached
+         * the host as "a guest's later day" and moved the world a day ahead of its own night */
         int n;
         s_scratch[0] = M_DELTA;
         n = ss_collect(s_scratch + 1, SCRATCH_BYTES - 1);
@@ -2522,13 +2572,18 @@ static void host_morning(void)
     if (!s_morningPending) return;
     for (i = 1; i < MAX_PEERS; i++)
         if ((s_inBedAtNight >> i & 1) && s_peer[i].synced && !(s_peer[i].flags & PF_NIGHT)) ready = 0;
-    if (!ready && s_tick - s_morningSince < 600) return;
+    /* daybugs: 30 s, was 10 s. A guest's bed sequence (the spouse walking to the bed, the fade) on a slow PC took
+     * longer: the morning came first, that guest's night then began on the new morning and woke it a day later */
+    if (!ready && s_tick - s_morningSince < MORNING_WAIT_MAX) return;
     s_morningPending = 0;
     s_night++;
     s_inNight = 0;
     s_myFlags &= (uint8_t)~(PF_IN_BED | PF_NIGHT | PF_BED_GO);
     {   /* sceneresults: the awake guests' changes from the night, against their snapshots from before it */
-        int held = ss_deferred_count(), n = held ? ss_apply_deferred() : 0;
+        int held = ss_deferred_count(), n;
+        s_applyingHeld = 1;
+        n = held ? ss_apply_deferred() : 0;
+        s_applyingHeld = 0;
         if (held) mp_log("night %u: %d of %d world update(s) received during the night applied", s_night, n, held);
     }
     ss_rebaseline();   /* the new morning is the baseline; each guest gets it in full */
