@@ -144,6 +144,40 @@ static void keep_old_logs(const char *path, const char *role)
     MoveFileExA(path, to, MOVEFILE_REPLACE_EXISTING);
 }
 
+/* Several guest games on one PC (2026-10-22): each holds a named mutex for its guest number while it runs
+ * ("Local\rf4mp-guest-<game folder hash>-<n>"). A guest game whose number is taken by one that is running
+ * takes the next free one (up to 4), so a second start of the launcher or of rf4mp_guest.bat is guest 2 with
+ * its own identity, files and log; its name gets " 2" (RF4MP_NAME, read by hud_init) unless one was given. */
+static HANDLE s_slotMutex;
+static void claim_guest_slot(const char *ini)
+{
+    uint32_t h = 2166136261u;
+    const char *c;
+    char name[96];
+    int want = cfg.guest_slot, n;
+    for (c = s_dir; *c; c++) h = (h ^ (uint8_t)(*c >= 'A' && *c <= 'Z' ? *c + 32 : *c)) * 16777619u;
+    for (n = want; n <= 4; n++) {
+        HANDLE m;
+        snprintf(name, sizeof name, "Local\\rf4mp-guest-%08X-%d", h, n);
+        m = CreateMutexA(NULL, FALSE, name);
+        if (m && GetLastError() != ERROR_ALREADY_EXISTS) { s_slotMutex = m; break; }
+        if (m) CloseHandle(m);
+    }
+    if (n > 4) return;   /* all taken: keep the configured one (logged as a duplicate by the host) */
+    if (n != want) {
+        char nm[64], env[8];
+        cfg.guest_slot = n;
+        if (!GetEnvironmentVariableA("RF4MP_NAME", env, sizeof env)) {
+            GetPrivateProfileStringA("mp", "name", "", nm, sizeof nm, ini);
+            if (nm[0]) {
+                char full[80];
+                snprintf(full, sizeof full, "%.60s %d", nm, n);
+                SetEnvironmentVariableA("RF4MP_NAME", full);
+            }
+        }
+    }
+}
+
 static void load_config(void)
 {
     char ini[MAX_PATH], buf[64], id[32];
@@ -173,6 +207,7 @@ static void load_config(void)
      * older link of the same id), its own copy of the host's files (rf4mp\guestN) and its own log. */
     cfg.guest_slot = cfg_int("guest_slot", 1, ini);
     if (cfg.guest_slot < 1 || cfg.guest_slot > 4) cfg.guest_slot = 1;
+    if (cfg.mode == MODE_GUEST) claim_guest_slot(ini);   /* another guest game here already has it: the next free one */
     if (cfg.guest_slot > 1) snprintf(s_guestSub, sizeof s_guestSub, "guest%d", cfg.guest_slot);
     {
         char key[16];
@@ -3666,6 +3701,7 @@ void mp_init(void)
         snprintf(ini, sizeof ini, "%s\\rf4mp.ini", s_dir);
         desync_init(ini, cfg.mode == MODE_GUEST);
     }
+    if (cfg.mode == MODE_GUEST && cfg.guest_slot > 1) mp_log("guest number %d on this PC (own identity, rf4mp\\%s, its own log)", cfg.guest_slot, s_guestSub);
     mp_log("rf4mp loaded: mode %s, exe %08X/%u", cfg.mode == MODE_HOST ? "host" : cfg.mode == MODE_GUEST ? "guest" : "local",
            s_exeStamp, s_exeSize);
 

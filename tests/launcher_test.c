@@ -235,7 +235,8 @@ static unsigned field_of(const wchar_t *key)
     if (lc_ieq(key, L"relay")) return LCF_RELAY;
     if (lc_ieq(key, L"port")) return LCF_PORT;
     if (lc_ieq(key, L"upnp")) return LCF_UPNP;
-    if (lc_ieq(key, L"guest_slot")) return LCF_SLOT;
+    if (lc_ieq(key, L"guest_slot")) return 0;   /* only cleared now: a second guest game picks its number itself */
+    if (lc_ieq(key, L"ignore_version")) return LCF_IGNOREVER;
     return 0x8000;   /* a key no field stands for */
 }
 
@@ -260,11 +261,11 @@ static void test_fields(void)
     CHECK(lc_fields(LC_SOLO, 0) == 0 && lc_fields(LC_SOLO, 1) == 0);
     /* host: the name; port, UPnP and relay only under an open Advanced; never the join fields */
     CHECK(lc_fields(LC_HOST, 0) == (LCF_NAME | LCF_ADVANCED));
-    CHECK(lc_fields(LC_HOST, 1) == (LCF_NAME | LCF_ADVANCED | LCF_PORT | LCF_UPNP | LCF_RELAY));
+    CHECK(lc_fields(LC_HOST, 1) == (LCF_NAME | LCF_ADVANCED | LCF_PORT | LCF_UPNP | LCF_RELAY | LCF_IGNOREVER));
     CHECK(!(lc_fields(LC_HOST, 1) & (LCF_HOST | LCF_GENDER | LCF_SLOT)));
     /* join: address, name, character; relay, port and the extra game under Advanced; never UPnP */
     CHECK(lc_fields(LC_JOIN, 0) == (LCF_HOST | LCF_NAME | LCF_GENDER | LCF_ADVANCED));
-    CHECK(lc_fields(LC_JOIN, 1) == (LCF_HOST | LCF_NAME | LCF_GENDER | LCF_ADVANCED | LCF_RELAY | LCF_PORT | LCF_SLOT));
+    CHECK(lc_fields(LC_JOIN, 1) == (LCF_HOST | LCF_NAME | LCF_GENDER | LCF_ADVANCED | LCF_RELAY | LCF_PORT | LCF_IGNOREVER));
     CHECK(!(lc_fields(LC_JOIN, 1) & LCF_UPNP));
     /* a collapsed Advanced hides exactly the fields under it */
     CHECK((lc_fields(LC_HOST, 1) & ~lc_fields(LC_HOST, 0)) == (lc_fields_used(LC_HOST) & LCF_UNDER_ADVANCED));
@@ -277,7 +278,7 @@ static void test_fields(void)
     lc_plan(&s, &p); CHECK(plan_fields_shown(&p, LC_HOST));
     lc_plan_env_only(&s, &p); CHECK(plan_fields_shown(&p, LC_HOST));
     CHECK(!plan_fields_shown(&p, LC_SOLO));   /* the check itself bites */
-    for (slot = 1; slot <= 3; slot++) {
+    for (slot = 1; slot <= 1; slot++) {   /* the window no longer offers guest 2 / 3 */
         s = base(LC_JOIN); wcscpy(s.host, L"h"); wcscpy(s.name, L"Bo"); wcscpy(s.relay, L"r:1");
         s.gender = LC_FREY; s.slot = slot;
         lc_plan(&s, &p); CHECK(plan_fields_shown(&p, LC_JOIN));

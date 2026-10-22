@@ -33,6 +33,7 @@ typedef struct {
     int gender;                 /* join: LC_GENDER_SAVED / LC_LEST / LC_FREY */
     int port;                   /* host and join, 1..65535 */
     int upnp;                   /* host */
+    int ignorever;              /* host and join: let a different mod build connect (ignore_version) */
     int slot;                   /* join: 1 = this PC's player, 2 / 3 = an extra guest game on this PC */
 } LcSettings;
 
@@ -122,6 +123,7 @@ static __inline void lc_load(LcSettings *s, LcGetFn get, void *ctx)
     get(ctx, L"port", L"47774", v, 256); s->port = lc_parse_port(v);
     if (!s->port) s->port = LC_DEFAULT_PORT;
     get(ctx, L"upnp", L"1", v, 256);     lc_trim(v); s->upnp = _wtoi(v) != 0;
+    get(ctx, L"ignore_version", L"0", v, 256); lc_trim(v); s->ignorever = _wtoi(v) != 0;
     get(ctx, L"guest_slot", L"1", v, 256); s->slot = _wtoi(v);
     if (s->slot != 2 && s->slot != 3) s->slot = 1;
 }
@@ -180,7 +182,7 @@ static __inline void lc_num(wchar_t *out, int v)
 static __inline void lc_clear_env(LcPlan *p)
 {
     static const wchar_t *const envKeys[] = { L"RF4MP_MODE", L"RF4MP_HOST", L"RF4MP_RELAY", L"RF4MP_NAME", L"RF4MP_GENDER",
-                                              L"RF4MP_PORT", L"RF4MP_UPNP", L"RF4MP_GUEST_SLOT" };
+                                              L"RF4MP_PORT", L"RF4MP_UPNP", L"RF4MP_GUEST_SLOT", L"RF4MP_IGNORE_VERSION" };
     int i;
     for (i = 0; i < (int)(sizeof envKeys / sizeof *envKeys); i++) lc_op(p->env, &p->nEnv, envKeys[i], NULL, 1);
 }
@@ -208,6 +210,7 @@ static __inline void lc_plan(const LcSettings *s, LcPlan *p)
     lc_num(num, s->port);
     lc_op(p->ini, &p->nIni, L"port", num, 0);
     lc_op(p->ini, &p->nIni, L"relay", s->relay, 0);
+    lc_op(p->ini, &p->nIni, L"ignore_version", s->ignorever ? L"1" : L"0", 0);
     if (s->mode == LC_HOST) {
         lc_op(p->ini, &p->nIni, L"upnp", s->upnp ? L"1" : L"0", 0);
         return;
@@ -231,6 +234,7 @@ static __inline void lc_plan_env_only(const LcSettings *s, LcPlan *p)
     lc_num(num, s->port);
     lc_op(p->env, &p->nEnv, L"RF4MP_PORT", num, 0);
     if (s->relay[0]) lc_op(p->env, &p->nEnv, L"RF4MP_RELAY", s->relay, 0);
+    lc_op(p->env, &p->nEnv, L"RF4MP_IGNORE_VERSION", s->ignorever ? L"1" : L"0", 0);
     if (s->mode == LC_HOST) { lc_op(p->env, &p->nEnv, L"RF4MP_UPNP", s->upnp ? L"1" : L"0", 0); return; }
     lc_op(p->env, &p->nEnv, L"RF4MP_HOST", s->host[0] ? s->host : L"127.0.0.1", 0);
     lc_op(p->env, &p->nEnv, L"RF4MP_GENDER", s->gender == LC_LEST ? L"lest" : s->gender == LC_FREY ? L"frey" : L"none", 0);
@@ -249,8 +253,9 @@ enum {
     LCF_RELAY    = 0x10,   /* under Advanced */
     LCF_PORT     = 0x20,   /* under Advanced */
     LCF_UPNP     = 0x40,   /* under Advanced */
-    LCF_SLOT     = 0x80,   /* under Advanced: extra game on this PC */
-    LCF_UNDER_ADVANCED = LCF_RELAY | LCF_PORT | LCF_UPNP | LCF_SLOT
+    LCF_SLOT     = 0x80,   /* under Advanced: extra game on this PC (no longer shown) */
+    LCF_IGNOREVER = 0x100, /* under Advanced: let a different mod build connect */
+    LCF_UNDER_ADVANCED = LCF_RELAY | LCF_PORT | LCF_UPNP | LCF_SLOT | LCF_IGNOREVER
 };
 
 /* Every field a mode uses, Advanced expanded or not: solo uses none (it writes only mode=off), a host
@@ -258,8 +263,9 @@ enum {
  * choice. These are exactly the keys lc_plan writes or clears for the mode (tests/launcher_test.c). */
 static __inline unsigned lc_fields_used(int mode)
 {
-    if (mode == LC_HOST) return LCF_NAME | LCF_ADVANCED | LCF_RELAY | LCF_PORT | LCF_UPNP;
-    if (mode == LC_JOIN) return LCF_HOST | LCF_NAME | LCF_GENDER | LCF_ADVANCED | LCF_RELAY | LCF_PORT | LCF_SLOT;
+    if (mode == LC_HOST) return LCF_NAME | LCF_ADVANCED | LCF_RELAY | LCF_PORT | LCF_UPNP | LCF_IGNOREVER;
+    /* no "extra game on this PC" row: a second guest game on this PC takes the next guest number by itself (mp.c claim_guest_slot) */
+    if (mode == LC_JOIN) return LCF_HOST | LCF_NAME | LCF_GENDER | LCF_ADVANCED | LCF_RELAY | LCF_PORT | LCF_IGNOREVER;
     return 0;
 }
 
@@ -303,6 +309,7 @@ static __inline void lc_advanced_summary(const LcSettings *s, wchar_t *out, int 
     else lc_cat(out, n, L"port not valid");
     if (s->mode == LC_HOST) lc_cat(out, n, s->upnp ? L", UPnP on" : L", UPnP off");
     if (s->relay[0]) { lc_cat(out, n, L", relay "); lc_cat(out, n, s->relay); }
+    if (s->ignorever) lc_cat(out, n, L", any mod version");
     if (s->mode == LC_JOIN && s->slot > 1) lc_cat(out, n, s->slot == 2 ? L", guest 2 game" : L", guest 3 game");
 }
 

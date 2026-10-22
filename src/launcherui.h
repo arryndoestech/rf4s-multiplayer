@@ -19,6 +19,7 @@
 #define IDC_PORT       1030
 #define IDC_PORTLBL    1031
 #define IDC_UPNP       1032
+#define IDC_IGNOREVER  1033
 #define IDC_SLOTLBL    1034
 #define IDC_SLOT1      1035   /* extra-game chips: this PC's player, guest 2, guest 3 (1035..1037) */
 #define IDC_ADVANCED   1039
