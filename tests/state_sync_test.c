@@ -644,6 +644,43 @@ static void test_scene_results(void)
     ssx_rebaseline(SH.c); sr_full(1);
     CHECK(rf(&SG, 912, 3) == 2 && rf(&SG, 334, 1) == 1, "6 own bits survive a keep-local full");
 
+    /* 7. daybugs: today's festival REG_FESTA (bit 1196, 5 bits; its last bit 1200 shares byte 150 with the per-PC
+     * festival registers 1201..) across the Cooking Contest (16), three nights and the Bean Toss (1): every PC holds
+     * a value the host's Day_OnAdvance_EventChecks wrote, never 16 | 1 = 17 (the Handicraft Contest), whatever
+     * the guests write around it: the eve's REG_FES_STATUS = 3 (Npc_DispatchPendingOrDateGatedEvent +0x1F95D4),
+     * their own FLG_FES_ENTRY / REG_FES_WORK, a held night delta, a keep-local full */
+    sr_fresh();
+    wf(&SH, 1196, 5, 16); wf(&SH, 1231, 2, 0); sr_pump();
+    CHECK(rf(&SG, 1196, 5) == 16, "7 cooking day reaches the guest (%u)", rf(&SG, 1196, 5));
+    wf(&SG, 1201, 1, 1); wf(&SG, 1202, 9, 3); sr_pump();                   /* an entrant's own registers */
+    for (k = 0; k < 4; k++) {                                               /* nights 6->7, 7->8, 8->9, 9->10 */
+        wf(&SG, 1231, 2, 3);                                                /* the eve talk on the guest */
+        n = ssx_collect_for_peer(SG.c, 0, buf, sizeof buf);
+        if (n > 0) ssx_defer_from_peer(SH.c, 0, buf, n);                    /* held through the host's night */
+        wf(&SH, 1196, 5, 0);                                                /* the morning's event checks */
+        if (k == 3) wf(&SH, 1196, 5, 1);                                    /* the Bean Toss (ordered) */
+        wf(&SH, 1231, 2, k == 2 ? 3 : 0);
+        ssx_apply_deferred(SH.c);
+        ssx_rebaseline(SH.c);
+        sr_full(k & 1);                                                     /* a raw morning or a keep-local full */
+        sr_pump();
+        CHECK(rf(&SH, 1196, 5) == (k == 3 ? 1u : 0u) && rf(&SG, 1196, 5) == rf(&SH, 1196, 5) && rf(&SG2, 1196, 5) == rf(&SH, 1196, 5),
+              "7 night %d: festival %u / %u / %u", k, rf(&SH, 1196, 5), rf(&SG, 1196, 5), rf(&SG2, 1196, 5));
+    }
+    CHECK(rf(&SG, 1201, 1) == 1 && rf(&SH, 1201, 1) == 0, "7 the guest's own festival entry stays its own");
+
+    /* 8. daybugs: a guest clock a day ahead (its own night ran after the host's morning, or a scene moved it) is
+     * not kept over a full once mp.c agrees the clock first: the full's clock wins, the host keeps its day */
+    sr_fresh();
+    srclk(&SH)[0] = 10; srclk(&SH)[1] = 4; sr_pump();                      /* the host: day 4, 10:00 */
+    srclk(&SG)[0] = 6; srclk(&SG)[1] = 5;                                   /* the guest's late night: day 5 */
+    ssx_region_agree(SG.c, SR_CLOCK);
+    ssx_rebaseline(SH.c); sr_full(1); sr_pump();
+    CHECK(srclk(&SG)[1] == 4 && srclk(&SH)[1] == 4, "8 the guest's later day stays out of the world (%u / %u)", srclk(&SG)[1], srclk(&SH)[1]);
+    srclk(&SG)[0] = 6; srclk(&SG)[1] = 5;                                   /* without the agree it would reach the host */
+    ssx_rebaseline(SH.c); sr_full(1); sr_pump();
+    CHECK(srclk(&SH)[1] == 5, "8 (unagreed, the old path: the guest's day reached the host: %u)", srclk(&SH)[1]);
+
     ssx_destroy(SH.c); ssx_destroy(SG.c); ssx_destroy(SG2.c);
     SH.c = SG.c = SG2.c = NULL;
 }
