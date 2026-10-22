@@ -833,6 +833,48 @@ static int d_mem_same(void)
     return ok;
 }
 
+/* ---- recipes 2026-10-23: the recipe book is the world's. A learned recipe is game flag zone2_base (4096) +
+ * 1062 + recipe_no (1..646), bits 5159..5804 of region game_flags (bytes 644..725): CraftData_IsRecipeLearned
+ * (+0x47BC0) reads it, CraftData_LearnRecipeTask (+0x75480, the first craft) and the recipe bread scene set it.
+ * So a recipe any player learns reaches every player, a late joiner gets the whole book with its full
+ * snapshot. Guards: no own bit and no multi-bit field in that range. ---- */
+enum { RCP_BIT0 = 4096 + 1062 };
+static int rcp(srside_t *s, int no) { int n = RCP_BIT0 + no; return (srbits(s)[n >> 3] >> (n & 7)) & 1; }
+static void rcp_learn(srside_t *s, int no) { int n = RCP_BIT0 + no; srbits(s)[n >> 3] |= (uint8_t)(1 << (n & 7)); }
+
+static void test_recipe_book(void)
+{
+    int k, ok, n;
+    for (ok = 1, k = RCP_BIT0 + 1; k <= RCP_BIT0 + 646; k++) ok &= !((k_gameFlagsOwn[k >> 3] >> (k & 7)) & 1);
+    CHECK(ok && (RCP_BIT0 + 646) >> 3 < 832, "recipes: bits %d..%d inside game_flags, none an own bit", RCP_BIT0 + 1, RCP_BIT0 + 646);
+    for (ok = 1, k = 0; k < GAME_FLAGS_FIELDS; k++)
+        ok &= k_gameFlagsFields[k].bit + k_gameFlagsFields[k].width <= RCP_BIT0 + 1 || k_gameFlagsFields[k].bit > RCP_BIT0 + 646;
+    CHECK(ok, "recipes: no multi-bit field over the recipe bits");
+
+    sr_fresh();
+    rcp_learn(&SH, 646); sr_pump();                                   /* the host's own */
+    rcp_learn(&SG, 1); rcp_learn(&SG2, 300); rcp_learn(&SG, 301);     /* one window, 300 / 301 share a byte */
+    rcp_learn(&SH, 302);
+    sr_g2h(&SG, 0); sr_g2h(&SG2, 1); sr_pump();
+    for (ok = 1, k = 0; k < 3; k++) {
+        srside_t *s = k == 0 ? &SH : k == 1 ? &SG : &SG2;
+        ok &= rcp(s, 1) && rcp(s, 300) && rcp(s, 301) && rcp(s, 302) && rcp(s, 646) && !rcp(s, 2);
+    }
+    CHECK(ok, "recipes: every player has the union (1, 300, 301, 302, 646)");
+    /* a late joiner (or a rejoin): the full snapshot is the whole book */
+    ssx_peer_leave(SH.c, 1);
+    srside_init(&SG2, 0);
+    rcp_learn(&SG2, 5);                                               /* its own world's recipe: not in this world */
+    ssx_peer_join(SH.c, 1);
+    n = ssx_full_snapshot_for_peer(SH.c, 1, buf, sizeof buf);
+    CHECK(n > 0 && ssx_apply_from_peer(SG2.c, 0, buf, n) == 0, "recipes: late join");
+    sr_pump();
+    CHECK(rcp(&SG2, 1) && rcp(&SG2, 300) && rcp(&SG2, 302) && rcp(&SG2, 646) && !rcp(&SG2, 5) && !rcp(&SH, 5),
+          "recipes: the late joiner has the world's book");
+    rcp_learn(&SG2, 7); sr_pump();
+    CHECK(rcp(&SH, 7) && rcp(&SG, 7), "recipes: the late joiner's new recipe reaches everyone");
+}
+
 static void test_desync(void)
 {
     const ds_stats *hs, *gs;
@@ -1391,6 +1433,7 @@ int main(void)
     test_own_bits();
     test_hw_units();
     test_scene_results();
+    test_recipe_book();
     test_desync();
 
     /* global API smoke test */
