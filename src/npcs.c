@@ -50,6 +50,7 @@
 #include "relations.h"
 #include "adaptdelay.h"
 #include "castrules.h"
+#include "fault.h"
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs */
 #define NPC_RVA_g_playerActor            0xE15078  /* Actor_t*[3] */
@@ -2432,7 +2433,7 @@ static void gate_replan(int c, int was, int now)
     else if (r[R_STATE] > 17) skip = "no schedule state today";
     if (skip) { mp_log("npcs: villager %d: schedule gate %d -> %d (another PC's story); not re-planned: %s", c, was, now, skip); return; }
     __try { ((ResetPlanFn)RF4(NPC_RVA_NpcSchedule_ResetParsePlan))((uint16_t)c, r[R_STATE]); }
-    __except (EXCEPTION_EXECUTE_HANDLER) { s_okGate = 0; mp_log("npcs: fault re-planning villager %d after its unlock; turned off", c); return; }
+    __except (mp_fault_filter(GetExceptionInformation(), "npcs", "re-planning villagers after another PC's story", "re-planning a villager after its unlock faulted; turned off")) { s_okGate = 0; mp_log("npcs: the fault was in villager %d", c); return; }
     mp_log("npcs: villager %d: schedule gate %d -> %d after another PC's story; re-planned here (state %u, room %u)",
            c, was, now, r[R_STATE], AT(uint16_t, r, R_ROOM));
 }
@@ -2456,7 +2457,7 @@ static void gate_tick(int session)
             else mp_log("npcs: villager %d: schedule gate %d -> %d by this PC's own scene", c, s_gateKey[c], k);
             s_gateKey[c] = (uint8_t)k;
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) { s_okGate = 0; mp_log("npcs: fault in the villager unlock check; turned off"); return; }
+    } __except (mp_fault_filter(GetExceptionInformation(), "npcs", "re-planning villagers after another PC's story", "the villager unlock check faulted; turned off")) { s_okGate = 0; return; }
     s_gateValid = 1;
     s_gateTouched = 0;
 }
@@ -2633,9 +2634,9 @@ static int replan(int c, const char *why)
         AT(int32_t, r, R_X) = AT(int32_t, a, A_X);   /* the record position too (no actor: the schedule steps it) */
         AT(int32_t, r, R_Y) = AT(int32_t, a, A_Y);
         ((ApplyStateFn)RF4(NPC_RVA_Npc_ApplyScheduleState))((uint16_t)c, st);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (mp_fault_filter(GetExceptionInformation(), "npcs", "re-planning a villager this PC takes over", "turned off")) {
         s_okReplan = 0;
-        mp_log("npcs: fault in the take-over re-plan of villager %d; turned off", c);
+        mp_log("npcs: the fault was in villager %d", c);
         return 0;
     }
     mp_log("npcs: villager %d: this PC drives it now (%s); its schedule re-planned from where it stands%s", c, why,
@@ -2754,8 +2755,8 @@ static void modes_tick(int role, int fok, uint16_t room)
             if (h->actor != a) continue;   /* the re-plan let the actor go (npc_destroy freed the entry) */
             set_mode(h, mode, holdFor);
             set_near(h, isNear);
-            if (mode == MODE_FOLLOW) { __try { outfit_sync(h, a); } __except (EXCEPTION_EXECUTE_HANDLER) { s_okOutfit = 0; mp_log("npcs: fault in the outfit sync; outfits follow the local schedule from now on"); } }
-            else if (role != 2 && !scene && h->outfitOurs && !s_cl[c].claimed) { __try { outfit_restore(h, a); } __except (EXCEPTION_EXECUTE_HANDLER) { s_okOutfit = 0; h->outfitOurs = 0; } }
+            if (mode == MODE_FOLLOW) { __try { outfit_sync(h, a); } __except (mp_fault_filter(GetExceptionInformation(), "npcs", "villager outfits", "outfits follow the local schedule from now on")) { s_okOutfit = 0; } }
+            else if (role != 2 && !scene && h->outfitOurs && !s_cl[c].claimed) { __try { outfit_restore(h, a); } __except (mp_fault_filter(GetExceptionInformation(), "npcs", "villager outfits", "restoring an outfit faulted; outfits follow the local schedule from now on")) { s_okOutfit = 0; h->outfitOurs = 0; } }
             /* emote balloons (emote_up): none floats over a villager hidden here; one up here but not on the
              * streamed villager for EMOTE_STALE ticks is taken down (the authority took its own down) */
             __try {

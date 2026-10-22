@@ -67,6 +67,7 @@
 #include "scenefight.h"
 #include "sceneactors.h"
 #include "puppet.h"
+#include "fault.h"
 #include "charmodel.h"
 
 #define AT(T, p, off) (*(T *)((uint8_t *)(p) + (off)))
@@ -950,7 +951,8 @@ void monspawn_tick(void)
     int role;
     if (s_ok < 0) {
         s_ok = memcmp(RF4(MS_RVA_EventActorMng_Tick), k_emTick, sizeof k_emTick) == 0;
-        mp_log(s_ok ? "monspawn: scene-spawned monsters are shared" : "monspawn: EventActorMng_Tick differs; scene-spawned monsters stay per PC");
+        if (s_ok) mp_log("monspawn: scene-spawned monsters are shared");
+        else mp_fault_disabled("monspawn", "scene-spawned monsters", "EventActorMng_Tick differs; scene-spawned monsters stay per PC");
     }
     if (!s_ok) return;
     ea_tick();   /* v11: event actors for everyone (independent of the place role) */

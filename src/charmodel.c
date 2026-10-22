@@ -38,6 +38,7 @@
 #include "options.h"
 #include "charmodel.h"
 #include "portrait_core.h"
+#include "fault.h"
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs */
 #define CM_RVA_g_playerActor                0xE15078  /* Actor_t*[3] */
@@ -540,9 +541,8 @@ static void __fastcall cm_posttick(void *actor)
     if (!ticked) AT(float, model, M_TIME_PREV) = tp;
     __try {
         remap(a, model, ticked);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (mp_fault_filter(GetExceptionInformation(), "charmodel", "monster costume clips", "monster clips off for this session")) {
         s_remapOff = 1;
-        mp_log("charmodel: fault in the clip remap; monster clips off for this session");
     }
 }
 
@@ -754,10 +754,9 @@ static void *__fastcall cm_figure_spawn(void *parent, uint32_t chr, uint32_t var
     if (!f) return t;
     __try {
         dress_figure(f, a, scale);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (mp_fault_filter(GetExceptionInformation(), "charmodel", "the camp menu figure", "it shows your own character from now on")) {
         s_figOff = 1;
         s_fig = NULL;
-        mp_log("charmodel: fault while dressing the camp menu figure; it shows your own character from now on");
     }
     return t;
 }
@@ -788,9 +787,8 @@ static void __fastcall cm_figure_tick(void *task)
             AT(uint16_t, f, A_ANIM_BASE) = base;   /* +0x1D0 keeps the monster file: the next clear releases it */
             AT(uint32_t, AT(uint8_t *, f, A_NODE), M_FLAGS) |= 4u;
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (mp_fault_filter(GetExceptionInformation(), "charmodel", "the camp menu figure", "its clip faulted; it shows your own character from now on")) {
         s_figOff = 1;
-        mp_log("charmodel: fault in the camp menu figure's clip; it shows your own character from now on");
     }
 }
 
@@ -898,10 +896,9 @@ static uint32_t __fastcall cm_portrait_compose(uint32_t slot, uint32_t face, uin
     if (!(uint8_t)slot && !(uint16_t)gender && portrait_swapped((const uint8_t *)portrait)) {
         __try {
             map_portrait(&sl, &fc, &st, portrait);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        } __except (mp_fault_filter(GetExceptionInformation(), "charmodel", "costume portraits", "your own portrait from now on")) {
             s_portraitOff = 1;
             sl = slot; fc = face; st = state;
-            mp_log("charmodel: fault while picking the costume portrait; your own portrait from now on");
         }
     }
     return ((ComposeFn)RF4(CM_RVA_EmotePortrait_ComposeContent))(sl, fc, st, out, gender, portrait);
@@ -991,9 +988,8 @@ static void keep_icons(void)
         if (map && (task = RF4V(uint8_t *, CM_RVA_g_minimapTask)) != NULL && (w = AT(uint8_t *, task, T_WORK)) != NULL
             && (wid = AT(uint32_t *, w, 168)) != NULL && AT(void *, wid, 8) && (wid[0] == 4062 || wid[0] == 4063))
             ((MapIconFn)RF4(CM_RVA_Minimap_SetIconSpriteAndScale))(NULL, (uint32_t)map);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (mp_fault_filter(GetExceptionInformation(), "charmodel", "costume face icons", "Lest/Frey icons from now on")) {
         s_iconsOff = 1;
-        mp_log("charmodel: fault while setting the costume's face icons; Lest/Frey icons from now on");
     }
 }
 

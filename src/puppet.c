@@ -22,6 +22,7 @@
 #include "adaptdelay.h"
 #include "charmodel.h"
 #include "pvp.h"
+#include "fault.h"
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs (move to rf4s.h) */
 #define PUP_RVA_g_playerActor            0xE15078  /* Actor_t*[3] */
@@ -1367,7 +1368,7 @@ void puppet_lift_tick(void)
             if (p->body < 0 || !p->lifted || p->hide || !s_body[p->body].actor || s_body[p->body].dying) continue;
             lift_one(s_body[p->body].actor, p->lifted);
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) { faulted = 1; mp_log("puppet: fault while lifting a carried actor; off for this session"); }
+    } __except (mp_fault_filter(GetExceptionInformation(), "puppet", "actors other players carry", "off for this session")) { faulted = 1; }
 }
 
 int puppet_capture(PuppetState *o)
@@ -1379,7 +1380,7 @@ int puppet_capture(PuppetState *o)
     o->seq = ++s_capSeq;
     if (!a || !world_ok()) return 0;
     __try { hold_pose_step(a); }
-    __except (EXCEPTION_EXECUTE_HANDLER) { s_hpMode = PUPPET_HOLD_OFF; s_hpClip = 0; mp_log("puppet: fault in the hold pose; off"); }
+    __except (mp_fault_filter(GetExceptionInformation(), "puppet", "the hold pose", "off for this session")) { s_hpMode = PUPPET_HOLD_OFF; s_hpClip = 0; }
     o->map = room_id();
     if (field_ok()) o->flags |= PST_IN_FIELD;
     if (RF4V(void *, PUP_RVA_g_currentScene) || mp_local_scene(0)) o->flags |= PST_BUSY;   /* scenecast: any scene but a plain talk (VM-only story scenes too) */
@@ -1632,9 +1633,8 @@ void puppet_tick(void)
         static int faulted;
         if (!faulted) {
             __try { mm_tick(); }
-            __except (EXCEPTION_EXECUTE_HANDLER) {
+            __except (mp_fault_filter(GetExceptionInformation(), "puppet", "the other players' minimap markers", "markers off for this session")) {
                 faulted = 1; s_mmOk = 0; mm_forget();
-                mp_log("puppet: fault in the minimap markers; markers off for this session");
             }
         }
     }

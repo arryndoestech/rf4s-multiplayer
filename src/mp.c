@@ -52,6 +52,8 @@ void chests_tick(void);
 void chests_on_message(int from, const uint8_t *msg, int len);
 #include "requests.h"
 #include "version.h"
+#include "fault.h"
+#include "fault_logic.h"
 
 uint8_t *g_base;
 
@@ -59,7 +61,10 @@ uint8_t *g_base;
 
 static FILE *s_log;
 static char  s_dir[MAX_PATH];
+static char  s_logName[64];            /* rf4mp_host.log, ... (the F9 panel's "please send the logs") */
 static CRITICAL_SECTION s_logLock;
+static int   s_installCapture;         /* mp_init's install runs: lines saying something is off are listed (fault guard) */
+static void  fault_capture(const char *line);
 
 void mp_log(const char *fmt, ...)
 {
@@ -73,6 +78,14 @@ void mp_log(const char *fmt, ...)
     fputc('\n', s_log);
     fflush(s_log);
     LeaveCriticalSection(&s_logLock);
+    if (s_installCapture) {
+        char line[300];
+        va_start(ap, fmt);
+        vsnprintf(line, sizeof line, fmt, ap);
+        va_end(ap);
+        line[sizeof line - 1] = 0;
+        fault_capture(line);
+    }
 }
 
 enum { MODE_OFF, MODE_HOST, MODE_GUEST, MODE_LOCAL };   /* LOCAL: one game, own state echoed back as a puppet */
@@ -313,21 +326,19 @@ static void set_title(const char *text)
 
 /* ------------------------------------------------------------------ fault guard */
 
-/* Each subsystem's per-frame call runs inside a guard: a fault is logged once with the module and
- * offset and that subsystem is switched off, so a bug in one feature never takes the game down. */
-static int guard_filter(EXCEPTION_POINTERS *ep, const char *name)
-{
-    HMODULE m = NULL;
-    char mod[MAX_PATH] = "?";
-    uintptr_t addr = (uintptr_t)ep->ExceptionRecord->ExceptionAddress;
-    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)addr, &m))
-        GetModuleFileNameA(m, mod, sizeof mod);
-    mp_log("FAULT in %s: code %08lX at %s+%llX (access %llX); %s switched off", name, ep->ExceptionRecord->ExceptionCode,
-           strrchr(mod, '\\') ? strrchr(mod, '\\') + 1 : mod, (unsigned long long)(addr - (uintptr_t)m),
-           ep->ExceptionRecord->NumberParameters > 1 ? (unsigned long long)ep->ExceptionRecord->ExceptionInformation[1] : 0ull, name);
-    return EXCEPTION_EXECUTE_HANDLER;
-}
-#define GUARDED(name, call) do { static int off_; if (!off_) { __try { call; } __except (guard_filter(GetExceptionInformation(), name)) { off_ = 1; } } } while (0)
+/* Each subsystem's per-frame call runs inside a guard: a fault is reported (mp_fault_report: log, warning
+ * toast, F9 Session tab, the other players) and that subsystem is switched off, so a bug in one feature
+ * never takes the game down. A subsystem whose state its reset path rebuilds runs again after the next
+ * map change or world load, at most FL_RETRIES times a session (k_guard, fault_frame_end).
+ * RF4MP_FORCE_FAULT=name[:seconds] (test, default off) faults that subsystem that many seconds (30) after
+ * it starts in a world, again after every restart. */
+static int  guard_slot(const char *name);
+static int  guard_off(int slot);
+static void guard_force(int slot);
+static int  guard_filter(EXCEPTION_POINTERS *ep, int slot);
+static void fault_on_remote(int from, const char *text, int len);   /* M_CHAT with FL_WIRE_MARK */
+#define GUARDED(name, call) do { static int g_ = -1; if (g_ < 0) g_ = guard_slot(name); \
+    if (!guard_off(g_)) { __try { guard_force(g_); call; } __except (guard_filter(GetExceptionInformation(), g_)) {} } } while (0)
 
 /* ------------------------------------------------------------------ world lifetime */
 
@@ -1938,7 +1949,8 @@ static void handle_msg(int peer, uint8_t *msg, int len)
                 msg[1] = (uint8_t)peer;
                 for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 1, msg, len);
             }
-            chat_on_message(from, (const char *)msg + 3, msg[2]);
+            if (msg[2] && msg[3] == (uint8_t)FL_WIRE_MARK) fault_on_remote(from, (const char *)msg + 3, msg[2]);
+            else chat_on_message(from, (const char *)msg + 3, msg[2]);
         }
         break;
     case M_PLACE:
@@ -2370,7 +2382,7 @@ static void session_frame(void)
             else send_to(0, 1, &pm, sizeof pm);
         }
     }
-    GUARDED("hud", hud_frame());
+    GUARDED("hud frame", hud_frame());
 
     /* shared world deltas */
     if (ready && synced && !s_inNight && s_tick % (uint32_t)cfg.sync_every == 0) {
@@ -2844,6 +2856,345 @@ void mp_reconnect_now(void)
     else hud_toast("Reconnecting once back at the title");
 }
 
+/* ------------------------------------------------------------------ fault reports */
+
+/* Everything that switches itself off reports here (DESIGN.md section 3, "Fault guards"): GUARDED, the
+ * modules' own __try guards (mp_fault_filter, fault.h), the startup checks (mp_fault_disabled, and the
+ * install's log lines through fault_capture). The book is fault_logic.h. A report is one log line
+ * (module, feature, exception code, address as module+RVA, map), an amber toast for this player and a
+ * line in the F9 panel's Session tab; a fault is also told to the other players as an M_CHAT line that
+ * starts with FL_WIRE_MARK (the host relays it like any chat line). Filters only log and write the book;
+ * toasts and messages go out from fault_frame_end, on the game thread, after the frame. */
+static FlBook           s_faults;
+static CRITICAL_SECTION s_faultLock;   /* the game thread, the panel's draw and (startup) mp_init */
+static int              s_guardEntry[32];   /* k_guard slot -> book index + 1 (0 = never faulted) */
+static int              s_guardLost[32];    /* the book was full: that slot stays off */
+
+/* GUARDED's subsystems. restart: FL_MAP = its per-frame call keeps no state a fault could leave half
+ * done (restarts after the next map change); FL_WORLD = the world-left resets in session_frame /
+ * local_frame (locks_reset, events_reset, world_reset, the *_world_unloading calls, grounditems_reset)
+ * or the module's own not-in-world path rebuild all of it (restarts once the world is left: title or
+ * reload); FL_NEVER = no reset path for its state. */
+static const struct { const char *name, *feature; uint8_t restart; } k_guard[] = {
+    { "scene weather", "scene weather",                         FL_MAP },     /* recomputed every frame */
+    { "zone2 log",     "the map flag log",                      FL_MAP },     /* diagnostics; re-primes when no world */
+    { "locks",         "container locks",                       FL_WORLD },   /* locks_reset */
+    { "events",        "shared story and town events",          FL_WORLD },   /* events_reset */
+    { "world",         "the shared world refresh",              FL_WORLD },   /* world_reset */
+    { "puppet",        "the other players' characters",         FL_WORLD },   /* puppet_world_unloading */
+    { "companions",    "companions and mounts",                 FL_WORLD },   /* companions_world_unloading */
+    { "pvp",           "friendly fire",                         FL_NEVER },   /* no reset: hit queue, grab state */
+    { "monsters",      "shared monsters",                       FL_WORLD },   /* monsters_world_unloading */
+    { "monspawn",      "scene-spawned monsters",                FL_WORLD },   /* monspawn_world_unloading (from monsters) */
+    { "npcs",          "shared villagers",                      FL_WORLD },   /* npcs_world_unloading (session only) */
+    { "barnsync",      "barn monsters",                         FL_WORLD },   /* its tick: orphan_all + stream_reset */
+    { "requests",      "overspent purse notices",               FL_MAP },     /* two counters, re-sampled */
+    { "grounditems",   "ground items",                          FL_WORLD },   /* grounditems_reset */
+    { "chests",        "chests and crates",                     FL_WORLD },   /* its tick: carry_reset; hooks keep the rest */
+    { "sharedfiles",   "sending the shared files",              FL_MAP },     /* a send queue */
+    { "emotes",        "emotes",                                FL_MAP },     /* 3-second timers */
+    { "hud",           "the HUD (messages, name tags)",         FL_MAP },     /* timers and lookups */
+    { "hud frame",     "sending your name and vitals",          FL_MAP },     /* re-sent every 5 s anyway */
+    { "cache self",    "the last copy of your character",       FL_MAP },     /* a copy taken again */
+    { "charmodel",     "character models",                      FL_WORLD },   /* its tick: a rebuilt player resets it */
+    { "other",         "a multiplayer feature",                 FL_NEVER },   /* a name missing above */
+};
+#define GUARD_N ((int)(sizeof k_guard / sizeof k_guard[0]))
+
+static void fault_lock(void)   { EnterCriticalSection(&s_faultLock); }
+static void fault_unlock(void) { LeaveCriticalSection(&s_faultLock); }
+
+static int guard_slot(const char *name)
+{
+    int k;
+    for (k = 0; k < GUARD_N - 1; k++) if (!strcmp(k_guard[k].name, name)) return k;
+    mp_log("fault guard: \"%s\" is not in k_guard; it never restarts", name);
+    return GUARD_N - 1;
+}
+
+static int guard_off(int slot)
+{
+    int i = s_guardEntry[slot] - 1;
+    return s_guardLost[slot] || (i >= 0 && s_faults.e[i].off);
+}
+
+/* RF4MP_FORCE_FAULT=name[:seconds]: a write through NULL inside that guard (code C0000005 in rf4mpdriver.dll) */
+static int          s_forceSlot = -2, s_forceMs;
+static DWORD        s_forceStart;
+static int *volatile s_forceNull;
+static void guard_force(int slot)
+{
+    if (s_forceSlot == -2) {
+        const char *v = getenv("RF4MP_FORCE_FAULT");
+        char name[32];
+        const char *colon;
+        int k;
+        s_forceSlot = -1;
+        if (!v || !*v) return;
+        colon = strrchr(v, ':');
+        fl_copy(name, sizeof name, v);
+        if (colon && colon - v < (int)sizeof name) name[colon - v] = 0;
+        s_forceMs = (colon ? atoi(colon + 1) : 30) * 1000;
+        if (s_forceMs < 0) s_forceMs = 0;
+        for (k = 0; k < GUARD_N - 1; k++) if (!_stricmp(k_guard[k].name, name)) s_forceSlot = k;
+        mp_log(s_forceSlot >= 0 ? "RF4MP_FORCE_FAULT: %s faults %d s after it starts in a world (test)"
+                                : "RF4MP_FORCE_FAULT: no guarded subsystem \"%s\"", name, s_forceMs / 1000);
+    }
+    if (slot != s_forceSlot || !world_ready()) return;
+    if (!s_forceStart) s_forceStart = GetTickCount() | 1;
+    if (GetTickCount() - s_forceStart < (DWORD)s_forceMs) return;
+    s_forceStart = 0;   /* re-armed by the next run after a restart */
+    mp_log("RF4MP_FORCE_FAULT: faulting %s now (test)", k_guard[slot].name);
+    *s_forceNull = 1;
+}
+
+/* "RF4S.exe+1A2B3C" / "rf4mpdriver.dll+1234" */
+static void fault_where(const void *addr, char *buf, int n)
+{
+    HMODULE m = NULL;
+    char mod[MAX_PATH] = "?";
+    const char *b;
+    if (addr && GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)addr, &m))
+        GetModuleFileNameA(m, mod, sizeof mod);
+    b = strrchr(mod, '\\') ? strrchr(mod, '\\') + 1 : mod;
+    if (m) snprintf(buf, n, "%s+%llX", b, (unsigned long long)((uintptr_t)addr - (uintptr_t)m));
+    else snprintf(buf, n, "%p (no module)", addr);
+}
+
+static int fault_report_ex(const char *module, const char *feature, int restart, unsigned long code, const void *addr,
+                           const unsigned long long *access, const char *detail)
+{
+    char where[96], why[FL_WHY], acc[40] = "";
+    int i, isNew, room = world_ready() ? (int)RF4V(uint16_t, RVA_g_currentRoomId) : -1;
+    FlEntry e;
+    fault_where(addr, where, sizeof where);
+    if (access) snprintf(acc, sizeof acc, " (access %llX)", *access);
+    if (room >= 0) snprintf(why, sizeof why, "code %08lX at %s, map %d", code, where, room);
+    else snprintf(why, sizeof why, "code %08lX at %s, not in a world", code, where);
+    fault_lock();
+    i = fl_note(&s_faults, -1, module, feature, FLK_FAULT, restart, why, &isNew);
+    if (i >= 0) e = s_faults.e[i]; else memset(&e, 0, sizeof e);
+    fault_unlock();
+    mp_log("FAULT in %s (%s): %s%s, frame %u; %s; %s (fault %d, restarts used %d of %d). Please send this log.",
+           module, feature, why, acc, s_tick, detail ? detail : "switched off",
+           i >= 0 ? fl_next_step(&e) : "stays off (the fault list is full)", (int)e.faults, (int)e.retries, FL_RETRIES);
+    return i;
+}
+
+static int guard_filter(EXCEPTION_POINTERS *ep, int slot)
+{
+    EXCEPTION_RECORD *r = ep->ExceptionRecord;
+    unsigned long long acc = r->NumberParameters > 1 ? (unsigned long long)r->ExceptionInformation[1] : 0ull;
+    int i = fault_report_ex(k_guard[slot].name, k_guard[slot].feature, k_guard[slot].restart, r->ExceptionCode,
+                            r->ExceptionAddress, &acc, "switched off");
+    if (i >= 0) s_guardEntry[slot] = i + 1;
+    else s_guardLost[slot] = 1;
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+int mp_fault_filter(struct _EXCEPTION_POINTERS *ep, const char *module, const char *feature, const char *detail)
+{
+    EXCEPTION_RECORD *r = ep->ExceptionRecord;
+    unsigned long long acc = r->NumberParameters > 1 ? (unsigned long long)r->ExceptionInformation[1] : 0ull;
+    fault_report_ex(module, feature, FL_NEVER, r->ExceptionCode, r->ExceptionAddress, &acc, detail);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+void mp_fault_report(const char *module, const char *feature, unsigned long code, const void *addr, const char *detail)
+{
+    fault_report_ex(module, feature, FL_NEVER, code, addr, NULL, detail);
+}
+
+void mp_fault_disabled(const char *module, const char *feature, const char *why)
+{
+    int isNew;
+    char line[FL_WHY];
+    snprintf(line, sizeof line, "%s: %s", module, why);
+    fault_lock();
+    fl_note(&s_faults, -1, module, feature, FLK_STARTUP, FL_NEVER, line, &isNew);
+    fault_unlock();
+    if (isNew) mp_log("DISABLED %s (%s): %s", feature, module, why);
+}
+
+/* mp_init's install: a line saying something is off ("unexpected bytes", "not hooked", ...) is listed as
+ * a startup disable. "module: why; what is off" -> module, feature = what is off. The raw hook_call /
+ * patch_bytes lines are left out (the module's own line after them says what it means). */
+static void fault_capture(const char *line)
+{
+    static const char *const pat[] = { "unexpected", "not as expected", "does not match", "differs", "not hooked",
+                                       "not wrapped", "hook failed", "hooks failed", "not found", "not placed",
+                                       "unavailable", "disabled", "incomplete", ": only ", "NOT locked" };
+    char module[FL_MODULE] = "session", feature[FL_FEATURE];
+    const char *c, *rest = line, *semi;
+    int k, hit = 0;
+    if (!strncmp(line, "hook ", 5) || !strncmp(line, "patch", 5)) return;
+    for (k = 0; k < (int)(sizeof pat / sizeof pat[0]) && !hit; k++) hit = strstr(line, pat[k]) != NULL;
+    if (!hit) return;
+    c = strstr(line, ": ");
+    if (c && c - line < FL_MODULE && !memchr(line, ';', c - line)) {
+        memcpy(module, line, c - line);
+        module[c - line] = 0;
+        rest = c + 2;
+    }
+    semi = strrchr(rest, ';');
+    fl_copy(feature, sizeof feature, semi ? semi + 1 + (semi[1] == ' ') : rest);
+    fault_lock();
+    fl_note(&s_faults, -1, module, feature, FLK_STARTUP, FL_NEVER, line, NULL);
+    fault_unlock();
+}
+
+/* mp_init: an install's summary line, listed only when that module listed nothing itself */
+static void install_failed(const char *module, const char *what)
+{
+    int had;
+    s_installCapture = 0;
+    mp_log("%s", what);
+    s_installCapture = 1;
+    fault_lock();
+    had = fl_find_module(&s_faults, -1, module) >= 0;
+    if (!had) fl_note(&s_faults, -1, module, what, FLK_STARTUP, FL_NEVER, what, NULL);
+    fault_unlock();
+}
+
+static int fault_startup_count(void)
+{
+    int i, n = 0;
+    fault_lock();
+    for (i = 0; i < s_faults.n; i++) n += s_faults.e[i].player < 0 && s_faults.e[i].kind == FLK_STARTUP;
+    fault_unlock();
+    return n;
+}
+
+/* the fault report to the other players: an M_CHAT line (host: to every synced guest; guest: to the host,
+ * which relays it). 1 = sent to someone. */
+static int fault_send(const char *text, int len)
+{
+    uint8_t m[3 + CHAT_TEXT_BYTES];
+    int i, n = 0;
+    if (!s_netUp || (cfg.mode != MODE_HOST && cfg.mode != MODE_GUEST) || len <= 0) return 0;
+    if (len > CHAT_TEXT_BYTES - 1) len = CHAT_TEXT_BYTES - 1;
+    m[0] = M_CHAT; m[1] = (uint8_t)s_me; m[2] = (uint8_t)len;
+    memcpy(m + 3, text, len);
+    if (cfg.mode == MODE_GUEST) { if (!s_guestSynced) return 0; send_to(0, 1, m, 3 + len); return 1; }
+    for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) { send_to(i, 1, m, 3 + len); n++; }
+    return n > 0;
+}
+
+static void fault_on_remote(int from, const char *text, int len)
+{
+    char module[FL_MODULE], feature[FL_FEATURE], sentence[CHAT_TEXT_BYTES], line[CHAT_TEXT_BYTES + 16];
+    int off, changed;
+    if (from < 0 || from >= MAX_PEERS || !fl_unwire(text, len, &off, module, sizeof module, feature, sizeof feature, sentence, sizeof sentence)) return;
+    fault_lock();
+    fl_remote(&s_faults, from, module, feature, off, &changed);
+    fault_unlock();
+    mp_log("player %d reports: %s (%s)", from + 1, sentence, module);
+    if (!changed) return;
+    if (off) hud_warnf("Player %d: %s", from + 1, sentence);
+    else hud_toastf("Player %d: %s", from + 1, sentence);
+    snprintf(line, sizeof line, "[mod] %s", sentence);
+    chat_on_message(from, line, (int)strlen(line));   /* also in the chat log, so it stays readable */
+}
+
+/* After every frame (tick_hook): a map change or a world left restarts what may restart; toasts and
+ * reports for what changed; the startup list once a world is reached. */
+static void fault_frame_end(void)
+{
+    static int wasReady, lastRoom = -1, startupShown;
+    int ready = world_ready(), room = ready ? (int)RF4V(uint16_t, RVA_g_currentRoomId) : -1, ev = 0, i, k;
+    struct { char feature[FL_FEATURE], module[FL_MODULE]; int off, retries, restart, toast, tell; } todo[8];
+    int nTodo = 0;
+    if (wasReady && !ready) ev = FLE_WORLD;
+    else if (wasReady && ready && room != lastRoom) ev = FLE_MAP;
+    wasReady = ready;
+    lastRoom = room;
+    fault_lock();
+    if (ev)
+        for (i = 0; i < s_faults.n; i++)
+            if (fl_restart_due(&s_faults, i, ev)) {
+                fl_restarted(&s_faults, i);
+                for (k = 0; k < GUARD_N; k++) if (s_guardEntry[k] == i + 1 && k == s_forceSlot) s_forceStart = 0;
+                mp_log("fault guard: %s (%s) runs again after the %s (restart %d of %d)", s_faults.e[i].feature, s_faults.e[i].module,
+                       ev == FLE_MAP ? "map change" : "world was left", s_faults.e[i].retries, FL_RETRIES);
+            }
+    for (i = 0; i < s_faults.n; i++) {   /* another player who left: its reports go with it */
+        FlEntry *e = &s_faults.e[i];
+        if (e->player >= 0 && e->off && (e->player == s_me || !s_peer[e->player].connected)) e->off = 0;
+    }
+    for (i = 0; i < s_faults.n && nTodo < 8; i++) {
+        FlEntry *e = &s_faults.e[i];
+        int show = fl_show_due(e), tell = fl_tell_due(e);
+        if (!show && !tell) continue;
+        fl_copy(todo[nTodo].feature, FL_FEATURE, e->feature);
+        fl_copy(todo[nTodo].module, FL_MODULE, e->module);
+        todo[nTodo].off = e->off; todo[nTodo].retries = e->retries; todo[nTodo].restart = e->restart;
+        todo[nTodo].toast = show; todo[nTodo].tell = tell;
+        if (show) e->shown = (uint8_t)(e->off ? 1 : 2);
+        nTodo++;
+    }
+    fault_unlock();
+    for (k = 0; k < nTodo; k++) {
+        char sentence[200], wire[CHAT_TEXT_BYTES];
+        FlEntry tmp;
+        memset(&tmp, 0, sizeof tmp);
+        tmp.player = -1; tmp.kind = FLK_FAULT; tmp.off = (uint8_t)todo[k].off; tmp.retries = (uint8_t)todo[k].retries;
+        tmp.restart = (uint8_t)todo[k].restart;
+        if (todo[k].off) snprintf(sentence, sizeof sentence, "%s stopped working (an error); %s. Please send the logs.", todo[k].feature, fl_next_step(&tmp));
+        else snprintf(sentence, sizeof sentence, "%s works again (restart %d of %d).", todo[k].feature, todo[k].retries, FL_RETRIES);
+        if (todo[k].toast) {
+            if (todo[k].off) hud_warnf("Multiplayer: %s", sentence);
+            else hud_toastf("Multiplayer: %s", sentence);
+        }
+        if (todo[k].tell) {
+            int n = fl_wire(wire, sizeof wire, todo[k].off, todo[k].module, todo[k].feature, sentence);
+            if (fault_send(wire, n)) {
+                fault_lock();
+                i = fl_find(&s_faults, -1, todo[k].module, todo[k].feature);
+                if (i >= 0) s_faults.e[i].told = (uint8_t)(todo[k].off ? 1 : 2);
+                fault_unlock();
+            } else if (!todo[k].off) {   /* nobody heard "off": "running again" needs no telling */
+                fault_lock();
+                i = fl_find(&s_faults, -1, todo[k].module, todo[k].feature);
+                if (i >= 0 && !s_faults.e[i].told) s_faults.e[i].told = 2;
+                fault_unlock();
+            }
+        }
+    }
+    if (ready && !startupShown) {
+        int n = fault_startup_count();
+        startupShown = 1;
+        if (n) hud_warnf("Multiplayer: %d feature%s off on this PC (unexpected game code). F9 > Session lists them; please send the logs.",
+                         n, n == 1 ? " is" : "s are");
+    }
+}
+
+/* F9 panel, Session tab */
+int mp_fault_header(char *buf, int n)
+{
+    int i, any = 0;
+    fault_lock();
+    for (i = 0; i < s_faults.n && !any; i++) any = s_faults.e[i].player < 0 || s_faults.e[i].off;
+    fault_unlock();
+    if (!any) return 0;
+    snprintf(buf, n, "Something in the mod stopped working. Please send the logs (%s next to RF4S.exe, and the other players' too).",
+             s_logName[0] ? s_logName : "rf4mp_*.log");
+    return 1;
+}
+
+int mp_fault_count(void) { return s_faults.n; }
+
+int mp_fault_line(int i, char *buf, int n)
+{
+    FlEntry e;
+    if (i < 0 || n <= 0) return 0;
+    fault_lock();
+    if (i >= s_faults.n) { fault_unlock(); return 0; }
+    e = s_faults.e[i];
+    fault_unlock();
+    if (!fl_line(&e, buf, n)) return 0;
+    return e.off ? 2 : 1;
+}
+
 /* ------------------------------------------------------------------ the tick hook */
 
 static InputTickFn s_origInputTick;
@@ -2897,6 +3248,7 @@ static void __fastcall tick_hook(void *block)
     if (s_tick % 3600 == 0)
         mp_log("frame %u: world %d arrived %d field %d gsf %08X slot %d synced %d", s_tick, (int)s_worldLoaded,
                s_arrived, in_field(), RF4V(uint32_t, RVA_g_globalGameStateFlags), s_curSlotFile, mp_others_present());
+    fault_frame_end();
     s_tick++;
 }
 
@@ -2928,6 +3280,7 @@ void mp_init(void)
     char *slash;
     g_base = (uint8_t *)GetModuleHandleA(NULL);
     InitializeCriticalSection(&s_logLock);
+    InitializeCriticalSection(&s_faultLock);
     GetModuleFileNameA(NULL, s_dir, sizeof s_dir);
     if ((slash = strrchr(s_dir, '\\'))) *slash = 0;
     load_config();
@@ -2937,6 +3290,7 @@ void mp_init(void)
         snprintf(path, sizeof path, "%s\\rf4mp_%s.log", s_dir, role);
         keep_old_logs(path, role);
         s_log = fopen(path, "w");
+        snprintf(s_logName, sizeof s_logName, "rf4mp_%s.log", role);
         snprintf(path, sizeof path, "%s\\rf4mp.ini", s_dir);
         version_init(path, NULL);
         mp_log("rf4mp build %s (id %016llX, %s)%s", version_label(), (unsigned long long)version_id(), version_source(),
@@ -2964,6 +3318,7 @@ void mp_init(void)
         cfg.mode = MODE_OFF;
         return;
     }
+    s_installCapture = 1;   /* until "hooks installed": what the install says is off is listed (fault_capture) */
     if (!storage_install()) mp_log("the guest may load its own saves (save folder hooks incomplete)");
     sharedfiles_set_guest_subdir(s_guestSub);
     sharedfiles_init(s_dir, cfg.share_folders, cfg.mode == MODE_GUEST);
@@ -2999,19 +3354,20 @@ void mp_init(void)
     events_install();
     {
         int pvpOk = pvp_install();
-        if (!pvpOk) mp_log("friendly fire unavailable (unexpected code bytes)");
+        if (!pvpOk) install_failed("pvp", "friendly fire unavailable (unexpected code bytes)");
         monsters_install(M_MONSTER, pvpOk);
     }
-    if (!puppet_install()) mp_log("puppets disabled (unexpected code bytes)");
-    if (!companions_install()) mp_log("companion puppets disabled (unexpected code bytes)");
-    if (!npcs_install(M_NPC)) mp_log("villager sync disabled (unexpected code bytes)");
+    if (!puppet_install()) install_failed("puppet", "puppets disabled (unexpected code bytes)");
+    if (!companions_install()) install_failed("companions", "companion puppets disabled (unexpected code bytes)");
+    if (!npcs_install(M_NPC)) install_failed("npcs", "villager sync disabled (unexpected code bytes)");
     barnsync_install();
-    if (!grounditems_install()) mp_log("shared ground items disabled");
+    if (!grounditems_install()) install_failed("ground items", "shared ground items disabled");
     chests_install();
     requests_install();
     charmodel_install();
     sleep_install();
-    mp_log("hooks installed");
+    s_installCapture = 0;
+    mp_log("hooks installed%s", fault_startup_count() ? "; some features are off (listed in the F9 panel's Session tab)" : "");
 }
 
 /* The game is closing (the window's X, Alt+F4: SDL_QUIT through overlay.cpp's SDL_PollEvent hook, or

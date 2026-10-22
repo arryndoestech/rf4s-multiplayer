@@ -42,6 +42,7 @@ extern "C" {
 #include "chat.h"
 #include "companions.h"
 #include "vitals.h"
+#include "fault.h"
 void mp_log(const char *fmt, ...);
 int  overlay_chat_open(void);
 int  overlay_is_open(void);               /* the F9 panel: the movable pieces show frames and can be dragged */
@@ -104,11 +105,12 @@ typedef struct {
 #define TOASTS      4
 #define TOAST_MS    4000
 #define TOAST_FADE  600
+#define WARN_MS     12000   /* a warning (hud_warn: something switched itself off) stays three times as long */
 #define CHAT_LINES      8       /* chat log: the newest lines ... */
 #define CHAT_SHOW_MS    10000   /* ... each for 10 s (all of them while the chat box is open) */
 #define CHAT_FADE_MS    1000
 #define CHAT_BUBBLE_MS  6000    /* the bubble over the sender's name tag */
-typedef struct { char text[128]; ULONGLONG at; } Toast;
+typedef struct { char text[160]; ULONGLONG at; uint32_t ms; int warn; } Toast;
 
 static CRITICAL_SECTION s_lock;
 static volatile LONG s_lockInit;
@@ -362,18 +364,39 @@ extern "C" int hud_capture_vitals(HudVitals *out)
 
 /* ------------------------------------------------------------------ toasts */
 
-extern "C" void hud_toast(const char *utf8)
+static void add_toast(const char *utf8, int warn)
 {
     Toast *t;
+    int i;
     if (!utf8 || !utf8[0]) return;
     lock();
-    if (s_toastCount == TOASTS) { memmove(&s_toast[0], &s_toast[1], sizeof(Toast) * (TOASTS - 1)); s_toastCount--; }
+    if (s_toastCount == TOASTS) {   /* full: the oldest plain message goes first, a warning only when all are warnings */
+        for (i = 0; i < TOASTS - 1 && s_toast[i].warn; i++) {}
+        memmove(&s_toast[i], &s_toast[i + 1], sizeof(Toast) * (TOASTS - 1 - i));
+        s_toastCount--;
+    }
     t = &s_toast[s_toastCount++];
     utf8_copy(t->text, sizeof t->text, utf8);
     t->at = GetTickCount64();
+    t->ms = warn ? WARN_MS : TOAST_MS;
+    t->warn = warn;
     unlock();
     overlay_note_text(utf8);
-    mp_log("toast: %s", utf8);
+    mp_log(warn ? "warning toast: %s" : "toast: %s", utf8);
+}
+
+extern "C" void hud_toast(const char *utf8) { add_toast(utf8, 0); }
+extern "C" void hud_warn(const char *utf8) { add_toast(utf8, 1); }
+
+extern "C" void hud_warnf(const char *fmt, ...)
+{
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    buf[sizeof buf - 1] = 0;
+    add_toast(buf, 1);
 }
 
 extern "C" void hud_toastf(const char *fmt, ...)
@@ -389,10 +412,10 @@ extern "C" void hud_toastf(const char *fmt, ...)
 
 static void expire_toasts(ULONGLONG now)
 {
-    int i = 0;
+    int i, j = 0;
     lock();
-    while (i < s_toastCount && now - s_toast[i].at > TOAST_MS) i++;
-    if (i) { memmove(&s_toast[0], &s_toast[i], sizeof(Toast) * (s_toastCount - i)); s_toastCount -= i; }
+    for (i = 0; i < s_toastCount; i++) if (now - s_toast[i].at <= s_toast[i].ms) s_toast[j++] = s_toast[i];   /* warnings outlive later messages */
+    s_toastCount = j;
     unlock();
 }
 
@@ -405,7 +428,7 @@ static int map_names_ok(void)
     if (s_mapNamesOk < 0) {
         s_mapNamesOk = !memcmp(RF4(HUD_RVA_Text_LoadStringFromArchive), loadStr, 12)
                     && !memcmp(RF4(HUD_RVA_Memory_Free), memFree, 12);
-        if (!s_mapNamesOk) mp_log("hud: unexpected code bytes; map names off (\"same map\"/\"elsewhere\")");
+        if (!s_mapNamesOk) mp_fault_disabled("hud", "map names in the player list", "unexpected code bytes; map names off (\"same map\"/\"elsewhere\")");
     }
     return s_mapNamesOk;
 }
@@ -440,7 +463,7 @@ static int item_names_ok(void)
     static const uint8_t getName[12] = { 0x48,0x8B,0x05,0x99,0x66,0xE3,0x00,0x48,0x8B,0x90,0x88,0x00 };
     if (s_itemNamesOk < 0) {
         s_itemNamesOk = !memcmp(RF4(HUD_RVA_Item_GetNameString), getName, 12);
-        if (!s_itemNamesOk) mp_log("hud: unexpected code bytes; food buff names off (\"item N\")");
+        if (!s_itemNamesOk) mp_fault_disabled("hud", "food buff names in the player list", "unexpected code bytes; food buff names off (\"item N\")");
     }
     return s_itemNamesOk;
 }
@@ -487,7 +510,7 @@ extern "C" void hud_tick(void)
             int r = s_pl[i].haveVitals ? s_pl[i].v.room : -1;
             if (r >= 0 && r < HUD_MAX_ROOMS && !s_mapTried[r]) {
                 __try { load_map_name(r); }
-                __except (EXCEPTION_EXECUTE_HANDLER) { s_mapNamesOk = 0; mp_log("hud: map name lookup faulted; map names off"); }
+                __except (mp_fault_filter(GetExceptionInformation(), "hud", "map names in the player list", "map names off")) { s_mapNamesOk = 0; }
                 break;
             }
         }
@@ -498,7 +521,7 @@ extern "C" void hud_tick(void)
             int id = s_pl[i].haveVitals ? s_pl[i].v.food_item : 0;
             if (id > 0 && id < HUD_MAX_ITEMS && !s_itemTried[id]) {
                 __try { load_item_name(id); }
-                __except (EXCEPTION_EXECUTE_HANDLER) { s_itemNamesOk = 0; mp_log("hud: item name lookup faulted; food buff names off"); }
+                __except (mp_fault_filter(GetExceptionInformation(), "hud", "food buff names in the player list", "food buff names off")) { s_itemNamesOk = 0; }
                 break;
             }
         }
@@ -1070,6 +1093,7 @@ static void draw_toasts(ImDrawList *dl, const GameRect &r)
     ULONGLONG now = GetTickCount64();
     int i;
     ImVec2 tl;
+    expire_toasts(now);   /* also here: with hud_tick switched off by its fault guard, a warning still goes */
     lock();
     for (i = 0; i < s_toastCount; i++) {   /* the stack's size, to keep it on the image */
         ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, s_toast[i].text);
@@ -1090,12 +1114,13 @@ static void draw_toasts(ImDrawList *dl, const GameRect &r)
     y = tl.y + 4.0f;
     for (i = 0; i < s_toastCount; i++) {
         ULONGLONG age = now - s_toast[i].at;
-        float a = age > TOAST_MS - TOAST_FADE ? (float)(TOAST_MS - age) / TOAST_FADE : 1.0f;
+        float a = age > s_toast[i].ms - TOAST_FADE ? (float)((double)s_toast[i].ms - (double)age) / TOAST_FADE : 1.0f;
         ImVec2 ts = ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, s_toast[i].text);
         float x = cx - ts.x * 0.5f;
         if (a <= 0) continue;
         dl->AddRectFilled(ImVec2(x - 12, y - 4), ImVec2(x + ts.x + 12, y + ts.y + 4), IM_COL32(0, 0, 0, (int)(150 * a)), 8.0f);
-        text_outlined(dl, size, ImVec2(floorf(x), floorf(y)), IM_COL32(255, 255, 255, (int)(255 * a)), s_toast[i].text);
+        text_outlined(dl, size, ImVec2(floorf(x), floorf(y)),
+                      s_toast[i].warn ? IM_COL32(255, 190, 60, (int)(255 * a)) : IM_COL32(255, 255, 255, (int)(255 * a)), s_toast[i].text);
         y += ts.y + 12;
     }
     unlock();

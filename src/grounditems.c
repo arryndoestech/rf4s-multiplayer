@@ -47,6 +47,7 @@
 #include "puppet.h"        /* puppet_sync_node / puppet_shadow_forget for the flight visuals */
 #include "furn_logic.h"    /* furn_task_actor: the furniture walk (tests/furn_test.c) */
 #include "flight_logic.h"
+#include "fault.h"
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs */
 #define GI_RVA_ItemDrop_SpawnInWorld     0xE9840   /* (u16 *record, x, y, char exact) -> item task; exact: no jitter, no RNG */
@@ -1687,9 +1688,8 @@ static void furn_tick(void)
         furn_mine_tick();
         if (!mp_is_host()) furn_claim_tick();
         furn_park_tick();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (mp_fault_filter(GetExceptionInformation(), "ground items", "carried furniture", "furniture lifts stay local from now on")) {
         s_fFault = 1;   /* only carried furniture goes off; the ground items keep running */
-        mp_log("ground items: fault in carried furniture; furniture lifts stay local from now on");
         __try { furn_unpark_all(1); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
 }
