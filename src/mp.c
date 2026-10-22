@@ -1534,8 +1534,8 @@ static void rejoin_refuse(const char *why)
  * at the title, as the boot redirect would have made it (storage_settle). The game asks
  * MageEngine_GetStoragePath (+0x254D90) for the folder every time, and it answers from the engine's cache
  * (+0x1F8): data:/ paths are joined onto it (MageEngine_OpenLocalizedResource +0x3C0EA0), and the file
- * manager finds the save file system as the mount whose root equals it (MFFileManager vslots 61..64 / 69,
- * +0x2563B0 .. +0x256FB0, +0x255A30: the storage mount reference count, vslot 544 = equals). That mount was
+ * manager finds the save file system as the mount whose root equals it (MFFileManager vslots 61 / 62 / 63 /
+ * 64 / 69, +0x2563B0 / +0x2580F0 / +0x257A20 / +0x256FB0 / +0x255A30: the storage mount reference count, vslot 544 = equals). That mount was
  * made for the old folder by BundleManager_LoadManifest (+0x3E5D10): FileSystem_GetOrCreateForRoot
  * (+0x261780) on the storage path, byte +0x71 = 1, BundleManager_Mount(manager, fs, 0x7FFFFFFF)
  * (+0x256E60, under the manager's mutex; LoadVoiceBundle mounts during play the same way). The same is
