@@ -1,6 +1,6 @@
 /* The launcher window's settings logic (src/launcher_cfg.h, DESIGN.md section 3 "Launcher window"):
  * parsing, loading, checks, the plans per mode, and a real round trip through a copy of
- * release\rf4mp.ini in a temporary folder (the comments, the other keys and [fixes] stay; the game's own
+ * the default rf4mp.ini (src\rf4mp_default.ini, built into rf4mp.exe) in a temporary folder (the comments, the other keys and [fixes] stay; the game's own
  * readers see the values: GetPrivateProfileStringA as mp.c cfg_str, the variables as cfg_str's
  * GetEnvironmentVariableA). */
 #define WIN32_LEAN_AND_MEAN
@@ -91,7 +91,7 @@ static void test_parsers(void)
 
 static void test_load(void)
 {
-    /* release\rf4mp.ini as shipped */
+    /* the default rf4mp.ini as rf4mp.exe writes it */
     static const Kv rel[] = { { L"mode", L"guest" }, { L"host", L"ENTER-HOST-ADDRESS-HERE" }, { L"name", L"Player" },
                               { L"port", L"47774" }, { L"upnp", L"1" }, { L"stun", L"stun.l.google.com:19302" }, { L"relay", L"" } };
     static const Kv odd[] = { { L"mode", L"local" }, { L"host", L"  203.0.113.7:5000 \r" }, { L"port", L"banana" },
@@ -314,10 +314,10 @@ static void test_real_ini(void)
     wcscat(dir, L"rf4mp_launcher_test");
     CreateDirectoryW(dir, NULL);
     _snwprintf(ini, MAX_PATH, L"%s\\rf4mp.ini", dir);
-    GetModuleFileNameW(NULL, src, MAX_PATH);             /* build\launcher_test.exe -> ..\release\rf4mp.ini */
+    GetModuleFileNameW(NULL, src, MAX_PATH);             /* build\launcher_test.exe -> ..\src\rf4mp_default.ini */
     *wcsrchr(src, L'\\') = 0;
     *wcsrchr(src, L'\\') = 0;
-    wcscat(src, L"\\release\\rf4mp.ini");
+    wcscat(src, L"\\src\\rf4mp_default.ini");
     CHECK(CopyFileW(src, ini, FALSE));
     WideCharToMultiByte(CP_ACP, 0, ini, -1, iniA, MAX_PATH, NULL, NULL);
     WritePrivateProfileStringA("mp", "gender", "lest", iniA);

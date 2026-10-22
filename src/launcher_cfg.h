@@ -23,7 +23,7 @@ enum { LC_GENDER_SAVED = -1, LC_LEST = 0, LC_FREY = 1 };
 #define LC_HOST_CH      128     /* mp.c cfg.host */
 #define LC_RELAY_CH     128     /* mp.c load_config relay[] */
 #define LC_NAME_CH      24      /* hud.h HUD_NAME_BYTES: the HUD keeps 23 UTF-8 bytes */
-#define LC_PLACEHOLDER  L"ENTER-HOST-ADDRESS-HERE"   /* release\rf4mp.ini's host= */
+#define LC_PLACEHOLDER  L"ENTER-HOST-ADDRESS-HERE"   /* the default rf4mp.ini's host= (src\rf4mp_default.ini) */
 
 typedef struct {
     int mode;                   /* LC_SOLO / LC_HOST / LC_JOIN */

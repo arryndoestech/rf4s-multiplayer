@@ -22,11 +22,12 @@ INSTALL (both players)
 ----------------------
 1. In Steam: right-click Rune Factory 4 Special > Manage > Browse local files.
    That opens the folder with RF4S.exe.
-2. Copy rf4mp.exe and rf4mpdriver.dll into that folder. The first time, copy
-   rf4mp.ini too (later, keep your own: it remembers your settings and your
-   player).
+2. Copy rf4mp.exe and rf4mpdriver.dll into that folder (the same for an
+   update: replace those two). The first start writes rf4mp.ini there with
+   the default settings; it remembers your settings and your player, and no
+   update ever replaces it.
 
-To uninstall: delete those three files and the rf4mp folder.
+To uninstall: delete rf4mp.exe, rf4mpdriver.dll, rf4mp.ini and the rf4mp folder.
 
 
 STARTING: THE WINDOW

@@ -46,10 +46,7 @@ def main():
             return 1
     for f in FILES:
         shutil.copy2(HERE / "build" / f, game / f)
-    ini = game / "rf4mp.ini"
-    if not ini.is_file():
-        shutil.copy2(HERE / "rf4mp.ini.example", ini)
-    print(f"installed; start the game with {game / 'rf4mp.exe'} (settings: {ini})")
+    print(f"installed; start the game with {game / 'rf4mp.exe'} (it writes {game / 'rf4mp.ini'} if there is none)")
     return 0
 
 

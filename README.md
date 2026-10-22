@@ -23,7 +23,8 @@ with the mod; `RF4S.exe` on its own is the unmodded game. The launcher starts RF
 import of `emotedriver.dll` at `rf4mpdriver.dll` in memory only; the mod forwards every call to the
 game's own `emotedriver.dll`. `python install.py "<game folder>" --remove` deletes the two files.
 
-Then edit `rf4mp.ini` next to RF4S.exe: `mode=host` on one PC, and on the others `mode=guest` with
+The first start writes `rf4mp.ini` next to RF4S.exe with the defaults (`src/rf4mp_default.ini`, built into
+rf4mp.exe; the release zip ships none, so an update never replaces a player's own). Then edit it: `mode=host` on one PC, and on the others `mode=guest` with
 `host=<host ip>`. The host's router is asked to forward UDP 47774 automatically (UPnP / NAT-PMP); the F9 panel shows
 the join address to give the guests, or what to forward by hand if the router refuses.
 

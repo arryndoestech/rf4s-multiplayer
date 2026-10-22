@@ -131,6 +131,35 @@ static void note_exit(const wchar_t *dir, DWORD code, ULONGLONG ranMs)
     }
 }
 
+/* rf4mp.ini with the defaults (src\rf4mp_default.ini, built in by launcher.rc) when the game folder has
+ * none. The release zip ships no rf4mp.ini, so unpacking an update over the game folder never replaces a
+ * player's own (their settings, and guest_id: losing it made the host treat them as a new player). */
+static void ensure_ini(const wchar_t *dir)
+{
+    wchar_t path[MAX_PATH];
+    char buf[4096];
+    const char *src;
+    HRSRC r;
+    HGLOBAL g;
+    HANDLE h;
+    DWORD n, i, k = 0, put;
+    _snwprintf(path, MAX_PATH - 1, L"%s\\rf4mp.ini", dir);
+    path[MAX_PATH - 1] = 0;
+    if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) return;
+    if (!(r = FindResourceW(NULL, MAKEINTRESOURCEW(1), (LPCWSTR)RT_RCDATA)) || !(g = LoadResource(NULL, r))) return;
+    src = (const char *)LockResource(g);
+    n = SizeofResource(NULL, r);
+    h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);   /* never replaces one */
+    if (h == INVALID_HANDLE_VALUE) return;
+    for (i = 0; i < n; i++) {   /* CRLF whatever the checkout's line endings were */
+        if (src[i] == '\n' && (i == 0 || src[i - 1] != '\r')) buf[k++] = '\r';
+        buf[k++] = src[i];
+        if (k >= sizeof buf - 2) { WriteFile(h, buf, k, &put, NULL); k = 0; }
+    }
+    if (k) WriteFile(h, buf, k, &put, NULL);
+    CloseHandle(h);
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
 {
     wchar_t dir[MAX_PATH], exeDir[MAX_PATH], exe[MAX_PATH], dll[MAX_PATH], cmd[32768], envMode[16], *rest = args, *slash;
@@ -169,6 +198,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
     exe[MAX_PATH - 1] = dll[MAX_PATH - 1] = 0;
     if (GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES) { fail(L"RF4S.exe was not found next to rf4mp.exe (use --game <folder>).", GetLastError()); return 1; }
     if (GetFileAttributesW(dll) == INVALID_FILE_ATTRIBUTES) { fail(L"rf4mpdriver.dll is missing from the game folder (run install.py).", GetLastError()); return 1; }
+    ensure_ini(dir);
     envMode[0] = 0;   /* RF4MP_MODE set and not empty (mp.c reads an empty one as unset) = no window */
     if (GetEnvironmentVariableW(L"RF4MP_MODE", envMode, 16) >= 16) wcscpy(envMode, L"long");
     if (lc_window_wanted(noLauncher, envMode)) {
