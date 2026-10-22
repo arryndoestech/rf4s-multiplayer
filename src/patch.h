@@ -18,6 +18,8 @@ int      mp_all_in_bed(void);        /* everyone sharing the world is in bed */
 void     mp_night_begin(void);       /* Player_SleepInBed is about to run */
 void     mp_night_end(void);         /* ... and has returned */
 void     mp_bed_go(void);            /* host: everyone is in bed, all beds start now */
+void     mp_bed_idle(void);          /* sleep.c: no bed here any more: this PC's bed flags go down (daybugs) */
+int      mp_bed_night_passed(void);  /* sleep.c, guest: the host's morning came while this player was in bed */
 
 /* fixes.c: quality-of-life patches, applied in every mode (also without multiplayer) */
 void     fixes_apply(const char *ini);
