@@ -71,6 +71,12 @@ Install: copy `rf4mp.exe` + `rf4mpdriver.dll` from the zip into `Documents\rf4s\
 - Not wanted: an item trade window; translated mod texts. Not yet: guest marriage, a room/bed or field plot
   per player, two on one mount.
 - Join through Steam (steam_api64.dll ships with the game): proposed, no answer yet.
+- From the second list (user 2026-10-23, keep in mind, not now): ready check before a boss / festival; field ownership
+  tint on tiles each player planted; co-op crafting (two players add materials at one station); villager gift tracker
+  (who gave a gift today); party food buffs shared nearby (keep in mind only); show teammates' equipped rune abilities;
+  PvP arena mode; co-op challenge runs with best times; player titles from the stats; gifting another player; festival
+  scoreboards for every player; chat colours and quick-chat phrases; follow mode (auto-walk behind a player); a replay
+  of the last minute in bug reports; a mod update check against the host's build.
 
 ## Held back on purpose
 - Session/network: NAT punch-through or relay, 3+ player test, dedicated server (§19), rejoining
