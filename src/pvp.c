@@ -21,6 +21,7 @@
 #include "options.h"
 #include "companions.h"
 #include "grounditems.h"
+#include "pvp_crate.h"
 
 /* puppet.c accessors (declared in puppet.h; repeated here so pvp.c does not depend on its other contents) */
 extern void *puppet_actor(int peer);          /* live body of peer 1..3, NULL if none or despawning */
@@ -107,6 +108,7 @@ static const uint8_t s_siteOld[17] = {
 #define A_ATTACK_VOL   0x0F0
 #define A_STATS        0x130
 #define A_LAST_ATTACKER 0x120 /* +288, written by Combat_ResolveHit */
+#define A_THROWER      0x108  /* +264: a thrown item's or map object's carrier / thrower */
 #define A_CONTROL      0x238  /* 0x20 = untouchable, 0x40000000 dying */
 #define A_MISC         0x23C  /* 0x10000 = damage boost (Combat_ComputeDamage step 12) */
 #define ACTOR_BYTES    600
@@ -203,27 +205,54 @@ static void push_out(const PvpHit *h)
     s_outN++;
 }
 
+/* ---------------------------------------------------------------- thrown crates and theatre furniture
+ * A carriable map object (crate char 143, theatre table / chair 1064..1066: +0x10 0x2000000, and 0x2000
+ * from Map_SpawnEntityByCategoryAndIdx +0x13FB1C) thrown by the player gets its own attack volume in
+ * Item_ApplyThrowVelocity (+0xEA960, the 0x2010 branch at +0xEABAA: AttackInfo_AllocOrInitForActor
+ * +0xA1E80, owner = the object, handler Combat_ResolveHit), base 60 + 2 x the thrower's stats +0x10
+ * (+0xEAC1C; plus skills[35].level x archive 14818 +0x5A8 >> 12 for a player, +0xEAC66), knockback
+ * strength 8, element flags 0, and the thrower's weapon channel and test mask (+0xEADEC..). So in flight
+ * it hits a monster as itself: Combat_ResolveHit(object's volume, monster body), whose owner-dependent
+ * parts read the object (no crit: its stats +72 stay 0 from Actor_InitStats; no accessory bits; no damage
+ * boost). The first hit counts (0x408), and Projectile_TickPhysicsAndLanding (+0xEB040, the +0x8C bit-8
+ * test at +0xEB4BB) breaks it at once. An f9 crate (0x1000000) gets the water-floating state there
+ * instead of damage (+0xA371F). With friendly fire on, the copied mask holds slot 0's ch7, so the object
+ * meets the puppets too: that pair is a friendly-fire hit like a weapon's, the hit sent from the
+ * object's own volume and owner-dependent parts (pvp_crate.h decides; one per flight and player). */
+static PcrSeen s_crateSeen;
+
 /* local attack volume `a` touched puppet volume `b` (inside HitTask_Tick) */
 static void on_puppet_hit(uint8_t *a, uint8_t *b)
 {
     uint8_t *me = local_actor(), *src = AT(uint8_t *, a, HV_OWNER), *owner, *puppet = AT(uint8_t *, b, HV_OWNER);
-    uint8_t *stats;
-    int proj, victim, i;
+    uint8_t *stats, *who;
+    int proj, victim, i, crate = PCR_NOT;
     PvpHit h;
     int payload[28];
 
     owner = resolve_owner(src, &proj);
-    if (!me || owner != me || !puppet) return;              /* only slot 0's own attacks */
+    if (!me || !puppet) return;
+    if (owner != me && src)   /* not slot 0's own attack: a map object it threw? */
+        crate = pcr_classify(AT(uint32_t, src, A_FLAGS), AT(uint8_t *, src, A_THROWER) == me);
+    if (owner != me && crate == PCR_NOT) return;            /* only slot 0's own attacks and throws */
     victim = puppet_player_of(puppet);
     if (victim < 1) return;
+    if (crate && !pcr_first(&s_crateSeen, AT(uint32_t, a, HV_SERIAL), victim)) return;   /* once per flight */
+    if (crate == PCR_NO_DAMAGE) {   /* Combat_ResolveHit floats an f9 crate away, no damage (+0xA371F) */
+        mp_log("pvp: thrown crate (char %d, f9) met player %d: no damage, as on a monster", AT(int32_t, src, 0x08), victim);
+        return;
+    }
     if (AT(int32_t, a, AI_BASE) == 0) return;   /* Combat_ComputeDamage returns 0 for base 0 (negative = heal) */
 
+    /* the actor Combat_ResolveHit / Combat_ComputeDamage read for the attacker's own parts (crit, accessory
+     * bits, damage boost): slot 0, or the thrown object itself */
+    who = crate ? src : me;
     memset(&h, 0, sizeof h);
     h.victim = (uint8_t)victim;
     h.version = PVP_VER;
     h.room = RF4V(uint16_t, PVP_RVA_g_currentRoomId);
-    h.flags = (uint16_t)((proj ? PVPF_PROJECTILE : 0) | ((AT(uint32_t, me, A_MISC) & 0x10000) ? PVPF_OWNER_BOOST : 0));
-    stats = AT(uint8_t *, me, A_STATS);
+    h.flags = (uint16_t)((proj ? PVPF_PROJECTILE : 0) | ((AT(uint32_t, who, A_MISC) & 0x10000) ? PVPF_OWNER_BOOST : 0));
+    stats = AT(uint8_t *, who, A_STATS);
     /* Combat_ResolveHit takes the crit chance from the attack's actor: a projectile has no stats -> no crit */
     if (stats && !proj) { int32_t c = AT(int32_t, stats, S_CRIT); h.crit_q12 = (uint16_t)(c < 0 ? 0 : c > 0xFFFF ? 0xFFFF : c); }
     h.att_x = AT(int32_t, me, A_X);
@@ -244,7 +273,7 @@ static void on_puppet_hit(uint8_t *a, uint8_t *b)
     h.hunger = AT(uint16_t, a, AI_HUNGER);
     for (i = 0; i < 7; i++) h.proc[i] = AT(uint16_t, a, AI_PROC + 2 * i);
     h.hp_drain = AT(uint16_t, a, AI_HP_DRAIN);
-    h.acc_bits = ((CheckFlagFn)RF4(PVP_RVA_Player_CheckStatusFlag))(me, 0xFFFFFFFFu);
+    h.acc_bits = ((CheckFlagFn)RF4(PVP_RVA_Player_CheckStatusFlag))(who, 0xFFFFFFFFu);   /* 0 for an object */
     h.serial = AT(uint32_t, a, HV_SERIAL);
     push_out(&h);
 
@@ -260,7 +289,8 @@ static void on_puppet_hit(uint8_t *a, uint8_t *b)
     }
     ((SfxFn)RF4(PVP_RVA_Sfx_PlayAtWorldPos))(SE_ATTACK_01, AT(int32_t, puppet, A_X), AT(int32_t, puppet, A_Y), 1.0f);
     mp_log("pvp: hit puppet of player %d (base %d, flags %X, %s, serial %X)",
-           victim, h.base_atk, h.atk_flags, proj ? "projectile" : "melee", h.serial);
+           victim, h.base_atk, h.atk_flags, crate ? "thrown object" : proj ? "projectile" : "melee", h.serial);
+    if (crate) mp_log("pvp: thrown object char %d hit player %d (base %d)", AT(int32_t, src, 0x08), victim, h.base_atk);
 }
 
 /* ---------------------------------------------------------------- thrown items (dishes, any item)
@@ -280,7 +310,6 @@ static void on_puppet_hit(uint8_t *a, uint8_t *b)
 static const uint32_t s_throwSites[] = { 0x172E3D, 0x172FD9, 0x178947, 0x178BF8, 0x178ECC };
 #define A_ITEM_REC_PVP   380
 #define A_ITEM_STATUS    180
-#define A_THROWER        0x108   /* +264: a thrown item's thrower */
 typedef void (__fastcall *ThrowFn)(void *item, void *vel, char status20);
 static uint8_t *s_lastItem; static uint32_t s_lastItemSerial;
 static void push_result(int attacker, uint8_t flags, int damage, uint32_t serial);
