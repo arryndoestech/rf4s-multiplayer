@@ -192,7 +192,11 @@ static void load_config(void)
 
 /* ------------------------------------------------------------------ hooking */
 
-/* Allocate an executable page within +-2 GB of the image so a rel32 call can reach it. */
+/* The hook thunks' pool: one 4 KB page ran out on a guest (2026-10-22: "hook ...: no thunk memory", the
+ * portrait layout and two bed hooks off); 64 KB, one allocation granule. */
+#define THUNK_POOL 0x10000
+
+/* Allocate executable memory within +-2 GB of the image so a rel32 call can reach it. */
 static uint8_t *alloc_near(uint8_t *target)
 {
     SYSTEM_INFO si;
@@ -201,7 +205,7 @@ static uint8_t *alloc_near(uint8_t *target)
     addr = ((uintptr_t)target & ~(uintptr_t)0xFFFF) - 0x10000;
     lo = (uintptr_t)target > 0x70000000 ? (uintptr_t)target - 0x70000000 : 0x10000;
     for (; addr > lo; addr -= si.dwAllocationGranularity) {
-        void *p = VirtualAlloc((void *)addr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        void *p = VirtualAlloc((void *)addr, THUNK_POOL, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
         if (p) return (uint8_t *)p;
     }
     return NULL;
@@ -215,7 +219,7 @@ uint8_t *exec_alloc(int size)
     uint8_t *p;
     if (!s_thunks && !(s_thunks = alloc_near(g_base))) return NULL;
     size = (size + 15) & ~15;
-    if (s_thunkUsed + size > 4096) return NULL;
+    if (s_thunkUsed + size > THUNK_POOL) return NULL;
     p = s_thunks + s_thunkUsed;
     s_thunkUsed += size;
     return p;
@@ -3205,6 +3209,7 @@ static const struct { const char *name, *feature; uint8_t restart; } k_guard[] =
     { "hud frame",     "sending your name and vitals",          FL_MAP },     /* re-sent every 5 s anyway */
     { "cache self",    "the last copy of your character",       FL_MAP },     /* a copy taken again */
     { "charmodel",     "character models",                      FL_WORLD },   /* its tick: a rebuilt player resets it */
+    { "desync",        "the world sync checks",                 FL_WORLD },   /* its state is rebuilt on the next full */
     { "other",         "a multiplayer feature",                 FL_NEVER },   /* a name missing above */
 };
 #define GUARD_N ((int)(sizeof k_guard / sizeof k_guard[0]))
@@ -3719,7 +3724,8 @@ void mp_init(void)
     charmodel_install();
     sleep_install();
     s_installCapture = 0;
-    mp_log("hooks installed%s", fault_startup_count() ? "; some features are off (listed in the F9 panel's Session tab)" : "");
+    mp_log("hooks installed (thunk memory %d of %d bytes used)%s", s_thunkUsed, THUNK_POOL,
+           fault_startup_count() ? "; some features are off (listed in the F9 panel's Session tab)" : "");
 }
 
 /* The game is closing (the window's X, Alt+F4: SDL_QUIT through overlay.cpp's SDL_PollEvent hook, or
