@@ -1339,7 +1339,8 @@ static void lift_one(uint8_t *pp, uint16_t chr)
     t = first;
     do {
         uint8_t *a = AT(uint8_t *, t, TASK_WORK);
-        if (a && a != pp && AT(uint32_t, a, 0x08) == chr && !(AT(uint32_t, a, A_STATUS_FLAGS) & (1 | SF_ITEM))
+        /* an actor's work +0 is its task; not every child is an actor (g_char, +0xAD050) */
+        if (a && a != pp && AT(uint8_t *, a, 0) == t && AT(uint32_t, a, 0x08) == chr && !(AT(uint32_t, a, A_STATUS_FLAGS) & (1 | SF_ITEM))
             && !(AT(uint32_t, t, P_TASK_FLAGS) & 0x100)) {
             int64_t dx = (int64_t)AT(int32_t, a, A_X) - AT(int32_t, pp, A_X), dy = (int64_t)AT(int32_t, a, A_Y) - AT(int32_t, pp, A_Y);
             if (dx >= -LIFT_RANGE && dx <= LIFT_RANGE && dy >= -LIFT_RANGE && dy <= LIFT_RANGE && (!best || dx * dx + dy * dy < bd)) {

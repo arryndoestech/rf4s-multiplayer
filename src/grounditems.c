@@ -45,6 +45,7 @@
 #include "options.h"
 #include "hud.h"
 #include "puppet.h"        /* puppet_sync_node / puppet_shadow_forget for the flight visuals */
+#include "furn_logic.h"    /* furn_task_actor: the furniture walk (tests/furn_test.c) */
 #include "flight_logic.h"
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs */
@@ -1291,7 +1292,17 @@ static void flight_tick(void)
  *     each PC moves its parked actor there and gives it its ticks back (another room: removed; the
  *     synced record decides there, world.c). A holder that leaves frees its slots.
  * The record stays one slot, so the furniture can be neither duplicated nor lost; the arbitration only
- * decides who may lift it. */
+ * decides who may lift it.
+ *
+ * The walk that finds the actors to park (furn_park_tick) visits every child of g_gameMainTask, and not
+ * every child is an actor: the NPC streaming controller "g_char" (NpcStreamingController_TaskInit
+ * +0xAD050, a child of g_gameMainTask) has a 72-byte work buffer whose first two dwords are 1536, so
+ * reading work +0 as the task pointer and that as the name faulted (address 0x60000000600). Until
+ * 2026-10-22 that fault came on the first tick a piece was held by another player, on every PC but the
+ * holder's: GUARDED switched ground items off for the session, nothing was parked (the Lumber Box stayed
+ * where it stood there and could be lifted again), and every later item went unshared. The walk now
+ * compares the task's own name first (task +0, as world.c's find_furniture) and requires work +0 = the
+ * task; furn_tick also runs inside its own fault fence, which turns only carried furniture off. */
 #define GI_RVA_PickUpHostObjectSite 0x21AFEC   /* E8 Player_PickUpOrCarry in Script_VMOp_PlayerPickupSceneObject1Tile (op 589) */
 #define GI_RVA_str_furniture        0x4E5528   /* "furniture": the furniture actor's task name */
 #define GI_RVA_FurnitureTick        0x191A60   /* the furniture actor's resting tick (writes its record) */
@@ -1306,6 +1317,8 @@ static void flight_tick(void)
 #define FURN_GRANT_WAIT 120        /* the menu closes first */
 #define FURN_RANGE      (64 << 12)
 #define A_SIGNAL_SLOT   0x250
+#define A_CTRL_FLAGS    568        /* u32: bit 4 hides the node (Actor_SyncSceneNodeTransformAndAnim); the furniture tick sets 0x24 during a scene, clears it outside */
+#define GI_RVA_Actor_DestroyAndFreeResources 0x9EDC0   /* Actor_AllocTask's default task +0x50 (fallback) */
 #define FURN_FREE       0xFF
 
 static uint8_t s_fHolder[FURN_SLOTS];  /* who holds each slot (host: decides; guest: as told), FURN_FREE */
@@ -1313,15 +1326,16 @@ static struct { int32_t x, y; uint16_t room; uint8_t valid; } s_fDown[FURN_SLOTS
 static struct { int32_t p[4]; uint32_t at; } s_fFly[FURN_SLOTS];                      /* thrown: the holder's in-flight spot */
 static struct { int active, granted, slot; uint8_t *actor; uint32_t sentAt, grantedAt; } s_fClaim;   /* guest */
 static struct { uint8_t *actor; int slot, following, rest; uint32_t since; } s_fMine;               /* my carried one */
-static struct { uint8_t *actor; int slot; void *tick, *post; int32_t x, y; } s_fPark[FURN_PARK_MAX];   /* x/y: where it stood */
-static DestroyFn s_fDestroyOrig;
-static int s_fOk;
+/* x/y: where it stood; destroy: its own task +0x50 (item 373 has another one); forgot: no longer parked
+ * (dying, or forgotten with the world) but its destroy still comes through furn_destroy */
+static struct { uint8_t *actor; int slot; void *tick, *post; DestroyFn destroy; int32_t x, y; uint8_t forgot; } s_fPark[FURN_PARK_MAX];
+static int s_fOk, s_fFault;
 
 static int furn_slot(const uint8_t *a)
 {
     uint8_t *t;
     int k;
-    if (!s_fOk || !a || !(t = AT(uint8_t *, a, 0)) || AT(const char *, t, 0) != (const char *)RF4(GI_RVA_str_furniture)) return -1;
+    if (!s_fOk || s_fFault || !a || !(t = AT(uint8_t *, a, 0)) || AT(const char *, t, 0) != (const char *)RF4(GI_RVA_str_furniture)) return -1;
     k = AT(uint16_t, a, FURN_SLOT_OFF);
     return k < FURN_SLOTS ? k : -1;
 }
@@ -1385,6 +1399,13 @@ static void __fastcall furn_noop(void *actor) { (void)actor; }
 static int park_of(const uint8_t *a)
 {
     int i;
+    for (i = 0; i < FURN_PARK_MAX; i++) if (a && s_fPark[i].actor == a && !s_fPark[i].forgot) return i;
+    return -1;
+}
+
+static int park_entry_of(const uint8_t *a)   /* parked or forgotten: whose destroy is furn_destroy */
+{
+    int i;
     for (i = 0; i < FURN_PARK_MAX; i++) if (a && s_fPark[i].actor == a) return i;
     return -1;
 }
@@ -1407,6 +1428,11 @@ static void __fastcall furn_post(void *actor)
         show = AT(uint8_t *, pp, A_NODE) && !(AT(uint32_t, AT(uint8_t *, pp, A_NODE), N_FLAGS) & 1);
     }
     if (!node) return;
+    {   /* the furniture tick no longer runs: its scene rule for +568 (0x24 during a scene, cleared outside) */
+        uint8_t *sc = RF4V(uint8_t *, RVA_g_currentScene);
+        if (sc && sc[4]) AT(uint32_t, a, A_CTRL_FLAGS) |= 0x24u;
+        else AT(uint32_t, a, A_CTRL_FLAGS) &= ~0x24u;
+    }
     puppet_sync_node(a, 0);
     if (slot) {   /* the carried pose: the midpoint of the R hand (+100) and L hand (+52) translations, 8 up */
         AT(float, node, 80) = (AT(float, slot, 100) + AT(float, slot, 52)) * 0.5f;
@@ -1418,12 +1444,16 @@ static void __fastcall furn_post(void *actor)
 
 static void __fastcall furn_destroy(void *actor, void *arg)
 {
-    int i = park_of((uint8_t *)actor);
-    if (i >= 0) s_fPark[i].actor = NULL;
+    int i = park_entry_of((uint8_t *)actor);
+    DestroyFn orig = (DestroyFn)RF4(GI_RVA_Actor_DestroyAndFreeResources);
+    if (i >= 0) {
+        if (s_fPark[i].destroy) orig = s_fPark[i].destroy;
+        memset(&s_fPark[i], 0, sizeof s_fPark[i]);
+    }
     if (s_fMine.actor == actor) s_fMine.actor = NULL;
     if (s_fClaim.actor == actor) s_fClaim.actor = NULL;
     puppet_shadow_forget(actor);
-    if (s_fDestroyOrig) s_fDestroyOrig(actor, arg);
+    orig(actor, arg);
 }
 
 static void park(uint8_t *a, int slot)
@@ -1431,12 +1461,13 @@ static void park(uint8_t *a, int slot)
     uint8_t *t = AT(uint8_t *, a, 0);
     int i, f = -1;
     if (!t || park_of(a) >= 0 || dying(a)) return;
+    if (park_entry_of(a) >= 0 || !AT(DestroyFn, t, T_DESTROY) || AT(DestroyFn, t, T_DESTROY) == (DestroyFn)furn_destroy) return;
     for (i = 0; i < FURN_PARK_MAX && f < 0; i++) if (!s_fPark[i].actor) f = i;
     if (f < 0) return;
-    if (!s_fDestroyOrig) s_fDestroyOrig = AT(DestroyFn, t, T_DESTROY);
-    if (AT(DestroyFn, t, T_DESTROY) != s_fDestroyOrig) return;   /* someone else's destroy: leave it */
     s_fPark[f].actor = a;
     s_fPark[f].slot = slot;
+    s_fPark[f].destroy = AT(DestroyFn, t, T_DESTROY);
+    s_fPark[f].forgot = 0;
     s_fPark[f].tick = AT(void *, t, T_TICK);
     s_fPark[f].post = AT(void *, t, T_POST);
     s_fPark[f].x = AT(int32_t, a, A_X);
@@ -1452,11 +1483,13 @@ static void unpark(int i)
 {
     uint8_t *a = s_fPark[i].actor, *t, *node;
     int k = s_fPark[i].slot;
-    s_fPark[i].actor = NULL;
-    if (!a || !(t = AT(uint8_t *, a, 0)) || dying(a)) return;
+    if (!a || s_fPark[i].forgot) return;
+    if (!(t = AT(uint8_t *, a, 0))) { memset(&s_fPark[i], 0, sizeof s_fPark[i]); return; }
+    if (dying(a)) { s_fPark[i].forgot = 1; return; }   /* its destroy (furn_destroy) clears the entry */
     if (AT(void *, t, T_TICK) == (void *)furn_noop) AT(void *, t, T_TICK) = s_fPark[i].tick;
     if (AT(void *, t, T_POST) == (void *)furn_post) AT(void *, t, T_POST) = s_fPark[i].post;
-    if (AT(void *, t, T_DESTROY) == (void *)furn_destroy) AT(void *, t, T_DESTROY) = (void *)s_fDestroyOrig;
+    if (AT(void *, t, T_DESTROY) == (void *)furn_destroy) AT(void *, t, T_DESTROY) = (void *)s_fPark[i].destroy;
+    s_fPark[i].actor = NULL;
     AT(int32_t, a, A_Z) = 0;
     if ((node = AT(uint8_t *, a, A_NODE)) != NULL) AT(uint32_t, node, N_FLAGS) &= ~1u;
     if (s_fDown[k].valid) {
@@ -1477,7 +1510,7 @@ static void furn_park_tick(void)
     uint8_t *root = RF4V(uint8_t *, RVA_g_gameMainTask), *first, *t, *mine = NULL, *p = player();
     int i, any = 0, guard = 0;
     for (i = 0; i < FURN_PARK_MAX; i++)
-        if (s_fPark[i].actor) {
+        if (s_fPark[i].actor && !s_fPark[i].forgot) {
             int h = s_fHolder[s_fPark[i].slot];
             if (h == FURN_FREE || h == s_me) unpark(i);
         }
@@ -1485,8 +1518,8 @@ static void furn_park_tick(void)
     if (!any || !root || !(first = AT(uint8_t *, root, TASK_FIRST_CHILD))) return;
     if (p) mine = AT(uint8_t *, p, A_CARRIER);
     t = first;
-    do {
-        uint8_t *a = AT(uint8_t *, t, TASK_WORK_BUFFER);
+    do {   /* the task's own name first: not every child is an actor (g_char's work +0 is two dwords 1536) */
+        uint8_t *a = furn_task_actor(t, (const char *)RF4(GI_RVA_str_furniture));
         int k = a ? furn_slot(a) : -1;
         if (k >= 0 && a != mine && s_fHolder[k] != FURN_FREE && s_fHolder[k] != s_me) park(a, k);
         t = AT(uint8_t *, t, TASK_CHILD_NEXT);
@@ -1497,7 +1530,10 @@ static void furn_unpark_all(int restore)
 {
     int i;
     for (i = 0; i < FURN_PARK_MAX; i++)
-        if (s_fPark[i].actor) { if (restore) { s_fDown[s_fPark[i].slot].valid = 0; unpark(i); } else s_fPark[i].actor = NULL; }
+        if (s_fPark[i].actor && !s_fPark[i].forgot) {
+            if (restore) { s_fDown[s_fPark[i].slot].valid = 0; unpark(i); }
+            else s_fPark[i].forgot = 1;   /* with the world: not touched again, its destroy still comes here */
+        }
 }
 
 /* ---- the lift */
@@ -1646,10 +1682,16 @@ static void furn_fly(int from, const FlightRec *r)
 
 static void furn_tick(void)
 {
-    if (!s_fOk) return;
-    furn_mine_tick();
-    if (!mp_is_host()) furn_claim_tick();
-    furn_park_tick();
+    if (!s_fOk || s_fFault) return;
+    __try {
+        furn_mine_tick();
+        if (!mp_is_host()) furn_claim_tick();
+        furn_park_tick();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        s_fFault = 1;   /* only carried furniture goes off; the ground items keep running */
+        mp_log("ground items: fault in carried furniture; furniture lifts stay local from now on");
+        __try { furn_unpark_all(1); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    }
 }
 
 /* host: every held slot to a guest that just entered a place (it may have spawned actors for them) */
