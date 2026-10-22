@@ -63,6 +63,15 @@ Install: copy `rf4mp.exe` + `rf4mpdriver.dll` from the zip into `Documents\rf4s\
 - Drop an item, go straight to the title and reload: no duplicate.
 - Players joining on the same spot step apart (host stays, guests 8 units right/left).
 
+## Feature ideas kept in mind (user 2026-10-23: not now)
+- Revive a fainted player instead of fainting home: as an option, held off.
+- Warp to another player: as an item that drops randomly from monsters (not an F9 button). Do not build yet.
+- Map pings everyone sees (come here / chest / boss). Not yet.
+- Shared party requests (take one together, both rewarded). Not yet.
+- Not wanted: an item trade window; translated mod texts. Not yet: guest marriage, a room/bed or field plot
+  per player, two on one mount.
+- Join through Steam (steam_api64.dll ships with the game): proposed, no answer yet.
+
 ## Held back on purpose
 - Session/network: NAT punch-through or relay, 3+ player test, dedicated server (§19), rejoining
   from the title.
