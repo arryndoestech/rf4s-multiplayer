@@ -149,7 +149,7 @@ int main(int argc, char **argv)
     CHECK(strstr(text, "\r\nrole: host\r\n") && strstr(text, "\r\nthis_player: Frey (player 1)\r\n"));
     CHECK(strstr(text, "\r\nstarted: 2026-10-22 18:03:11\r\n") && strstr(text, "\r\nstate: ended\r\n") && strstr(text, "\r\nend_reason: Shift+F10\r\n"));
     CHECK(strstr(text, "\r\nlength_s: 1609\r\n") && strstr(text, "\r\nplayers_seen: 1\r\n"));
-    CHECK(strstr(text, "\r\nplayer.2: name=petr; joined=18:03:40; left=18:20:00; joins=1; leaves=1; left_reason=3; drops=1; returns=1; longest_drop_ms=4500; longest_silence_ms=4400; present=no\r\n"));
+    CHECK(strstr(text, "\r\nplayer.2: name=petr; joined=18:03:40; left=18:20:00; joins=1; leaves=1; left_reason=local; drops=1; returns=1; longest_drop_ms=4500; longest_silence_ms=4400; present=no\r\n"));
     CHECK(strstr(text, "\r\nfaults: 1\r\nfaults.1: 18:13:00 FAULT in monsters"));
     CHECK(strstr(text, "\r\ndesync_differences: 8\r\n") && strstr(text, "(latest of 8) 18:12:00 desync: player 2: clock"));
     CHECK(strstr(text, "\r\ndesync_regions: crop_tiles=7, clock=1\r\n"));

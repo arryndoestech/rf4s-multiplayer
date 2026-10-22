@@ -4,7 +4,7 @@
  * <game>\rf4mp\reports\bugreport_<role>_<time>.zip: report.txt (build, mode, session line, players,
  * room, system, time, the note typed in the panel), screenshot.bmp (the game image of the next
  * frame, read back in the SDL_GL_SwapWindow hook before the overlay draws), every current and kept
- * log (rf4mp\logs\*.log), the crash reports (rf4mp\crashes\*.txt, the newest three
+ * log (rf4mp\logs\*.log), the session summaries (rf4mp\logs\session_*.txt, sessrep.c), the crash reports (rf4mp\crashes\*.txt, the newest three
  * minidumps) and rf4mp.ini (secret-looking values removed; none are expected). The files are read and
  * zipped on a thread of its own (zipwrite.c), and a toast says where the zip went. */
 #pragma once

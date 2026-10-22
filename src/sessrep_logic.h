@@ -327,12 +327,14 @@ static __inline int sr_format(const SrSession *s, const SrFacts *f, char *buf, i
     for (i = 0; i < SR_PLAYERS; i++) seen += s->p[i].seen;
     sr_put(&o, "players_seen: %d\r\n", seen);
     for (i = 0; i < SR_PLAYERS; i++) {
+        static const char *const why[] = { "timeout", "goodbye", "replaced", "local" };   /* net.h NET_BYE_* */
         const SrPlayer *p = &s->p[i];
         if (!p->seen) continue;
-        sr_put(&o, "player.%d: name=%s; joined=%s; left=%s; joins=%u; leaves=%u; left_reason=%d; drops=%u; returns=%u; "
+        sr_put(&o, "player.%d: name=%s; joined=%s; left=%s; joins=%u; leaves=%u; left_reason=%s; drops=%u; returns=%u; "
                    "longest_drop_ms=%u; longest_silence_ms=%u; present=%s\r\n",
                i + 1, p->name[0] ? p->name : "?", p->first_join, p->last_leave[0] ? p->last_leave : "-", p->joins, p->leaves,
-               p->left_reason, p->drops, p->returns, p->longest_drop_ms, p->longest_quiet_ms, p->present ? "yes" : "no");
+               p->left_reason >= 0 && p->left_reason < 4 ? why[p->left_reason] : p->left_reason < 0 ? "-" : "other",
+               p->drops, p->returns, p->longest_drop_ms, p->longest_quiet_ms, p->present ? "yes" : "no");
     }
     for (i = 0; i < SRC_N; i++) if (i != SRC_LEAVE) sr_counter(&o, s, i);
     sr_put(&o, "desync_regions:");
