@@ -15,6 +15,7 @@
 #include "barnsync.h"
 #include "scriptsync.h"
 #include "sharedfiles.h"
+#include "apsession.h"
 #include "hud.h"
 #include "requests.h"
 #include "net.h"
@@ -48,6 +49,7 @@ int main(void)
         { M_FLIGHT, "M_FLIGHT" },
         { M_SYNCCHK, "M_SYNCCHK" },
         { M_PVP_HEAL, "M_PVP_HEAL" },
+        { M_APSESSION, "M_APSESSION" },
     };
     int n = (int)(sizeof ids / sizeof ids[0]), i, j;
 
@@ -71,6 +73,7 @@ int main(void)
     CHECK(offsetof(PuppetState, carrier) == 61 && offsetof(PuppetState, lifted) == 62, "PuppetState carrier/lifted moved");
     SIZE(MsgLoaded, 3);
     SIZE(MsgPeerLeft, 3);
+    SIZE(MsgApSession, 18);
     SIZE(MsgFull, 6);
     SIZE(MsgOptions, 5);
     SIZE(MsgHostState, 17);

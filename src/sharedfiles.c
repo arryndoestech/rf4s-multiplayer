@@ -146,6 +146,9 @@ static void walk(const char *dir)
     if ((h = FindFirstFileA(pattern, &fd)) == INVALID_HANDLE_VALUE) return;
     do {
         if (fd.cFileName[0] == '.') continue;   /* the game's lister drops these too */
+        /* the Archipelago session file (and the client's temporary copy of it) goes by its own message
+         * (apsession.c): listed here, every new revision made a guest's join from the title a restart */
+        if (!_strnicmp(fd.cFileName, "ap_session.json", 15)) continue;
         snprintf(path, sizeof path, "%s\\%s", dir, fd.cFileName);
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { walk(path); continue; }
         if (s_n >= SHARE_MAX || strlen(fd.cFileName) >= SHARE_NAME || listed(fd.cFileName)) continue;

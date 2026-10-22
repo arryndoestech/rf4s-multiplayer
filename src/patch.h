@@ -6,6 +6,8 @@ void     mp_log(const char *fmt, ...);
 uint8_t *exec_alloc(int size);   /* executable memory within +-2 GB of RF4S.exe (rel32 reach) */
 int      hook_call(uint32_t siteRva, uint32_t expectedRva, void *dest);
 int      patch_bytes(uint32_t rva, const uint8_t *expect, const uint8_t *with, int n, const char *what);
+void     mp_code_mark(uint32_t rva, int n);    /* a code range the mod wrote itself (write_code does it) */
+int      mp_code_owned(uint32_t rva, int n);   /* 1 = it overlaps one (apsession.c refuses to patch there) */
 
 /* mp.c: session state for feature files */
 int      mp_session_running(void);   /* someone else shares this world right now */

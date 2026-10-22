@@ -26,6 +26,7 @@ cl /nologo /W4 report_test.c ..\src\zipwrite.c /I..\src /Fo..\build\ /Fe:..\buil
 cl /nologo /W4 crashdump_test.c ..\src\crashdump.c /I..\src /Fo..\build\ /Fe:..\build\crashdump_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 launcher_test.c /I..\src /Fo..\build\ /Fe:..\build\launcher_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 pvp_crate_test.c /I..\src /Fo..\build\ /Fe:..\build\pvp_crate_test.exe || (echo BUILD FAILED & exit /b 1)
+cl /nologo /W4 apsession_test.c /I..\src /Fo..\build\ /Fe:..\build\apsession_test.exe || (echo BUILD FAILED & exit /b 1)
 echo BUILT
 set "FAILED="
 ..\build\sidecar_test.exe || set "FAILED=1"
@@ -51,5 +52,6 @@ set "FAILED="
 ..\build\crashdump_test.exe || set "FAILED=1"
 ..\build\launcher_test.exe || set "FAILED=1"
 ..\build\pvp_crate_test.exe || set "FAILED=1"
+..\build\apsession_test.exe || set "FAILED=1"
 if defined FAILED (echo TESTS FAILED & exit /b 1)
 echo TESTS PASSED

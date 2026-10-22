@@ -42,6 +42,7 @@
 #include "joinwin.h"
 #include "scriptsync.h"
 #include "sharedfiles.h"
+#include "apsession.h"
 #include "emotes.h"
 #include "chat.h"
 #include "grounditems.h"
@@ -281,9 +282,29 @@ static uint8_t *make_thunk(void *dest)
     return t;
 }
 
+/* Every code range the mod wrote (write_code: hook_call, patch_bytes, the title boot hook; fixes.c's frame
+ * limiter marks its own), so the Archipelago session (apsession.c) never patches over one. A full table
+ * answers "owned" for everything: unknown is refused. */
+#define OWNED_MAX 1024
+static struct { uint32_t rva; int n; } s_owned[OWNED_MAX];
+static int s_ownedN;
+void mp_code_mark(uint32_t rva, int n)
+{
+    if (s_ownedN < OWNED_MAX) { s_owned[s_ownedN].rva = rva; s_owned[s_ownedN].n = n; }
+    if (s_ownedN <= OWNED_MAX) s_ownedN++;
+}
+int mp_code_owned(uint32_t rva, int n)
+{
+    int i;
+    if (s_ownedN > OWNED_MAX) return 1;
+    for (i = 0; i < s_ownedN; i++) if (rva < s_owned[i].rva + (uint32_t)s_owned[i].n && s_owned[i].rva < rva + (uint32_t)n) return 1;
+    return 0;
+}
+
 static void write_code(uint8_t *site, const void *bytes, int n)
 {
     DWORD old;
+    mp_code_mark((uint32_t)(site - g_base), n);
     VirtualProtect(site, n, PAGE_EXECUTE_READWRITE, &old);
     memcpy(site, bytes, n);
     VirtualProtect(site, n, old, &old);
@@ -885,6 +906,8 @@ static int guest_join(const char *folder)
                 sharedfiles_guest_list(ev.data, ev.len);
             } else if (t == M_SHAREFILE) {
                 sharedfiles_guest_file(ev.data, ev.len);
+            } else if (t == M_APSESSION) {
+                apsession_guest_msg(ev.data, ev.len);   /* before the patch bundles are mounted (apsession.c) */
             } else if (t == M_SAVES && savesOk < 0) {
                 savesOk = unpack_saves(folder, ev.data, ev.len);
             } else if (savesOk >= 0 && ev.reliable) {
@@ -2311,6 +2334,9 @@ static void handle_msg(int peer, uint8_t *msg, int len)
                    s_hostState.slot_file, guest_copy_current() ? "current" : "missing or older");
         }
         break;
+    case M_APSESSION:  /* the host's Archipelago session (apsession.c); applied once the join's checks pass */
+        if (cfg.mode == MODE_GUEST && peer == 0) apsession_guest_msg(msg, len);
+        break;
     case M_SHAREREQ:  /* a joining guest asks for files it does not have (sharedfiles.c) */
         if (cfg.mode == MODE_HOST && peer > 0) sharedfiles_host_request(peer, msg, len);
         break;
@@ -2432,6 +2458,7 @@ static void pump_network(void)
                 send_to(i, 1, &mo, sizeof mo);
             }
             sharedfiles_host_list(i);   /* before the saves: the guest waits for both */
+            apsession_host_peer_joined(i);   /* before the saves too: the guest's patch-bundle mount waits on it */
             if ((pack = pack_host_saves(&n)) != NULL) { send_to(i, 1, pack, n); free(pack); }
             {   /* where the host is (quick join), after the folder */
                 MsgHostState hs;
@@ -2441,7 +2468,7 @@ static void pump_network(void)
         } else if (ev.type == NET_EV_DISCONNECT) {
             s_peer[i].connected = 0;
             s_peer[i].synced = 0;
-            if (cfg.mode == MODE_HOST && i > 0) { ss_peer_leave(i - 1); locks_player_left(i); events_player_left(i); world_player_left(i); grounditems_player_left(i, 1); sharedfiles_peer_left(i); }
+            if (cfg.mode == MODE_HOST && i > 0) { ss_peer_leave(i - 1); locks_player_left(i); events_player_left(i); world_player_left(i); grounditems_player_left(i, 1); sharedfiles_peer_left(i); apsession_host_peer_left(i); }
             if (cfg.mode == MODE_HOST && i > 0) {   /* the other guests forget it too (guest_other_left) */
                 MsgPeerLeft pl;
                 int j;
@@ -3250,6 +3277,7 @@ static const struct { const char *name, *feature; uint8_t restart; } k_guard[] =
     { "grounditems",   "ground items",                          FL_WORLD },   /* grounditems_reset */
     { "chests",        "chests and crates",                     FL_WORLD },   /* its tick: carry_reset; hooks keep the rest */
     { "sharedfiles",   "sending the shared files",              FL_MAP },     /* a send queue */
+    { "apsession",     "the Archipelago session's patches",     FL_NEVER },   /* a fault mid-apply leaves its records unsure */
     { "emotes",        "emotes",                                FL_MAP },     /* 3-second timers */
     { "hud",           "the HUD (messages, name tags)",         FL_MAP },     /* timers and lookups */
     { "hud frame",     "sending your name and vitals",          FL_MAP },     /* re-sent every 5 s anyway */
@@ -3604,6 +3632,7 @@ static void __fastcall tick_hook(void *block)
     static int firstFrame = 1;
     s_origInputTick(block);
     if (block) return;   /* explicit-block calls are not the frame poll */
+    GUARDED("apsession", apsession_tick(cfg.mode == MODE_HOST, s_netUp && (cfg.mode == MODE_HOST || s_peer[0].connected), !s_rejoinCheck));
     if (cfg.mode == MODE_OFF) { if (s_lateJoin) late_frame(); return; }
     if (overlay_wants_input()) blank_pad();
     if (firstFrame) {
@@ -3730,6 +3759,7 @@ void mp_init(void)
     sharedfiles_set_guest_subdir(s_guestSub);
     sharedfiles_init(s_dir, cfg.share_folders, cfg.mode == MODE_GUEST);
     if (cfg.mode == MODE_GUEST) sharedfiles_install();
+    apsession_init(s_dir, cfg.mode == MODE_HOST, cfg.mode == MODE_GUEST);
     {
         static const uint32_t sites[] = { RVA_ApplySite_BootMainWorld, RVA_ApplySite_LoadDataBuild,
                                           RVA_ApplySite_TitleCharSelect };
@@ -3806,6 +3836,7 @@ void mp_on_quit(void)
 
 void mp_shutdown(void)
 {
+    apsession_shutdown();   /* a guest's game without the host's Archipelago patches */
     upnp_stop();
     guest_settings_writeback();
     if (s_netUp) { upload_self(1); net_shutdown(); }

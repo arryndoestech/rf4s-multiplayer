@@ -68,6 +68,7 @@ static void frame_limiter(double thresholdMs)
     site[5] = 0x90;
     VirtualProtect(site, 6, old, &old);
     FlushInstructionCache(GetCurrentProcess(), site, 6);
+    mp_code_mark(RVA_LimiterYieldCall, 6);   /* the mod's own site (apsession.c never patches over it) */
     mp_log("frame limiter on (sleep until %.1f ms before each frame); call counter at %p",
            thresholdMs, (void *)(cave + 0x88));
 }

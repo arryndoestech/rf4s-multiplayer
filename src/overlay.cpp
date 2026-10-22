@@ -54,6 +54,7 @@ int  mp_hint_line(char *buf, int n);              /* host: what to forward by ha
 int  mp_quickjoin_line(char *buf, int n);         /* guest at the title: what Story Mode does */
 int  mp_scripts_line(char *buf, int n);           /* guest: whose scripts are running */
 int  mp_files_line(char *buf, int n);             /* guest: whose shared files are in use */
+int  apsession_status(char *buf, int n);          /* the Archipelago session's patches (apsession.c) */
 void natpanel_draw(void);                         /* join code, reply code, link kinds (natpanel.cpp) */
 int  mp_reconnect_available(void);                /* 1 guest of a host's world: Reconnect; 2 the boot join failed: Join */
 int  mp_resync_available(void);                   /* guest synced in the world: the Resync button */
@@ -512,6 +513,7 @@ static void draw_panel(void)
     if (mp_quickjoin_line(line, sizeof line)) { overlay_note_text(line); ImGui::TextUnformatted(line); }
     if (mp_scripts_line(line, sizeof line)) ImGui::TextDisabled("%s", line);
     if (mp_files_line(line, sizeof line)) ImGui::TextDisabled("%s", line);
+    if (apsession_status(line, sizeof line)) ImGui::TextDisabled("%s", line);
     for (i = 0; i < 4; i++) if (mp_player_row(i, line, sizeof line)) { overlay_note_text(line); ImGui::BulletText("%s", line); }
     if (events_busy_text(line, sizeof line)) ImGui::TextDisabled("%s", line);
     if (mp_fault_header(line, sizeof line)) {   /* what switched itself off (mp.c fault guards), and why */
