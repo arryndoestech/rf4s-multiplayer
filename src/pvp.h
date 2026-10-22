@@ -93,6 +93,10 @@ typedef struct { int32_t value, dx, dy; uint8_t kind, a6, a7, pad; } PvpNumber; 
 typedef struct { uint8_t count, pad[3]; PvpNumber n[PVP_NUM_MAX]; } PvpNumbers;
 #pragma pack(pop)
 int  pvp_take_numbers(PvpNumbers *out);
+/* partyheal (companions.c): record the numbers spawned over `actor` (this PC's player) from here to
+ * pvp_numbers_end, which queues them for everyone (pvp_take_numbers); 1 = some were spawned */
+void pvp_numbers_begin(void *actor);
+int  pvp_numbers_end(void);
 void pvp_show_numbers(int slot, const PvpNumbers *n);   /* over the puppet in slot */
 void pvp_show_result(int victim_player, const PvpResult *r);    /* attacker side: damage number over the puppet */
 /* mode=local test: the echo's swings (this player's own, `delay` ticks late, dx right) hit this player */

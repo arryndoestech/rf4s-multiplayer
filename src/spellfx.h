@@ -103,6 +103,95 @@ static int32_t sfx_oct_dist(int32_t dx, int32_t dy)
     return (int32_t)(((3934 * a) >> 12) + ((1629 * b) >> 12));
 }
 
+/* ---------------------------------------------------------------- healing other players (partyheal, 2026-10-22)
+ * On the caster's PC Cure, Cure All and Medi* reach only g_playerActor (the caster and its companions): another
+ * player's puppet is never in it. The caster's PC decides, with each spell's own reach, which other players and
+ * which of their party companions (as their puppets stand on the caster's PC) the spell reaches as if they were
+ * party members, and sends each such player one message; that player's PC applies the heal / cure to its own
+ * actors (DESIGN.md section 7 "Healing other players").
+ * The party loops of the kind handlers (checked in IDA), while the CASTER's task does not tick
+ * Player_DeathTickCallback (+0x17A440, Player_IsTickingDeathCallback +0x17A910 on the caster, e.g. +0xF0AF4):
+ * Cure +0xF0A40 dispatches slot 14 on each other g_playerActor within 0x3C000 (60 << 12, Monster_DistanceToTileTarget
+ * +0x246EE0) of the caster; Cure All +0xF0D80 and Medi* +0xF1240 on every other member, any distance; Master Cure
+ * +0xF0FC0 on the caster only. A member at HP 0 is not skipped (a knocked-out companion gets up healed). */
+#define SFX_REACH_NONE 0   /* the caster only (Master Cure), or no healing spell */
+#define SFX_REACH_NEAR 1   /* party members within SFX_NEAR_Q12 (octagonal) of the caster: Cure */
+#define SFX_REACH_MAP  2   /* every party member on the map: Cure All, Medi* */
+static int sfx_heal_reach(uint16_t k)
+{
+    SfxParty p;
+    if (!sfx_party_kind(k, &p) || !p.companions) return SFX_REACH_NONE;
+    return p.nearOnly ? SFX_REACH_NEAR : SFX_REACH_MAP;
+}
+
+/* a target dx / dy (Q12) from the caster is reached */
+static int sfx_heal_in_reach(int reach, int32_t dx, int32_t dy)
+{
+    if (reach == SFX_REACH_MAP) return 1;
+    if (reach == SFX_REACH_NEAR) return sfx_oct_dist(dx, dy) < SFX_NEAR_Q12;
+    return 0;
+}
+
+/* The row of a kind in rf3ParamMagic (archive 14817 = 0x39E1, nsFileArchive_GetData +0x241D70): 148 bytes at
+ * data + 28 + 148 * kind. Shipped rows: 46 Cure (-50, 0, 4096), 47 Cure All (-500, 0, 6144), 48 Master Cure
+ * (-8000, 0, 20480), 50..52 Medi* (0, 0, 0). */
+typedef struct {
+    int32_t base;      /* +32: HP change (negative = heal) */
+    int32_t pct;       /* +36: nonzero = a share of the target's hp_max (Q12) instead */
+    int32_t scale;     /* +40: Q12 factor of the caster's magic */
+} SfxMagicRow;
+
+/* what the formula reads from the caster (EffectTask_BindDescriptorAndApply's caster = payload +40, else the
+ * target; for a party member of Cure / Cure All it is the caster) */
+typedef struct {
+    int      player;   /* caster +0x10 & 1 */
+    int      skills;   /* caster +0x138 (SkillSlot_t[], 8 bytes each) is set */
+    uint16_t skill12;  /* skills[12].level (+0x138 -> +0x60) */
+    int32_t  intel;    /* caster stats (+0x130) +0x14 int_base */
+    int32_t  mat;      /* caster stats +0x24 mat_total */
+} SfxCaster;
+
+/* The HP change of a party member, as the contact branch of EffectTask_BindDescriptorAndApply (+0xED593..
+ * +0xED6F2) computes it before Actor_DecrementHP (+0xB1C60): 0 = this kind changes no HP (Medi*); 1 = *amount
+ * (Actor_DecrementHP's argument, negative = heal); 2 = a share of the target's hp_max, *pct (Q12): the target
+ * applies -(hp_max * pct >> 12). tbl = g_effectLevelDamageTable (+0x4BB7B0, i16[11]), indexed by
+ * g_currentEffectLevel (above 10: 9). */
+static int sfx_heal_amount(uint16_t kind, const SfxMagicRow *r, const SfxCaster *c, uint16_t level, const int16_t tbl[11],
+                           int32_t *amount, int32_t *pct)
+{
+    int32_t v;
+    *amount = 0; *pct = 0;
+    if (r->base >= 0 && (uint16_t)(kind - 46) > 2) return 0;
+    if (r->pct) {
+        int64_t t = r->pct;
+        if (c->player && c->skills) t = ((40LL * c->skill12 + 256) * t) >> 12;
+        *pct = (int32_t)t;
+        return 2;
+    }
+    if (c->player && c->skills) {
+        int32_t s = (int32_t)(((40LL * c->skill12 + 0x2000) * (int64_t)r->scale) >> 12) + r->scale;
+        v = r->base - (int32_t)(((int64_t)s * c->intel) >> 12);
+    } else v = r->base - (int32_t)(((int64_t)r->scale * c->mat) >> 12);
+    v -= tbl[level > 10 ? 9 : level];
+    *amount = v;
+    return 1;
+}
+
+/* the target's share heal: -(hp_max * pct >> 12), hp_max read unsigned (+0xED653) */
+static int32_t sfx_heal_share(uint32_t hpMax, int32_t pct)
+{
+    return -(int32_t)(((int64_t)hpMax * pct) >> 12);
+}
+
+/* The target's PC takes a heal once: the first from a caster, then only a serial after the last taken. */
+static int sfx_heal_new(int *init, uint16_t *last, uint16_t serial)
+{
+    if (*init && (int16_t)(uint16_t)(serial - *last) <= 0) return 0;
+    *init = 1;
+    *last = serial;
+    return 1;
+}
+
 /* How many casts of a message are new: 0 the first time (*init set, the numbering taken over: what is already
  * in flight is not shown), 0 for a number that went backwards (an older message), else the count, at most
  * `keep` (the casts the message carries; more were lost). *last is advanced. */

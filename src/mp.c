@@ -1698,6 +1698,13 @@ static void pvp_frame(void)
         m.type = M_PVP_RESULT; m.from = (uint8_t)s_me; m.to = (uint8_t)player_of_slot(r.attacker); m.r = r;
         route(m.to, &m, sizeof m);
     }
+    {   /* partyheal: what my healing spells give another player (companions.c), routed like a hit */
+        MsgPartyHeal m;
+        while (companions_take_heal(&m)) {
+            m.type = M_PVP_HEAL; m.from = (uint8_t)s_me; m.to = (uint8_t)player_of_slot(m.to);
+            route(m.to, &m, sizeof m);
+        }
+    }
     {   /* what a thrown item did to my player: to everyone (a guest's goes through the host) */
         MsgPvpNumbers m;
         int i;
@@ -1917,6 +1924,18 @@ static void handle_msg(int peer, uint8_t *msg, int len)
         break;
     case M_ORDER:   /* requests.c: a guest's Prince Point order the host applies (host-only state) */
         if (cfg.mode == MODE_HOST && s_peer[peer].synced) requests_on_message(peer, msg, len);
+        break;
+    case M_PVP_HEAL:   /* partyheal: another player's healing spell reached my player / companions (M_PVP_HIT's routing) */
+        if (len >= (int)sizeof(MsgPartyHeal)) {
+            uint8_t from = cfg.mode == MODE_HOST ? (uint8_t)peer : msg[1], to = msg[2];
+            if (from >= MAX_PEERS || from == s_me) break;
+            if (cfg.mode == MODE_HOST && !s_peer[peer].synced) break;
+            if (to != s_me) {   /* host: pass it on */
+                if (cfg.mode == MODE_HOST && to < MAX_PEERS && to != peer && s_peer[to].synced) { msg[1] = from; send_to(to, 1, msg, len); }
+                break;
+            }
+            companions_apply_heal(puppet_slot(from), &((MsgPartyHeal *)msg)->h);
+        }
         break;
     case M_PVP_NUMBERS:
         if (len >= (int)sizeof(MsgPvpNumbers)) {
@@ -2789,6 +2808,7 @@ static void local_frame(void)
         PvpNumbers nb;
         while (pvp_take_result(&r)) pvp_show_result(1, &r);
         while (pvp_take_numbers(&nb)) {}   /* my own numbers: the game showed them here */
+        { MsgPartyHeal hm; while (companions_take_heal(&hm)) companions_apply_heal(1, &hm.h); }   /* partyheal: my heals of the echo come back to me */
         pvp_local_echo_attacks(ready && options_get(OPT_SHOW_PLAYERS), 30, 32 << 12);   /* and its swings hit me */
     }
     monsters_local_echo(getenv("RF4MP_MON_ECHO") != NULL, 48 << 12);

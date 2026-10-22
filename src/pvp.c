@@ -460,6 +460,10 @@ static int num_end(void)
     return 1;
 }
 
+/* partyheal: a heal another player's spell gave this player (companions.c heal_run) */
+void pvp_numbers_begin(void *actor) { num_begin((uint8_t *)actor); }
+int  pvp_numbers_end(void) { return num_end(); }
+
 int pvp_take_numbers(PvpNumbers *out)
 {
     if (!s_numN) return 0;

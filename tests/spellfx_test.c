@@ -95,8 +95,42 @@ static void test_layout(void)
     CHECK(COMP_MSG_LEN(COMP_MAX) <= 1188, "fits one unreliable datagram (NET_MAX_UNREL)");
 }
 
+/* partyheal: which spells reach the other players, how far, the HP change (EffectTask_BindDescriptorAndApply's
+ * contact branch, rf3ParamMagic rows as shipped), the target's once-only rule and the message layout */
+static void test_heal(void)
+{
+    static const int16_t tbl[11] = { 0, 60, 180, 320, 460, 600, 700, 1000, 1150, 1300, 2052 };   /* +0x4BB7B0 */
+    SfxMagicRow cure = { -50, 0, 4096 }, cureAll = { -500, 0, 6144 }, medi = { 0, 0, 0 }, share = { -1, 2048, 0 }, zero = { 0, 0, 4096 };
+    SfxCaster pl = { 1, 1, 10, 100, 55 }, comp = { 0, 0, 0, 0, 200 }, bare = { 1, 0, 0, 100, 200 };
+    int32_t a, p;
+    int init = 0;
+    uint16_t last = 0;
+    CHECK(sfx_heal_reach(46) == SFX_REACH_NEAR && sfx_heal_reach(47) == SFX_REACH_MAP, "Cure near, Cure All the map");
+    CHECK(sfx_heal_reach(50) == SFX_REACH_MAP && sfx_heal_reach(51) == SFX_REACH_MAP && sfx_heal_reach(52) == SFX_REACH_MAP, "Medi* the map");
+    CHECK(sfx_heal_reach(48) == SFX_REACH_NONE, "Master Cure: the caster only");
+    CHECK(sfx_heal_reach(0) == SFX_REACH_NONE && sfx_heal_reach(49) == SFX_REACH_NONE && sfx_heal_reach(203) == SFX_REACH_NONE, "no other kind");
+    CHECK(sfx_heal_in_reach(SFX_REACH_NEAR, 62 << 12, 0) && !sfx_heal_in_reach(SFX_REACH_NEAR, 64 << 12, 0), "Cure: the long axis counts 3934/4096");
+    CHECK(!sfx_heal_in_reach(SFX_REACH_NEAR, 45 << 12, -(45 << 12)) && sfx_heal_in_reach(SFX_REACH_NEAR, 40 << 12, 40 << 12), "Cure: diagonals");
+    CHECK(sfx_heal_in_reach(SFX_REACH_MAP, 900 << 12, 900 << 12) && !sfx_heal_in_reach(SFX_REACH_NONE, 0, 0), "map / none");
+    /* player caster, INT 100, skill 12 at level 10, level 3: -50 - (((400 + 8192) * 4096 >> 12) + 4096) * 100 >> 12 - 320 */
+    CHECK(sfx_heal_amount(46, &cure, &pl, 3, tbl, &a, &p) == 1 && a == -679 && p == 0, "Cure by a player: %d", a);
+    CHECK(sfx_heal_amount(47, &cureAll, &comp, 0, tbl, &a, &p) == 1 && a == -800, "Cure All by a companion (MAT 200): %d", a);
+    CHECK(sfx_heal_amount(47, &cureAll, &bare, 12, tbl, &a, &p) == 1 && a == -500 - 300 - 1300, "no skills: MAT, level above 10 reads [9]: %d", a);
+    CHECK(sfx_heal_amount(50, &medi, &pl, 9, tbl, &a, &p) == 0 && a == 0 && p == 0, "Medi changes no HP");
+    CHECK(sfx_heal_amount(46, &zero, &pl, 0, tbl, &a, &p) == 1 && a == -309, "kinds 46..48 compute even with base 0: %d", a);
+    CHECK(sfx_heal_amount(60, &share, &pl, 0, tbl, &a, &p) == 2 && p == 328 && sfx_heal_share(1000, p) == -80, "a share row: %d", p);
+    CHECK(sfx_heal_new(&init, &last, 5) && !sfx_heal_new(&init, &last, 5) && !sfx_heal_new(&init, &last, 4), "once, never an older one");
+    CHECK(sfx_heal_new(&init, &last, 6) && last == 6, "the next one");
+    last = 65535;
+    CHECK(sfx_heal_new(&init, &last, 1), "across the wrap");
+    CHECK(sizeof(PartyHeal) == 24 && sizeof(MsgPartyHeal) == 27, "PartyHeal %u", (unsigned)sizeof(PartyHeal));
+    CHECK(offsetof(PartyHeal, kind) == 2 && offsetof(PartyHeal, serial) == 8 && offsetof(PartyHeal, amount) == 14
+          && offsetof(PartyHeal, pct_q12) == 18 && offsetof(MsgPartyHeal, h) == 3, "PartyHeal offsets");
+}
+
 int main(void)
 {
+    test_heal();
     test_kinds();
     test_party();
     test_actions();
