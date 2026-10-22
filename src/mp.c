@@ -58,6 +58,7 @@ void chests_on_message(int from, const uint8_t *msg, int len);
 #include "fault_logic.h"
 #include "crashdump.h"
 #include "sessrep.h"
+#include "pad.h"
 
 uint8_t *g_base;
 
@@ -3617,6 +3618,7 @@ static void late_frame(void)
     static int f9, f10, told;
     int title = !s_worldLoaded && quickjoin_at_title(), k;
     if (overlay_wants_input()) blank_pad();
+    GUARDED("pad", pad_tick(title || overlay_is_open(), 0));   /* controller: the panel as F9 here, no emotes */
     if (title && !told) {   /* once, at the first title: why this is solo play, and how to join */
         told = 1;
         hud_toastf("Could not join the host (%s): you play your own saves. Shift+F10 or F9 joins from the title", s_joinFailed[0] ? s_joinFailed : "not connected");
@@ -3649,6 +3651,7 @@ static void __fastcall tick_hook(void *block)
     GUARDED("apsession", apsession_tick(cfg.mode == MODE_HOST, s_netUp && (cfg.mode == MODE_HOST || s_peer[0].connected), !s_rejoinCheck));
     if (cfg.mode == MODE_OFF) { if (s_lateJoin) late_frame(); return; }
     if (overlay_wants_input()) blank_pad();
+    GUARDED("pad", pad_tick(1, 1));   /* controller combos, the emote wheel (pad.cpp) */
     if (firstFrame) {
         firstFrame = 0;
         if (cfg.mode == MODE_HOST) {

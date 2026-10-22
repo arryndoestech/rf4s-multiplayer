@@ -3,7 +3,8 @@
  * The game's emote balloon (script op 211 ShowActorEmote) is RF4S.exe+0xA52E0 (misnamed
  * Npc_StopAnimAndClearOutfitOverride): (actor, icon) sets actor +320 = icon and, unless that icon
  * (>= 16) is up already, fires action 143 (ActionConstructor_EmotionIcon) at the actor with a sound for
- * some icons; icon 0 clears it. An emote picked in the F9 panel's Emotes tab, or with Ctrl+1..9, shows
+ * some icons; icon 0 clears it. An emote picked in the F9 panel's Emotes tab, with Ctrl+1..9 or on the
+ * controller's emote wheel (pad.cpp: the same nine as Ctrl+1..9), shows
  * over this PC's player and goes out as M_EMOTE; every other PC shows it over that player's puppet.
  * Each PC clears its balloons after 3 seconds. */
 #define WIN32_LEAN_AND_MEAN
@@ -42,6 +43,15 @@ static int s_keys;
 int emotes_count(void) { return N_LIST; }
 const char *emotes_name(int i) { return i >= 0 && i < N_LIST ? s_list[i].name : ""; }
 int emotes_icon(int i) { return i >= 0 && i < N_LIST ? s_list[i].icon : 0; }
+/* the Ctrl+1..9 list, also the controller's emote wheel (pad.cpp) */
+int emotes_quick_count(void) { return 9; }
+int emotes_quick_icon(int i) { return i >= 0 && i < 9 ? s_quick[i] : 0; }
+const char *emotes_icon_name(int icon)
+{
+    int i;
+    for (i = 0; i < N_LIST; i++) if (s_list[i].icon == icon) return s_list[i].name;
+    return "";
+}
 
 static void show_on(int slot, void *actor, int icon)
 {

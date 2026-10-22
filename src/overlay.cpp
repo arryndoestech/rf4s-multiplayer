@@ -19,7 +19,9 @@
  * (or a held key) as a press.
  * Bug report (bugreport.c, DESIGN.md section 16b): the swap hook first calls bugreport_frame(), which
  * reads Ctrl+F12 and, for a report, the game's back buffer before anything of the overlay is drawn;
- * the panel's "Bug report" tab has a note box and the button. */
+ * the panel's "Bug report" tab has a note box and the button.
+ * Controller (pad.cpp, DESIGN.md section 14 "Controller"): a combo opens the panel, pad_imgui_feed gives
+ * ImGui the game's controller for navigation, pad_draw draws the emote wheel. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
@@ -40,6 +42,7 @@ extern "C" {
 #include "charmodel.h"
 #include "fault.h"
 #include "bugreport.h"
+#include "pad.h"
 void mp_log(const char *fmt, ...);
 void *mp_hook_import(const char *dll, const char *func, void *dest);
 void mp_on_quit(void);                         /* the game is closing: leave the session now */
@@ -600,6 +603,7 @@ static void draw_panel(void)
     }
     ImGui::EndTabBar();
     ImGui::Spacing();
+    pad_panel_hint();   /* controller: how to move and close (pad.cpp; only with a controller) */
     if (ImGui::Button("Close")) s_open = 0;
     ImGui::End();
 }
@@ -621,7 +625,7 @@ static void swap_hook(void *window)
     input = s_open || s_chat;   /* ImGui is fed the window's messages (overlay_wndproc) */
     fresh = input && !s_hadInput;
     s_hadInput = input;
-    if ((panel || chat || (!s_failed && hud_wants_frame())) && init_once()) {
+    if ((panel || chat || (!s_failed && (hud_wants_frame() || pad_wants_frame()))) && init_once()) {
         if (fresh) {
             /* fed again after a pause: a key released while nothing was fed (Shift let go after Enter,
              * a key held across the panel's close) would stay down in ImGui, and messages queued but
@@ -639,11 +643,13 @@ static void swap_hook(void *window)
         }
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplWin32_NewFrame();
+        pad_imgui_feed(panel);                   /* controller navigation in the panel (pad.cpp) */
         ImGui::GetIO().MouseDrawCursor = panel;  /* the game hides the OS cursor; only the panel needs one */
         ImGui::NewFrame();
         hud_draw();                              /* background draw list: under the panel */
         if (chat) draw_chat_box();
         if (panel) draw_panel();
+        pad_draw();                              /* the controller's emote wheel (pad.cpp) */
 
         ImGui::Render();
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
@@ -707,6 +713,7 @@ extern "C" void overlay_install(void)
     s_origSwap = (SwapFn)mp_hook_import("SDL2.dll", "SDL_GL_SwapWindow", (void *)swap_hook);
     s_origPoll = (PollFn)mp_hook_import("SDL2.dll", "SDL_PollEvent", (void *)poll_hook);
     if (!s_origSwap || !s_origPoll) mp_log("overlay: SDL imports not found; the in-game panel is off");
+    else pad_install();   /* controller support (pad.cpp): nothing to draw or close it without the swap hook */
 }
 
 extern "C" void overlay_toggle(void)
