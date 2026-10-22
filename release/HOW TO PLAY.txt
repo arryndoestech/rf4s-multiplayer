@@ -27,7 +27,9 @@ INSTALL (both players)
    the default settings; it remembers your settings and your player, and no
    update ever replaces it.
 
-To uninstall: delete rf4mp.exe, rf4mpdriver.dll, rf4mp.ini and the rf4mp folder.
+To uninstall: if you turned on the direct start, run
+"rf4mp.exe --remove-direct-start" first. Then delete rf4mp.exe,
+rf4mpdriver.dll, rf4mp.ini and the rf4mp folder.
 
 
 STARTING: THE WINDOW
@@ -105,6 +107,13 @@ OTHER OPTIONS (before any other arguments; the rest go to RF4S.exe)
   client). The game starts paused, before the mod loads; rf4mp.exe prints
   "rf4mp: suspended pid=<pid> tid=<tid> event=Local\rf4mp-resume-<pid>" and
   the tool lets it run by resuming that thread or setting that event.
+- --install-direct-start: the mod also loads when something else starts
+  RF4S.exe (the Archipelago client, Steam's Play button). It renames the
+  game's emotedriver.dll to emotedriver_game.dll and puts a small one of the
+  mod's in its place. Such a start uses rf4mp.ini as it is (mode=host for an
+  Archipelago host). If Steam verifies the game files or the game updates,
+  run it again. --remove-direct-start puts the game's own back: do that
+  before you delete the mod's files, or RF4S.exe will not start.
 
 
 HOST AND GUEST ON THE SAME PC

@@ -1,9 +1,11 @@
 // rf4mp.exe's resources: the icon (rf4mp.ico, also the launcher window's), the default rf4mp.ini
 // (rf4mp_default.ini, written by launcher.c ensure_ini when the game folder has none) and the manifest
-// (launcher.manifest). The launcher window (launcherui.c) builds
+// (launcher.manifest), and the direct-start emotedriver.dll stub (build\direct, directstart.c; launcher.c
+// --install-direct-start). The launcher window (launcherui.c) builds
 // itself in code, laid out in pixels at the window's DPI, so it has no dialog template.
 #include <windows.h>
 
 1 ICON "rf4mp.ico"
 1 RCDATA "rf4mp_default.ini"
+2 RCDATA "../build/direct/emotedriver.dll"
 1 24 "launcher.manifest"

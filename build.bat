@@ -10,6 +10,10 @@ call :buildid
 cl /nologo /c /W0 /O2 /DNDEBUG /GS- /MT /EHsc /Brepro /Ithird_party\imgui third_party\imgui\imgui.cpp third_party\imgui\imgui_draw.cpp third_party\imgui\imgui_tables.cpp third_party\imgui\imgui_widgets.cpp third_party\imgui\backends\imgui_impl_opengl3.cpp third_party\imgui\backends\imgui_impl_win32.cpp /Fobuild\imgui\ || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 /O2 /DNDEBUG /GS- /LD /MT /EHsc /Brepro /Ithird_party\imgui /Ibuild src\proxy.c src\mp.c src\fixes.c src\sidecar.c src\net.c src\state_sync.c src\desync.c src\puppet.c src\sleep.c src\options.c src\pvp.c src\locks.c src\world.c src\events.c src\monsters.c src\monspawn.c src\upnp.c src\companions.c src\npcs.c src\relations.c src\barnsync.c src\charmodel.c src\savepack.c src\quickjoin.c src\grounditems.c src\version.c src\joinwin.c src\scriptsync.c src\sharedfiles.c src\xpress.c src\chests.c src\requests.c src\emotes.c src\chat.c src\crashdump.c src\bugreport.c src\zipwrite.c src\overlay.cpp src\hud.cpp src\natpanel.cpp build\imgui\*.obj /Fobuild\ /Fe:build\rf4mpdriver.dll /link /NOLOGO /Brepro user32.lib gdi32.lib ws2_32.lib
 if errorlevel 1 (echo BUILD FAILED & exit /b 1)
+rem the direct-start stub (directstart.c): emotedriver.dll importing the mod, built into rf4mp.exe (launcher.rc)
+if not exist build\direct mkdir build\direct
+cl /nologo /W4 /O2 /DNDEBUG /GS- /LD /MT /Brepro src\directstart.c build\rf4mpdriver.lib /Fobuild\direct\ /Fe:build\direct\emotedriver.dll /link /NOLOGO /Brepro /NODEFAULTLIB:libcmt /ENTRY:DllMain kernel32.lib
+if errorlevel 1 (echo BUILD FAILED & exit /b 1)
 rem rf4mp.exe: the launcher, its window (launcherui.c; launcher.rc holds launcher.manifest) and version.c for the build label
 if not exist build\launcher mkdir build\launcher
 rc /nologo /fo build\launcher\launcher.res src\launcher.rc

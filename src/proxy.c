@@ -26,6 +26,15 @@
 
 void mp_init(void);
 void mp_shutdown(void);
+void mp_log(const char *fmt, ...);
+
+/* directstart.c's import: the emotedriver.dll stub of a direct start calls it from its DllMain, after this
+ * DLL's DllMain (the loader initializes the stub's import first) */
+__declspec(dllexport) int rf4mp_direct_start_stub_loaded(void)
+{
+    mp_log("emotedriver.dll is the direct-start stub (the game's own is emotedriver_game.dll)");
+    return 1;
+}
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
 {

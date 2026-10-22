@@ -6,6 +6,9 @@
  * every export to the untouched emotedriver.dll. Starting RF4S.exe directly gives the plain game.
  *
  *   rf4mp.exe [--game <folder>] [--ignore-version] [--no-launcher] [--suspended] [arguments for RF4S.exe]
+ *   rf4mp.exe [--game <folder>] --install-direct-start | --remove-direct-start
+ * The last two switch the direct start on or off and exit (direct_start below): the mod then also loads
+ * when something else starts RF4S.exe (the Archipelago client, Steam's Play button).
  * Without --game, RF4S.exe is looked for next to rf4mp.exe. --ignore-version sets RF4MP_IGNORE_VERSION=1
  * for the game (join even with a different mod build, version.c); RF4S.exe does not get the flag.
  * --suspended (for tools such as an Archipelago client that patch the game before it runs) leaves RF4S.exe
@@ -163,6 +166,112 @@ static void ensure_ini(const wchar_t *dir)
     CloseHandle(h);
 }
 
+/* ------------------------------------------------------------------ direct start (directstart.c)
+ * On: the game's emotedriver.dll is renamed emotedriver_game.dll and the stub (resource 2) is written in
+ * its place. Off: the stub is deleted and the game's DLL renamed back. A Steam file check or a game update
+ * may put the game's own emotedriver.dll back over the stub: "on" then takes that one as the game's
+ * (replacing the older copy), "off" deletes the leftover copy. Every start of rf4mp.exe also refreshes an
+ * installed stub that differs from its own (a mod update). */
+#define DS_MARKER "RF4MP-DIRECT-START-STUB-"
+
+static int file_has_marker(const wchar_t *path)
+{
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    static char buf[1 << 20];
+    DWORD got = 0, i, n = sizeof DS_MARKER - 1;
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    ReadFile(h, buf, sizeof buf, &got, NULL);   /* the stub is a few KB; the game's DLL is never the stub */
+    CloseHandle(h);
+    for (i = 0; i + n <= got; i++) if (!memcmp(buf + i, DS_MARKER, n)) return 1;
+    return 0;
+}
+
+static const void *stub_bytes(DWORD *n)
+{
+    HRSRC r = FindResourceW(NULL, MAKEINTRESOURCEW(2), (LPCWSTR)RT_RCDATA);
+    HGLOBAL g = r ? LoadResource(NULL, r) : NULL;
+    *n = r ? SizeofResource(NULL, r) : 0;
+    return g ? LockResource(g) : NULL;
+}
+
+static int write_stub(const wchar_t *path)
+{
+    DWORD n, put = 0;
+    const void *b = stub_bytes(&n);
+    HANDLE h;
+    if (!b || !n) { SetLastError(ERROR_RESOURCE_DATA_NOT_FOUND); return 0; }
+    h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    WriteFile(h, b, n, &put, NULL);
+    CloseHandle(h);
+    return put == n;
+}
+
+/* an installed stub that differs from this build's: write this one (quietly; a read-only folder keeps it) */
+static void refresh_stub(const wchar_t *dir)
+{
+    wchar_t path[MAX_PATH];
+    DWORD n, got = 0;
+    const void *b = stub_bytes(&n);
+    static char cur[1 << 16];
+    HANDLE h;
+    _snwprintf(path, MAX_PATH - 1, L"%s\\emotedriver.dll", dir);
+    path[MAX_PATH - 1] = 0;
+    if (!b || n > sizeof cur || !file_has_marker(path)) return;
+    if ((h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL)) == INVALID_HANDLE_VALUE) return;
+    ReadFile(h, cur, sizeof cur, &got, NULL);
+    CloseHandle(h);
+    if (got != n || memcmp(cur, b, n)) write_stub(path);
+}
+
+static int direct_start(const wchar_t *dir, int on)
+{
+    wchar_t dll[MAX_PATH], game[MAX_PATH], msg[512];
+    int haveDll, haveGame, stub;
+    _snwprintf(dll, MAX_PATH - 1, L"%s\\emotedriver.dll", dir);
+    _snwprintf(game, MAX_PATH - 1, L"%s\\emotedriver_game.dll", dir);
+    dll[MAX_PATH - 1] = game[MAX_PATH - 1] = 0;
+    haveDll = GetFileAttributesW(dll) != INVALID_FILE_ATTRIBUTES;
+    haveGame = GetFileAttributesW(game) != INVALID_FILE_ATTRIBUTES;
+    stub = haveDll && file_has_marker(dll);
+    if (on) {
+        if (haveDll && !stub) {   /* the game's own (first install, or put back by Steam / an update) */
+            if (!MoveFileExW(dll, game, MOVEFILE_REPLACE_EXISTING)) {
+                fail(L"Could not rename the game's emotedriver.dll to emotedriver_game.dll (is the game running, or does the folder need administrator rights?).", GetLastError());
+                return 1;
+            }
+        } else if (!haveGame) {
+            fail(L"The game's own emotedriver.dll is missing (neither emotedriver.dll nor emotedriver_game.dll is the game's). Let Steam verify the game files, then try again.", ERROR_FILE_NOT_FOUND);
+            return 1;
+        }
+        if (!write_stub(dll)) {
+            DWORD e = GetLastError();
+            if (!stub) MoveFileExW(game, dll, MOVEFILE_REPLACE_EXISTING);   /* put the game's back */
+            fail(L"Could not write the direct-start emotedriver.dll.", e);
+            return 1;
+        }
+        MessageBoxW(NULL, L"Direct start is on: the mod now also loads when RF4S.exe is started directly (the Archipelago client, Steam's Play button), with rf4mp.ini as it is.\n\n"
+                    L"The game's own emotedriver.dll is now emotedriver_game.dll. Turn it off with rf4mp.exe --remove-direct-start before removing the mod.",
+                    L"RF4S multiplayer", MB_OK | MB_ICONINFORMATION);
+        return 0;
+    }
+    if (!haveGame) {
+        MessageBoxW(NULL, stub ? L"Direct start: emotedriver_game.dll (the game's own) is missing; let Steam verify the game files to get emotedriver.dll back."
+                               : L"Direct start is not installed; nothing changed.", L"RF4S multiplayer", MB_OK | MB_ICONINFORMATION);
+        return stub ? 1 : 0;
+    }
+    if (haveDll && !stub) {   /* Steam put the game's own back already: only the old copy is left */
+        if (!DeleteFileW(game)) { fail(L"Could not delete emotedriver_game.dll.", GetLastError()); return 1; }
+    } else if (!MoveFileExW(game, dll, MOVEFILE_REPLACE_EXISTING)) {
+        fail(L"Could not rename emotedriver_game.dll back to emotedriver.dll (is the game running, or does the folder need administrator rights?).", GetLastError());
+        return 1;
+    }
+    _snwprintf(msg, 511, L"Direct start is off: emotedriver.dll is the game's own again; RF4S.exe started directly is the unmodded game.");
+    msg[511] = 0;
+    MessageBoxW(NULL, msg, L"RF4S multiplayer", MB_OK | MB_ICONINFORMATION);
+    return 0;
+}
+
 /* --suspended: RF4S.exe stays suspended until the tool lets it run, either by resuming its main thread itself
  * (ResumeThread on the tid, or NtResumeProcess / psutil's Process.resume() on the pid) or by setting the event
  * "Local\rf4mp-resume-<RF4S.exe pid>", on which this launcher resumes it. The tool learns the ids from one
@@ -203,7 +312,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
     DWORD err, code = 0;
     FILETIME started;
     ULONGLONG t0;
-    int noLauncher = 0, suspended = 0;
+    int noLauncher = 0, suspended = 0, direct = -1;
     typedef char same_length[(sizeof FROM_NAME == sizeof TO_NAME) ? 1 : -1];
     (void)inst; (void)prev; (void)show;
 
@@ -218,6 +327,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
         } else if (!wcsncmp(rest, L"--no-launcher", 13) && (rest[13] == 0 || rest[13] == L' ')) {
             noLauncher = 1;   /* start with rf4mp.ini / RF4MP_* as they are, no window */
             rest += 13;
+        } else if (!wcsncmp(rest, L"--install-direct-start", 22) && (rest[22] == 0 || rest[22] == L' ')) {
+            direct = 1;
+            rest += 22;
+        } else if (!wcsncmp(rest, L"--remove-direct-start", 21) && (rest[21] == 0 || rest[21] == L' ')) {
+            direct = 0;
+            rest += 21;
         } else if (!wcsncmp(rest, L"--suspended", 11) && (rest[11] == 0 || rest[11] == L' ')) {
             suspended = 1;   /* hand_over: a tool resumes the game */
             rest += 11;
@@ -236,7 +351,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
     exe[MAX_PATH - 1] = dll[MAX_PATH - 1] = 0;
     if (GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES) { fail(L"RF4S.exe was not found next to rf4mp.exe (use --game <folder>).", GetLastError()); return 1; }
     if (GetFileAttributesW(dll) == INVALID_FILE_ATTRIBUTES) { fail(L"rf4mpdriver.dll is missing from the game folder (run install.py).", GetLastError()); return 1; }
+    if (direct >= 0) return direct_start(dir, direct);
     ensure_ini(dir);
+    refresh_stub(dir);
     envMode[0] = 0;   /* RF4MP_MODE set and not empty (mp.c reads an empty one as unset) = no window */
     if (GetEnvironmentVariableW(L"RF4MP_MODE", envMode, 16) >= 16) wcscpy(envMode, L"long");
     if (lc_window_wanted(noLauncher, envMode)) {

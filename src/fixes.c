@@ -80,6 +80,10 @@ static void frame_limiter(double thresholdMs)
 static void return_to_title_fix(void)
 {
     static const uint8_t call[] = { 0xE8, 0xB7, 0xD4, 0xFF, 0xFF }, nop5[] = { 0x90, 0x90, 0x90, 0x90, 0x90 };
+    if (!memcmp(g_base + RVA_ReturnToTitleLabelCall, nop5, 5)) {   /* the Archipelago client applies the same fix */
+        mp_log("Return to Title crash fix: already applied (the same five NOPs, e.g. by the Archipelago client)");
+        return;
+    }
     patch_bytes(RVA_ReturnToTitleLabelCall, call, nop5, 5, "Return to Title crash fix");
 }
 
