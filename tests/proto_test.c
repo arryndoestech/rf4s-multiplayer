@@ -76,6 +76,7 @@ int main(void)
     SIZE(MsgApSession, 18);
     SIZE(MsgFull, 6);
     SIZE(MsgOptions, 5);
+    SIZE(MsgOptionsEx, 22);   /* hpscale: sent as 6 + 2 * nvals */
     SIZE(MsgHostState, 17);
     SIZE(MsgName, 26);
     SIZE(MsgVitals, 24);

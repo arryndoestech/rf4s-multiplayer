@@ -35,6 +35,10 @@ typedef struct { uint8_t type, player, reason; } MsgPeerLeft;   /* reason = NET_
 #define ML_RESYNC 0x01
 typedef struct { uint8_t type; uint8_t hasPayload; uint32_t night; } MsgFull;            /* + snapshot */
 typedef struct { uint8_t type; uint32_t bits; } MsgOptions;                  /* host's session options */
+/* hpscale: M_OPTIONS with the host's session values after the bits (options.c OPTV_*), sent with
+ * 6 + 2 * nvals bytes; a receiver that knows only MsgOptions reads the bits */
+#define OPTV_WIRE_MAX 8
+typedef struct { uint8_t type; uint32_t bits; uint8_t nvals; uint16_t vals[OPTV_WIRE_MAX]; } MsgOptionsEx;
 /* The host's world: in_world = loaded and arrived; slot_file 1..40 (-1 none: at the title, or a new
  * game not saved yet); bank = the Newlywed bank (files 21..40, g_saveConfigFlags bit 0x40);
  * file_size / file_mtime = the stamp of rf4_sNN.sav (size, last-write FILETIME; 0 = no file). */

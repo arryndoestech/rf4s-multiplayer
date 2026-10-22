@@ -16,6 +16,8 @@ enum {
     OPT_SHOW_STATUS,       /* this PC: the connection status line in the lower left (hud.cpp) */
     OPT_SOLID_PLAYERS,     /* session: the other players' puppets are solid: they push this PC's player (pvp.c) */
     OPT_THROW_ITEMS,       /* session: items thrown at another player reach it (food, medicine...), friendly fire or not (pvp.c) */
+    /* hpscale: monster / boss HP scaling with the player count */
+    OPT_HP_SCALE,          /* session: shared field monsters and bosses get more HP per extra player (monsters.c, OPTV_HP_*) */
     OPT_COUNT
 };
 
@@ -48,3 +50,18 @@ enum { UIP_STATUS, UIP_LIST, UIP_CHAT, UIP_TOASTS, UIP_COUNT };
 int  options_ui_pos(int which, float *fx, float *fy);    /* 1 = set (fx, fy written), 0 = the default place */
 void options_set_ui_pos(int which, float fx, float fy);  /* kept in the ini */
 void options_reset_ui_pos(void);                         /* every piece back to its default place */
+
+/* hpscale: session VALUES (numbers, not on/off), owned by the host like the session options: kept in
+ * rf4mp.ini [options], sent with M_OPTIONS (MsgOptionsEx, proto.h), never stored by a guest.
+ * OPTV_HP_MONSTER / OPTV_HP_BOSS: percent of the max HP added per player beyond the first (0..300,
+ * steps of 10, default 50; hpscale.h), used while OPT_HP_SCALE is on. */
+enum { OPTV_HP_MONSTER, OPTV_HP_BOSS, OPTV_COUNT };
+int  options_value(int id);
+void options_set_value(int id, int v);
+const char *options_value_label(int id);
+/* the M_OPTIONS message as the host sends it (bits + values): returns its length (0 = buffer too small) */
+int  options_session_msg(void *buf, int cap);
+/* a guest: the host's M_OPTIONS (an older host's message without values leaves them at the defaults) */
+void options_apply_session_msg(const void *msg, int len);
+/* changes whenever a session option or value changes (mp.c: when to send M_OPTIONS again) */
+uint32_t options_session_sig(void);
