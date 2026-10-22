@@ -140,6 +140,8 @@ static void __fastcall story_pressed(uint8_t *title)
     *(int64_t *)(title + TITLE_PENDING_SCREEN) = 1;   /* the replaced instruction: open the Story submenu */
 }
 
+void quickjoin_cancel(void) { s_waitTitle = NULL; }   /* a join from the title was given up (mp.c rejoin_refuse) */
+
 void quickjoin_tick(void)
 {
     int slot = -1, st;

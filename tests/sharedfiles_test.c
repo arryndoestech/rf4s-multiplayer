@@ -316,6 +316,45 @@ int main(void)
         sharedfiles_peer_left(2);
     }
 
+    {   /* joining from the title after a failed boot join (sharedfiles_guest_own_match): the index holds this
+         * PC's own Bundle, so the host's list must be empty or each file this PC's own, same size and hash */
+        static const uint8_t one[] = "own file one", two[] = "own file two", other[] = "another seed's file";
+        static const char *const dirs[] = { "Bundle", "Bundle\\mods", "Bundle\\mods\\archipelago", NULL };
+        char hostX[MAX_PATH], guestX[MAX_PATH];
+        uint8_t *list = NULL, empty[sizeof(MsgShareList)];
+        int llen = 0;
+        snprintf(hostX, sizeof hostX, "%srf4mp_share_test_lhost", tmp);
+        snprintf(guestX, sizeof guestX, "%srf4mp_share_test_lguest", tmp);
+        mkdirs(hostX, dirs);
+        mkdirs(guestX, dirs);
+        snprintf(p, sizeof p, "%s\\Bundle\\mods\\archipelago\\one.bin", hostX);  put(p, one, sizeof one);
+        snprintf(p, sizeof p, "%s\\Bundle\\mods\\archipelago\\two.rf4m", hostX); put(p, two, sizeof two);
+        snprintf(p, sizeof p, "%s\\Bundle\\mods\\archipelago\\one.bin", guestX);  put(p, one, sizeof one);
+        snprintf(p, sizeof p, "%s\\Bundle\\mods\\archipelago\\two.rf4m", guestX); put(p, two, sizeof two);
+        snprintf(p, sizeof p, "%s\\Bundle\\mods\\archipelago\\extra.bin", guestX); put(p, other, sizeof other);   /* not listed: allowed */
+        drain();
+        sharedfiles_init(hostX, "mods\\archipelago", 0);
+        sharedfiles_host_list(1);
+        CHECK(s_n == 1);
+        if (s_n == 1) { llen = s_len[0]; list = (uint8_t *)malloc(llen); memcpy(list, s_msg[0], llen); }
+        drain();
+        memset(empty, 0, sizeof empty); empty[0] = M_SHARELIST;
+        sharedfiles_init(guestX, "mods\\archipelago", 1);
+        sharedfiles_guest_abort();
+        CHECK(sharedfiles_guest_own_match(empty, sizeof empty) == 1);       /* the host shares nothing */
+        CHECK(list && sharedfiles_guest_own_match(list, llen) == 1);         /* its files are this PC's own */
+        CHECK(s_n == 0);                                                     /* nothing requested or written */
+        snprintf(p, sizeof p, "%s\\Bundle\\mods\\archipelago\\two.rf4m", guestX); put(p, other, sizeof other);
+        CHECK(list && sharedfiles_guest_own_match(list, llen) == 0);         /* another file of that name */
+        snprintf(p, sizeof p, "%s\\Bundle\\mods\\archipelago\\two.rf4m", guestX); DeleteFileA(p);
+        CHECK(list && sharedfiles_guest_own_match(list, llen) == 0);         /* missing here */
+        sharedfiles_init(guestX, "", 1);
+        CHECK(list && sharedfiles_guest_own_match(list, llen) == 0);         /* no shared folders of its own */
+        CHECK(sharedfiles_status(line, sizeof line) == 0);                  /* and nothing counts as in use */
+        CHECK(list && sharedfiles_guest_own_match(list, 2) == 0);           /* short message */
+        free(list);
+    }
+
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
 }

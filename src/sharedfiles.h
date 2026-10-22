@@ -41,3 +41,8 @@ int  sharedfiles_status(char *buf, int n);                          /* guest: "F
 /* guest, joining again from the title (mp.c rejoin): 1 = this M_SHARELIST names the files this game
  * started with (the game's file index was built from those), 0 = it differs */
 int  sharedfiles_guest_same_list(const uint8_t *msg, int len);
+/* guest whose boot join failed, joining from the title: 1 = the host shares nothing, or each file it lists
+ * is in this PC's own shared folders (same size and hash), so the game's index already holds them; 0 = a
+ * restart is needed (mp.c then downloads them with sharedfiles_guest_list / _file and _abort, so the next
+ * start joins quickly) */
+int  sharedfiles_guest_own_match(const uint8_t *msg, int len);

@@ -40,9 +40,14 @@
  *                              units left of the host (M_COMPANIONS every 66 ms); "comp off" stops
  *       saved                  send M_SAVED (as a guest's save menu does): the host shows a toast
  *       chat TEXT              send M_CHAT TEXT (at most 240 bytes; the host shows it and relays it)
+ *       drop N                 the network goes dead both ways for N seconds (net_set_sim / net_set_nat_sim: a
+ *                              Wi-Fi blip); the link stays up (net.c short drops) and resumes ("link back")
  *       emote N                send M_EMOTE icon N (emotes.c's list: 6 = !, 1 = heart, ...)
  *       quit
- *     Tile edits go out as a crop_tiles delta (docs/35 section 7 has the 12-byte layout). */
+ *     Tile edits go out as a crop_tiles delta (docs/35 section 7 has the 12-byte layout).
+ * BOT_RETRY=N: a host that is not up yet (a guest whose first join failed): up to N connects of 2 s each,
+ * logged "connect attempt K: ...", as mp.c's join from the title retries. BOT_LINK_TIMEOUT=ms sets the
+ * silence a link survives (mp.c [mp] link_timeout). A quiet link is logged "link quiet", then "link back". */
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
@@ -180,6 +185,7 @@ static void send_chat(const char *t)
 }
 
 /* Returns 0 to quit. */
+static DWORD s_dropUntil;   /* "drop N": the network is dead until then */
 static int run_command(char *line, int *bed, int wallet, uint8_t *image)
 {
     char cmd[16] = "";
@@ -187,6 +193,13 @@ static int run_command(char *line, int *bed, int wallet, uint8_t *image)
     unsigned w0, w1, w2;
     if (sscanf(line, "%15s", cmd) != 1) return 1;
     if (!strcmp(cmd, "quit")) return 0;
+    if (!strcmp(cmd, "drop") && sscanf(line, "%*s %d", &a) == 1 && a > 0) {
+        net_set_sim(100, 0, 0);
+        net_set_nat_sim(NATSIM_RELAY_ONLY);   /* nothing arrives either */
+        s_dropUntil = GetTickCount() + (DWORD)a * 1000;
+        logf_("network dead for %d s", a);
+        return 1;
+    }
     if (!strcmp(cmd, "bed") && sscanf(line, "%*s %d", &a) == 1) { *bed = a != 0; logf_("bed %d", *bed); }
     else if (!strcmp(cmd, "saved")) { uint8_t t = M_SAVED; net_send(0, 1, &t, 1); logf_("M_SAVED sent"); }
     else if (!strcmp(cmd, "chat")) send_chat(strstr(line, "chat") + 4);
@@ -369,8 +382,18 @@ int main(int argc, char **argv)
     for (i = 0; i < STATE_REGION_COUNT; i++) if (!strcmp(g_state_regions[i].name, "gold")) wallet = i;
 
     net_init(logf_);
+    if (getenv("BOT_LINK_TIMEOUT")) net_set_timeout(atoi(getenv("BOT_LINK_TIMEOUT")));
     memset(&r, 0, sizeof r);
-    i = net_connect(host, (uint16_t)port, &b, sizeof b, 20000, &r, &rl);
+    if (getenv("BOT_RETRY")) {   /* the host is not up yet: try again, as a join from the title does */
+        int k, tries = atoi(getenv("BOT_RETRY"));
+        for (k = 1, i = NET_TIMEOUT; k <= tries; k++) {
+            rl = sizeof r;
+            memset(&r, 0, sizeof r);
+            i = net_connect(host, (uint16_t)port, &b, sizeof b, 2000, &r, &rl);
+            if (i == NET_OK) break;
+            logf_("connect attempt %d: %s", k, i == NET_TIMEOUT ? "no answer" : "failed");
+        }
+    } else i = net_connect(host, (uint16_t)port, &b, sizeof b, 20000, &r, &rl);
     if (i != NET_OK || !r.accepted) { logf_("join failed (%d): %.64s", i, r.why); return 1; }
     s_me = me = r.you;
     logf_("joined as player %d (host build %.16s, id %016llX; mine %016llX; guest id %016llX)", me + 1, r.label,
@@ -383,6 +406,11 @@ int main(int argc, char **argv)
         DWORD t = GetTickCount() - start;
         if (t > (DWORD)secs * 1000) break;
         if (!net_poll(&ev)) {
+            static int quiet;
+            int q = net_quiet_ms(0);
+            if (s_dropUntil && GetTickCount() >= s_dropUntil) { s_dropUntil = 0; net_set_sim(0, 0, 0); net_set_nat_sim(0); logf_("network back"); }
+            if (!quiet && q >= 3000) { quiet = 1; logf_("link quiet (%d ms); still connected", q); }
+            else if (quiet && q >= 0 && q < 1000) { quiet = 0; logf_("link back"); }
             for (i = 0; i < 4; i++)   /* a player whose states stopped (the host relays only synced players) */
                 if (seen[i] && GetTickCount() - seen[i] > 3000) { seen[i] = 0; logf_("states from player %d stopped", i + 1); }
             if (!sentGold && goldAt > 0 && t > (DWORD)goldAt * 1000 && wallet >= 0) {

@@ -11,7 +11,11 @@
  *   - world: a guest's +500 G reaches the host (1000 -> 1500) and, through the host, the other guests;
  *   - duplicate: the "restarted" guest gets in although the session is full, the old link is dropped
  *     (its bot sees the host leave), the others are told that player left (M_PEERLEFT);
- *   - leave: a guest that quits is announced to the others (M_PEERLEFT), its states stop. */
+ *   - leave: a guest that quits is announced to the others (M_PEERLEFT), its states stop;
+ *   - late host (second part, its own port): a guest started before its host fails to connect and gets in
+ *     once the host is up (as mp.c's join from the title retries), is synced; then its network goes dead
+ *     both ways for 5 s: the link stays (no leave on the host), comes back, and a later +500 G still
+ *     reaches the host (net.c short drops). */
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
@@ -19,7 +23,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define PORT "47993"
+#define PORT  "47993"
+#define PORT2 "47994"
 
 static char s_dir[MAX_PATH], s_run[MAX_PATH];
 static int  s_fail;
@@ -105,6 +110,8 @@ int main(void)
     static const char *const g3Env[] = { "BOT_NAME=g3", "BOT_CMD=g3_cmd.txt", "BOT_BED_AT=0", "BOT_GOLD_AT=0", NULL };
     static const char *const g4Env[] = { "BOT_NAME=g4", "BOT_CMD=g4_cmd.txt", "BOT_BED_AT=0", "BOT_GOLD_AT=0", NULL };
     static const char *const g2bEnv[] = { "BOT_NAME=g2b", "BOT_CMD=g2b_cmd.txt", "BOT_BED_AT=0", "BOT_GOLD_AT=0", NULL };
+    static const char *const host2Env[] = { "BOT_SYNC=1", "BOT_CMD=host2_cmd.txt", NULL };
+    static const char *const g5Env[] = { "BOT_NAME=g5", "BOT_CMD=g5_cmd.txt", "BOT_BED_AT=0", "BOT_GOLD_AT=11", "BOT_RETRY=15", NULL };
 
     GetModuleFileNameA(NULL, s_dir, sizeof s_dir);
     if ((slash = strrchr(s_dir, '\\'))) *slash = 0;
@@ -120,7 +127,7 @@ int main(void)
     }
     snprintf(exe, sizeof exe, "%s\\bot_host.exe", s_dir);   /* the "game" identity both sides read */
 
-    printf("session test: host + 3 bot guests on UDP %s (about 35 s)\n", PORT);
+    printf("session test: host + 3 bot guests on UDP %s, then a late host on %s (about 60 s)\n", PORT, PORT2);
     snprintf(args, sizeof args, "\"%s\" \"%s\" 3 %s 34", exe, save, PORT);
     start("bot_host.exe", args, "host", hostEnv);
     Sleep(1000);
@@ -146,6 +153,20 @@ int main(void)
     command("g3", "quit");   /* g3 leaves */
     Sleep(6000);
     command("host", "quit");
+    WaitForMultipleObjects(s_nproc, s_proc, TRUE, 20000);
+    for (i = 0; i < s_nproc; i++) { TerminateProcess(s_proc[i], 1); CloseHandle(s_proc[i]); }
+    s_nproc = 0;
+
+    /* second part: the guest is up before its host; then a 5 s network drop */
+    snprintf(args, sizeof args, "\"%s\" 3 127.0.0.1 %s 24 00000000000000A5", exe, PORT2);
+    start("bot_guest.exe", args, "g5", g5Env);
+    Sleep(4500);
+    snprintf(args, sizeof args, "\"%s\" \"%s\" 3 %s 30", exe, save, PORT2);
+    start("bot_host.exe", args, "host2", host2Env);
+    Sleep(5000);
+    command("g5", "drop 5");
+    Sleep(11000);
+    command("host2", "quit");
     WaitForMultipleObjects(s_nproc, s_proc, TRUE, 20000);
     for (i = 0; i < s_nproc; i++) { TerminateProcess(s_proc[i], 1); CloseHandle(s_proc[i]); }
 
@@ -178,6 +199,14 @@ int main(void)
     CHECK(has("g1", "player 4 left the session (reason 1)") && has("g2b", "player 4 left the session (reason 1)"), "the others are told g3 left");
     CHECK(has("g1", "states from player 4 stopped"), "g3's states stop at g1");
     CHECK(count("host", "player 3 joined") == 2, "player 3 joined twice (g2, then its restart)");
+    /* late host */
+    CHECK(has("g5", "connect attempt 1: no answer") && has("g5", "joined as player 2"), "late host: the guest's first tries fail, a later one gets in");
+    CHECK(has("host2", "player 2 synced") && has("g5", "full snapshot"), "late host: the guest is synced");
+    /* short drop */
+    CHECK(has("g5", "network dead for 5 s") && has("g5", "link quiet") && has("g5", "link back"), "drop: the guest's link goes quiet and comes back");
+    CHECK(!has("host2", "player 2 left") || has("host2", "player 2 left (reason 1)"), "drop: the host keeps the guest (no timeout leave)");
+    CHECK(!has("g5", "host left (reason 0)"), "drop: the guest keeps the host");
+    CHECK(has("host2", "host gold 1000 -> 1500 (from player 2)"), "drop: the guest's +500 G after the drop reaches the host");
 
     printf(s_fail ? "\n%d CHECK(S) FAILED (logs in %s)\n" : "\nALL PASSED\n", s_fail, s_run);
     return s_fail ? 1 : 0;

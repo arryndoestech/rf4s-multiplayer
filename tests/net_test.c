@@ -303,6 +303,70 @@ int main(void)
     netc_set_sim(g[0], 0, 0, 0);
     netc_set_timeout(h, 0);
 
+    printf("8b. short drops: 2 s of silence both ways keeps the link and its queued data; a new port is followed\n");
+    connect_guest(g[0], "GOOD 1", 1);
+    CHECK(wait_ev(h, &ev, 1000) && ev.type == NET_EV_CONNECT && ev.peer == 1);
+    net_free(ev.data);
+    CHECK(wait_ev(g[0], &ev, 1000) && ev.type == NET_EV_CONNECT);
+    net_free(ev.data);
+    netc_set_timeout(h, 4000);
+    netc_set_timeout(g[0], 4000);
+    CHECK(netc_timeout_ms(h) == 4000);
+    CHECK(netc_quiet_ms(h, 1) >= 0 && netc_quiet_ms(h, 1) < 1000 && netc_quiet_ms(h, 2) == -1);
+    {
+        Sink s[2] = { { 0 } };
+        netc_set_sim(h, 100, 0, 0);                      /* the link goes dead both ways (a Wi-Fi blip) */
+        netc_set_sim(g[0], 100, 0, 0);
+        send_stream(h, 1, 50, 7, 30000, 1);              /* queued and sent into the void meanwhile */
+        send_stream(g[0], 0, 50, 7, 30000, 1);
+        Sleep(2000);
+        printf("    quiet: host %d ms, guest %d ms\n", netc_quiet_ms(h, 1), netc_quiet_ms(g[0], 0));
+        CHECK(netc_quiet_ms(h, 1) >= 1500 && netc_quiet_ms(g[0], 0) >= 1500);
+        CHECK(netc_peer_connected(h, 1) && netc_peer_connected(g[0], 0));
+        netc_set_sim(h, 0, 0, 0);
+        netc_set_sim(g[0], 0, 0, 0);
+        s[0].rx = g[0]; s[0].count = 50; s[0].bigIdx = 7; s[0].bigSize = 30000;
+        s[1].rx = h;    s[1].count = 50; s[1].bigIdx = 7; s[1].bigSize = 30000;
+        t0 = GetTickCount();
+        CHECK(run_sinks(s, 2, 8000));                    /* everything queued arrives, in order, no disconnect */
+        printf("    resumed in %lu ms\n", GetTickCount() - t0);
+        CHECK(netc_quiet_ms(h, 1) < 1000 && netc_quiet_ms(g[0], 0) < 1000);
+    }
+    {
+        Sink s[2] = { { 0 } };
+        CHECK(netc_test_rebind(g[0]));                   /* the guest's router maps it to a new port */
+        send_stream(h, 1, 20, -1, 0, 0);
+        send_stream(g[0], 0, 20, -1, 0, 0);
+        s[0].rx = g[0]; s[0].count = 20; s[0].bigIdx = -1;
+        s[1].rx = h;    s[1].count = 20; s[1].bigIdx = -1;
+        CHECK(run_sinks(s, 2, 5000));                    /* the host follows the link to the new port by its token */
+        CHECK(netc_peer_connected(h, 1) && netc_peer_connected(g[0], 0));
+    }
+    netc_stop(g[0]);                                     /* its BYE comes from the new port */
+    CHECK(wait_ev(h, &ev, 2000) && ev.type == NET_EV_DISCONNECT && ev.peer == 1 && ev.code == NET_BYE_REMOTE);
+    netc_set_timeout(h, 0);
+    netc_set_timeout(g[0], 0);
+
+    printf("8c. a drop longer than the timeout ends the link on both sides\n");
+    connect_guest(g[0], "GOOD 1", 1);
+    CHECK(wait_ev(h, &ev, 1000) && ev.type == NET_EV_CONNECT && ev.peer == 1);
+    net_free(ev.data);
+    CHECK(wait_ev(g[0], &ev, 1000) && ev.type == NET_EV_CONNECT);
+    net_free(ev.data);
+    netc_set_timeout(h, 1500);
+    netc_set_timeout(g[0], 1500);
+    netc_set_sim(h, 100, 0, 0);
+    netc_set_sim(g[0], 100, 0, 0);
+    CHECK(wait_ev(h, &ev, 4000) && ev.type == NET_EV_DISCONNECT && ev.peer == 1 && ev.code == NET_BYE_TIMEOUT);
+    CHECK(wait_ev(g[0], &ev, 4000) && ev.type == NET_EV_DISCONNECT && ev.peer == 0 && ev.code == NET_BYE_TIMEOUT);
+    netc_set_sim(h, 0, 0, 0);
+    netc_set_sim(g[0], 0, 0, 0);
+    Sleep(300);
+    CHECK(queue_empty(h));                               /* the guest's late datagrams start nothing */
+    netc_stop(g[0]);
+    netc_set_timeout(h, 0);
+    netc_set_timeout(g[0], 0);
+
     printf("9. three guests, a fourth turned away, broadcast, leave + rejoin\n");
     connect_guest(g[0], "GOOD 1", 1);
     connect_guest(g[1], "GOOD 2", 2);

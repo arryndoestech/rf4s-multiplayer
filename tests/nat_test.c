@@ -319,6 +319,17 @@ static void test_relay(void)
     if (ev.type == NET_EV_CONNECT) net_free(ev.data);
     CHECK(netc_link(h, 2) == NET_LINK_PUNCHED);
 
+    printf("4b. the punched path dies (both routers now drop it): the guest asks the relay, the link goes on through it\n");
+    netc_set_nat_sim(h, NATSIM_RELAY_ONLY);
+    netc_set_nat_sim(g2, NATSIM_RELAY_ONLY);
+    t0 = GetTickCount();
+    while (GetTickCount() - t0 < 15000 && !(netc_link(g2, 0) == NET_LINK_RELAYED && netc_link(h, 2) == NET_LINK_RELAYED)) Sleep(20);
+    printf("    relayed after %lu ms (guest quiet %d ms)\n", (unsigned long)(GetTickCount() - t0), netc_quiet_ms(g2, 0));
+    CHECK(netc_link(g2, 0) == NET_LINK_RELAYED && netc_link(h, 2) == NET_LINK_RELAYED);
+    CHECK(netc_peer_connected(h, 2) && netc_peer_connected(g2, 0));
+    CHECK(exchange(h, g2, 2));
+    netc_set_nat_sim(g2, 0);
+
     printf("5. a relayed guest leaves: the host gets its BYE through the relay\n");
     netc_stop(g);
     CHECK(wait_event(h, NET_EV_DISCONNECT, &ev, 3000) && ev.peer == 1 && ev.code == NET_BYE_REMOTE);

@@ -102,6 +102,8 @@ static struct {
     int  sync_every;         /* ticks between region-delta messages */
     int  upnp;               /* host: ask the router to forward the port */
     int  guest_slot;         /* guest: 1, or 2..4 for more guest games on the same PC (own identity, folder, log) */
+    int  join_retry;         /* guest whose boot join failed: seconds between automatic tries at the title (0 = off) */
+    int  link_timeout;       /* seconds a silent link is kept before it counts as gone (net.c, short drops) */
 } cfg;
 static char s_guestSub[16] = "guest";    /* <game>\rf4mp\<this>: the guest's copy of the host's files */
 
@@ -155,6 +157,10 @@ static void load_config(void)
     cfg_str("share_folders", "mods\\archipelago", cfg.share_folders, sizeof cfg.share_folders, ini);
     cfg.sync_every = cfg_int("sync_every", 6, ini);
     cfg.upnp = cfg_int("upnp", 1, ini);
+    cfg.join_retry = cfg_int("join_retry", 20, ini);
+    cfg.link_timeout = cfg_int("link_timeout", 90, ini);
+    if (cfg.link_timeout < 10) cfg.link_timeout = 10; else if (cfg.link_timeout > 600) cfg.link_timeout = 600;
+    if (cfg.join_retry < 0) cfg.join_retry = 0; else if (cfg.join_retry && cfg.join_retry < 5) cfg.join_retry = 5;
     {   /* NAT traversal (net.c, DESIGN §4): STUN is asked only by a host and by a guest whose host= is a join code */
         char stun[128], relay[128];
         cfg_str("stun", NET_DEFAULT_STUN, stun, sizeof stun, ini);
@@ -632,6 +638,12 @@ static int      s_netUp;
 static int      s_hostLeft;            /* guest: the host left this session */
 static int      s_toTitle;             /* guest: the host left while its world was loaded: go to the title */
 static char     s_joinFailed[96];      /* guest: why joining at startup failed ("" = it did not) */
+/* A guest whose join at boot failed plays its own saves with the mode off, and can still join from the
+ * title (DESIGN.md section 3, "Joining later"): s_lateJoin until a join has switched its save folder. */
+static int      s_lateJoin;
+static int      s_lateSolo;            /* ... and it loaded a game of its own since: no more automatic tries */
+static uint32_t s_lateTry;             /* s_tick of the last try (automatic tries: [mp] join_retry) */
+static int      s_lateRefused;         /* the host refused (another mod or game version): no automatic tries */
 static uint8_t  s_myFlags;
 
 /* host: the latest character of every guest seen in this world, written into the sidecar on save.
@@ -701,6 +713,8 @@ static uint8_t *pack_host_saves(int *outLen) { return savepack_build(s_realStora
 /* Guest: write the received files into the redirected folder. */
 static int unpack_saves(const char *folder, const uint8_t *buf, int len)
 {
+    /* savepack_write deletes the folder's rf4_*.sav first: never this PC's own save folder */
+    if (!folder[0] || (s_realStorage[0] && !_stricmp(folder, s_realStorage))) { mp_log("the host's saves were not written: %s is this PC's own save folder", folder); return 0; }
     return len >= 5 && buf[0] == M_SAVES && savepack_write(folder, buf, len, mp_log) >= 0;
 }
 
@@ -781,6 +795,7 @@ static int guest_join(const char *folder)
         snprintf(s_joinFailed, sizeof s_joinFailed, "%s", res == NET_REJECTED ? (r.why[0] ? r.why : "the host refused")
                  : res == NET_FULL ? "the session is full" : "the host did not answer");
         if (res == NET_REJECTED && !strncmp(r.why, "different", 9)) version_show_refusal(r.why);
+        if (res == NET_REJECTED) s_lateRefused = 1;   /* trying again by itself would only be refused again */
         return 0;
     }
     if (r.you < 1 || r.you >= MAX_PEERS) {   /* the player index sizes every per-player table */
@@ -892,6 +907,7 @@ static void storage_settle(uint8_t *engine, void *out)
             if (s_netUp) net_shutdown();
             s_netUp = 0;
             cfg.mode = MODE_OFF;
+            s_lateJoin = 1;   /* the title can still join (late_frame); the modules stay set up as a guest's */
         } else {
             /* keep the guest's own display / key settings */
             snprintf(src, sizeof src, "%s\\Settings.plist", s_realStorage);
@@ -1357,7 +1373,8 @@ void mp_quickjoin_fetch(void)
  * read at boot (the title's slot rows and the bank's current-slot words come from it). */
 static void guest_apply_pack(void)
 {
-    if (!s_pendingPack || s_worldLoaded || !quickjoin_at_title()) return;
+    /* joining from the title after a failed boot join: kept until the save folder is the guest copy */
+    if (!s_pendingPack || s_worldLoaded || !quickjoin_at_title() || !guest_plays_host_world()) return;
     if (unpack_saves(s_effStorage, s_pendingPack, s_pendingPackLen)) {
         quickjoin_reload_system();
         mp_log("quick join: save folder refreshed (slot file %d %s)", s_hostState.slot_file, guest_copy_current() ? "current" : "still older");
@@ -1377,10 +1394,13 @@ static void guest_quickjoin_tick(void)
 
 int mp_quickjoin_state(int *slotFile)
 {
-    if (cfg.mode != MODE_GUEST || !guest_plays_host_world()) return QJ_OFF;
+    if (cfg.mode != MODE_GUEST) return QJ_OFF;
+    /* joined from the title: the scripts and files are being checked (rejoin_on_message); after a failed
+     * boot join the save folder is still this PC's own until then */
+    if (s_rejoinCheck && s_netUp && s_peer[0].connected) { if (slotFile) *slotFile = -1; return QJ_FETCHING; }
+    if (!guest_plays_host_world()) return QJ_OFF;
     if (!s_netUp || !s_peer[0].connected) return QJ_NOT_CONNECTED;
     if (slotFile) *slotFile = s_haveHostState ? s_hostState.slot_file : -1;
-    if (s_rejoinCheck) return QJ_FETCHING;   /* joined again: the scripts and files are being checked (rejoin_on_message) */
     if (!s_haveHostState || !s_hostState.in_world) return QJ_HOST_AT_TITLE;
     if (s_hostState.slot_file < 1) return QJ_HOST_UNSAVED;
     if (s_pendingPack || !guest_copy_current()) return QJ_FETCHING;
@@ -1410,19 +1430,31 @@ int mp_quickjoin_line(char *buf, int n)
     return 1;
 }
 
-/* ------------------------------------------------------------------ joining again from the title
+/* ------------------------------------------------------------------ joining from the title
  *
  * A guest that left (Shift+F10, or its host left and it went back to the title) joins again with
  * Shift+F10 at the title, without restarting the game: the host and port are read again from
  * rf4mp.ini (so another host can be joined), the connect runs on its own thread (the title keeps
  * running), and the host then sends what it sends every new guest (M_OPTIONS, M_SHARELIST, M_SAVES,
  * M_HOSTSTATE): the save folder is written at the title as for a quick-join refresh, and Story Mode
- * joins. What cannot change without a restart is checked first: the scripts (resident since boot,
- * scriptsync.c) and the shared files (the game's file index, sharedfiles.c) must be the ones this game
- * started with; otherwise the guest leaves again and says to restart. Only a guest whose save folder
- * is the redirected copy can do this (one that could not join at boot plays its own saves). */
-#define RJ_SCRIPTS 1
-#define RJ_FILES   2
+ * joins. What the game loaded at boot is checked first: the scripts (resident since boot, scriptsync.c)
+ * are swapped for the host's at the title when they differ, and the shared files (the game's file
+ * index, sharedfiles.c) must be the ones this game started with; otherwise the guest leaves again and
+ * says to restart.
+ *
+ * A guest whose join at boot failed (s_lateJoin: the host was not up yet, a wrong address, a timeout)
+ * plays its own saves with the mode off and joins the same way from the title (Shift+F10, the F9 panel's
+ * Join, or an automatic try every [mp] join_retry seconds until it loads a game of its own; late_frame).
+ * The connect switches the mode to guest; its save folder stays its own until every check has passed
+ * (RJ_LATE: the host's saves wait in memory, Story Mode waits), then latejoin_switch_storage points the
+ * game at the guest copy. Its shared files must be none, or the same as its own (the index holds no
+ * file of the host's); otherwise they are downloaded for the next start and it leaves, saying why. */
+#define RJ_SCRIPTS 1    /* M_FILE answers awaited */
+#define RJ_FILES   2    /* M_SHARELIST awaited */
+#define RJ_SAVES   4    /* late join: M_SAVES awaited */
+#define RJ_FILESDL 8    /* late join: the host's shared files are downloading for the next start */
+#define RJ_LATE    16   /* late join: the save folder is still this PC's own */
+#define RJ_WAIT    (RJ_SCRIPTS | RJ_FILES | RJ_SAVES | RJ_FILESDL)
 static volatile LONG s_rejoinState;    /* 0 idle, 1 connecting (thread), 2 the connect returned */
 static HANDLE   s_rejoinThread;
 static int      s_rejoinRes;
@@ -1430,6 +1462,8 @@ static JoinBlob s_rejoinBlob;
 static JoinReply s_rejoinReply;
 static int      s_rejoinCheck;         /* RJ_*: answers still awaited after the connect (tentative definition above) */
 static uint32_t s_rejoinAt;
+static int      s_rejoinQuiet;         /* an automatic try: a failed connect is not toasted */
+static char     s_rjRestart[192];      /* late join: why a restart is needed, said once the downloads are done */
 
 static DWORD WINAPI rejoin_thread(LPVOID arg)
 {
@@ -1446,7 +1480,13 @@ static int rejoin_possible(void)
     return cfg.mode == MODE_GUEST && !s_netUp && !s_rejoinState && guest_plays_host_world() && !s_worldLoaded && !s_toTitle;
 }
 
-static void rejoin_start(void)
+/* a guest whose boot join failed, at the title with nothing loaded */
+static int latejoin_possible(void)
+{
+    return s_lateJoin && cfg.mode == MODE_OFF && !s_netUp && !s_rejoinState && !s_worldLoaded && quickjoin_at_title();
+}
+
+static void rejoin_start(int quiet)
 {
     char ini[MAX_PATH], host[sizeof cfg.host];
     snprintf(ini, sizeof ini, "%s\\rf4mp.ini", s_dir);   /* the host may have changed since boot */
@@ -1456,32 +1496,125 @@ static void rejoin_start(void)
     net_shutdown();   /* a host that left leaves the context running with no peer; net_connect needs it stopped */
     build_join_blob(&s_rejoinBlob);
     s_joinFailed[0] = 0;
+    s_rejoinQuiet = quiet;
+    s_lateTry = s_tick;
     s_rejoinState = 1;
     if (!(s_rejoinThread = CreateThread(NULL, 0, rejoin_thread, NULL, 0, NULL))) { s_rejoinState = 0; hud_toast("Could not start joining"); return; }
-    mp_log("joining again: connecting to %s:%d", cfg.host, cfg.port);
-    hud_toastf("Joining %s:%d ...", cfg.host, cfg.port);
+    mp_log("%s: connecting to %s:%d%s", s_lateJoin ? "joining from the title" : "joining again", cfg.host, cfg.port, quiet ? " (automatic try)" : "");
+    if (!quiet) hud_toastf("Joining %s:%d ...", cfg.host, cfg.port);
 }
 
-/* Leave a session that was just joined again and cannot be played (at the title: nothing to unload). */
+/* Leave a session that was just joined from the title and cannot be played (at the title: nothing to
+ * unload). A late join goes back to the mode off: this PC plays its own saves, as before the try. */
 static void rejoin_refuse(const char *why)
 {
-    int j;
-    mp_log("joining again: %s; left the session", why);
+    int j, late = (s_rejoinCheck & RJ_LATE) != 0;
+    mp_log("joining from the title: %s; left the session", why);
     net_shutdown();
     s_netUp = 0;
     memset(s_peer, 0, sizeof s_peer);
     s_rejoinCheck = 0;
     s_haveHostState = 0;
     free(s_pendingPack); s_pendingPack = NULL;
+    s_savesAsked = 0;
+    scriptsync_rejoin_discard();
+    quickjoin_cancel();   /* a Story Mode press waiting for the join */
     for (j = 0; j < MAX_PEERS; j++) hud_player_left(j);
+    if (late) {
+        sharedfiles_guest_abort();   /* none of the host's files go into the index */
+        s_guestSynced = 0;
+        cfg.mode = MODE_OFF;
+        mp_log("joining from the title: this PC plays its own saves again");
+    }
     snprintf(s_joinFailed, sizeof s_joinFailed, "%s", why);
     hud_toastf("Could not join: %s", why);
+}
+
+/* The save folder of a guest whose boot join failed becomes <game>\rf4mp\<guest>\Rune Factory 4 Special,
+ * at the title, as the boot redirect would have made it (storage_settle). The game asks
+ * MageEngine_GetStoragePath (+0x254D90) for the folder every time, and it answers from the engine's cache
+ * (+0x1F8): data:/ paths are joined onto it (MageEngine_OpenLocalizedResource +0x3C0EA0), and the file
+ * manager finds the save file system as the mount whose root equals it (MFFileManager vslots 61..64 / 69,
+ * +0x2563B0 .. +0x256FB0, +0x255A30: the storage mount reference count, vslot 544 = equals). That mount was
+ * made for the old folder by BundleManager_LoadManifest (+0x3E5D10): FileSystem_GetOrCreateForRoot
+ * (+0x261780) on the storage path, byte +0x71 = 1, BundleManager_Mount(manager, fs, 0x7FFFFFFF)
+ * (+0x256E60, under the manager's mutex; LoadVoiceBundle mounts during play the same way). The same is
+ * done here for the new folder, then the cache is pointed at it (MFString_assign, in the game's spelling
+ * with '/' as at boot). The old mount stays: nothing joins a path onto the old folder any more. The title's
+ * slot rows come from rf4_sys.sav, re-read once the host's files are written (guest_apply_pack). */
+#define RVA_MageEngine_GetSingleton       0x254930   /* -> the engine (MFPlatform) */
+#define RVA_FileSystem_GetOrCreateForRoot 0x261780   /* (MFString *root) -> MFFileSystemExtension_Windows */
+#define RVA_BundleManager_Mount           0x256E60   /* (MFFileManager *, fs, priority) */
+#define RVA_MFFileManager_Get             0x256180
+#define FS_STORAGE_FLAG                   0x71       /* set on the storage mounts by BundleManager_LoadManifest (+0x3E5E27) */
+typedef void    *(__fastcall *EnginePtrFn)(void);
+typedef uint8_t *(__fastcall *FsForRootFn)(void *root);
+typedef uint32_t (__fastcall *MountFn)(void *mgr, void *fs, uint32_t priority);
+static int latejoin_switch_storage(void)
+{
+    char base[MAX_PATH], folder[MAX_PATH], game[MAX_PATH], src[MAX_PATH], dst[MAX_PATH];
+    size_t n;
+    int ok = 0;
+    snprintf(base, sizeof base, "%s\\rf4mp", s_dir);
+    CreateDirectoryA(base, NULL);
+    snprintf(base, sizeof base, "%s\\rf4mp\\%s", s_dir, s_guestSub);
+    CreateDirectoryA(base, NULL);
+    snprintf(folder, sizeof folder, "%s\\%s", base, STORAGE_PRODUCT);
+    CreateDirectoryA(folder, NULL);
+    if (!s_realStorage[0] || !_stricmp(folder, s_realStorage)) return 0;   /* never this PC's own folder */
+    snprintf(src, sizeof src, "%s\\Settings.plist", s_realStorage);   /* the guest's own display / key settings */
+    snprintf(dst, sizeof dst, "%s\\Settings.plist", folder);
+    CopyFileA(src, dst, FALSE);
+    snprintf(game, sizeof game, "%s/%s", base, STORAGE_PRODUCT);
+    for (n = 0; game[n]; n++) if (game[n] == '\\') game[n] = '/';
+    __try {
+        __declspec(align(16)) uint8_t str[64];
+        uint8_t *engine = (uint8_t *)((EnginePtrFn)RF4(RVA_MageEngine_GetSingleton))(), *fs;
+        void *mgr = ((EnginePtrFn)RF4(RVA_MFFileManager_Get))();
+        if (engine && mgr) {
+            ((MFStrFn)RF4(RVA_MFString_ctor_))(str, game);
+            if ((fs = ((FsForRootFn)RF4(RVA_FileSystem_GetOrCreateForRoot))(str)) != NULL) {
+                fs[FS_STORAGE_FLAG] = 1;
+                ((MountFn)RF4(RVA_BundleManager_Mount))(mgr, fs, 0x7FFFFFFFu);
+                ((MFStrFn)RF4(RVA_MFString_assign))(engine + ENGINE_STORAGE_PATH, str);
+                ok = 1;
+            }
+            ((MFStrFn)RF4(RVA_MFString_dtor_))(str, NULL);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { ok = 0; }
+    if (!ok) { mp_log("joining from the title: the save folder could not be switched (the game uses %s)", s_realStorage); return 0; }
+    strcpy(s_effStorage, folder);
+    mp_log("joining from the title: save folder for the game: %s", game);
+    return 1;
+}
+
+/* Every check passed: scripts swapped in, the save folder switched (late join), Story Mode joins. The
+ * swap is checked before the folder is switched, so a refusal leaves both as they were. */
+static void rejoin_progress(void)
+{
+    char why[96], w[200];
+    int late = (s_rejoinCheck & RJ_LATE) != 0, swapped = scriptsync_rejoin_staged();
+    if (!s_rejoinCheck || (s_rejoinCheck & RJ_WAIT)) return;
+    if (!scriptsync_rejoin_swap(why, sizeof why, 1)) {
+        snprintf(w, sizeof w, "the host plays other scripts and %s - go to the title, or restart the game, to join", why);
+        rejoin_refuse(w);
+        return;
+    }
+    if (late && !latejoin_switch_storage()) { rejoin_refuse("the save folder could not be switched to the host's - restart the game to join"); return; }
+    if (!scriptsync_rejoin_swap(why, sizeof why, 0)) mp_log("joining from the title: %s; this PC's scripts stay", why);   /* cannot happen after the check */
+    s_rejoinCheck = 0;
+    if (late) s_lateJoin = 0;   /* a guest of the host's world from now on, as one that joined at boot */
+    mp_log("joining from the title: %s", swapped ? "the host's scripts are swapped in; its shared files are this game's" : "the host's scripts and shared files are this game's");
+    hud_toast(late ? "Joined - Story Mode enters the host's world" : "Joined again - Story Mode enters the host's world");
+    guest_apply_pack();   /* the host's saves, kept while the folder was this PC's own */
 }
 
 /* Game thread, every frame: take the connect's result; give up on answers that never come. */
 static void rejoin_tick(void)
 {
-    if (s_rejoinCheck && s_tick - s_rejoinAt > 3 * 60 * 60) rejoin_refuse("the host did not answer the file check");
+    int late;
+    if (s_rejoinCheck && s_tick - s_rejoinAt > 3 * 60 * 60) rejoin_refuse((s_rejoinCheck & RJ_FILESDL) ? s_rjRestart : "the host did not answer the file check");
+    if ((s_rejoinCheck & RJ_LATE) && s_worldLoaded) rejoin_refuse("a game was loaded while joining - go back to the title to join");
     if (s_rejoinState != 2) return;
     WaitForSingleObject(s_rejoinThread, INFINITE);
     CloseHandle(s_rejoinThread);
@@ -1491,11 +1624,21 @@ static void rejoin_tick(void)
         s_rejoinReply.why[63] = 0;
         snprintf(s_joinFailed, sizeof s_joinFailed, "%s", s_rejoinRes == NET_REJECTED ? (s_rejoinReply.why[0] ? s_rejoinReply.why : "the host refused")
                  : s_rejoinRes == NET_FULL ? "the session is full" : "the host did not answer");
-        mp_log("joining again: %s", s_joinFailed);
-        hud_toastf("Could not join: %s", s_joinFailed);
+        mp_log("joining from the title: %s", s_joinFailed);
+        if (!s_rejoinQuiet || s_rejoinRes == NET_REJECTED) hud_toastf("Could not join: %s", s_joinFailed);
+        if (s_rejoinRes == NET_REJECTED) s_lateRefused = 1;
+        else if (!s_rejoinQuiet) s_lateRefused = 0;   /* a try by hand that got no answer: automatic tries again */
         return;
     }
-    if (s_rejoinReply.you < 1 || s_rejoinReply.you >= MAX_PEERS) { rejoin_refuse("the host's reply was not understood"); return; }
+    late = s_lateJoin && cfg.mode == MODE_OFF;
+    if (late && (s_worldLoaded || !quickjoin_at_title())) {   /* a game of its own was loaded meanwhile */
+        net_shutdown();
+        snprintf(s_joinFailed, sizeof s_joinFailed, "a game was loaded while connecting - join from the title");
+        mp_log("joining from the title: %s", s_joinFailed);
+        return;
+    }
+    if (late) cfg.mode = MODE_GUEST;   /* the session runs from here; the save folder stays this PC's until the checks pass */
+    if (s_rejoinReply.you < 1 || s_rejoinReply.you >= MAX_PEERS) { s_rejoinCheck = late ? RJ_LATE : 0; rejoin_refuse("the host's reply was not understood"); return; }
     if (s_rejoinReply.build != version_id()) {
         char w[160];
         version_warning(w, sizeof w, s_rejoinReply.build, s_rejoinReply.label, "you", version_id(), version_label());
@@ -1509,31 +1652,77 @@ static void rejoin_tick(void)
     s_hostLeft = 0;
     s_haveHostState = 0;
     s_savesAsked = 0;
+    s_guestSynced = 0;
     free(s_pendingPack); s_pendingPack = NULL;
     s_rejoinAt = s_tick;
-    s_rejoinCheck = RJ_FILES | (scriptsync_rejoin_check() ? RJ_SCRIPTS : 0);
-    mp_log("joining again: connected as player %d; checking the host's scripts and shared files", s_me + 1);
+    s_rejoinCheck = RJ_FILES | (late ? RJ_LATE | RJ_SAVES : 0);
+    if (scriptsync_rejoin_check()) s_rejoinCheck |= RJ_SCRIPTS;
+    mp_log("joining from the title: connected as player %d; checking the host's scripts and shared files%s", s_me + 1,
+           late ? " (the save folder is switched once they pass)" : "");
     hud_toast("Connected - checking the host's files ...");
 }
 
-/* M_SHARELIST / M_FILE while the checks run (handle_msg) */
+/* A late join that ends before its checks passed (the host left, Shift+F10): the mode goes back off and
+ * this PC plays its own saves again; its save folder was never switched. */
+static void latejoin_abandon(const char *why)
+{
+    if (!(s_rejoinCheck & RJ_LATE)) return;
+    scriptsync_rejoin_discard();
+    quickjoin_cancel();
+    sharedfiles_guest_abort();
+    free(s_pendingPack); s_pendingPack = NULL;
+    s_rejoinCheck = 0;
+    s_guestSynced = 0;
+    cfg.mode = MODE_OFF;
+    snprintf(s_joinFailed, sizeof s_joinFailed, "%s", why);
+    mp_log("joining from the title: %s before the checks passed; this PC plays its own saves again", why);
+}
+
+/* M_SHARELIST / M_SHAREFILE / M_FILE / M_SAVES while the checks run (handle_msg) */
 static void rejoin_on_message(const uint8_t *msg, int len)
 {
-    char what[40];
-    int r;
+    char what[40], w[160];
+    int r, late = (s_rejoinCheck & RJ_LATE) != 0;
     if (msg[0] == M_SHARELIST && (s_rejoinCheck & RJ_FILES)) {
-        if (!sharedfiles_guest_same_list(msg, len)) { rejoin_refuse("the host shares other files than this game started with - restart the game to join it"); return; }
         s_rejoinCheck &= ~RJ_FILES;
+        if (!late && !sharedfiles_guest_same_list(msg, len)) { rejoin_refuse("the host shares other files than this game started with - restart the game to join it"); return; }
+        if (late && !sharedfiles_guest_own_match(msg, len)) {
+            /* the game reads them only when it starts (its loose-file index, tables loaded at boot): fetched
+             * into the cache now, so the next start (which joins at boot) has them at once */
+            int count = len >= (int)sizeof(MsgShareList) ? ((const MsgShareList *)msg)->count : 0;
+            snprintf(s_rjRestart, sizeof s_rjRestart, "the host plays with %d shared mod file%s, which the game reads only when it starts - restart the game to join", count, count == 1 ? "" : "s");
+            sharedfiles_guest_list(msg, len);
+            if (sharedfiles_guest_pending()) {
+                s_rejoinCheck |= RJ_FILESDL;
+                s_rejoinAt = s_tick;
+                mp_log("joining from the title: %s; downloading %d of them for the next start", s_rjRestart, sharedfiles_guest_pending());
+                hud_toastf("Downloading the host's shared files for the next start (%d) ...", sharedfiles_guest_pending());
+                return;
+            }
+            sharedfiles_guest_abort();
+            snprintf(w, sizeof w, "%s (its files are here already)", s_rjRestart);
+            rejoin_refuse(w);
+            return;
+        }
+    } else if (msg[0] == M_SHAREFILE && (s_rejoinCheck & RJ_FILESDL)) {
+        sharedfiles_guest_file(msg, len);
+        s_rejoinAt = s_tick;
+        if (sharedfiles_guest_pending()) return;
+        sharedfiles_guest_abort();   /* in the cache for the next start; none of them in this game's index */
+        snprintf(w, sizeof w, "%s (its files are downloaded)", s_rjRestart);
+        rejoin_refuse(w);
+        return;
     } else if (msg[0] == M_FILE && (s_rejoinCheck & RJ_SCRIPTS)) {
         if ((r = scriptsync_rejoin_answer(msg, len, what, sizeof what)) == 0) {
-            char why[96];
-            snprintf(why, sizeof why, "the host plays another %s - restart the game to join it", what);
-            rejoin_refuse(why);
+            snprintf(w, sizeof w, "the host's %s did not arrive intact - try again", what);
+            rejoin_refuse(w);
             return;
         }
         if (r > 0 && !scriptsync_rejoin_pending()) s_rejoinCheck &= ~RJ_SCRIPTS;
+    } else if (msg[0] == M_SAVES && (s_rejoinCheck & RJ_SAVES)) {
+        s_rejoinCheck &= ~RJ_SAVES;   /* kept in s_pendingPack (handle_msg) until the folder is switched */
     } else return;
-    if (!s_rejoinCheck) { mp_log("joining again: the host's scripts and shared files are this game's"); hud_toast("Joined again - Story Mode enters the host's world"); }
+    rejoin_progress();
 }
 
 static int puppet_slot(int player);
@@ -2069,7 +2258,9 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             free(s_pendingPack);
             s_pendingPack = c;
             s_pendingPackLen = len;
-            mp_log("quick join: the host's save folder arrived (%d bytes)%s", len, s_worldLoaded ? "; kept until the title" : "");
+            mp_log("quick join: the host's save folder arrived (%d bytes)%s", len, s_worldLoaded ? "; kept until the title"
+                   : !guest_plays_host_world() ? "; kept until the save folder is switched" : "");
+            if (s_rejoinCheck && peer == 0) rejoin_on_message(msg, len);   /* a join from the title waits for it */
             guest_apply_pack();
         }
         break;
@@ -2081,7 +2272,8 @@ static void handle_msg(int peer, uint8_t *msg, int len)
         if (cfg.mode == MODE_GUEST && peer == 0 && len >= (int)sizeof(MsgPeerLeft))
             guest_other_left(((MsgPeerLeft *)msg)->player, ((MsgPeerLeft *)msg)->reason);
         break;
-    case M_SHARELIST:  /* at boot these arrive inside guest_join; later only when joining again */
+    case M_SHARELIST:  /* at boot these arrive inside guest_join; later only when joining from the title */
+    case M_SHAREFILE:
     case M_FILE:
         if (cfg.mode == MODE_GUEST && peer == 0) rejoin_on_message(msg, len);
         break;
@@ -2194,6 +2386,7 @@ static void pump_network(void)
                         monsters_forget_player(j); npcs_forget_player(j);
                     }
                     memset(s_peer, 0, sizeof s_peer);
+                    latejoin_abandon("the host left");
                     s_rejoinCheck = 0;
                     for (j = 0; j < MAX_PEERS; j++) hud_player_left(j); }
                 if (s_worldLoaded) { s_toTitle = 1; mp_log("the host left; back to the title (the world was the host's)"); }
@@ -2294,6 +2487,50 @@ static void scene_weather_tick(void)
 
 static void night_reset(void);
 
+/* Short drops (DESIGN.md section 4): a link that goes quiet stays up for [mp] link_timeout seconds (net.c
+ * keeps pinging and resending, and follows the other side to a new address by its token). Meanwhile
+ * everything is kept as it is on both sides (the host keeps the guest's player, puppet, locks, claims,
+ * tokens and monster presence: they are freed by the disconnect only), and the players are told. When
+ * datagrams flow again the reliable channel delivers what was queued, in order; a guest that was cut off
+ * for more than LINK_RESYNC_MS also asks for the whole world again (M_LOADED + ML_RESYNC, as an out-of-
+ * step world: it stays where it is). Only the timeout ends the session as before. */
+#define LINK_QUIET_MS  3000    /* no datagram for this long: the link counts as lost (pings every 250 ms) */
+#define LINK_BACK_MS   1000
+#define LINK_RESYNC_MS 10000
+static DWORD s_quietSince[MAX_PEERS];   /* GetTickCount() when the link to that peer went quiet; 0 = not */
+static void link_watch(void)
+{
+    int i;
+    if (!s_netUp) { memset(s_quietSince, 0, sizeof s_quietSince); return; }
+    for (i = 0; i < MAX_PEERS; i++) {
+        const char *who = hud_player_name(i);
+        int q = (cfg.mode == MODE_HOST ? i > 0 : i == 0) && s_peer[i].connected ? net_quiet_ms(i) : -1;
+        if (q < 0) { s_quietSince[i] = 0; continue; }
+        if (!s_quietSince[i] && q >= LINK_QUIET_MS) {
+            s_quietSince[i] = GetTickCount() - (DWORD)q;
+            if (!s_quietSince[i]) s_quietSince[i] = 1;
+            mp_log("link to player %d quiet for %d ms; keeping the session up to %d s", i + 1, q, cfg.link_timeout);
+            if (i == 0) hud_toastf("Connection to the host lost - reconnecting (up to %d s)", cfg.link_timeout);
+            else if (who[0]) hud_toastf("%s's connection dropped - waiting up to %d s", who, cfg.link_timeout);
+            else hud_toastf("Player %d's connection dropped - waiting up to %d s", i + 1, cfg.link_timeout);
+        } else if (s_quietSince[i] && q < LINK_BACK_MS) {
+            DWORD lost = GetTickCount() - s_quietSince[i];
+            s_quietSince[i] = 0;
+            mp_log("link to player %d back after %lu ms", i + 1, (unsigned long)lost);
+            if (i == 0) {
+                hud_toast("Reconnected to the host");
+                if (lost > LINK_RESYNC_MS && s_guestSynced && world_ready()) {   /* a long gap: the whole world again */
+                    s_guestSynced = 0;
+                    send_resync();
+                    mp_log("link back after %lu s: asking the host for a full snapshot", (unsigned long)(lost / 1000));
+                }
+            } else if (who[0]) hud_toastf("%s is back", who);
+            else hud_toastf("Player %d is back", i + 1);
+        }
+    }
+}
+static int link_lost_s(int i) { return s_netUp && i >= 0 && i < MAX_PEERS && s_quietSince[i] ? (int)((GetTickCount() - s_quietSince[i]) / 1000) : -1; }
+
 /* Called every frame from the tick hook, before the game's tick. */
 static void session_frame(void)
 {
@@ -2302,7 +2539,10 @@ static void session_frame(void)
     int ready = world_ready();
 
     rejoin_tick();
+    if (cfg.mode == MODE_OFF) return;   /* a join from the title was given up: this PC plays its own saves (late_frame) */
     pump_network();
+    if (cfg.mode == MODE_OFF) return;
+    link_watch();
     guest_leave_world_tick();
     GUARDED("scene weather", scene_weather_tick());
     if (s_tick % 30 == 0) GUARDED("zone2 log", log_zone2_changes());
@@ -2683,6 +2923,12 @@ void *mp_hook_import(const char *dll, const char *func, void *dest) { return hoo
 int mp_status(char *buf, int n)
 {
     const char *m = cfg.mode == MODE_HOST ? "Hosting" : cfg.mode == MODE_GUEST ? "Guest" : "Local test";
+    if (cfg.mode == MODE_OFF && s_lateJoin) {   /* the boot join failed: own saves until a join from the title */
+        if (s_rejoinState) snprintf(buf, n, "Guest - joining %s:%d ... - build %s", cfg.host, cfg.port, version_label());
+        else snprintf(buf, n, "Guest - not joined (%s): you play your own saves; Join (at the title) tries again - build %s",
+                      s_joinFailed[0] ? s_joinFailed : "not connected", version_label());
+        return 1;
+    }
     if (cfg.mode == MODE_GUEST)
         snprintf(buf, n, "%s - player %d, %s - build %s", m, s_me + 1, !s_netUp ? "not connected" : s_guestSynced ? "in the host's world" : "connected, not in the world yet", version_label());
     else
@@ -2696,7 +2942,13 @@ int mp_status_short(char *buf, int n)
 {
     const char *host = hud_player_name(0)[0] ? hud_player_name(0) : "the host";
     int i, slot = -1, joining = -1, players = 0, ping = 0;
-    if (cfg.mode == MODE_GUEST && s_rejoinState) { snprintf(buf, n, "Joining %s:%d ...", cfg.host, cfg.port); return 1; }
+    if ((cfg.mode == MODE_GUEST || s_lateJoin) && s_rejoinState) { snprintf(buf, n, "Joining %s:%d ...", cfg.host, cfg.port); return 1; }
+    if (cfg.mode == MODE_OFF && s_lateJoin) {   /* the boot join failed: this PC plays its own saves */
+        if (s_worldLoaded) snprintf(buf, n, "Not joined (%s) - your own game; join from the title", s_joinFailed[0] ? s_joinFailed : "not connected");
+        else if (cfg.join_retry && !s_lateSolo && !s_lateRefused) snprintf(buf, n, "Not joined (%s) - trying again every %d s; Shift+F10 joins now", s_joinFailed[0] ? s_joinFailed : "not connected", cfg.join_retry);
+        else snprintf(buf, n, "Not joined (%s) - Shift+F10 joins %s", s_joinFailed[0] ? s_joinFailed : "not connected", cfg.host);
+        return 1;
+    }
     if (cfg.mode == MODE_GUEST && !s_netUp && guest_plays_host_world() && !s_worldLoaded) {   /* left, at the title: it can join again */
         if (s_joinFailed[0]) snprintf(buf, n, "Could not join (%s) - Shift+F10 tries again", s_joinFailed);
         else snprintf(buf, n, "%s - Shift+F10 joins %s again", s_hostLeft ? "The host left" : "You left the session", cfg.host);
@@ -2706,7 +2958,9 @@ int mp_status_short(char *buf, int n)
     if (cfg.mode == MODE_GUEST) {
         if (s_hostLeft) { snprintf(buf, n, "The host left - disconnected"); return 1; }
         if (!s_netUp) return 0;
+        if (s_rejoinCheck & RJ_FILESDL) { snprintf(buf, n, "Downloading %s's shared files for the next start (%d left) ...", host, sharedfiles_guest_pending()); return 1; }
         if (s_rejoinCheck) { snprintf(buf, n, "Connected - checking %s's files ...", host); return 1; }
+        if (link_lost_s(0) >= 0) { snprintf(buf, n, "Connection to %s lost - reconnecting (%d of %d s)", host, link_lost_s(0), cfg.link_timeout); return 1; }
         if (s_guestSynced) { snprintf(buf, n, "In %s's world - ping %d ms", host, net_rtt_ms(0)); return 1; }
         if (s_worldLoaded) { snprintf(buf, n, "Joining %s's world ...", host); return 1; }
         switch (mp_quickjoin_state(&slot)) {
@@ -2722,6 +2976,11 @@ int mp_status_short(char *buf, int n)
     if (!s_netUp) { snprintf(buf, n, "Not hosting - UDP port %d could not be opened", cfg.port); return 1; }
     for (i = 1; i < MAX_PEERS; i++) {
         if (!s_peer[i].connected) continue;
+        if (link_lost_s(i) >= 0) {   /* a short drop: kept until the link timeout */
+            if (hud_player_name(i)[0]) snprintf(buf, n, "%s: connection lost - waiting (%d of %d s)", hud_player_name(i), link_lost_s(i), cfg.link_timeout);
+            else snprintf(buf, n, "Player %d: connection lost - waiting (%d of %d s)", i + 1, link_lost_s(i), cfg.link_timeout);
+            return 1;
+        }
         if (!s_peer[i].synced) { if (joining < 0) joining = i; continue; }
         players++;
         if (net_rtt_ms(i) > ping) ping = net_rtt_ms(i);
@@ -2747,6 +3006,10 @@ int mp_player_row(int i, char *buf, int n)
     if (cfg.mode == MODE_GUEST && i != 0) {   /* another guest (relayed): no link of ours to measure */
         int in = s_guestSynced && s_peer[i].lastState && GetTickCount() - s_peer[i].lastState < 2000 && (s_peer[i].flags & PF_IN_WORLD);
         snprintf(buf, n, "Player %d: %s%s", i + 1, in ? "in the world" : "not in the world", (s_peer[i].flags & PF_IN_BED) && in ? ", in bed" : "");
+        return 1;
+    }
+    if (link_lost_s(i) >= 0) {
+        snprintf(buf, n, "Player %d%s: connection lost - waiting (%d of %d s)", i + 1, i == 0 ? " (host)" : "", link_lost_s(i), cfg.link_timeout);
         return 1;
     }
     snprintf(buf, n, "Player %d%s: %s, ping %d ms%s", i + 1, i == 0 ? " (host)" : "",
@@ -2830,6 +3093,7 @@ static void leave_session(const char *why)
     {   int j; for (j = 0; j < MAX_PEERS; j++) hud_player_left(j); }
     hud_toast("You left the session");
     memset(s_peer, 0, sizeof s_peer);
+    latejoin_abandon("you left");
     s_rejoinCheck = 0;
     s_guestSynced = 0;
     set_title("Rune Factory 4 Special");
@@ -2841,7 +3105,12 @@ static void leave_session(const char *why)
 /* F9 panel (overlay.cpp). Guest only. Resync: the host sends the whole world again, the guest stays in it
  * (M_LOADED + ML_RESYNC, as when the world is out of step). Reconnect: leave, back to the title, join again
  * (rejoin_start); at the title it joins at once. */
-int mp_reconnect_available(void) { return cfg.mode == MODE_GUEST && guest_plays_host_world(); }
+/* 1 = Reconnect (a guest of a host's world), 2 = Join (the boot join failed: at the title only) */
+int mp_reconnect_available(void)
+{
+    if (cfg.mode == MODE_OFF && s_lateJoin) return 2;
+    return cfg.mode == MODE_GUEST && guest_plays_host_world();
+}
 int mp_resync_available(void) { return cfg.mode == MODE_GUEST && s_netUp && s_guestSynced && s_worldLoaded; }
 void mp_resync_now(void)
 {
@@ -2854,7 +3123,12 @@ void mp_resync_now(void)
 void mp_reconnect_now(void)
 {
     if (!mp_reconnect_available()) return;
-    if (rejoin_possible()) { rejoin_start(); return; }
+    if (cfg.mode == MODE_OFF) {   /* the boot join failed: join from the title */
+        if (latejoin_possible()) rejoin_start(0);
+        else if (!s_rejoinState) hud_toast(s_worldLoaded ? "Go back to the title to join the host" : "Joining starts at the title");
+        return;
+    }
+    if (rejoin_possible()) { rejoin_start(0); return; }
     s_autoRejoin = 1;
     s_autoRejoinAt = s_tick;
     if (s_netUp) leave_session("F9 Reconnect");
@@ -3204,17 +3478,54 @@ int mp_fault_line(int i, char *buf, int n)
 
 static InputTickFn s_origInputTick;
 
+static void blank_pad(void)   /* the panel or the chat box has the keyboard: the game sees no input */
+{
+    uint8_t *pad = (uint8_t *)RF4(RVA_PadBlock);
+    memset(pad, 0, 0x0C);          /* released / pressed / held edges */
+    memset(pad + 0x28, 0, 4);      /* high bits */
+    memset(pad + 0x38, 0, 0x14);   /* key bits, analog bits, sticks */
+}
+
+/* The mode off after a failed boot join (s_lateJoin): this PC plays its own saves and nothing of the
+ * session runs, only the ways to join from the title: Shift+F10, the F9 panel (opened at the title only;
+ * its Join button) and an automatic try every [mp] join_retry seconds while the title is up, until a game
+ * of this PC's own is loaded (the player chose to play alone then; Shift+F10 at the title still joins).
+ * rejoin_tick takes the connect's result and turns the mode to guest (DESIGN.md section 3, "Joining later"). */
+static void late_frame(void)
+{
+    static int f9, f10, told;
+    int title = !s_worldLoaded && quickjoin_at_title(), k;
+    if (overlay_wants_input()) blank_pad();
+    if (title && !told) {   /* once, at the first title: why this is solo play, and how to join */
+        told = 1;
+        hud_toastf("Could not join the host (%s): you play your own saves. Shift+F10 or F9 joins from the title", s_joinFailed[0] ? s_joinFailed : "not connected");
+    }
+    k = key_down(VK_F9) != 0;
+    if (k && !f9 && (title || overlay_is_open())) overlay_toggle();
+    f9 = k;
+    if (s_worldLoaded) {
+        if (!s_lateSolo) mp_log("joining from the title: a game of this PC's own was loaded; no more automatic tries (Shift+F10 at the title joins)");
+        s_lateSolo = 1;
+        if (overlay_is_open()) overlay_toggle();
+    }
+    k = key_down(VK_F10) && key_down(VK_SHIFT);
+    if (k && !f10) {
+        if (latejoin_possible()) rejoin_start(0);
+        else if (!s_rejoinState) hud_toast(s_worldLoaded ? "Go back to the title to join the host (Shift+F10 there)" : "Joining starts at the title");
+    }
+    f10 = k;
+    if (cfg.join_retry && !s_lateSolo && !s_lateRefused && latejoin_possible() && s_tick - s_lateTry >= (uint32_t)cfg.join_retry * 60) rejoin_start(1);
+    rejoin_tick();
+    s_tick++;
+}
+
 static void __fastcall tick_hook(void *block)
 {
     static int firstFrame = 1;
     s_origInputTick(block);
-    if (block || cfg.mode == MODE_OFF) return;   /* explicit-block calls are not the frame poll */
-    if (overlay_wants_input()) {   /* the panel or the chat box has the keyboard: the game sees no input */
-        uint8_t *pad = (uint8_t *)RF4(RVA_PadBlock);
-        memset(pad, 0, 0x0C);          /* released / pressed / held edges */
-        memset(pad + 0x28, 0, 4);      /* high bits */
-        memset(pad + 0x38, 0, 0x14);   /* key bits, analog bits, sticks */
-    }
+    if (block) return;   /* explicit-block calls are not the frame poll */
+    if (cfg.mode == MODE_OFF) { if (s_lateJoin) late_frame(); return; }
+    if (overlay_wants_input()) blank_pad();
     if (firstFrame) {
         firstFrame = 0;
         if (cfg.mode == MODE_HOST) {
@@ -3240,14 +3551,14 @@ static void __fastcall tick_hook(void *block)
         static int wasKey;
         int key = key_down(VK_F10) && key_down(VK_SHIFT);
         if (key && !wasKey && !s_netUp && cfg.mode == MODE_GUEST) {
-            if (rejoin_possible()) rejoin_start();
+            if (rejoin_possible()) rejoin_start(0);
             else if (!s_rejoinState && guest_plays_host_world()) hud_toast("Back at the title, Shift+F10 joins the host again");
         }
         wasKey = key;
     }
     if (s_netUp && key_down(VK_F10) && key_down(VK_SHIFT)) leave_session("Shift+F10");
     if (s_autoRejoin && cfg.mode == MODE_GUEST) {   /* F9 "Reconnect": join again once back at the title */
-        if (rejoin_possible()) { s_autoRejoin = 0; rejoin_start(); }
+        if (rejoin_possible()) { s_autoRejoin = 0; rejoin_start(0); }
         else if (s_tick - s_autoRejoinAt > 60 * 60) { s_autoRejoin = 0; mp_log("reconnect: the title was not reached within a minute; press Shift+F10 at the title"); }
     }
     if (s_tick % 3600 == 0)
@@ -3313,6 +3624,7 @@ void mp_init(void)
     s_me = 0;
     s_scratch = (uint8_t *)malloc(SCRATCH_BYTES);
     net_init(mp_log);
+    net_set_timeout(cfg.link_timeout * 1000);   /* a short drop keeps the session (link_watch) */
     ss_init(cfg.mode != MODE_GUEST, g_base, NULL, 0, ss_ready, NULL);
     ss_set_write_hook(write_hook, NULL);
     if (cfg.mode == MODE_HOST || cfg.mode == MODE_GUEST) {   /* desync checks (syncguard): [mp] desync_every= */

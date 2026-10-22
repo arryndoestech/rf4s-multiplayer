@@ -55,7 +55,7 @@ int  mp_quickjoin_line(char *buf, int n);         /* guest at the title: what St
 int  mp_scripts_line(char *buf, int n);           /* guest: whose scripts are running */
 int  mp_files_line(char *buf, int n);             /* guest: whose shared files are in use */
 void natpanel_draw(void);                         /* join code, reply code, link kinds (natpanel.cpp) */
-int  mp_reconnect_available(void);                /* guest of a host's world: the Reconnect button */
+int  mp_reconnect_available(void);                /* 1 guest of a host's world: Reconnect; 2 the boot join failed: Join */
 int  mp_resync_available(void);                   /* guest synced in the world: the Resync button */
 void mp_reconnect_now(void);
 void mp_resync_now(void);
@@ -536,8 +536,12 @@ static void draw_panel(void)
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("The other players may then play the next steps of your town event.");
         }
     }
-    if (mp_reconnect_available()) {   /* guest: get the host's world again, or the whole link */
+    if (int rc = mp_reconnect_available()) {   /* guest: get the host's world again, or the whole link */
         ImGui::Spacing();
+        if (rc == 2) {   /* the join at startup failed: join from the title (mp.c late_frame) */
+            if (ImGui::Button("Join the host")) mp_reconnect_now();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Connect to the host in rf4mp.ini now; once its files are checked, Story Mode enters its world.");
+        } else {
         ImGui::BeginDisabled(!mp_resync_available());
         if (ImGui::Button("Resync world")) mp_resync_now();
         ImGui::EndDisabled();
@@ -545,6 +549,7 @@ static void draw_panel(void)
         ImGui::SameLine();
         if (ImGui::Button("Reconnect")) mp_reconnect_now();
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Leave, go back to the title and join the host again (then press Story Mode).");
+        }
     }
     ImGui::Spacing();
     draw_gender_combo(guest);   /* Lest or Frey: a guest's own (charmodel.c) */

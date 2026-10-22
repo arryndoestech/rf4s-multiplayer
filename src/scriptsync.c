@@ -47,6 +47,8 @@ void mp_defer_event(const NetEvent *ev);  /* a network event for the game loop, 
 #define RVA_MageEngine_GetCurrentLocale   0x25A400   /* -> language table */
 #define RVA_Locale_GetCode                0x25A920   /* (table, MFString *out) -> out: "en", "de", ... */
 #define RVA_IAT_aligned_malloc            0x443648   /* the game's CRT: archive buffers are freed with it */
+#define RVA_g_currentSceneContext         0xE3CB10   /* +0: the SceneState (NULL at the title: Game_OnSceneUnload_TeardownNpcAiAndSceneState +0x1F6800) */
+#define RVA_g_emfContext                  0x9EC7E0   /* {+0 em.bin data, +8 u32 size}: 0 until CondScript_LoadSceneSpec* (+0x1D5E10) loads it */
 /* call sites */
 #define SITE_PRELOAD_TEXT   0x84FDF   /* Game_PreloadAllArchives: nsFileArchive_Load(15213) */
 #define SITE_PRELOAD_MC     0x84FEB   /* ... (15209) */
@@ -289,9 +291,14 @@ static void *exchange(int id, void *mine)
     uint32_t size, csize = 0;
     DWORD start;
     void *result = mine;
-    if (!mine || !mp_guest_link_up() || !toc_name(id, name, sizeof name)) return mine;
+    if (!mine || !toc_name(id, name, sizeof name)) return mine;
     size = (uint32_t)((SizeFn)RF4(RVA_nsFileArchiveIndexGetFileSize))(id);
     if (!size) return mine;
+    if (!mp_guest_link_up()) {   /* the join failed: note this PC's copy, so a join from the title can ask
+                                  * the host whether it plays the same one (scriptsync_rejoin_check) */
+        __try { note(id, size, 0, fnv64((const uint8_t *)mine, size)); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        return mine;
+    }
     memset(&q, 0, sizeof q);
     q.type = M_FILEREQ; q.id = (uint16_t)id; q.size = size;
     my_loc3(q.loc);
@@ -383,25 +390,52 @@ int scriptsync_status(char *buf, int n)
     return 1;
 }
 
-/* ------------------------------------------------------------------ joining again from the title (mp.c)
+/* ------------------------------------------------------------------ joining from the title (mp.c)
  *
- * The scripts stay resident from boot: a guest that joins a host again without restarting plays with
- * the copies it loaded then. It asks the host whether those are its files: an M_FILEREQ per file with
- * the hash noted at boot (never a hash of the resident bytes, which the game may have changed). The
- * host answers as at boot; anything but SAME (or KEEP: the host could not read it) means the host plays
- * other scripts, and the game must be restarted to join it. */
+ * The scripts stay resident from boot: a guest that joins a host from the title (again, or for the first
+ * time after its join at boot failed) plays with the copies it loaded then. It asks the host whether those
+ * are its files: an M_FILEREQ per file with the hash noted at boot (never a hash of the resident bytes,
+ * which the game may have changed) and the hash of its cached copy. The host answers as at boot. Another
+ * file (CACHED or DATA) is staged; once every answer is in, mp.c swaps the staged files in
+ * (scriptsync_rejoin_swap), the way the boot puts them in: into the archive entry. That is all the game
+ * reads them through at the title: Game_OnSceneUnload_TeardownNpcAiAndSceneState (+0x1F6800) clears the
+ * SceneState (g_currentSceneContext +0xE3CB10, which caches the rf3.mc header and holds the bank buffers)
+ * and em.bin's {data, size} (g_emfContext +0x9EC7E0) when the world is left; the next world parses the
+ * header again (SceneState_ParseMycfHeaderAndInstallReaders +0x23DAB0, from the entry) and loads em.bin
+ * again through nsFileArchive_Load (the entry's pointer) with the size from size_hook; every dialogue line
+ * is read from the text entry (Text_LoadStringFromArchive +0x232290). With either still set (not at the
+ * title), nothing is swapped: the game must then be restarted to join. */
 static uint8_t s_rjWait;   /* bit i: the answer for s_got[i] is awaited */
+static struct { uint8_t *data; uint32_t size; uint64_t hash; } s_stage[3];   /* the host's copy, to swap in */
+
+static int slot_of(int id) { return id == ID_MC ? 0 : id == ID_TEXT ? 1 : id == ID_EM ? 2 : -1; }
+static int id_of(int i) { return i == 0 ? ID_MC : i == 1 ? ID_TEXT : ID_EM; }
+
+void scriptsync_rejoin_discard(void)
+{
+    int i;
+    for (i = 0; i < 3; i++) { free(s_stage[i].data); s_stage[i].data = NULL; }
+    s_rjWait = 0;
+}
 
 int scriptsync_rejoin_check(void)
 {
     int i, n = 0;
-    s_rjWait = 0;
+    scriptsync_rejoin_discard();
     for (i = 0; i < 3; i++) {
         MsgFileReq q;
+        char name[260], cache[MAX_PATH];
+        uint8_t *cached;
+        uint32_t csize = 0;
         if (!s_got[i].id) continue;
         memset(&q, 0, sizeof q);
         q.type = M_FILEREQ; q.id = (uint16_t)s_got[i].id; q.size = s_got[i].size; q.hash = s_got[i].hash;
         my_loc3(q.loc);
+        if (toc_name(s_got[i].id, name, sizeof name)) {   /* our cached copy: the host answers CACHED for it */
+            localize(name, q.loc);
+            snprintf(cache, sizeof cache, "%s\\%s", s_dir, name);
+            if ((cached = read_file(cache, &csize)) != NULL) { q.cached = fnv64(cached, csize); free(cached); }
+        }
         mp_send(0, 1, &q, sizeof q);
         s_rjWait |= (uint8_t)(1u << i);
         n++;
@@ -412,14 +446,77 @@ int scriptsync_rejoin_check(void)
 int scriptsync_rejoin_answer(const uint8_t *msg, int len, char *what, int n)
 {
     const MsgFile *r = (const MsgFile *)msg;
+    char name[260], cache[MAX_PATH], loc[4];
     int i;
     if (len < (int)sizeof *r) return -1;
-    i = r->id == ID_MC ? 0 : r->id == ID_TEXT ? 1 : r->id == ID_EM ? 2 : -1;
+    i = slot_of(r->id);
     if (i < 0 || !(s_rjWait & (1u << i))) return -1;
     s_rjWait &= (uint8_t)~(1u << i);
     if (r->kind == FILE_SAME || r->kind == FILE_KEEP) return 1;
     if (what) snprintf(what, n, "%s", i == 0 ? "rf3.mc" : i == 1 ? "the dialogue text" : "em.bin");
+    if (!toc_name(r->id, name, sizeof name)) return 0;
+    my_loc3(loc);
+    localize(name, loc);
+    snprintf(cache, sizeof cache, "%s\\%s", s_dir, name);
+    if (r->kind == FILE_CACHED) {
+        uint32_t csize = 0;
+        uint8_t *c = read_file(cache, &csize);
+        if (!c || fnv64(c, csize) != r->hash) { free(c); mp_log("scripts: %s - the host's is our cached copy, which changed since; not usable", name); return 0; }
+        s_stage[i].data = c; s_stage[i].size = csize; s_stage[i].hash = r->hash;
+        mp_log("scripts: %s - the host's is our cached copy (%u bytes); staged", name, csize);
+        return 2;
+    }
+    if (r->kind == FILE_DATA && r->packed <= (uint32_t)(len - (int)sizeof *r) && r->size <= (64u << 20)
+        && (r->comp || r->size == r->packed)) {
+        uint8_t *raw = r->comp ? xpress_unpack((const uint8_t *)(r + 1), r->packed, r->size) : NULL;
+        const uint8_t *p = r->comp ? raw : (const uint8_t *)(r + 1);
+        uint8_t *copy = p && fnv64(p, r->size) == r->hash ? (uint8_t *)malloc(r->size ? r->size : 1) : NULL;
+        if (copy) {
+            memcpy(copy, p, r->size);
+            CreateDirectoryA(s_dir, NULL);
+            write_file(cache, copy, r->size);
+            s_stage[i].data = copy; s_stage[i].size = r->size; s_stage[i].hash = r->hash;
+            mp_log("scripts: %s - the host's (%u bytes received); staged", name, r->size);
+        } else mp_log("scripts: %s arrived damaged", name);
+        free(raw);
+        return copy ? 2 : 0;
+    }
     return 0;
 }
 
 int scriptsync_rejoin_pending(void) { return s_rjWait != 0; }
+
+int scriptsync_rejoin_staged(void)
+{
+    int i, n = 0;
+    for (i = 0; i < 3; i++) n += s_stage[i].data != NULL;
+    return n;
+}
+
+int scriptsync_rejoin_swap(char *why, int n, int dry)
+{
+    int i, k = 0;
+    if (!scriptsync_rejoin_staged()) return 1;
+    __try {
+        if (RF4V(void *, RVA_g_currentSceneContext) || RF4V(void *, RVA_g_emfContext)) {
+            snprintf(why, n, "the game's scripts are in use (not at the title)");
+            return 0;
+        }
+        if (!RF4V(uint8_t *, RVA_g_currentFileArchive)) { snprintf(why, n, "the game's file archive is not loaded"); return 0; }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { snprintf(why, n, "the game's script state could not be read"); return 0; }
+    if (dry) return 1;
+    for (i = 0; i < 3; i++) {
+        int id = id_of(i);
+        if (!s_stage[i].data) continue;
+        __try {
+            if (!install(id, s_stage[i].data, s_stage[i].size)) { snprintf(why, n, "no memory for the host's scripts"); return 0; }
+        } __except (EXCEPTION_EXECUTE_HANDLER) { snprintf(why, n, "the host's scripts could not be put in"); return 0; }
+        note(id, s_stage[i].size, 1, s_stage[i].hash);
+        if (id == ID_EM) s_emSize = s_stage[i].size;   /* size_hook: CondScript_LoadSceneSpec* read it from the file system */
+        free(s_stage[i].data);
+        s_stage[i].data = NULL;
+        k++;
+    }
+    mp_log("scripts: %d of the host's files swapped in at the title", k);
+    return 1;
+}

@@ -21,6 +21,15 @@
  * selective acks, resend after the RTO (RFC 6298 estimate, per-packet backoff) or once three later
  * fragments are acked, AIMD congestion window (slow start, halve once per RTT on loss).
  *
+ * Short drops (DESIGN.md section 4, "Short drops"): a live link survives silence up to the timeout
+ * (netc_set_timeout; the mod sets [mp] link_timeout, 90 s): both sides keep pinging and resending, the
+ * reliable channel delivers what was queued once datagrams flow again. A link is its token, not its
+ * address: a datagram with a live peer's token from a new address (the guest's router gave it another
+ * public port after a Wi-Fi blip, a relayed guest now coming direct or the other way round) moves the
+ * peer to that address. A guest that joined by a code with a relay set asks the relay for a path when
+ * the host has been silent RELAY_FALLBACK_US, and goes through it once it answers (the host punches to
+ * its new endpoint on the relay's R_PEER, and takes its relayed datagrams by the token).
+ *
  * NAT traversal (natproto.h has the formats): a host asks a STUN server for its public endpoint on
  * this socket and makes a join code of it; a guest connects to the endpoint in the code, learns its
  * own the same way, and shows a reply code the host enters (netc_punch) so the host sends PUNCH
@@ -72,6 +81,7 @@
 #define RELAY_TRIES     10
 #define RELAY_KEEP_US   15000000    /* host: R_HOST every 15 s (the relay forgets after 60 s) */
 #define RELAY_AFTER_US  4000000     /* guest: no direct link this long after R_JOINOK -> use the relay */
+#define RELAY_FALLBACK_US 6000000   /* guest, live link: the host silent this long -> ask the relay for a path */
 #define PUNCH_EVERY_US  200000
 #define PUNCH_US        120000000   /* a punch target lives 2 minutes (a guest's connect waits 120 s) */
 #define PUNCH_MAX       8
@@ -149,6 +159,7 @@ struct NetCtx {
     SOCKADDR_IN pub, relayPub, relayPeer; /* our endpoint per STUN, per the relay; guest: the host per the relay */
     uint16_t relayChan;                   /* guest: its relay channel */
     int joinByCode, punchSeen, viaRelay;  /* guest */
+    int relayRejoin, relayWas;            /* guest, live link gone quiet: asking the relay for a path (relayState before) */
     struct { SOCKADDR_IN a; uint64_t until, next; int fromRelay; } punch[PUNCH_MAX];   /* host */
     char punchNote[96];
     int natSim, sentN;                    /* NATSIM_* test hook; addresses sent to (NATSIM_FILTER) */
@@ -360,6 +371,27 @@ static void drop_peer(NetCtx *c, Peer *p, int reason)
     if (p->state == P_LIVE && reason != NET_BYE_LOCAL)
         push_ev(c, NET_EV_DISCONNECT, (int)(p - c->peer), reason, 0, NULL, 0);
     peer_release(p);
+}
+
+/* A live peer with this token (its link), wherever it now sends from. */
+static Peer *find_token(NetCtx *c, uint32_t token)
+{
+    int i;
+    for (i = 0; i < NET_MAX_PEERS; i++) if (c->peer[i].state == P_LIVE && c->peer[i].token == token) return &c->peer[i];
+    return NULL;
+}
+
+/* A live link's datagrams now come from another address: the link moves there (DESIGN.md section 4,
+ * "Short drops"). Called for a datagram of the link's own token only, never for CONNECT or BYE. */
+static void migrate(NetCtx *c, Peer *p, const SOCKADDR_IN *from)
+{
+    char as[64], bs[64];
+    LOG(c, "net: peer %d now sends from %s (was %s); the link moves there", (int)(p - c->peer),
+        is_fake(from) ? "the relay" : addr_str(from, as, sizeof as), is_fake(&p->addr) ? "the relay" : addr_str(&p->addr, bs, sizeof bs));
+    p->addr = *from;
+    p->link = is_fake(from) ? NET_LINK_RELAYED : p->link == NET_LINK_RELAYED ? NET_LINK_DIRECT : p->link;
+    if (!c->host) c->viaRelay = is_fake(from);
+    p->lastPing = 0;   /* a ping goes out to the new address at once */
 }
 
 static Peer *find_addr(NetCtx *c, const SOCKADDR_IN *a)
@@ -671,6 +703,7 @@ static void nat_reset(NetCtx *c)
     memset(c->punch, 0, sizeof c->punch);
     c->relayChan = 0;
     c->joinByCode = c->punchSeen = c->viaRelay = 0;
+    c->relayRejoin = c->relayWas = 0;
     c->punchNote[0] = 0;
     c->sentN = 0;
 }
@@ -738,13 +771,27 @@ static void nat_service(NetCtx *c, uint64_t now)
                 LOG(c, "net: the relay %s did not answer", c->relayName);
             }
             c->relayNext = now + (c->relayState == NS_ASK ? RELAY_RETRY_US : RELAY_KEEP_US);
-        } else if (p0->state == P_CONNECTING && c->relayState != NS_OK) {
+        } else if ((p0->state == P_CONNECTING || c->relayRejoin) && c->relayState != NS_OK) {
             relay_send(c, R_JOIN, 0);
             if (c->relayState == NS_ASK && ++c->relayTries >= RELAY_TRIES) {
                 c->relayState = NS_FAIL;
                 LOG(c, "net: the relay %s did not answer", c->relayName);
             }
             c->relayNext = now + (c->relayState == NS_ASK ? RELAY_RETRY_US : 2000000);
+        }
+    }
+    if (!c->host && p0->state == P_LIVE && !c->viaRelay && c->relayAddr.sin_family == AF_INET) {
+        if (!c->relayRejoin && now - p0->lastHeard >= RELAY_FALLBACK_US) {   /* the direct path may be dead */
+            LOG(c, "net: the host has been silent %d s; asking the relay %s for a path", RELAY_FALLBACK_US / 1000000, c->relayName);
+            c->relayRejoin = 1;
+            c->relayWas = c->relayState;
+            c->relayState = NS_ASK;
+            c->relayTries = 0;
+            c->relayNext = now;
+        } else if (c->relayRejoin && now - p0->lastHeard < RELAY_FALLBACK_US) {   /* the direct path came back first */
+            LOG(c, "net: the host answers directly again");
+            c->relayRejoin = 0;
+            c->relayState = c->relayWas;
         }
     }
     if (!c->host && c->relayState == NS_OK && !c->viaRelay && p0->state == P_CONNECTING
@@ -832,6 +879,14 @@ static int nat_intercept(NetCtx *c, SOCKADDR_IN *from, uint8_t *b, int *n, uint6
             c->relayOkAt = now;
             set_ep(&c->relayPeer, ip, port);
             set_ep(&c->relayPub, ip2, port2);
+            if (c->relayRejoin && c->peer[0].state == P_LIVE && !c->viaRelay) {   /* the link goes on through the relay */
+                LOG(c, "net: the link to the host goes through the relay now");
+                fake_addr(&c->peer[0].addr, 0);
+                c->viaRelay = 1;
+                c->peer[0].link = NET_LINK_RELAYED;
+                c->relayRejoin = 0;
+                c->peer[0].lastPing = 0;
+            }
             break;
         case R_ERR:
             if (c->relayErr != chan)
@@ -934,12 +989,15 @@ static void recv_all(NetCtx *c, uint64_t now)
         if (c->host) {
             if (h->type == T_CONNECT) { on_connect(c, &from, h->token, b + HDR, n - HDR, now); continue; }
             p = find_addr(c, &from);
+            if (!p && h->type != T_BYE && (p = find_token(c, h->token)) != NULL) migrate(c, p, &from);
             if (!p || p->token != h->token) {
                 if (!p && h->type != T_BYE) send_to(c, &from, h->token, T_BYE, NET_BYE_REMOTE, NULL, 0);
                 continue;
             }
         } else {
             p = &c->peer[0];
+            if (p->state == P_LIVE && p->token == h->token && !same_addr(&p->addr, &from) && h->type != T_BYE
+                && h->type != T_ACCEPT && h->type != T_REJECT) migrate(c, p, &from);   /* the host's address changed */
             if (p->state == P_FREE || p->token != h->token || p->addr.sin_port != from.sin_port
                 || p->addr.sin_addr.s_addr != from.sin_addr.s_addr) continue;
             if (p->state == P_CONNECTING) {
@@ -1359,6 +1417,39 @@ int netc_my_id(NetCtx *c)
     return c->host ? 0 : c->peer[0].state == P_LIVE ? c->me : -1;
 }
 
+int netc_quiet_ms(NetCtx *c, int peer)
+{
+    int r = -1;
+    if (peer < 0 || peer >= NET_MAX_PEERS) return -1;
+    EnterCriticalSection(&c->cs);
+    if (c->peer[peer].state == P_LIVE) r = (int)((now_us() - c->peer[peer].lastHeard) / 1000);
+    LeaveCriticalSection(&c->cs);
+    return r;
+}
+
+int netc_timeout_ms(NetCtx *c) { return (int)c->timeoutMs; }
+
+/* Tests: a new socket on a new port, as a router's new mapping looks to the other side. */
+int netc_test_rebind(NetCtx *c)
+{
+    SOCKET s;
+    SOCKADDR_IN a;
+    DWORD off = FALSE, ret;
+    if (!c->running) return 0;
+    if ((s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)) == INVALID_SOCKET) return 0;
+    WSAIoctl(s, SIO_UDP_CONNRESET, &off, sizeof off, NULL, 0, &ret, NULL, NULL);
+    memset(&a, 0, sizeof a);
+    a.sin_family = AF_INET;
+    if (bind(s, (SOCKADDR *)&a, sizeof a)) { closesocket(s); return 0; }
+    EnterCriticalSection(&c->cs);
+    WSAEventSelect(c->sock, NULL, 0);
+    closesocket(c->sock);
+    c->sock = s;
+    WSAEventSelect(c->sock, c->sockEv, FD_READ);
+    LeaveCriticalSection(&c->cs);
+    return 1;
+}
+
 int netc_rtt_ms(NetCtx *c, int peer)
 {
     int r = -1;
@@ -1563,3 +1654,7 @@ int  net_reply_code(char *buf, int n) { return netc_reply_code(gctx(), buf, n); 
 int  net_punch(const char *replyCode, char *msg, int n) { return netc_punch(gctx(), replyCode, msg, n); }
 int  net_nat_line(char *buf, int n) { return netc_nat_line(gctx(), buf, n); }
 int  net_link(int peer) { return netc_link(gctx(), peer); }
+int  net_quiet_ms(int peer) { return netc_quiet_ms(gctx(), peer); }
+int  net_timeout_ms(void) { return netc_timeout_ms(gctx()); }
+void net_set_sim(int dropPct, int delayMs, int jitterMs) { netc_set_sim(gctx(), dropPct, delayMs, jitterMs); }
+void net_set_nat_sim(int flags) { netc_set_nat_sim(gctx(), flags); }

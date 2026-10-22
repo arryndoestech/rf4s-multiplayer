@@ -72,6 +72,11 @@ int     netc_my_id(NetCtx *c);                          /* 0 host, 1..3 guest, -
 int     netc_rtt_ms(NetCtx *c, int peer);                /* smoothed, -1 if not connected */
 int     netc_stats(NetCtx *c, int peer, NetStats *out);  /* 1 if connected */
 void    netc_set_timeout(NetCtx *c, int ms);             /* silence before a peer is dropped */
+int     netc_timeout_ms(NetCtx *c);
+/* ms since the last datagram from a live peer (pings come every 250 ms: over ~2 s the link is quiet), -1 if
+ * not connected. A quiet link stays up until the timeout; it moves with its token (net.c "Short drops"). */
+int     netc_quiet_ms(NetCtx *c, int peer);
+int     netc_test_rebind(NetCtx *c);                     /* tests: a new socket and port, as a NAT rebinding */
 void    netc_stop(NetCtx *c);                            /* says BYE, closes; queued events dropped */
 /* Test hook on outgoing datagrams: drop percent, fixed delay, random extra delay (reorders). */
 void    netc_set_sim(NetCtx *c, int dropPct, int delayMs, int jitterMs);
@@ -122,3 +127,7 @@ int  net_reply_code(char *buf, int n);
 int  net_punch(const char *replyCode, char *msg, int n);
 int  net_nat_line(char *buf, int n);
 int  net_link(int peer);
+int  net_quiet_ms(int peer);
+int  net_timeout_ms(void);
+void net_set_sim(int dropPct, int delayMs, int jitterMs);   /* tests (the bots) */
+void net_set_nat_sim(int flags);                            /* tests (the bots): NATSIM_* */
