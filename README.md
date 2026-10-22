@@ -34,5 +34,6 @@ the join address to give the guests, or what to forward by hand if the router re
 - The night passes when everyone is in bed.
 - **Shift+F10** leaves the session.
 
-Logs are written to `rf4mp_host.log`, `rf4mp_guest.log` or `rf4mp_solo.log` next to the exe.
+Logs are written to `rf4mp\logs\` in the game folder (`rf4mp_host.log`, `rf4mp_guest.log`, `rf4mp_solo.log`, and the
+last 5 runs of each as `-1` .. `-5`).
 

@@ -434,7 +434,7 @@ void crashdump_init(const char *gameDir, const char *role)
     s_mainTid = GetCurrentThreadId();   /* DllMain runs on the game's main thread */
     snprintf(s_dir, sizeof s_dir, "%s", gameDir);
     snprintf(s_role, sizeof s_role, "%s", role);
-    snprintf(s_logPath, sizeof s_logPath, "%s\\rf4mp_%s.log", gameDir, role);
+    snprintf(s_logPath, sizeof s_logPath, "%s\\rf4mp\\logs\\rf4mp_%s.log", gameDir, role);   /* mp_init made the folder */
     snprintf(s_crashDir, sizeof s_crashDir, "%s\\rf4mp\\crashes", gameDir);
     s_exeBase = (uintptr_t)GetModuleHandleA(NULL);
     nt = (IMAGE_NT_HEADERS *)(s_exeBase + (uintptr_t)((IMAGE_DOS_HEADER *)s_exeBase)->e_lfanew);

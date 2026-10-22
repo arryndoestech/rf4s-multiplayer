@@ -38,7 +38,7 @@ def main():
     if "--remove" in sys.argv:
         for f in FILES:
             (game / f).unlink(missing_ok=True)
-        print("removed; RF4S.exe is the unmodded game (rf4mp.ini and the rf4mp_*.log files are left)")
+        print("removed; RF4S.exe is the unmodded game (rf4mp.ini and the rf4mp folder with the logs are left)")
         return 0
     for f in FILES:
         if not (HERE / "build" / f).is_file():

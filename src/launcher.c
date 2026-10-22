@@ -116,7 +116,7 @@ static void note_exit(const wchar_t *dir, DWORD code, ULONGLONG ranMs)
     n = snprintf(text, sizeof text,
                  "RF4S.exe ended with exit code %08lX%s%s%s at %04d-%02d-%02d %02d:%02d:%02d after %llu s.\r\n"
                  "The mod wrote no crash report for it (a fast fail bypasses the crash handler).\r\n"
-                 "Send this file together with the logs (F9 > Bug report, or rf4mp_*.log and rf4mp\\logs).\r\n",
+                 "Send this file together with the logs (F9 > Bug report, or the rf4mp\\logs folder).\r\n",
                  code, nm[0] ? " (" : "", nm, nm[0] ? ")" : "", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond,
                  (unsigned long long)(ranMs / 1000));
     if ((h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL)) != INVALID_HANDLE_VALUE) {

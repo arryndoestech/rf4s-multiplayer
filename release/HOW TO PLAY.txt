@@ -26,8 +26,7 @@ INSTALL (both players)
    rf4mp.ini too (later, keep your own: it remembers your settings and your
    player).
 
-To uninstall: delete those three files (and any rf4mp_*.log files and the
-rf4mp folder).
+To uninstall: delete those three files and the rf4mp folder.
 
 
 STARTING: THE WINDOW
@@ -174,7 +173,7 @@ please send the newest files from that folder (or just press Ctrl+F12 once the
 game is running again: the bug report includes them). This works the same under
 Wine / CrossOver on a Mac.
 
-The logs themselves: each game writes rf4mp_host.log / rf4mp_guest.log (guest2,
-guest3, ...) next to RF4S.exe. When a game starts again, the previous log moves
-to rf4mp\logs\ as rf4mp_host-1.log (the run before that is -2, up to 5 are
-kept).
+The logs themselves are in rf4mp\logs\ (in the game folder; the launcher's
+"Open logs folder" opens it): each game writes rf4mp_host.log / rf4mp_guest.log
+(guest2, guest3, ...). When a game starts again, the previous log is renamed
+rf4mp_host-1.log (the run before that is -2, up to 5 are kept).

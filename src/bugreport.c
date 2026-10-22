@@ -292,9 +292,8 @@ static DWORD WINAPI write_job(LPVOID p)
         goto done;
     }
     if (j->bmp && zip_add(&z.z, "screenshot.bmp", j->bmp, j->bmpLen, 1, t, d)) listed(&z, "screenshot.bmp", j->bmpLen, 0);
-    add_matching(&z, dir, "rf4mp_*.log", "logs", LOG_CAP, 0);
-    snprintf(sub, sizeof sub, "%s\\rf4mp\\logs", dir);
-    add_matching(&z, sub, "*.log", "logs/kept", LOG_CAP, 0);
+    snprintf(sub, sizeof sub, "%s\\rf4mp\\logs", dir);   /* every role's current log and the kept ones */
+    add_matching(&z, sub, "*.log", "logs", LOG_CAP, 0);
     snprintf(sub, sizeof sub, "%s\\rf4mp\\crashes", dir);
     add_matching(&z, sub, "*.txt", "crashes", LOG_CAP, 0);
     add_matching(&z, sub, "*.dmp", "crashes", DUMP_CAP, DUMPS_KEPT);

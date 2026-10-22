@@ -63,7 +63,7 @@ uint8_t *g_base;
 
 static FILE *s_log;
 static char  s_dir[MAX_PATH];
-static char  s_logName[64];            /* rf4mp_host.log, ... (the F9 panel's "please send the logs") */
+static char  s_logName[64];            /* rf4mp\logs\rf4mp_host.log, ... (the F9 panel's "please send the logs") */
 static CRITICAL_SECTION s_logLock;
 static int   s_installCapture;         /* mp_init's install runs: lines saying something is off are listed (fault guard) */
 static void  fault_capture(const char *line);
@@ -125,16 +125,27 @@ static int cfg_int(const char *key, int def, const char *ini)
     return atoi(buf);
 }
 
-/* The last LOG_KEEP logs of this role survive a restart in <game>\rf4mp\logs (rf4mp_host-1.log is the
- * previous run, -2 the one before): a bug report after the game was started again still has its log. */
+/* Every log is in <game>\rf4mp\logs: this run's rf4mp_<role>.log, and the last LOG_KEEP runs of this role
+ * (rf4mp_host-1.log is the previous run, -2 the one before), so a bug report after the game was started again
+ * still has its log. Builds before 2026-10-22 wrote the current log next to RF4S.exe: such a leftover moves
+ * into the folder first (and so becomes -1 below) unless that role already has a log there. */
 #define LOG_KEEP 5
-static void keep_old_logs(const char *path, const char *role)
+static void keep_old_logs(const char *dir, const char *path, const char *role)
 {
-    char dir[MAX_PATH], from[MAX_PATH], to[MAX_PATH];
+    char from[MAX_PATH], to[MAX_PATH];
+    WIN32_FIND_DATAA fd;
+    HANDLE f;
     int i;
+    snprintf(from, sizeof from, "%s\\rf4mp_*.log", s_dir);
+    if ((f = FindFirstFileA(from, &fd)) != INVALID_HANDLE_VALUE) {
+        do {
+            snprintf(from, sizeof from, "%s\\%s", s_dir, fd.cFileName);
+            snprintf(to, sizeof to, "%s\\%s", dir, fd.cFileName);
+            MoveFileExA(from, to, 0);   /* no replace: a log already in the folder is newer */
+        } while (FindNextFileA(f, &fd));
+        FindClose(f);
+    }
     if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return;
-    snprintf(dir, sizeof dir, "%s\\rf4mp", s_dir);  CreateDirectoryA(dir, NULL);
-    snprintf(dir, sizeof dir, "%s\\rf4mp\\logs", s_dir);  CreateDirectoryA(dir, NULL);
     for (i = LOG_KEEP - 1; i >= 1; i--) {
         snprintf(from, sizeof from, "%s\\rf4mp_%s-%d.log", dir, role, i);
         snprintf(to, sizeof to, "%s\\rf4mp_%s-%d.log", dir, role, i + 1);
@@ -3524,8 +3535,8 @@ int mp_fault_header(char *buf, int n)
     for (i = 0; i < s_faults.n && !any; i++) any = s_faults.e[i].player < 0 || s_faults.e[i].off;
     fault_unlock();
     if (!any) return 0;
-    snprintf(buf, n, "Something in the mod stopped working. Please send the logs (%s next to RF4S.exe, and the other players' too).",
-             s_logName[0] ? s_logName : "rf4mp_*.log");
+    snprintf(buf, n, "Something in the mod stopped working. Please send the logs (%s in the game folder, and the other players' too).",
+             s_logName[0] ? s_logName : "rf4mp\\logs");
     return 1;
 }
 
@@ -3672,10 +3683,13 @@ void mp_init(void)
     {
         char path[MAX_PATH];
         const char *role = cfg.mode == MODE_HOST ? "host" : cfg.mode == MODE_GUEST ? s_guestSub : cfg.mode == MODE_LOCAL ? "local" : "solo";
-        snprintf(path, sizeof path, "%s\\rf4mp_%s.log", s_dir, role);
-        keep_old_logs(path, role);
+        char logs[MAX_PATH];
+        snprintf(logs, sizeof logs, "%s\\rf4mp", s_dir);  CreateDirectoryA(logs, NULL);
+        snprintf(logs, sizeof logs, "%s\\rf4mp\\logs", s_dir);  CreateDirectoryA(logs, NULL);
+        snprintf(path, sizeof path, "%s\\rf4mp_%s.log", logs, role);
+        keep_old_logs(logs, path, role);
         s_log = fopen(path, "w");
-        snprintf(s_logName, sizeof s_logName, "rf4mp_%s.log", role);
+        snprintf(s_logName, sizeof s_logName, "rf4mp\\logs\\rf4mp_%s.log", role);
         snprintf(path, sizeof path, "%s\\rf4mp.ini", s_dir);
         version_init(path, NULL);
         mp_log("rf4mp build %s (id %016llX, %s)%s", version_label(), (unsigned long long)version_id(), version_source(),

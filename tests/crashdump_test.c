@@ -74,7 +74,7 @@ static int child(const char *mode)
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     g_base = (uint8_t *)calloc(1, 0xA00000);   /* a fake image for g_currentRoomId (+0x9EC578) */
     *(uint16_t *)(g_base + RVA_g_currentRoomId) = 77;
-    snprintf(s_logPath, sizeof s_logPath, "%s\\rf4mp_host.log", s_dir);
+    snprintf(s_logPath, sizeof s_logPath, "%s\\rf4mp\\logs\\rf4mp_host.log", s_dir);   /* where mp_init writes it */
     f = fopen(s_logPath, "w");
     for (i = 1; i <= 300; i++) fprintf(f, "[%6d] log line %d\n", i, i);
     fclose(f);
@@ -176,9 +176,11 @@ int main(int argc, char **argv)
     char exe[MAX_PATH], p[MAX_PATH];
     const char *tmp = getenv("TEMP") ? getenv("TEMP") : ".";
     snprintf(s_dir, sizeof s_dir, "%s\\rf4mp_crashtest", tmp);
-    snprintf(s_logPath, sizeof s_logPath, "%s\\rf4mp_host.log", s_dir);
+    snprintf(s_logPath, sizeof s_logPath, "%s\\rf4mp\\logs\\rf4mp_host.log", s_dir);   /* where mp_init writes it */
     if (argc > 1) return child(argv[1]);
     CreateDirectoryA(s_dir, NULL);
+    snprintf(p, sizeof p, "%s\\rf4mp", s_dir); CreateDirectoryA(p, NULL);
+    snprintf(p, sizeof p, "%s\\rf4mp\\logs", s_dir); CreateDirectoryA(p, NULL);
     GetModuleFileNameA(NULL, exe, sizeof exe);
     run_case(exe, "av", "Exception C0000005 (access violation) at RF4S.exe+0x");
     run_case(exe, "rearm", "Exception C0000005 (access violation) at RF4S.exe+0x");
@@ -201,8 +203,9 @@ int main(int argc, char **argv)
     }
     clean();
     snprintf(p, sizeof p, "%s\\rf4mp\\crashes", s_dir); RemoveDirectoryA(p);
-    snprintf(p, sizeof p, "%s\\rf4mp", s_dir); RemoveDirectoryA(p);
     DeleteFileA(s_logPath);
+    snprintf(p, sizeof p, "%s\\rf4mp\\logs", s_dir); RemoveDirectoryA(p);
+    snprintf(p, sizeof p, "%s\\rf4mp", s_dir); RemoveDirectoryA(p);
     RemoveDirectoryA(s_dir);
     if (g_fail) { printf("crashdump_test: %d FAILED\n", g_fail); return 1; }
     printf("crashdump_test: all passed\n");

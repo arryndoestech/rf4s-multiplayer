@@ -897,28 +897,32 @@ static void open_path(HWND d, const wchar_t *path)
     }
 }
 
-/* The game folder with the newest rf4mp_*.log selected (older logs are in rf4mp\logs). */
+/* rf4mp\logs (every log: mp.c keep_old_logs) with the newest one selected; the game folder before the
+ * first game made it. */
 static void open_logs(Ui *u)
 {
-    wchar_t pat[MAX_PATH], best[MAX_PATH] = L"", args[MAX_PATH + 16];
+    wchar_t dir[MAX_PATH], pat[MAX_PATH], best[MAX_PATH] = L"", args[MAX_PATH + 16];
     WIN32_FIND_DATAW fd;
     FILETIME newest = { 0, 0 };
     HANDLE f;
     HWND d = u->wnd;
-    _snwprintf(pat, MAX_PATH - 1, L"%s\\rf4mp_*.log", u->gameDir);
+    _snwprintf(dir, MAX_PATH - 1, L"%s\\rf4mp\\logs", u->gameDir);
+    dir[MAX_PATH - 1] = 0;
+    if (GetFileAttributesW(dir) == INVALID_FILE_ATTRIBUTES) { open_path(d, u->gameDir); return; }
+    _snwprintf(pat, MAX_PATH - 1, L"%s\\*.log", dir);
     pat[MAX_PATH - 1] = 0;
     if ((f = FindFirstFileW(pat, &fd)) != INVALID_HANDLE_VALUE) {
         do if (CompareFileTime(&fd.ftLastWriteTime, &newest) > 0) {
             newest = fd.ftLastWriteTime;
-            _snwprintf(best, MAX_PATH - 1, L"%s\\%s", u->gameDir, fd.cFileName);
+            _snwprintf(best, MAX_PATH - 1, L"%s\\%s", dir, fd.cFileName);
             best[MAX_PATH - 1] = 0;
         } while (FindNextFileW(f, &fd));
         FindClose(f);
     }
-    if (!best[0]) { open_path(d, u->gameDir); return; }
+    if (!best[0]) { open_path(d, dir); return; }
     _snwprintf(args, MAX_PATH + 15, L"/select,\"%s\"", best);
     args[MAX_PATH + 15] = 0;
-    if ((INT_PTR)ShellExecuteW(d, L"open", L"explorer.exe", args, NULL, SW_SHOWNORMAL) <= 32) open_path(d, u->gameDir);
+    if ((INT_PTR)ShellExecuteW(d, L"open", L"explorer.exe", args, NULL, SW_SHOWNORMAL) <= 32) open_path(d, dir);
 }
 
 static void bug_report(Ui *u)
