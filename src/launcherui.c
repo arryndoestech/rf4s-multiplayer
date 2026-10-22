@@ -1082,7 +1082,9 @@ static HWND ui_create(Ui *u)
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
-    wc.hIcon = LoadIconW(NULL, (LPCWSTR)IDI_APPLICATION);
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));   /* rf4mp.ico (launcher.rc) */
+    wc.hIconSm = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                   GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
     wc.lpszClassName = LUI_CLASS;
     RegisterClassExW(&wc);
     _snwprintf(title, 95, L"RF4S multiplayer - build %S", u->label && u->label[0] ? u->label : "unknown");

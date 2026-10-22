@@ -1,5 +1,7 @@
-// rf4mp.exe's resources: the manifest (launcher.manifest). The launcher window (launcherui.c) builds
+// rf4mp.exe's resources: the icon (rf4mp.ico, also the launcher window's) and the manifest
+// (launcher.manifest). The launcher window (launcherui.c) builds
 // itself in code, laid out in pixels at the window's DPI, so it has no dialog template.
 #include <windows.h>
 
+1 ICON "rf4mp.ico"
 1 24 "launcher.manifest"
