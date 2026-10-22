@@ -2,7 +2,8 @@
 
 Branch `state-sync` (committed, not pushed; see `git log`). All agent branches are merged and
 their worktrees removed. Build clean, all offline tests pass (`tests\build_tests.bat`,
-`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-22-b1c714e-79d780a6.zip` (installed 2026-10-22). b1c714e = 78a6497 +
+`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-22-fcad5c4-24653253.zip` (installed 2026-10-22). fcad5c4 = b1c714e +
+no rf4mp.ini in the zip (rf4mp.exe writes src/rf4mp_default.ini when missing). b1c714e = 78a6497 +
 every log in rf4mp\logs (the current one too; leftovers next to RF4S.exe move in). 78a6497 = 6c12cf1 +
 an app icon (src/rf4mp.ico, two turnips; rf4mp.exe + launcher window). 6c12cf1 = c295124 +
 redesigned launcher (launcher2), Character Lest/Frey only, automatic guest numbers on one PC (claim_guest_slot),
