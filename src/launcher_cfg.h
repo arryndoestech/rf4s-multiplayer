@@ -8,7 +8,9 @@
  * and clears inherited RF4MP_<KEY> variables of those keys, so the game reads exactly the ini (and a
  * later Shift+F10 re-join at the title reads the host from it again, as mp.c rejoin_start does). An
  * extra guest game on the same PC (guest_slot 2 or 3, what "Start guest 2/3 (same PC).bat" did) never
- * writes the ini, which every game on the PC shares: it passes everything as RF4MP_* variables. */
+ * writes the ini, which every game on the PC shares: it passes everything as RF4MP_* variables.
+ * Which fields the window shows per mode (lc_fields), its hints and the collapsed Advanced line's
+ * summary are here too. */
 #pragma once
 #include <wchar.h>
 #include <stdlib.h>
@@ -234,6 +236,74 @@ static __inline void lc_plan_env_only(const LcSettings *s, LcPlan *p)
     lc_op(p->env, &p->nEnv, L"RF4MP_GENDER", s->gender == LC_LEST ? L"lest" : s->gender == LC_FREY ? L"frey" : L"none", 0);
     lc_num(num, s->slot);
     lc_op(p->env, &p->nEnv, L"RF4MP_GUEST_SLOT", num, 0);
+}
+
+/* ------------------------------------------------------------------ what the window shows per mode */
+
+/* The fields the window shows. The mode cards, the hint and the buttons always show. */
+enum {
+    LCF_HOST     = 0x01,   /* host's address or join code, with Paste */
+    LCF_NAME     = 0x02,
+    LCF_GENDER   = 0x04,   /* character: as saved / Lest / Frey */
+    LCF_ADVANCED = 0x08,   /* the Advanced expander itself */
+    LCF_RELAY    = 0x10,   /* under Advanced */
+    LCF_PORT     = 0x20,   /* under Advanced */
+    LCF_UPNP     = 0x40,   /* under Advanced */
+    LCF_SLOT     = 0x80,   /* under Advanced: extra game on this PC */
+    LCF_UNDER_ADVANCED = LCF_RELAY | LCF_PORT | LCF_UPNP | LCF_SLOT
+};
+
+/* Every field a mode uses, Advanced expanded or not: solo uses none (it writes only mode=off), a host
+ * its name, port, UPnP and relay, a guest the host, name, character, port, relay and the extra-game
+ * choice. These are exactly the keys lc_plan writes or clears for the mode (tests/launcher_test.c). */
+static __inline unsigned lc_fields_used(int mode)
+{
+    if (mode == LC_HOST) return LCF_NAME | LCF_ADVANCED | LCF_RELAY | LCF_PORT | LCF_UPNP;
+    if (mode == LC_JOIN) return LCF_HOST | LCF_NAME | LCF_GENDER | LCF_ADVANCED | LCF_RELAY | LCF_PORT | LCF_SLOT;
+    return 0;
+}
+
+/* The fields shown now: the mode's, without the ones under a collapsed Advanced. */
+static __inline unsigned lc_fields(int mode, int advancedOpen)
+{
+    unsigned f = lc_fields_used(mode);
+    return advancedOpen ? f : f & ~(unsigned)LCF_UNDER_ADVANCED;
+}
+
+/* What Start will do, under the fields. */
+static __inline const wchar_t *lc_hint(int mode, int slot)
+{
+    if (mode == LC_SOLO)
+        return L"The normal game with your own saves; no other players. Saved in rf4mp.ini for next time.";
+    if (mode == LC_HOST)
+        return L"Load your save (a new game: save it once at the diary first). Then press F9 in the game: "
+               L"it shows the join address and the join code to give your friends. Saved in rf4mp.ini for next time.";
+    if (slot > 1)
+        return L"Another game on this PC joins the host game running here (127.0.0.1). It has its own player, "
+               L"its own copy of the host's files and its own log. Nothing is saved in rf4mp.ini.";
+    return L"Start when the host is in their world, then press STORY MODE on the title. You play on a copy "
+           L"of the host's saves: yours are not touched. Saved in rf4mp.ini for next time.";
+}
+
+static __inline void lc_cat(wchar_t *out, int n, const wchar_t *s)
+{
+    int i = (int)wcslen(out);
+    while (i < n - 1 && *s) out[i++] = *s++;
+    out[i] = 0;
+}
+
+/* The collapsed Advanced line's summary of the values under it, so nothing that Start uses is out of
+ * sight without a hint: "port 47774, UPnP on, relay r.example:47775, guest 2 game". */
+static __inline void lc_advanced_summary(const LcSettings *s, wchar_t *out, int n)
+{
+    wchar_t num[12];
+    out[0] = 0;
+    if (s->mode == LC_SOLO) return;
+    if (s->port >= 1 && s->port <= 65535) { lc_cat(out, n, L"port "); lc_num(num, s->port); lc_cat(out, n, num); }
+    else lc_cat(out, n, L"port not valid");
+    if (s->mode == LC_HOST) lc_cat(out, n, s->upnp ? L", UPnP on" : L", UPnP off");
+    if (s->relay[0]) { lc_cat(out, n, L", relay "); lc_cat(out, n, s->relay); }
+    if (s->mode == LC_JOIN && s->slot > 1) lc_cat(out, n, s->slot == 2 ? L", guest 2 game" : L", guest 3 game");
 }
 
 /* The window is shown unless the start says what to do: --no-launcher, or RF4MP_MODE set (the .bat

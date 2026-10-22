@@ -1,12 +1,12 @@
-/* The launcher window (launcherui.c, DESIGN.md section 3 "Launcher window"): control ids shared with
- * launcher.rc, and the entry point launcher.c calls. */
+/* The launcher window (launcherui.c, DESIGN.md section 3 "Launcher window"): its child control ids, and
+ * the entry point launcher.c calls. Tab order is the creation order in launcherui.c. */
 #ifndef LAUNCHERUI_H
 #define LAUNCHERUI_H
 
-#define IDD_LAUNCHER   100
-#define IDC_SOLO       1001
+#define IDC_SOLO       1001   /* the three mode cards, in LC_SOLO / LC_HOST / LC_JOIN order */
 #define IDC_HOSTGAME   1002
 #define IDC_JOINGAME   1003
+#define IDC_MODELBL    1004
 #define IDC_HOST       1010
 #define IDC_HOSTLBL    1011
 #define IDC_PASTE      1012
@@ -14,17 +14,19 @@
 #define IDC_RELAYLBL   1014
 #define IDC_NAME       1020
 #define IDC_NAMELBL    1021
-#define IDC_GENDER     1022
 #define IDC_GENDERLBL  1023
+#define IDC_GENDER0    1024   /* character chips: as saved, Lest, Frey (1024..1026) */
 #define IDC_PORT       1030
 #define IDC_PORTLBL    1031
 #define IDC_UPNP       1032
-#define IDC_SLOT       1033
 #define IDC_SLOTLBL    1034
+#define IDC_SLOT1      1035   /* extra-game chips: this PC's player, guest 2, guest 3 (1035..1037) */
+#define IDC_ADVANCED   1039
 #define IDC_HINT       1040
 #define IDC_LOGS       1050
 #define IDC_REPORT     1051
 #define IDC_HELPTXT    1052
+/* Start = IDOK, Quit = IDCANCEL */
 
 #ifndef RC_INVOKED
 #include <wchar.h>

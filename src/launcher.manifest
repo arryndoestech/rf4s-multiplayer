@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<!-- rf4mp.exe (launcher.rc): common controls 6 for the launcher window, system DPI awareness (the dialog
-     scales with the system DPI instead of being stretched), and asInvoker as RF4S.exe's own manifest
-     has: without a requested execution level Windows would virtualize the launcher's file writes in a
-     protected folder, and its rf4mp.ini would then not be the one RF4S.exe (not virtualized) reads. -->
+<!-- rf4mp.exe (launcher.rc): common controls 6 for the launcher window (cue banners in the edits),
+     per-monitor DPI awareness (PerMonitorV2 on Windows 10 1703+, PerMonitor on 8.1, system-aware
+     before that and under Wine; launcherui.c lays the window out at its DPI and again on
+     WM_DPICHANGED), and asInvoker as RF4S.exe's own manifest has: without a requested execution level
+     Windows would virtualize the launcher's file writes in a protected folder, and its rf4mp.ini would
+     then not be the one RF4S.exe (not virtualized) reads. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -19,7 +21,8 @@
   </dependency>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
-      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2, PerMonitor</dpiAwareness>
     </windowsSettings>
   </application>
 </assembly>
