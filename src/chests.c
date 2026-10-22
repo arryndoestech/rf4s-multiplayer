@@ -71,6 +71,7 @@
 #include "rf4s.h"
 #include "hud.h"
 #include "lift_logic.h"
+#include "rewardbox_logic.h"
 
 int mp_world_ready(void);
 int mp_player_index(void);
@@ -960,11 +961,261 @@ static void carry_reset(void)
     s_gone.n = 0;
 }
 
+/* ---------------------------------------------------------------- reward boxes
+ * (DESIGN.md section 5 "Reward boxes"; the decisions are rewardbox_logic.h's)
+ * A turned-in request (op 458), a reward scene (ops 457 / 459 / 462) or a festival prize puts a reward box
+ * (char 143) at the player's feet: RewardPopup_SpawnAndMarkItemsDiscovered (+0x1ED4E0) spawns it, keeps it
+ * in g_activeRewardPopupTask (+0xE9AC48) and records it in g_lastRewardPopupRecord (+0xE9AE94), which is
+ * part of the shared region `requests`. The game spawns it from the record only at map entry
+ * (Map_OnEnter_QueueMapEvents +0x1EE916), so a player already in the room never saw another player's box,
+ * and a player who came in later saw it and could open it a second time.
+ * - Every frame this PC follows the record and its own box. A copy is spawned here by the game's own
+ *   function (as at map entry) when the record names a box in this PC's room and none is up here.
+ * - A copy (or a box the game spawned from the record) goes when the record is cleared (opened
+ *   elsewhere: the puff and the open sound) or names another box (replaced, as the game replaces its box).
+ *   A box this PC's own scene put up is only removed by an "opened" message with its key (kind 14).
+ * - Opening: on the host at once, unless a guest holds the open; a guest asks the host first (kind 11,
+ *   answer kind 12; first claim wins, lift_logic.h's hold table) and opens from its tick once granted
+ *   (released with kind 13 if it could not). The opener tells everyone (kind 14). The loot drops through
+ *   the shared drop site +0x16652C (ground items), so it exists once, for whoever picks it up; the
+ *   request's own completion (Quest_OnComplete, op 525) is not part of the box and ran once already. */
+#define RVA_g_activeRewardPopupTask  0xE9AC48   /* Actor_t*: this PC's reward box (one at a time) */
+#define RVA_g_lastRewardPopupRecord  0xE9AE94   /* 120 B record (rewardbox_logic.h), inside region `requests` */
+#define RVA_RewardPopup_Spawn        0x1ED4E0   /* RewardPopup_SpawnAndMarkItemsDiscovered(record) */
+#define A_ROOM          0x54                    /* u16: the actor's room (the record's +112 is the player's) */
+#define ST_LOOT_BYTES   332                     /* stats u8 x 4: level | quantity << 4 of the four items */
+#define RB_GRANT_WAIT   60                      /* frames a granted open may wait for the player to be free */
+#define RB_OPEN_RANGE   (48 << 12)
+
+static RbState  s_rb;
+static uint8_t *s_rbBox;                        /* this PC's box as last seen */
+static LiftHold s_rbHold[LF_HOLDS];             /* host: who may open which box (key: {0, x, y}, room: the box's spot) */
+static struct { int active, granted; uint8_t *box; RbKey k; int sentAt, grantedAt; } s_rbClaim;   /* guest */
+
+static uint8_t *rb_record(void) { return (uint8_t *)RF4(RVA_g_lastRewardPopupRecord); }
+static uint8_t *rb_raw(void)    { return RF4V(uint8_t *, RVA_g_activeRewardPopupTask); }
+static uint8_t *rb_active(void)
+{
+    uint8_t *a = rb_raw();
+    return a && !dying(a) && AT(uint32_t, a, A_CHAR) == CHAR_TREASURE && AT(uint8_t *, a, A_STATS) ? a : NULL;
+}
+static uint16_t rb_my_room(void)
+{
+    uint8_t *p = me_actor();
+    return p ? AT(uint16_t, p, A_ROOM) : 0xFFFF;
+}
+static void rb_lkey(LiftKey *l, const RbKey *k) { l->chr = 0; l->sx = (int16_t)k->x; l->sy = (int16_t)k->y; }
+
+/* kinds 11..14: c[0] = {slot 0 word, x, y} of the box, c[1] = {player, answer, 0}; the room is the box's */
+static void rb_send(int kind, const RbKey *k, int player, int answer)
+{
+    MazeChest c[2];
+    c[0].chr = k->item; c[0].x = (int16_t)k->x; c[0].y = (int16_t)k->y;
+    c[1].chr = (uint16_t)player; c[1].x = (int16_t)answer; c[1].y = 0;
+    send_lift(kind, k->room, c, 2, 1);
+}
+
+static void rb_remove(uint8_t *a, int fx, const char *why)
+{
+    if (fx) __try { break_fx(a, 0); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    ((ActorFn)RF4(RVA_Task_MarkForDestruction))(a);
+    if (rb_raw() == a) RF4V(uint8_t *, RVA_g_activeRewardPopupTask) = NULL;   /* as SceneEvent_TickLifecycleStateMachine does (+0x1DCE4D) */
+    mp_log("chests: reward box (room %u at %u,%u, item %u) %s; removed here", s_rb.key.room, s_rb.key.x, s_rb.key.y,
+           s_rb.key.item & 0x7FF, why);
+    if (a == s_rbBox) { s_rbBox = NULL; rb_box_gone(&s_rb); }
+}
+
+/* a copy's items as the record has them now (op 460 AddRewardItem fills a box after it went up:
+ * RewardSlot_AddToInventoryAndQueuePopup +0x1ED7C0 writes the owner's box and the record) */
+static void rb_refresh(uint8_t *a, const uint8_t *rec)
+{
+    uint8_t *st = AT(uint8_t *, a, A_STATS);
+    int i;
+    for (i = 0; st && i < RB_SLOTS; i++) {
+        if (AT(uint32_t, st, ST_LOOT + 4 * i) != rb_slot_item(rec, i)) AT(uint32_t, st, ST_LOOT + 4 * i) = rb_slot_item(rec, i);
+        if (st[ST_LOOT_BYTES + i] != rb_slot_byte(rec, i)) st[ST_LOOT_BYTES + i] = rb_slot_byte(rec, i);
+    }
+}
+
+/* a copy may appear: the player is in the field, no scene, menu or transition */
+static int rb_field_ok(void)
+{
+    uint8_t *p = me_actor(), *task = p ? AT(uint8_t *, p, 0) : NULL, *pool = task ? AT(uint8_t *, task, 0x18) : NULL;
+    return p && RF4V(void *, RVA_g_currentMapTask) && !RF4V(void *, RVA_g_currentScene)
+        && !(RF4V(uint32_t, RVA_g_globalGameStateFlags) & (GSF_ARRIVING | GSF_FADE | GSF_NO_WORLD | GSF_FIELD_MENU))
+        && pool && !AT(uint32_t, pool, 112) && !AT(uint32_t, pool, 116);
+}
+
+/* open box t (WorldObject_OnBreakDropLoot with the interaction call's arguments); 1 = it opened */
+static int rb_do_open(void *a1, void *a2, uint8_t *t, const RbKey *k)
+{
+    ((OpenFn)RF4(RVA_WorldObject_OnBreakDropLoot))(a1, a2, t);
+    if (!dying(t)) return 0;
+    rb_done_add(&s_rb, k, GetTickCount());
+    rb_send(14, k, mp_player_index(), 0);
+    if (mp_is_host()) { LiftKey l; LiftHold *h; rb_lkey(&l, k); if ((h = lf_find(s_rbHold, k->room, 0, &l)) != NULL) h->used = 0; }
+    mp_log("chests: opened reward box (room %u at %u,%u, item %u); told the others", k->room, k->x, k->y, k->item & 0x7FF);
+    return 1;
+}
+
+/* the interaction call reached this PC's reward box: 1 = handled here (the game's call is not made) */
+static int rb_press(void *a1, void *a2, uint8_t *t)
+{
+    RbKey rk, k;
+    int valid, holder;
+    LiftKey l;
+    if (!t || t != s_rbBox || t != rb_active() || s_rb.kind == RB_NONE) return 0;   /* not followed (yet): as before */
+    valid = rb_key_of_record(rb_record(), &rk);
+    k = s_rb.key;
+    switch (rb_open_mode(&s_rb, valid, &rk)) {
+    case RBO_GONE:
+        rb_done_add(&s_rb, &k, GetTickCount());
+        rb_remove(t, 1, "was already opened by another player");
+        return 1;
+    case RBO_DETACHED:   /* only this PC has it: opened here, and the record (another box's) is kept */
+        RF4V(uint8_t *, RVA_g_activeRewardPopupTask) = NULL;
+        ((OpenFn)RF4(RVA_WorldObject_OnBreakDropLoot))(a1, a2, t);
+        if (!dying(t)) RF4V(uint8_t *, RVA_g_activeRewardPopupTask) = t;   /* not opened (busy): as it was */
+        else mp_log("chests: opened reward box (room %u at %u,%u) only this PC had", k.room, k.x, k.y);
+        return 1;
+    }
+    if (mp_is_host()) {
+        rb_lkey(&l, &k);
+        holder = lf_holder(s_rbHold, k.room, 0, &l, GetTickCount());
+        if (holder > 0) { hud_toast("Someone else is opening that"); return 1; }
+        rb_do_open(a1, a2, t, &k);
+        return 1;
+    }
+    if (s_rbClaim.active) return 1;   /* one claim at a time; the press is used up */
+    memset(&s_rbClaim, 0, sizeof s_rbClaim);
+    s_rbClaim.active = 1;
+    s_rbClaim.box = t;
+    s_rbClaim.k = k;
+    s_rbClaim.sentAt = s_tick;
+    rb_send(11, &k, mp_player_index(), 0);
+    return 1;
+}
+
+/* guest: a granted open, from the tick, while the box is still here and within reach (the game's own
+ * gates are WorldObject_OnBreakDropLoot's: the field interaction allowed, the player idle / moving /
+ * mounted, the box not busy) */
+static void rb_claim_tick(void)
+{
+    uint8_t *p = me_actor(), *a = s_rbClaim.box, *inner;
+    if (!s_rbClaim.active) return;
+    if (!s_rbClaim.granted) {
+        if (s_tick - s_rbClaim.sentAt > LIFT_REPLY_WAIT) { s_rbClaim.active = 0; hud_toast("No answer from the host - try again"); }
+        return;
+    }
+    if (a && a == s_rbBox && a == rb_active() && p && (inner = AT(uint8_t *, p, A_INNER)) != NULL && AT(uint8_t *, inner, 0) == p
+        && !RF4V(void *, RVA_g_currentScene) && !(RF4V(uint32_t, RVA_g_globalGameStateFlags) & (GSF_NO_WORLD | GSF_FADE | GSF_FIELD_MENU))) {
+        int32_t dx = AT(int32_t, a, 0x58) - AT(int32_t, p, 0x58), dy = AT(int32_t, a, 0x5C) - AT(int32_t, p, 0x5C);
+        if (dx >= -RB_OPEN_RANGE && dx <= RB_OPEN_RANGE && dy >= -RB_OPEN_RANGE && dy <= RB_OPEN_RANGE
+            && rb_do_open(inner, p, a, &s_rbClaim.k)) { s_rbClaim.active = 0; return; }
+    }
+    if (s_tick - s_rbClaim.grantedAt > RB_GRANT_WAIT || !a || a != s_rbBox) {
+        s_rbClaim.active = 0;
+        rb_send(13, &s_rbClaim.k, mp_player_index(), 0);
+        mp_log("chests: granted open of reward box (room %u at %u,%u) not possible any more; released",
+               s_rbClaim.k.room, s_rbClaim.k.x, s_rbClaim.k.y);
+    }
+}
+
+/* kinds 11..14 (any room: the host decides every open) */
+static void rb_message(int from, const MsgChests *m, int n)
+{
+    RbKey k;
+    LiftKey l;
+    LiftHold *h;
+    uint32_t now = GetTickCount();
+    int r;
+    if (n < 2) return;
+    k.item = m->c[0].chr; k.x = (uint16_t)m->c[0].x; k.y = (uint16_t)m->c[0].y; k.room = m->room;
+    rb_lkey(&l, &k);
+    switch (m->kind) {
+    case 11:   /* host: may this guest open it */
+        if (!mp_is_host() || from < 1 || from > 3) return;
+        r = rb_done_has(&s_rb, &k, now) ? 2 : lf_claim(s_rbHold, k.room, 0, &l, from, now) == 1;
+        rb_send(12, &k, from, r);
+        mp_log("chests: player %d may %sopen reward box (room %u at %u,%u)%s", from + 1, r == 1 ? "" : "not ", k.room, k.x, k.y,
+               r == 2 ? ": already opened" : "");
+        return;
+    case 12:   /* guest: the host's answer to this PC's claim */
+        if (mp_is_host() || m->c[1].chr != (uint16_t)mp_player_index() || !s_rbClaim.active || s_rbClaim.granted
+            || !rb_key_eq(&k, &s_rbClaim.k)) return;
+        if (m->c[1].x == 1) { s_rbClaim.granted = 1; s_rbClaim.grantedAt = s_tick; return; }
+        s_rbClaim.active = 0;
+        if (m->c[1].x == 2) {
+            rb_done_add(&s_rb, &k, now);
+            if (s_rbBox && rb_opened_is_mine(&s_rb, &k) && !dying(s_rbBox)) rb_remove(s_rbBox, 1, "was already opened by another player");
+        } else hud_toast("Someone else is opening that");
+        return;
+    case 13:   /* host: a guest's grant is unused */
+        if (mp_is_host()) lf_release(s_rbHold, k.room, 0, &l, from);
+        return;
+    case 14:   /* someone opened it: gone everywhere */
+        rb_done_add(&s_rb, &k, now);
+        if (mp_is_host() && (h = lf_find(s_rbHold, k.room, 0, &l)) != NULL) h->used = 0;
+        if (s_rbClaim.active && rb_key_eq(&k, &s_rbClaim.k)) s_rbClaim.active = 0;
+        if (s_rbBox && rb_opened_is_mine(&s_rb, &k) && !dying(s_rbBox)) rb_remove(s_rbBox, 1, "was opened by another player");
+        return;
+    }
+}
+
+/* every frame while others share the world */
+static void rb_tick(void)
+{
+    uint8_t *rec = rb_record(), *box = rb_active();
+    RbKey rk, own;
+    int valid = rb_key_of_record(rec, &rk), changed = rb_observe(&s_rb, valid, &rk);
+    uint16_t room = rb_my_room();
+    uint32_t now = GetTickCount();
+    if (box != s_rbBox) {
+        s_rbBox = box;
+        if (box) {
+            uint8_t *st = AT(uint8_t *, box, A_STATS);
+            own.room = room;
+            own.x = (uint16_t)(AT(int32_t, box, 0x58) >> 12);
+            own.y = (uint16_t)(AT(int32_t, box, 0x5C) >> 12);
+            own.item = (uint16_t)((AT(uint32_t, st, ST_LOOT) & 0x7FF) | ((st[ST_LOOT_BYTES] >> 4) << 11));
+            rb_box_new(&s_rb, 0, changed, valid, &rk, room, &own);
+            mp_log("chests: reward box up here (room %u at %u,%u, item %u): %s", s_rb.key.room, s_rb.key.x, s_rb.key.y,
+                   s_rb.key.item & 0x7FF, s_rb.kind == RB_OWN ? "this player's" : "the shared record's");
+        } else rb_box_gone(&s_rb);
+    }
+    if (box) {
+        switch (rb_box_action(&s_rb, valid, &rk)) {
+        case RBA_REMOVE:  rb_done_add(&s_rb, &s_rb.key, now); rb_remove(box, 1, "was opened by another player"); break;
+        case RBA_DROP:    rb_remove(box, 0, "was replaced by another reward box"); break;
+        case RBA_REFRESH: rb_refresh(box, rec); break;
+        }
+    }
+    if (rb_may_spawn(&s_rb, valid, &rk, room, rb_raw() != NULL, rb_field_ok(), now)) {
+        ((void (__fastcall *)(void *))RF4(RVA_RewardPopup_Spawn))(rec);   /* as Map_OnEnter_QueueMapEvents does */
+        if ((box = rb_active()) != NULL) {
+            s_rbBox = box;
+            rb_box_new(&s_rb, 1, 0, valid, &rk, room, &rk);
+            mp_log("chests: another player's reward box (room %u at %u,%u, item %u) spawned here", rk.room, rk.x, rk.y, rk.item & 0x7FF);
+        } else s_rb.stable = 0;   /* did not spawn: wait again before the next try */
+    }
+    if (!mp_is_host()) rb_claim_tick();
+}
+
+static void rb_reset(void)
+{
+    memset(&s_rbClaim, 0, sizeof s_rbClaim);
+    memset(s_rbHold, 0, sizeof s_rbHold);
+    s_rbBox = NULL;
+    rb_box_gone(&s_rb);
+    s_rb.seen = 0;
+}
+
 /* host: a guest left the session (world_player_left): what it held is free */
 void chests_player_left(int peer)
 {
     int n = lf_drop_player(s_hold, peer);
     if (n) mp_log("chests: player %d left; %d held object(s) free again", peer + 1, n);
+    lf_drop_player(s_rbHold, peer);   /* and the reward box it was about to open */
 }
 
 void chests_on_message(int from, const uint8_t *msg, int len)
@@ -974,6 +1225,10 @@ void chests_on_message(int from, const uint8_t *msg, int len)
     if (!s_ok || len < (int)offsetof(MsgChests, c) || !mp_world_ready()) return;
     n = m->n > MAZE_MAX ? MAZE_MAX : m->n;
     if (len < (int)(offsetof(MsgChests, c) + sizeof(MazeChest) * n)) return;
+    if (m->kind >= 11 && m->kind <= 14) {   /* reward boxes */
+        __try { rb_message(from, m, n); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        return;
+    }
     if (m->kind >= 2 && m->kind <= 10) {
         __try {
             if (mp_is_host()) host_message(from, m, n);   /* any room: the host decides every lift */
@@ -1001,6 +1256,12 @@ static void __fastcall open_hook(void *a1, void *a2, void *target)
 {
     uint8_t *t = (uint8_t *)target, *st;
     int skip = 0;
+    if (s_ok && mp_others_present() && mp_world_ready()) {   /* a reward box: shared, opened once (rb_press) */
+        int handled;
+        __try { handled = rb_press(a1, a2, t); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { handled = 1; mp_log("chests: fault while opening a reward box; the press is dropped"); }
+        if (handled) return;
+    }
     __try {
         if (s_ok && t && AT(uint32_t, t, A_CHAR) == CHAR_TREASURE && (st = AT(uint8_t *, t, A_STATS)) != NULL
             && AT(int16_t, st, ST_FLAG) > 0 && flag_set(AT(int16_t, st, ST_FLAG)) && !dying(t)) {
@@ -1046,8 +1307,9 @@ void chests_tick(void)
 {
     uint8_t *me;
     int i, j;
-    if (!s_ok || !mp_world_ready() || !mp_others_present()) { if (s_ok) carry_reset(); return; }
+    if (!s_ok || !mp_world_ready() || !mp_others_present()) { if (s_ok) { carry_reset(); rb_reset(); } return; }
     __try { carry_tick(); if (!mp_is_host()) claim_tick(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    __try { rb_tick(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     __try { hit_tick(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     if (++s_tick % 6) return;
     maze_tick();
