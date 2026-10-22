@@ -54,6 +54,7 @@ void chests_on_message(int from, const uint8_t *msg, int len);
 #include "version.h"
 #include "fault.h"
 #include "fault_logic.h"
+#include "crashdump.h"
 
 uint8_t *g_base;
 
@@ -3295,6 +3296,7 @@ void mp_init(void)
         version_init(path, NULL);
         mp_log("rf4mp build %s (id %016llX, %s)%s", version_label(), (unsigned long long)version_id(), version_source(),
                version_ignore() ? "; ignore_version on: a different mod build may join" : "");
+        crashdump_init(s_dir, role);   /* crash reports in rf4mp\crashes (crashdump.c, DESIGN.md section 16b) */
         fixes_apply(path);
         options_load(path, cfg.mode == MODE_GUEST);
         hud_init(path, cfg.mode == MODE_GUEST);
