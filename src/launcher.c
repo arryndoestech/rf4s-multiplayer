@@ -7,13 +7,20 @@
  *
  *   rf4mp.exe [--game <folder>] [--ignore-version] [arguments for RF4S.exe]
  * Without --game, RF4S.exe is looked for next to rf4mp.exe. --ignore-version sets RF4MP_IGNORE_VERSION=1
- * for the game (join even with a different mod build, version.c); RF4S.exe does not get the flag. */
+ * for the game (join even with a different mod build, version.c); RF4S.exe does not get the flag.
+ *
+ * Then it waits (no window) until the game ends. When RF4S.exe died of an exception and the mod wrote
+ * no crash report for it (a fast fail such as a stack-cookie check, which bypasses every exception
+ * filter, or a crash the in-game report could not handle), it writes rf4mp\crashes\exit_<time>.txt
+ * with the exit code, so the next start's toast and the bug report still know (DESIGN.md section 16b). */
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
+#include <stdint.h>
+#include "report_core.h"
 
 #define FROM_NAME "emotedriver.dll"
 #define TO_NAME   "rf4mpdriver.dll"   /* must have the same length as FROM_NAME */
@@ -69,12 +76,63 @@ static DWORD patch_import(HANDLE p)
     }
 }
 
+/* A crash_*.txt the mod wrote since `since` (the game's start) in dir\rf4mp\crashes? */
+static int fresh_report(const wchar_t *dir, const FILETIME *since)
+{
+    wchar_t pat[MAX_PATH];
+    WIN32_FIND_DATAW fd;
+    HANDLE f;
+    int found = 0;
+    _snwprintf(pat, MAX_PATH - 1, L"%s\\rf4mp\\crashes\\crash_*.txt", dir);
+    pat[MAX_PATH - 1] = 0;
+    if ((f = FindFirstFileW(pat, &fd)) == INVALID_HANDLE_VALUE) return 0;
+    do found |= CompareFileTime(&fd.ftLastWriteTime, since) >= 0; while (!found && FindNextFileW(f, &fd));
+    FindClose(f);
+    return found;
+}
+
+/* The game ended with an exception code and no report: a short note, and its name in unseen.txt. */
+static void note_exit(const wchar_t *dir, DWORD code, ULONGLONG ranMs)
+{
+    wchar_t path[MAX_PATH];
+    char stamp[32], text[512], name[64];
+    const char *nm = rc_exception_name(code);
+    SYSTEMTIME t;
+    HANDLE h;
+    DWORD put;
+    int n;
+    GetLocalTime(&t);
+    rc_stamp(stamp, sizeof stamp, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    snprintf(name, sizeof name, "exit_%s", stamp);
+    _snwprintf(path, MAX_PATH - 1, L"%s\\rf4mp", dir); path[MAX_PATH - 1] = 0; CreateDirectoryW(path, NULL);
+    _snwprintf(path, MAX_PATH - 1, L"%s\\rf4mp\\crashes", dir); path[MAX_PATH - 1] = 0; CreateDirectoryW(path, NULL);
+    _snwprintf(path, MAX_PATH - 1, L"%s\\rf4mp\\crashes\\%S.txt", dir, name); path[MAX_PATH - 1] = 0;
+    n = snprintf(text, sizeof text,
+                 "RF4S.exe ended with exit code %08lX%s%s%s at %04d-%02d-%02d %02d:%02d:%02d after %llu s.\r\n"
+                 "The mod wrote no crash report for it (a fast fail bypasses the crash handler).\r\n"
+                 "Send this file together with the logs (F9 > Bug report, or rf4mp_*.log and rf4mp\\logs).\r\n",
+                 code, nm[0] ? " (" : "", nm, nm[0] ? ")" : "", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond,
+                 (unsigned long long)(ranMs / 1000));
+    if ((h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL)) != INVALID_HANDLE_VALUE) {
+        WriteFile(h, text, (DWORD)n, &put, NULL);
+        CloseHandle(h);
+    }
+    _snwprintf(path, MAX_PATH - 1, L"%s\\rf4mp\\crashes\\unseen.txt", dir); path[MAX_PATH - 1] = 0;
+    if ((h = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL)) != INVALID_HANDLE_VALUE) {
+        n = snprintf(text, sizeof text, "%s\r\n", name);
+        WriteFile(h, text, (DWORD)n, &put, NULL);
+        CloseHandle(h);
+    }
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
 {
     wchar_t dir[MAX_PATH], exe[MAX_PATH], dll[MAX_PATH], cmd[32768], *rest = args, *slash;
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
-    DWORD err;
+    DWORD err, code = 0;
+    FILETIME started;
+    ULONGLONG t0;
     typedef char same_length[(sizeof FROM_NAME == sizeof TO_NAME) ? 1 : -1];
     (void)inst; (void)prev; (void)show;
 
@@ -115,8 +173,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
         return 1;
     }
+    GetSystemTimeAsFileTime(&started);
+    t0 = GetTickCount64();
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
+    WaitForSingleObject(pi.hProcess, INFINITE);   /* the game's whole run */
+    if (GetExitCodeProcess(pi.hProcess, &code) && rc_exit_is_crash(code)) {
+        Sleep(500);   /* a report the mod is still closing */
+        if (!fresh_report(dir, &started)) note_exit(dir, code, GetTickCount64() - t0);
+    }
     CloseHandle(pi.hProcess);
     return 0;
 }

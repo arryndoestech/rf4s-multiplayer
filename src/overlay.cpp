@@ -16,7 +16,10 @@
  * SDL_PollEvent hook (the game never sees it); while the box is open the keyboard events go to ImGui
  * only and mp.c clears the pad block, as for the panel. Enter sends, Escape cancels; the box then
  * keeps the keyboard until Enter, Escape and T are released, so the game does not see their key-up
- * (or a held key) as a press. */
+ * (or a held key) as a press.
+ * Bug report (bugreport.c, DESIGN.md section 16b): the swap hook first calls bugreport_frame(), which
+ * reads Ctrl+F12 and, for a report, the game's back buffer before anything of the overlay is drawn;
+ * the panel's "Bug report" tab has a note box and the button. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
@@ -35,6 +38,7 @@ extern "C" {
 #include "overlay.h"
 #include "hud.h"
 #include "charmodel.h"
+#include "bugreport.h"
 void mp_log(const char *fmt, ...);
 void *mp_hook_import(const char *dll, const char *func, void *dest);
 void mp_on_quit(void);                         /* the game is closing: leave the session now */
@@ -439,6 +443,26 @@ static void draw_chat_tab(void)
     ImGui::EndDisabled();
 }
 
+/* "Bug report" tab: an optional note and the button (Ctrl+F12 does the same without a note) */
+static void draw_report_tab(void)
+{
+    static char note[512];
+    char line[400];
+    float fs = ImGui::GetFontSize();
+    int busy = bugreport_status(line, sizeof line);
+    ImGui::PushTextWrapPos(fs * 28);
+    ImGui::TextDisabled("Saves a zip with your logs, crash reports, rf4mp.ini and a screenshot in rf4mp\reports in the game folder. "
+                        "Ctrl+F12 makes one at any time. Send it with a few words on what happened.");
+    ImGui::PopTextWrapPos();
+    ImGui::TextUnformatted("What happened? (optional)");
+    ImGui::InputTextMultiline("##reportnote", note, sizeof note, ImVec2(fs * 28, ImGui::GetTextLineHeight() * 4.5f));
+    overlay_note_text(note);
+    ImGui::BeginDisabled(busy != 0);
+    if (ImGui::Button("Make bug report")) { bugreport_request(note); note[0] = 0; }
+    ImGui::EndDisabled();
+    if (line[0]) { overlay_note_text(line); ImGui::PushTextWrapPos(fs * 28); ImGui::TextDisabled("%s", line); ImGui::PopTextWrapPos(); }
+}
+
 static void draw_panel(void)
 {
     ImGuiIO &io = ImGui::GetIO();
@@ -519,6 +543,10 @@ static void draw_panel(void)
         draw_ui_tab();
         ImGui::EndTabItem();
     }
+    if (ImGui::BeginTabItem("Bug report")) {
+        draw_report_tab();
+        ImGui::EndTabItem();
+    }
     ImGui::EndTabBar();
     ImGui::Spacing();
     if (ImGui::Button("Close")) s_open = 0;
@@ -530,6 +558,7 @@ static void swap_hook(void *window)
     /* the panel, or the HUD (name tags, player list, toasts; hud.cpp). hud_wants_frame() is a few
      * memory reads, so with nothing to show the hook still does nothing but call the original. */
     int panel = s_open != 0, chat, input, fresh;
+    bugreport_frame();   /* Ctrl+F12 and the screenshot: the game image, before the overlay draws */
     if (s_chat == 2) {   /* closed: keep the keyboard until Enter, Escape and T are up for a few frames */
         int down = (GetAsyncKeyState(VK_RETURN) | GetAsyncKeyState(VK_ESCAPE) | GetAsyncKeyState('T')) & 0x8000;
         s_chatUp = down ? 0 : s_chatUp + 1;

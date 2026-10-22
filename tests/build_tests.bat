@@ -21,6 +21,8 @@ cl /nologo /W4 vitals_test.c /I..\src /Fo..\build\ /Fe:..\build\vitals_test.exe 
 cl /nologo /W4 spellfx_test.c /I..\src /Fo..\build\ /Fe:..\build\spellfx_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 lift_test.c /I..\src /Fo..\build\ /Fe:..\build\lift_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 furn_test.c /I..\src /Fo..\build\ /Fe:..\build\furn_test.exe || (echo BUILD FAILED & exit /b 1)
+cl /nologo /W4 report_test.c ..\src\zipwrite.c /I..\src /Fo..\build\ /Fe:..\build\report_test.exe || (echo BUILD FAILED & exit /b 1)
+cl /nologo /W4 crashdump_test.c ..\src\crashdump.c /I..\src /Fo..\build\ /Fe:..\build\crashdump_test.exe || (echo BUILD FAILED & exit /b 1)
 echo BUILT
 set "FAILED="
 ..\build\sidecar_test.exe || set "FAILED=1"
@@ -41,5 +43,7 @@ set "FAILED="
 ..\build\spellfx_test.exe || set "FAILED=1"
 ..\build\lift_test.exe || set "FAILED=1"
 ..\build\furn_test.exe || set "FAILED=1"
+..\build\report_test.exe || set "FAILED=1"
+..\build\crashdump_test.exe || set "FAILED=1"
 if defined FAILED (echo TESTS FAILED & exit /b 1)
 echo TESTS PASSED
