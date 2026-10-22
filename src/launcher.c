@@ -5,9 +5,12 @@
  * memory only, and resumes it. The loader then maps rf4mpdriver.dll (the mod, proxy.c), which forwards
  * every export to the untouched emotedriver.dll. Starting RF4S.exe directly gives the plain game.
  *
- *   rf4mp.exe [--game <folder>] [--ignore-version] [arguments for RF4S.exe]
+ *   rf4mp.exe [--game <folder>] [--ignore-version] [--no-launcher] [arguments for RF4S.exe]
  * Without --game, RF4S.exe is looked for next to rf4mp.exe. --ignore-version sets RF4MP_IGNORE_VERSION=1
  * for the game (join even with a different mod build, version.c); RF4S.exe does not get the flag.
+ *
+ * First it shows the launcher window (launcherui.c: solo / host / join, written into rf4mp.ini), unless
+ * --no-launcher is given or RF4MP_MODE is set (the .bat files set it): those starts run as before.
  *
  * Then it waits (no window) until the game ends. When RF4S.exe died of an exception and the mod wrote
  * no crash report for it (a fast fail such as a stack-cookie check, which bypasses every exception
@@ -21,6 +24,9 @@
 #include <wchar.h>
 #include <stdint.h>
 #include "report_core.h"
+#include "launcher_cfg.h"
+#include "launcherui.h"
+#include "version.h"
 
 #define FROM_NAME "emotedriver.dll"
 #define TO_NAME   "rf4mpdriver.dll"   /* must have the same length as FROM_NAME */
@@ -127,22 +133,27 @@ static void note_exit(const wchar_t *dir, DWORD code, ULONGLONG ranMs)
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
 {
-    wchar_t dir[MAX_PATH], exe[MAX_PATH], dll[MAX_PATH], cmd[32768], *rest = args, *slash;
+    wchar_t dir[MAX_PATH], exeDir[MAX_PATH], exe[MAX_PATH], dll[MAX_PATH], cmd[32768], envMode[16], *rest = args, *slash;
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
     DWORD err, code = 0;
     FILETIME started;
     ULONGLONG t0;
+    int noLauncher = 0;
     typedef char same_length[(sizeof FROM_NAME == sizeof TO_NAME) ? 1 : -1];
     (void)inst; (void)prev; (void)show;
 
     GetModuleFileNameW(NULL, dir, MAX_PATH);
     if ((slash = wcsrchr(dir, L'\\'))) *slash = 0;
+    memcpy(exeDir, dir, sizeof exeDir);
     for (;;) {   /* launcher options, in any order, ahead of the game's own arguments */
         while (*rest == L' ') rest++;
         if (!wcsncmp(rest, L"--ignore-version", 16) && (rest[16] == 0 || rest[16] == L' ')) {
             SetEnvironmentVariableW(L"RF4MP_IGNORE_VERSION", L"1");   /* inherited by RF4S.exe (the mod reads it) */
             rest += 16;
+        } else if (!wcsncmp(rest, L"--no-launcher", 13) && (rest[13] == 0 || rest[13] == L' ')) {
+            noLauncher = 1;   /* start with rf4mp.ini / RF4MP_* as they are, no window */
+            rest += 13;
         } else if (!wcsncmp(rest, L"--game ", 7)) {   /* --game <folder> or --game "<folder with spaces>" */
             wchar_t *s = rest + 7, *e;
             while (*s == L' ') s++;
@@ -158,6 +169,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
     exe[MAX_PATH - 1] = dll[MAX_PATH - 1] = 0;
     if (GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES) { fail(L"RF4S.exe was not found next to rf4mp.exe (use --game <folder>).", GetLastError()); return 1; }
     if (GetFileAttributesW(dll) == INVALID_FILE_ATTRIBUTES) { fail(L"rf4mpdriver.dll is missing from the game folder (run install.py).", GetLastError()); return 1; }
+    envMode[0] = 0;   /* RF4MP_MODE set and not empty (mp.c reads an empty one as unset) = no window */
+    if (GetEnvironmentVariableW(L"RF4MP_MODE", envMode, 16) >= 16) wcscpy(envMode, L"long");
+    if (lc_window_wanted(noLauncher, envMode)) {
+        version_init(NULL, dll);   /* the build label for the title (the DLL's hash when built without git) */
+        if (!launcherui_run(dir, exeDir, version_label())) return 0;   /* Quit: nothing started */
+    }
 
     _snwprintf(cmd, 32767, L"\"%s\" %s", exe, rest);
     cmd[32767] = 0;

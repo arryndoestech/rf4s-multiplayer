@@ -24,6 +24,7 @@ cl /nologo /W4 furn_test.c /I..\src /Fo..\build\ /Fe:..\build\furn_test.exe || (
 cl /nologo /W4 fault_test.c /I..\src /Fo..\build\ /Fe:..\build\fault_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 report_test.c ..\src\zipwrite.c /I..\src /Fo..\build\ /Fe:..\build\report_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 crashdump_test.c ..\src\crashdump.c /I..\src /Fo..\build\ /Fe:..\build\crashdump_test.exe || (echo BUILD FAILED & exit /b 1)
+cl /nologo /W4 launcher_test.c /I..\src /Fo..\build\ /Fe:..\build\launcher_test.exe || (echo BUILD FAILED & exit /b 1)
 echo BUILT
 set "FAILED="
 ..\build\sidecar_test.exe || set "FAILED=1"
@@ -47,5 +48,6 @@ set "FAILED="
 ..\build\fault_test.exe || set "FAILED=1"
 ..\build\report_test.exe || set "FAILED=1"
 ..\build\crashdump_test.exe || set "FAILED=1"
+..\build\launcher_test.exe || set "FAILED=1"
 if defined FAILED (echo TESTS FAILED & exit /b 1)
 echo TESTS PASSED

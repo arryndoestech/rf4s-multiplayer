@@ -1,0 +1,46 @@
+// rf4mp.exe's resources: the launcher window (launcherui.c) and the manifest (launcher.manifest).
+// Dialog units scale with the dialog font, so the layout follows the system DPI (the manifest declares
+// the process system-DPI-aware); MS Shell Dlg is Tahoma under Wine.
+#include <windows.h>
+#include "launcherui.h"
+
+1 24 "launcher.manifest"
+
+IDD_LAUNCHER DIALOGEX 0, 0, 292, 268
+STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+CAPTION "RF4S multiplayer"
+FONT 8, "MS Shell Dlg", 400, 0, 1
+BEGIN
+    GROUPBOX        "How do you want to play?", -1, 7, 4, 278, 50
+    AUTORADIOBUTTON "&Play solo (the normal game, with the mod's fixes)", IDC_SOLO, 15, 16, 262, 10, WS_GROUP | WS_TABSTOP
+    AUTORADIOBUTTON "H&ost a game (friends join your world)", IDC_HOSTGAME, 15, 28, 262, 10
+    AUTORADIOBUTTON "&Join a game", IDC_JOINGAME, 15, 40, 262, 10
+
+    GROUPBOX        "Connection", -1, 7, 58, 278, 46
+    LTEXT           "Host's a&ddress or join code:", IDC_HOSTLBL, 15, 72, 96, 8, WS_GROUP
+    EDITTEXT        IDC_HOST, 112, 70, 124, 12, ES_AUTOHSCROLL | WS_TABSTOP
+    PUSHBUTTON      "Pas&te", IDC_PASTE, 240, 69, 38, 14, WS_TABSTOP
+    LTEXT           "&Relay (optional):", IDC_RELAYLBL, 15, 88, 96, 8
+    EDITTEXT        IDC_RELAY, 112, 86, 166, 12, ES_AUTOHSCROLL | WS_TABSTOP
+
+    GROUPBOX        "You", -1, 7, 108, 278, 46
+    LTEXT           "Your &name:", IDC_NAMELBL, 15, 122, 96, 8
+    EDITTEXT        IDC_NAME, 112, 120, 110, 12, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT           "&Character (when joining):", IDC_GENDERLBL, 15, 138, 96, 8
+    COMBOBOX        IDC_GENDER, 112, 136, 110, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+
+    GROUPBOX        "Advanced", -1, 7, 158, 278, 48
+    LTEXT           "Po&rt (the same on every PC):", IDC_PORTLBL, 15, 172, 96, 8
+    EDITTEXT        IDC_PORT, 112, 170, 36, 12, ES_NUMBER | ES_AUTOHSCROLL | WS_TABSTOP
+    AUTOCHECKBOX    "Open the port on the router (&UPnP)", IDC_UPNP, 156, 171, 124, 10, WS_TABSTOP
+    LTEXT           "&Extra game on this PC:", IDC_SLOTLBL, 15, 188, 96, 8
+    COMBOBOX        IDC_SLOT, 112, 186, 166, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+
+    LTEXT           "", IDC_HINT, 9, 211, 274, 32
+
+    DEFPUSHBUTTON   "&Start", IDOK, 7, 248, 50, 14, WS_GROUP | WS_TABSTOP
+    PUSHBUTTON      "Open &logs folder", IDC_LOGS, 61, 248, 70, 14, WS_TABSTOP
+    PUSHBUTTON      "&Bug report...", IDC_REPORT, 135, 248, 58, 14, WS_TABSTOP
+    PUSHBUTTON      "&Help", IDC_HELPTXT, 197, 248, 40, 14, WS_TABSTOP
+    PUSHBUTTON      "&Quit", IDCANCEL, 241, 248, 44, 14, WS_TABSTOP
+END
