@@ -36,14 +36,18 @@ Double-click rf4mp.exe. A small window opens (its title shows the mod build):
   Play solo     - the normal game with your own saves, plus the mod's fixes
   Host a game   - your save is the world; friends join you
   Join a game   - play in a friend's world
-Fill in what is asked, press Start: the window closes and the game starts.
-The window remembers everything for next time (it writes rf4mp.ini).
+The window shows only what the chosen way of playing needs (Play solo needs
+nothing). Fill it in, press Start (or Enter): the window closes and the game
+starts. Esc or Quit closes it without starting. The window remembers
+everything for next time (it writes rf4mp.ini).
   Your name            - shown above your character to the other players
   Character            - (guests) play as Lest or Frey in the host's world,
                          or "As saved"
+Under "Advanced" (click it to open; while closed it lists what is set there):
+  Relay                - only if you use one (IF NOTHING CONNECTS, below)
   Port                 - leave it at 47774 unless the host says otherwise
   Open the port (UPnP) - (host) asks your router to open the port
-  Extra game on this PC - see HOST AND GUEST ON THE SAME PC
+  Extra game on this PC - (guests) see HOST AND GUEST ON THE SAME PC
 The buttons: "Open logs folder" (the game folder, newest log selected),
 "Bug report..." (how to make one, and the reports folder), "Help" (this file).
 Under Wine / CrossOver (Mac) it is the same window: start rf4mp.exe in the
@@ -114,9 +118,8 @@ written by the host window.
 
 Up to 4 games on one PC (a 4-player test): after the first guest has joined,
 start rf4mp.exe again, choose "Join a game" and under Advanced set "Extra game
-on this PC" to "A second guest game here (guest 2)" (it fills in 127.0.0.1
-and the name "Player 3"), press Start and STORY MODE in that window; then the
-same with "A third guest game here (guest 3)". Such a start saves nothing in
+on this PC" to "Guest 2" (it fills in 127.0.0.1 and the name "Player 3"),
+press Start and STORY MODE in that window; then the same with "Guest 3". Such a start saves nothing in
 rf4mp.ini. "Start guest 2 (same PC).bat" and "Start guest 3 (same PC).bat"
 do the same. Each extra guest has its own player (guest_id_2 / guest_id_3 in
 rf4mp.ini, made on its first start), its own copy of the host's files

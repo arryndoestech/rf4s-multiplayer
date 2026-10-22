@@ -10,11 +10,11 @@ call :buildid
 cl /nologo /c /W0 /O2 /DNDEBUG /GS- /MT /EHsc /Brepro /Ithird_party\imgui third_party\imgui\imgui.cpp third_party\imgui\imgui_draw.cpp third_party\imgui\imgui_tables.cpp third_party\imgui\imgui_widgets.cpp third_party\imgui\backends\imgui_impl_opengl3.cpp third_party\imgui\backends\imgui_impl_win32.cpp /Fobuild\imgui\ || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 /O2 /DNDEBUG /GS- /LD /MT /EHsc /Brepro /Ithird_party\imgui /Ibuild src\proxy.c src\mp.c src\fixes.c src\sidecar.c src\net.c src\state_sync.c src\desync.c src\puppet.c src\sleep.c src\options.c src\pvp.c src\locks.c src\world.c src\events.c src\monsters.c src\monspawn.c src\upnp.c src\companions.c src\npcs.c src\relations.c src\barnsync.c src\charmodel.c src\savepack.c src\quickjoin.c src\grounditems.c src\version.c src\joinwin.c src\scriptsync.c src\sharedfiles.c src\xpress.c src\chests.c src\requests.c src\emotes.c src\chat.c src\crashdump.c src\bugreport.c src\zipwrite.c src\overlay.cpp src\hud.cpp src\natpanel.cpp build\imgui\*.obj /Fobuild\ /Fe:build\rf4mpdriver.dll /link /NOLOGO /Brepro user32.lib gdi32.lib ws2_32.lib
 if errorlevel 1 (echo BUILD FAILED & exit /b 1)
-rem rf4mp.exe: the launcher, its window (launcherui.c, launcher.rc + launcher.manifest) and version.c for the build label
+rem rf4mp.exe: the launcher, its window (launcherui.c; launcher.rc holds launcher.manifest) and version.c for the build label
 if not exist build\launcher mkdir build\launcher
 rc /nologo /fo build\launcher\launcher.res src\launcher.rc
 if errorlevel 1 (echo BUILD FAILED & exit /b 1)
-cl /nologo /W4 /O2 /DNDEBUG /MT /Brepro /Ibuild src\launcher.c src\launcherui.c src\version.c build\launcher\launcher.res /Fobuild\launcher\ /Fe:build\rf4mp.exe /link /NOLOGO /Brepro /MANIFEST:NO /SUBSYSTEM:WINDOWS user32.lib shell32.lib
+cl /nologo /W4 /O2 /DNDEBUG /MT /Brepro /Ibuild src\launcher.c src\launcherui.c src\version.c build\launcher\launcher.res /Fobuild\launcher\ /Fe:build\rf4mp.exe /link /NOLOGO /Brepro /MANIFEST:NO /SUBSYSTEM:WINDOWS user32.lib gdi32.lib advapi32.lib shell32.lib
 if errorlevel 1 (echo BUILD FAILED & exit /b 1)
 echo BUILT build\rf4mpdriver.dll build\rf4mp.exe (build %BCOMMIT%, id %BID%)
 exit /b 0

@@ -224,6 +224,84 @@ static int file_has(const wchar_t *path, const char *text)
     return strstr(buf, text) != NULL;
 }
 
+/* The field a plan op stands for (ini key or RF4MP_ variable); 0 = mode (the cards, always shown). */
+static unsigned field_of(const wchar_t *key)
+{
+    if (!wcsncmp(key, L"RF4MP_", 6)) key += 6;
+    if (lc_ieq(key, L"mode")) return 0;
+    if (lc_ieq(key, L"host")) return LCF_HOST;
+    if (lc_ieq(key, L"name")) return LCF_NAME;
+    if (lc_ieq(key, L"gender")) return LCF_GENDER;
+    if (lc_ieq(key, L"relay")) return LCF_RELAY;
+    if (lc_ieq(key, L"port")) return LCF_PORT;
+    if (lc_ieq(key, L"upnp")) return LCF_UPNP;
+    if (lc_ieq(key, L"guest_slot")) return LCF_SLOT;
+    return 0x8000;   /* a key no field stands for */
+}
+
+/* Every value a start writes (not the cleared variables) comes from a field the mode shows. */
+static int plan_fields_shown(const LcPlan *p, int mode)
+{
+    unsigned used = lc_fields_used(mode);
+    int i;
+    for (i = 0; i < p->nIni; i++) if ((field_of(p->ini[i].key) & ~used) != 0) return 0;
+    for (i = 0; i < p->nEnv; i++) if (!p->env[i].del && (field_of(p->env[i].key) & ~used) != 0) return 0;
+    return 1;
+}
+
+static void test_fields(void)
+{
+    LcSettings s;
+    static LcPlan p;
+    wchar_t sum[200];
+    int slot;
+
+    /* solo: nothing but the cards, the hint and the buttons (no Advanced either) */
+    CHECK(lc_fields(LC_SOLO, 0) == 0 && lc_fields(LC_SOLO, 1) == 0);
+    /* host: the name; port, UPnP and relay only under an open Advanced; never the join fields */
+    CHECK(lc_fields(LC_HOST, 0) == (LCF_NAME | LCF_ADVANCED));
+    CHECK(lc_fields(LC_HOST, 1) == (LCF_NAME | LCF_ADVANCED | LCF_PORT | LCF_UPNP | LCF_RELAY));
+    CHECK(!(lc_fields(LC_HOST, 1) & (LCF_HOST | LCF_GENDER | LCF_SLOT)));
+    /* join: address, name, character; relay, port and the extra game under Advanced; never UPnP */
+    CHECK(lc_fields(LC_JOIN, 0) == (LCF_HOST | LCF_NAME | LCF_GENDER | LCF_ADVANCED));
+    CHECK(lc_fields(LC_JOIN, 1) == (LCF_HOST | LCF_NAME | LCF_GENDER | LCF_ADVANCED | LCF_RELAY | LCF_PORT | LCF_SLOT));
+    CHECK(!(lc_fields(LC_JOIN, 1) & LCF_UPNP));
+    /* a collapsed Advanced hides exactly the fields under it */
+    CHECK((lc_fields(LC_HOST, 1) & ~lc_fields(LC_HOST, 0)) == (lc_fields_used(LC_HOST) & LCF_UNDER_ADVANCED));
+    CHECK((lc_fields(LC_JOIN, 1) & ~lc_fields(LC_JOIN, 0)) == (lc_fields_used(LC_JOIN) & LCF_UNDER_ADVANCED));
+
+    /* every value Start writes is in a field the mode shows: per mode, the ini plan and the variables-only one */
+    s = base(LC_SOLO); lc_plan(&s, &p); CHECK(plan_fields_shown(&p, LC_SOLO));
+    lc_plan_env_only(&s, &p); CHECK(plan_fields_shown(&p, LC_SOLO));
+    s = base(LC_HOST); wcscpy(s.name, L"Ann"); wcscpy(s.relay, L"r:1");
+    lc_plan(&s, &p); CHECK(plan_fields_shown(&p, LC_HOST));
+    lc_plan_env_only(&s, &p); CHECK(plan_fields_shown(&p, LC_HOST));
+    CHECK(!plan_fields_shown(&p, LC_SOLO));   /* the check itself bites */
+    for (slot = 1; slot <= 3; slot++) {
+        s = base(LC_JOIN); wcscpy(s.host, L"h"); wcscpy(s.name, L"Bo"); wcscpy(s.relay, L"r:1");
+        s.gender = LC_FREY; s.slot = slot;
+        lc_plan(&s, &p); CHECK(plan_fields_shown(&p, LC_JOIN));
+        lc_plan_env_only(&s, &p); CHECK(plan_fields_shown(&p, LC_JOIN));
+    }
+
+    /* the hints: one per mode, the extra game its own */
+    CHECK(lc_hint(LC_SOLO, 1) && lc_hint(LC_HOST, 1) && lc_hint(LC_JOIN, 1));
+    CHECK(lc_hint(LC_SOLO, 1) != lc_hint(LC_HOST, 1) && lc_hint(LC_HOST, 1) != lc_hint(LC_JOIN, 1));
+    CHECK(wcsstr(lc_hint(LC_JOIN, 2), L"127.0.0.1") != NULL && lc_hint(LC_JOIN, 2) == lc_hint(LC_JOIN, 3));
+    CHECK(wcsstr(lc_hint(LC_JOIN, 1), L"STORY MODE") != NULL);
+
+    /* the collapsed Advanced line names what is under it */
+    s = base(LC_SOLO); lc_advanced_summary(&s, sum, 200); CHECK(!sum[0]);
+    s = base(LC_HOST); lc_advanced_summary(&s, sum, 200); CHECK(!wcscmp(sum, L"port 47774, UPnP on"));
+    s.upnp = 0; wcscpy(s.relay, L"relay.example:47775");
+    lc_advanced_summary(&s, sum, 200); CHECK(!wcscmp(sum, L"port 47774, UPnP off, relay relay.example:47775"));
+    s = base(LC_JOIN); s.port = 5000; lc_advanced_summary(&s, sum, 200); CHECK(!wcscmp(sum, L"port 5000"));
+    s.slot = 3; lc_advanced_summary(&s, sum, 200); CHECK(!wcscmp(sum, L"port 5000, guest 3 game"));
+    s.port = 0; lc_advanced_summary(&s, sum, 200); CHECK(!wcscmp(sum, L"port not valid, guest 3 game"));
+    s = base(LC_HOST); wcscpy(s.relay, L"a-rather-long-relay-name.example.org:47775");
+    lc_advanced_summary(&s, sum, 16); CHECK(wcslen(sum) == 15);   /* cut to the buffer */
+}
+
 static void test_real_ini(void)
 {
     wchar_t dir[MAX_PATH], ini[MAX_PATH], src[MAX_PATH];
@@ -330,6 +408,7 @@ int main(void)
     test_parsers();
     test_load();
     test_check_and_plans();
+    test_fields();
     test_real_ini();
     printf("launcher_test: %d checks, %d failed\n", s_checks, s_fail);
     return s_fail ? 1 : 0;
