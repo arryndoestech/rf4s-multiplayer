@@ -167,8 +167,9 @@ static void host_poll(void)
     s_gone = 0;
     if (s_stampSet && !CompareFileTime(&fa.ftLastWriteTime, &s_stamp) && fa.nFileSizeLow == s_stampSize) return;
     if (!(data = read_file(s_path, &size))) return;   /* the client is replacing it: next poll */
-    s_stamp = fa.ftLastWriteTime; s_stampSize = fa.nFileSizeLow; s_stampSet = 1;
     if (!(s = (ApSession *)malloc(sizeof *s))) { free(data); return; }
+    /* a file that does not parse is read again at the next poll (a writer that is not atomic may have
+     * been caught halfway, and its finished file can carry the same time and size); logged once per reason */
     if (!ap_parse((const char *)data, size, s, why, sizeof why)) {
         if (strcmp(why, s_hostWhy)) mp_log("Archipelago: %s not used: %s", s_path, why);
         snprintf(s_hostWhy, sizeof s_hostWhy, "%s", why);
@@ -177,6 +178,7 @@ static void host_poll(void)
         return;
     }
     s_hostWhy[0] = 0;
+    s_stamp = fa.ftLastWriteTime; s_stampSize = fa.nFileSizeLow; s_stampSet = 1;
     if (s_have && s->revision == s_rev && !strcmp(s->seed, s_seed) && size == s_fileLen && !memcmp(data, s_file, size)) { free(data); free(s); return; }
     free(s_file);
     s_file = data; s_fileLen = size; s_rev = s->revision; s_have = 1;
@@ -197,8 +199,8 @@ static void host_poll(void)
 void apsession_host_peer_joined(int peer)
 {
     if (!s_host || peer < 1 || peer >= AP_PEERS) return;
+    host_poll();                         /* the newest file for it (a change goes to the others) */
     s_peers |= (uint8_t)(1 << peer);
-    host_poll();                         /* the newest file for it */
     if (s_have) send_session(peer);      /* no session: nothing to send */
 }
 
