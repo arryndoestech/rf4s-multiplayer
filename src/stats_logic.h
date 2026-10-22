@@ -39,7 +39,7 @@ static const char *const k_stKey[ST_N] = {
 static const char *const k_stLabel[ST_N] = {
     "Monsters defeated", "  of them bosses", "Monsters tamed", "Items shipped", "  worth", "Dishes cooked",
     "Items forged / crafted / mixed", "Fish caught", "Crops harvested", "Requests completed", "Damage dealt",
-    "Damage taken", "Faints", "Time in the session"
+    "Damage taken (HP lost)", "Faints", "Time in the session"
 };
 
 #pragma pack(push, 1)

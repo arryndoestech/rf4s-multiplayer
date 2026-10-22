@@ -19,7 +19,9 @@
  * (or a held key) as a press.
  * Bug report (bugreport.c, DESIGN.md section 16b): the swap hook first calls bugreport_frame(), which
  * reads Ctrl+F12 and, for a report, the game's back buffer before anything of the overlay is drawn;
- * the panel's "Bug report" tab has a note box and the button. */
+ * the panel's "Bug report" tab has a note box and the button.
+ * Session stats (stats.c, DESIGN.md section 15): the Session tab's button opens a table window beside the
+ * panel; with show_session_stats on, it pops up alone when a session ends (draw_stats_window). */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
@@ -789,6 +791,6 @@ extern "C" void overlay_toggle(void)
     if (s_open && s_chat == 1) chat_close();   /* the panel takes over (its "Chat" tab has a line too) */
 }
 
-extern "C" int overlay_is_open(void) { return s_open != 0; }
+extern "C" int overlay_is_open(void) { return s_open != 0 && !s_statsOnly; }   /* the panel (not the session stats window alone) */
 extern "C" int overlay_chat_open(void) { return s_chat == 1; }
 extern "C" int overlay_wants_input(void) { return s_open || s_chat; }

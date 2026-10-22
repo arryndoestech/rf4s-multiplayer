@@ -22,6 +22,7 @@
 #include "state_sync.h"
 #include "flight_logic.h"
 #include "desync.h"
+#include "stats.h"
 
 #define M_CHESTS 30   /* chests.c keeps its own define */
 
@@ -50,6 +51,7 @@ int main(void)
         { M_SYNCCHK, "M_SYNCCHK" },
         { M_PVP_HEAL, "M_PVP_HEAL" },
         { M_APSESSION, "M_APSESSION" },
+        { M_STATS, "M_STATS" },
     };
     int n = (int)(sizeof ids / sizeof ids[0]), i, j;
 
