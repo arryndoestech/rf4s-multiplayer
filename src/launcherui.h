@@ -15,7 +15,7 @@
 #define IDC_NAME       1020
 #define IDC_NAMELBL    1021
 #define IDC_GENDERLBL  1023
-#define IDC_GENDER0    1024   /* character chips: as saved, Lest, Frey (1024..1026) */
+#define IDC_GENDER0    1024   /* character chips: Lest, Frey (1024, 1025); neither = as saved */
 #define IDC_PORT       1030
 #define IDC_PORTLBL    1031
 #define IDC_UPNP       1032

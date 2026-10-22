@@ -41,8 +41,8 @@ nothing). Fill it in, press Start (or Enter): the window closes and the game
 starts. Esc or Quit closes it without starting. The window remembers
 everything for next time (it writes rf4mp.ini).
   Your name            - shown above your character to the other players
-  Character            - (guests) play as Lest or Frey in the host's world,
-                         or "As saved"
+  Character            - (guests) play as Lest or Frey in the host's world;
+                         pick neither to keep your character's own
 Under "Advanced" (click it to open; while closed it lists what is set there):
   Relay                - only if you use one (IF NOTHING CONNECTS, below)
   Port                 - leave it at 47774 unless the host says otherwise

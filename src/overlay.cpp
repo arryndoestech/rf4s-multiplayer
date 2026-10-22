@@ -319,8 +319,8 @@ static void draw_gender_combo(int guest)
         return;
     }
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
-    if (ImGui::BeginCombo("Character", live && now >= 0 ? names[1 + now] : names[1 + pref])) {
-        for (i = live ? 0 : -1; i < 2; i++) {
+    if (ImGui::BeginCombo("Character", live && now >= 0 ? names[1 + now] : pref >= 0 ? names[1 + pref] : "Your character's own")) {
+        for (i = 0; i < 2; i++) {   /* no "as saved" entry: until one is picked, the character keeps its own */
             bool sel = live && now >= 0 ? i == now : i == pref;
             if (ImGui::Selectable(names[1 + i], sel)) charmodel_set_gender(i);
             if (sel) ImGui::SetItemDefaultFocus();
@@ -331,7 +331,7 @@ static void draw_gender_combo(int guest)
         ImGui::SetTooltip(live ? "Your main character in the host's world: body, voice, portrait and the lines that\n"
                                  "name you. Changes after the current scene. The host's save keeps its own."
                                : "Your main character in the host's world, set when you join.\n"
-                                 "As saved: your character's own (a new one starts as the host's).");
+                                 "Until you pick one, your character keeps its own (a new one starts as the host's).");
 }
 
 /* "Model" (charmodel.c): the model this PC's player wears; the others see it too */

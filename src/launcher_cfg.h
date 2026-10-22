@@ -244,7 +244,7 @@ static __inline void lc_plan_env_only(const LcSettings *s, LcPlan *p)
 enum {
     LCF_HOST     = 0x01,   /* host's address or join code, with Paste */
     LCF_NAME     = 0x02,
-    LCF_GENDER   = 0x04,   /* character: as saved / Lest / Frey */
+    LCF_GENDER   = 0x04,   /* character: Lest / Frey (neither picked = as saved) */
     LCF_ADVANCED = 0x08,   /* the Advanced expander itself */
     LCF_RELAY    = 0x10,   /* under Advanced */
     LCF_PORT     = 0x20,   /* under Advanced */

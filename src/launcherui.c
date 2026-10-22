@@ -333,7 +333,7 @@ static void group_tabstop(Ui *u, int first, int n, int chosen)
 static void refresh_group(Ui *u)
 {
     group_tabstop(u, IDC_SOLO, 3, u->mode);
-    group_tabstop(u, IDC_GENDER0, 3, u->gender == LC_LEST ? 1 : u->gender == LC_FREY ? 2 : 0);
+    group_tabstop(u, IDC_GENDER0, 2, u->gender == LC_FREY ? 1 : 0);   /* neither picked: Lest takes the tab stop */
     group_tabstop(u, IDC_SLOT1, 3, u->slot - 1);
 }
 
@@ -398,8 +398,8 @@ static void layout(Ui *u)
     place_edit(u, IDC_NAME, &u->boxName, pad, y + lblH + lblGap, colW, f & LCF_NAME);
     x = pad + colW + S(16);
     place(u, IDC_GENDERLBL, x, y, colW, lblH, f & LCF_GENDER);
-    for (i = 0; i < 3; i++) {
-        int chipW = (colW - 2 * S(6)) / 3;
+    for (i = 0; i < 2; i++) {
+        int chipW = (colW - S(6)) / 2;
         place(u, IDC_GENDER0 + i, x + i * (chipW + S(6)), y + lblH + lblGap, chipW, boxH, f & LCF_GENDER);
     }
     if (f & (LCF_NAME | LCF_GENDER)) y += lblH + lblGap + boxH + rowGap;
@@ -674,8 +674,8 @@ static void draw_item(Ui *u, DRAWITEMSTRUCT *di)
         t.top += line_height(u->fCard) + S(2);
         draw_text(dc, u->fSmall, u->c.muted, kModeDesc[m], &t, DT_WORDBREAK | DT_NOPREFIX);
         draw_focus(di, dc, &r, S(4));
-    } else if ((id >= IDC_GENDER0 && id < IDC_GENDER0 + 3) || (id >= IDC_SLOT1 && id < IDC_SLOT1 + 3)) {   /* a chip */
-        int sel = id < IDC_SLOT1 ? (id - IDC_GENDER0) == (u->gender == LC_LEST ? 1 : u->gender == LC_FREY ? 2 : 0)
+    } else if ((id >= IDC_GENDER0 && id < IDC_GENDER0 + 2) || (id >= IDC_SLOT1 && id < IDC_SLOT1 + 3)) {   /* a chip */
+        int sel = id < IDC_SLOT1 ? (id - IDC_GENDER0) == u->gender   /* LC_LEST 0 / LC_FREY 1; neither while as saved */
                                  : (id - IDC_SLOT1) == u->slot - 1;
         round_rect(dc, &r, sel ? u->c.accent : hot ? u->c.hover : u->c.field,
                    sel ? u->c.accent : hot ? u->c.borderHot : u->c.border, 1, S(6));
@@ -817,9 +817,8 @@ static void create_children(Ui *u)
     label(u, L"Your &name", IDC_NAMELBL);
     edit(u, IDC_NAME, LC_NAME_CH - 1, L"your Windows user name", 0);
     label(u, L"&Character", IDC_GENDERLBL);
-    owner_button(u, L"As saved", IDC_GENDER0, WS_GROUP);
-    owner_button(u, L"Lest", IDC_GENDER0 + 1, 0);
-    owner_button(u, L"Frey", IDC_GENDER0 + 2, 0);
+    owner_button(u, L"Lest", IDC_GENDER0, WS_GROUP);
+    owner_button(u, L"Frey", IDC_GENDER0 + 1, 0);
     owner_button(u, L"&Advanced", IDC_ADVANCED, WS_GROUP | WS_TABSTOP);
     label(u, L"&Relay (optional)", IDC_RELAYLBL);
     edit(u, IDC_RELAY, LC_RELAY_CH - 1, L"name:47775 (only if you use a relay)", 0);
@@ -962,8 +961,8 @@ static void set_mode(Ui *u, int m)
 static void choose(Ui *u, int id)
 {
     if (id >= IDC_SOLO && id <= IDC_JOINGAME) { set_mode(u, id - IDC_SOLO); return; }
-    if (id >= IDC_GENDER0 && id < IDC_GENDER0 + 3) {
-        int g = id == IDC_GENDER0 + 1 ? LC_LEST : id == IDC_GENDER0 + 2 ? LC_FREY : LC_GENDER_SAVED;
+    if (id >= IDC_GENDER0 && id < IDC_GENDER0 + 2) {
+        int g = id == IDC_GENDER0 ? LC_LEST : LC_FREY;   /* no "as saved" chip: unpicked keeps the character's own */
         if (g != u->gender) { u->gender = g; refresh_group(u); }
         return;
     }
@@ -978,7 +977,7 @@ static void choose(Ui *u, int id)
 
 static int is_choice(int id)
 {
-    return (id >= IDC_SOLO && id <= IDC_JOINGAME) || (id >= IDC_GENDER0 && id < IDC_GENDER0 + 3) || (id >= IDC_SLOT1 && id < IDC_SLOT1 + 3);
+    return (id >= IDC_SOLO && id <= IDC_JOINGAME) || (id >= IDC_GENDER0 && id < IDC_GENDER0 + 2) || (id >= IDC_SLOT1 && id < IDC_SLOT1 + 3);
 }
 
 static void command(Ui *u, int id, int code)
