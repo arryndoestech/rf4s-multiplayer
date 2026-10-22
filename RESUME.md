@@ -2,7 +2,9 @@
 
 Branch `state-sync` (committed, not pushed; see `git log`). All agent branches are merged and
 their worktrees removed. Build clean, all offline tests pass (`tests\build_tests.bat`,
-`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-22-0f94a55-337807b6.zip` (installed 2026-10-22; before it the game folder ran 6e0aa27).
+`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-22-c295124-e9d4bdde.zip` (installed 2026-10-22). c295124 = 0f94a55 + third
+players see the heal bursts + hook thunk pool 4 KB -> 64 KB (a guest ran out: portrait layout and two bed hooks
+were off). 0f94a55 (installed before it):
 0f94a55 = 6e0aa27 + launcher window (launcherui), healing/curing other players (partyheal, M_PVP_HEAL 63),
 joining from the title after a failed boot join + links surviving short drops (latejoin; [mp] join_retry,
 link_timeout).
