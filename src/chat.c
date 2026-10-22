@@ -83,6 +83,7 @@ static void add_line(int player, const char *name, const char *text)
     overlay_note_text(text);
 }
 
+int mp_chat_usable(void);
 int chat_active(void) { return mp_chat_active(); }
 
 /* a scene holds this player while it waits for the others (the scene and its input lock are up, but
@@ -94,7 +95,7 @@ int chat_input_free(void)
 {
     uint32_t f = RF4V(uint32_t, RVA_g_globalGameStateFlags);
     uint8_t *me, *in;
-    if (!chat_active() || overlay_is_open()) return 0;
+    if (overlay_is_open() || !mp_chat_usable()) return 0;   /* also alone (2026-10-22): the line stays in this PC's log */
     if (f & CHAT_GSF_NO_WORLD) return 0;
     if (chat_waiting()) return 1;
     if (f & (GSF_FADE | GSF_ARRIVING | GSF_FIELD_MENU)) return 0;
@@ -113,9 +114,8 @@ void chat_send(const char *utf8)
     char t[CHAT_TEXT_BYTES];
     int n = utf8 ? clean(t, utf8, (int)strlen(utf8)) : 0;
     if (!n) return;
-    if (!chat_active()) { hud_toast("Not sent: nobody else is in the session"); return; }   /* left while typing */
     add_line(mp_player_index(), hud_local_name(), t);
-    mp_chat_send(t, n);
+    if (chat_active()) mp_chat_send(t, n);   /* alone: only this PC's log has it */
 }
 
 void chat_on_message(int player, const char *text, int len)

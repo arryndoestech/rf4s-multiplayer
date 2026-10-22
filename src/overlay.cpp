@@ -412,7 +412,7 @@ static void draw_chat_tab(void)
     static uint32_t seen;
     float fs = ImGui::GetFontSize();
     int n = chat_count(), i;
-    if (!chat_active()) ImGui::TextDisabled("Nobody to talk to yet: chat needs another player in the session.");
+    if (!chat_active()) ImGui::TextDisabled("Nobody else is here: what you write stays in your own log.");
     else ImGui::TextDisabled("T opens the chat box (in the field, in bed waiting for the others, in the festival lobby).\nEvery other player sees your messages.");
     if (ImGui::BeginChild("##chatlog", ImVec2(fs * 30, fs * 14), ImGuiChildFlags_Borders)) {
         ImGui::PushTextWrapPos(0.0f);
@@ -427,7 +427,7 @@ static void draw_chat_tab(void)
         if (seen != chat_serial()) { seen = chat_serial(); ImGui::SetScrollHereY(1.0f); }
     }
     ImGui::EndChild();
-    ImGui::BeginDisabled(!chat_active());
+    ImGui::BeginDisabled(false);
     ImGui::SetNextItemWidth(fs * 24);
     if (ImGui::InputText("##chatpanel", buf, sizeof buf, ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackEdit, chat_limit_cb)) {
         chat_send(buf); buf[0] = 0;

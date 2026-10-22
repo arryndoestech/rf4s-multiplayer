@@ -21,6 +21,7 @@ static char s_sentText[512], s_names[4][24] = { "Host", "", "Third", "" };
 
 int  mp_player_index(void) { return s_me; }
 int  mp_chat_active(void) { return s_active; }
+int  mp_chat_usable(void) { return 1; }
 void mp_chat_send(const char *text, int len) { s_sent++; s_sentLen = len; memcpy(s_sentText, text, (size_t)len); s_sentText[len] = 0; }
 int  overlay_is_open(void) { return s_open; }
 int  sleep_waiting(void) { return s_bedWait; }
@@ -113,7 +114,7 @@ int main(void)
     CHECK(s_sent == 2, "blank messages are not sent");
     s_active = 0; s_toasts = 0; i = chat_count();
     chat_send("anyone?");
-    CHECK(s_sent == 2 && s_toasts == 1 && chat_count() == i, "nobody to talk to: not sent, not logged, a toast");
+    CHECK(s_sent == 2 && s_toasts == 0 && chat_count() == i + 1, "alone: not sent, but in this PC's log");
     s_active = 1;
 
     /* 9. the ring keeps the newest CHAT_HISTORY lines, newest first */
@@ -151,7 +152,7 @@ int main(void)
     s_open = 1;
     CHECK(!chat_input_free(), "F9 panel open");
     s_open = 0; s_active = 0;
-    CHECK(!chat_input_free(), "nobody to talk to");
+    CHECK(chat_input_free(), "alone: the box opens too");
     s_active = 1;
     RF4V(uint8_t *, RVA_g_playerActor) = NULL;
     CHECK(!chat_input_free(), "no player actor");
@@ -174,7 +175,7 @@ int main(void)
     s_open = 1;
     CHECK(!chat_input_free(), "in bed, F9 panel open");
     s_open = 0; s_active = 0;
-    CHECK(!chat_input_free(), "in bed, nobody to talk to");
+    CHECK(chat_input_free(), "in bed, alone: the box opens too");
     s_active = 1; s_bedWait = 0; s_lobbyWait = 1;
     CHECK(chat_waiting() && chat_input_free(), "festival lobby");
     s_lobbyWait = 0;

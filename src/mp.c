@@ -1630,6 +1630,7 @@ void mp_chat_send(const char *text, int len)
     for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_to(i, 1, m, 3 + len);
 }
 int mp_chat_active(void) { return cfg.mode == MODE_LOCAL || (cfg.mode != MODE_OFF && s_netUp && mp_others_present()); }
+int mp_chat_usable(void) { return cfg.mode != MODE_OFF; }   /* T opens the box, also alone (mode=off: never) */
 
 /* Names (on change and every 5 s; the host also forwards the other guests' names, so a late joiner
  * learns everyone) and vitals (every 30 frames, and at once when the status conditions or the food buff
