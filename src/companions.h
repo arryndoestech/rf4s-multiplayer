@@ -176,6 +176,7 @@ typedef char comp_heal_size_check[(sizeof(PartyHeal) == 24 && sizeof(MsgPartyHea
 int  companions_take_heal(MsgPartyHeal *out);
 /* Target: a heal from puppet slot `from` (queued; applied in companions_tick when still on that room, alive, new). */
 void companions_apply_heal(int from, const PartyHeal *h);
+void companions_heal_visual(int from, int to, const PartyHeal *h);   /* a third player's PC: the bursts only */
 
 /* Once, after puppet_install(). Verifies code bytes; 0 = companion puppets disabled. */
 int  companions_install(void);

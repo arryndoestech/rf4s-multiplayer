@@ -1243,6 +1243,29 @@ int companions_take_heal(MsgPartyHeal *out)
     return 1;
 }
 
+/* a third player's PC: another player's heal reached a third one (the host sends everyone a copy): the green
+ * bursts on the healed puppet and its companion puppets here, visual only (the heal is the target's PC's) */
+void companions_heal_visual(int from, int to, const PartyHeal *h)
+{
+    SfxParty P;
+    uint8_t *caster, *t;
+    int j;
+    if (!s_okHeal || !h || h->version != PHEAL_VER || h->room != room_id() || !sfx_party_kind(h->kind, &P)) return;
+    __try {
+        t = (uint8_t *)puppet_actor(to);
+        caster = (uint8_t *)puppet_actor(from);
+        if (!caster) caster = t;
+        if ((h->targets & PHT_PLAYER) && t) heal_visual(t, &P, caster);
+        for (j = CSLOT_PARTY1; j <= CSLOT_PARTY2; j++) {
+            uint8_t *cp;
+            const Act *e;
+            if (!(h->targets & (j == CSLOT_PARTY1 ? PHT_PARTY1 : PHT_PARTY2))) continue;
+            if (!(cp = (uint8_t *)companions_actor(to, j)) || !(e = act_of(cp)) || e->hide) continue;
+            heal_visual(cp, &P, caster ? caster : cp);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
 void companions_apply_heal(int from, const PartyHeal *h)
 {
     if (!s_ok || !h || from < 1 || from > PUPPET_MAX_PEERS) return;

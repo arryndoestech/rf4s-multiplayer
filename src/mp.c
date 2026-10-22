@@ -1892,6 +1892,10 @@ static void pvp_frame(void)
         while (companions_take_heal(&m)) {
             m.type = M_PVP_HEAL; m.from = (uint8_t)s_me; m.to = (uint8_t)player_of_slot(m.to);
             route(m.to, &m, sizeof m);
+            if (cfg.mode == MODE_HOST) {   /* the other players draw the bursts on the healed one (companions_heal_visual) */
+                int i;
+                for (i = 1; i < MAX_PEERS; i++) if (i != m.to && s_peer[i].synced) send_to(i, 1, &m, sizeof m);
+            }
         }
     }
     {   /* what a thrown item did to my player: to everyone (a guest's goes through the host) */
@@ -2119,8 +2123,13 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             uint8_t from = cfg.mode == MODE_HOST ? (uint8_t)peer : msg[1], to = msg[2];
             if (from >= MAX_PEERS || from == s_me) break;
             if (cfg.mode == MODE_HOST && !s_peer[peer].synced) break;
-            if (to != s_me) {   /* host: pass it on */
-                if (cfg.mode == MODE_HOST && to < MAX_PEERS && to != peer && s_peer[to].synced) { msg[1] = from; send_to(to, 1, msg, len); }
+            if (to != s_me) {   /* host: pass it on (to the target, and a copy to the others); a third player: the bursts */
+                if (cfg.mode == MODE_HOST && to < MAX_PEERS && to != peer) {
+                    int i;
+                    msg[1] = from;
+                    for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 1, msg, len);
+                }
+                if (to < MAX_PEERS) companions_heal_visual(puppet_slot(from), puppet_slot(to), &((MsgPartyHeal *)msg)->h);
                 break;
             }
             companions_apply_heal(puppet_slot(from), &((MsgPartyHeal *)msg)->h);

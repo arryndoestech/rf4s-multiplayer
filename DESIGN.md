@@ -154,6 +154,8 @@ The modules' own fences never restart (their flags are not cleared by any reset)
 
 **A host's new game.** A new game applies no save, so `load_apply_hook` never runs: `Game_BeginNewGame` (+0x88790) builds the world with `Game_NewGame_InitWorldData` (+0x88AA0), whose call at +0x888A3 goes through `new_game_hook`, which marks the world loaded with no slot file (−1) until its first save sets one. Before, a host playing a new game never counted as in a world, even after saving: its guests read "Waiting for the host to enter a world" and were never synced.
 
+**Third players see the bursts (2026-10-22).** The host sends every other synced player a copy of each `M_PVP_HEAL` (its own heals and the ones it relays); a PC that is neither the caster nor the target draws the green bursts on the healed puppet and its companion puppets (`companions_heal_visual`, visual only, same room). Not verified in game.
+
 ### Clock
 
 The clock region is minute..year (calendar work +4..+23, `SS_MAX_LEX`: the later time wins). Seconds stay local. Each PC's clock runs while its own game runs it. The write hook `clock_write_hook` decides how a received later time is applied:
