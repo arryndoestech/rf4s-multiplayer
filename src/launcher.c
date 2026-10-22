@@ -5,9 +5,12 @@
  * memory only, and resumes it. The loader then maps rf4mpdriver.dll (the mod, proxy.c), which forwards
  * every export to the untouched emotedriver.dll. Starting RF4S.exe directly gives the plain game.
  *
- *   rf4mp.exe [--game <folder>] [--ignore-version] [--no-launcher] [arguments for RF4S.exe]
+ *   rf4mp.exe [--game <folder>] [--ignore-version] [--no-launcher] [--suspended] [arguments for RF4S.exe]
  * Without --game, RF4S.exe is looked for next to rf4mp.exe. --ignore-version sets RF4MP_IGNORE_VERSION=1
  * for the game (join even with a different mod build, version.c); RF4S.exe does not get the flag.
+ * --suspended (for tools such as an Archipelago client that patch the game before it runs) leaves RF4S.exe
+ * suspended after the import is renamed, before any DLL is mapped, so the mod's DllMain has not run yet:
+ * see hand_over below for how the tool finds it and lets it run.
  *
  * First it shows the launcher window (launcherui.c: solo / host / join, written into rf4mp.ini), unless
  * --no-launcher is given or RF4MP_MODE is set (the .bat files set it): those starts run as before.
@@ -160,6 +163,38 @@ static void ensure_ini(const wchar_t *dir)
     CloseHandle(h);
 }
 
+/* --suspended: RF4S.exe stays suspended until the tool lets it run, either by resuming its main thread itself
+ * (ResumeThread on the tid, or NtResumeProcess / psutil's Process.resume() on the pid) or by setting the event
+ * "Local\rf4mp-resume-<RF4S.exe pid>", on which this launcher resumes it. The tool learns the ids from one
+ * line on rf4mp.exe's standard output (when its parent gave it one, e.g. a subprocess pipe), flushed and
+ * closed at once: "rf4mp: suspended pid=<pid> tid=<tid> event=Local\rf4mp-resume-<pid>"; without that
+ * pipe it finds RF4S.exe by name. The launcher then waits for the game as usual (crash notes still work).
+ * Nothing resumes it on its own: a game nobody lets run stays suspended until it is ended. */
+static void hand_over(const PROCESS_INFORMATION *pi)
+{
+    wchar_t name[64];
+    char line[160];
+    HANDLE ev, out = GetStdHandle(STD_OUTPUT_HANDLE), w[2];
+    DWORD put;
+    int n;
+    _snwprintf(name, 63, L"Local\\rf4mp-resume-%lu", pi->dwProcessId);
+    name[63] = 0;
+    ev = CreateEventW(NULL, TRUE, FALSE, name);
+    n = snprintf(line, sizeof line, "rf4mp: suspended pid=%lu tid=%lu event=Local\\rf4mp-resume-%lu\r\n",
+                 pi->dwProcessId, pi->dwThreadId, pi->dwProcessId);
+    if (out && out != INVALID_HANDLE_VALUE) {
+        WriteFile(out, line, (DWORD)n, &put, NULL);
+        FlushFileBuffers(out);
+        CloseHandle(out);   /* a tool reading to the end of the pipe gets it now, not when the game ends */
+    }
+    if (!ev) return;
+    w[0] = ev;
+    w[1] = pi->hProcess;
+    if (WaitForMultipleObjects(2, w, FALSE, INFINITE) == WAIT_OBJECT_0)
+        ResumeThread(pi->hThread);   /* also harmless when the tool resumed it already (count stays 0) */
+    CloseHandle(ev);
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
 {
     wchar_t dir[MAX_PATH], exeDir[MAX_PATH], exe[MAX_PATH], dll[MAX_PATH], cmd[32768], envMode[16], *rest = args, *slash;
@@ -168,7 +203,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
     DWORD err, code = 0;
     FILETIME started;
     ULONGLONG t0;
-    int noLauncher = 0;
+    int noLauncher = 0, suspended = 0;
     typedef char same_length[(sizeof FROM_NAME == sizeof TO_NAME) ? 1 : -1];
     (void)inst; (void)prev; (void)show;
 
@@ -183,6 +218,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
         } else if (!wcsncmp(rest, L"--no-launcher", 13) && (rest[13] == 0 || rest[13] == L' ')) {
             noLauncher = 1;   /* start with rf4mp.ini / RF4MP_* as they are, no window */
             rest += 13;
+        } else if (!wcsncmp(rest, L"--suspended", 11) && (rest[11] == 0 || rest[11] == L' ')) {
+            suspended = 1;   /* hand_over: a tool resumes the game */
+            rest += 11;
         } else if (!wcsncmp(rest, L"--game ", 7)) {   /* --game <folder> or --game "<folder with spaces>" */
             wchar_t *s = rest + 7, *e;
             while (*s == L' ') s++;
@@ -222,7 +260,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR args, int show)
     }
     GetSystemTimeAsFileTime(&started);
     t0 = GetTickCount64();
-    ResumeThread(pi.hThread);
+    if (suspended) hand_over(&pi);
+    else ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     WaitForSingleObject(pi.hProcess, INFINITE);   /* the game's whole run */
     if (GetExitCodeProcess(pi.hProcess, &code) && rc_exit_is_crash(code)) {

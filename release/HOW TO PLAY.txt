@@ -98,6 +98,14 @@ Everything still works as before the window existed:
 - When the variable RF4MP_MODE is set (the .bat files set it), there is no
   window either.
 
+OTHER OPTIONS (before any other arguments; the rest go to RF4S.exe)
+- --ignore-version: play with someone on a different mod build.
+- --game "<folder>": start RF4S.exe in another folder.
+- --suspended: for tools that patch the game before it runs (an Archipelago
+  client). The game starts paused, before the mod loads; rf4mp.exe prints
+  "rf4mp: suspended pid=<pid> tid=<tid> event=Local\rf4mp-resume-<pid>" and
+  the tool lets it run by resuming that thread or setting that event.
+
 
 HOST AND GUEST ON THE SAME PC
 -----------------------------
