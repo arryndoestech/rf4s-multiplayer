@@ -913,7 +913,7 @@ static int guest_join(const char *folder)
                 return 0;
             }
             if (t == M_OPTIONS && ev.len >= (int)sizeof(MsgOptions)) {
-                options_apply_session_bits(((MsgOptions *)ev.data)->bits);   /* sent ahead of the saves */
+                options_apply_session_msg(ev.data, ev.len);   /* sent ahead of the saves (hpscale: bits + values) */
                 mp_log("host options received (%08X)", ((MsgOptions *)ev.data)->bits);
             } else if (t == M_SHARELIST) {
                 sharedfiles_guest_list(ev.data, ev.len);
@@ -1837,7 +1837,7 @@ static void host_morning(void);
 static void apply_options(void)
 {
     static int applied = -1, wasGold = -1, wasMat = -1, wasShow = -1;
-    static uint32_t sentBits = 0xFFFFFFFF;
+    static uint32_t sentSig = 0xFFFFFFFF;   /* hpscale: options_session_sig (bits and values) */
     int gold = options_get(OPT_SHARED_GOLD), mat = options_get(OPT_SHARED_MATERIALS), show = options_get(OPT_SHOW_PLAYERS), i;
     int sup = options_get(OPT_SHARED_SUPPLIES);
     static int wasSup = -1;
@@ -1864,11 +1864,11 @@ static void apply_options(void)
     pvp_set_enabled(options_get(OPT_FRIENDLY_FIRE));
     pvp_set_throw(options_get(OPT_THROW_ITEMS));
     monsters_set_loot_rule(options_get(OPT_KILLER_LOOT));
-    if (cfg.mode == MODE_HOST && options_session_bits() != sentBits) {
-        MsgOptions m;
-        m.type = M_OPTIONS;
-        m.bits = sentBits = options_session_bits();
-        for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].connected) send_to(i, 1, &m, sizeof m);
+    if (cfg.mode == MODE_HOST && options_session_sig() != sentSig) {
+        uint8_t m[sizeof(MsgOptionsEx)];
+        int mn = options_session_msg(m, sizeof m);
+        sentSig = options_session_sig();
+        for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].connected) send_to(i, 1, m, mn);
         mp_log("options: gold %s, lumber/stone %s, compost/fodder %s, bin %s, friendly fire %s, sleep together %s", gold ? "shared" : "own",
                mat ? "shared" : "own", sup ? "shared" : "own", bin ? "shared" : "own", options_get(OPT_FRIENDLY_FIRE) ? "on" : "off", options_get(OPT_SLEEP_TOGETHER) ? "on" : "off");
         if (resync && world_ready()) for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_full(i);   /* sharing again: the host's amount */
@@ -2326,7 +2326,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
         break;
     case M_OPTIONS:
         if (cfg.mode == MODE_GUEST && len >= (int)sizeof(MsgOptions)) {
-            options_apply_session_bits(((MsgOptions *)msg)->bits);
+            options_apply_session_msg(msg, len);   /* hpscale: bits + values */
             apply_options();   /* before any snapshot that follows */
             mp_log("host options received (%08X)", ((MsgOptions *)msg)->bits);
         }
@@ -2466,9 +2466,9 @@ static void pump_network(void)
                 hud_toast(w);
             }
             {
-                MsgOptions mo;
-                mo.type = M_OPTIONS; mo.bits = options_session_bits();
-                send_to(i, 1, &mo, sizeof mo);
+                uint8_t mo[sizeof(MsgOptionsEx)];   /* hpscale: bits + values */
+                int mon = options_session_msg(mo, sizeof mo);
+                send_to(i, 1, mo, mon);
             }
             sharedfiles_host_list(i);   /* before the saves: the guest waits for both */
             apsession_host_peer_joined(i);   /* before the saves too: the guest's patch-bundle mount waits on it */

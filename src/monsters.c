@@ -34,6 +34,8 @@
 #include "bossform.h"
 #include "charmodel.h"
 #include "adaptdelay.h"
+#include "options.h"
+#include "hpscale.h"
 
 /* pvp.c (export, see DESIGN.md section 7): the pair-handler callback. The callback returns
  * 0 = not mine (pvp.c calls the original handler), 1 = handled and counted (return 0 to the game:
@@ -355,6 +357,7 @@ static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigWarp
 /* PlayerStats_t (608 bytes) */
 #define S_HP           0
 #define S_HP_MAX       8
+#define S_BASE_HP      0x1A4      /* hpscale: base HP (BaseStatRec_t +4); Actor_LoadBaseStatsFromTemplate +0xAF98B: +8 = it */
 #define S_CRIT         72
 #define S_AI_SCRIPT    84         /* u32 AIBN script id, -1 = none (Actor_SpawnFromSpawnDescriptor's test) */
 #define S_STATUS       172        /* 0x20 invulnerable (Combat_ResolveHit rejects hits with base >= 0) */
@@ -557,6 +560,9 @@ typedef struct {
     /* v10 */
     uint8_t   formChanged;     /* the actor changed form here (mir_form_change): its parked AI script is the old form's */
     uint8_t  *modelSeen;       /* actor +0x20 when the clip was last applied (a new model needs the clip again) */
+    /* hpscale */
+    uint8_t   natSaved;
+    int32_t   natExtra;        /* the actor's own stats +8 minus +0x1A4 (its HP bonuses) before the stream wrote +8 */
 } Mir;
 
 typedef struct { MonHit h; int from; uint32_t t; } InHit;
@@ -1344,6 +1350,135 @@ static int killer_of(const uint8_t *a)
     return MON_NOBODY;
 }
 
+/* ---------------------------------------------------------------- HP scaling with the player count (hpscale)
+ * Session option OPT_HP_SCALE (options.c; factors OPTV_HP_MONSTER / OPTV_HP_BOSS, percent per player beyond
+ * the first). The authority scales a monster once, when trk_update starts tracking it: unhurt (a fresh
+ * spawn) and never tracked or mirrored on this PC during this visit (s_hps). Max HP (+8), the base HP
+ * (+0x1A4, so Actor_RecomputeStats +0xB0180 keeps the scaled max: Item_UseOnActor +0xB465A runs it for a
+ * thrown item) and current HP (+0) are raised together (hpscale.h). Mirrors get the scaled values through
+ * the stream (MonState.hp / hp_max) and never scale themselves; an adopter re-bases the mirror it makes
+ * real so its own recomputes agree (hp_rebase). A scaled monster that becomes a party companion (tamed)
+ * gets its own HP back. */
+#define HPS_SEEN 96
+static struct { uint8_t *actor; int32_t delta; } s_hps[HPS_SEEN];   /* delta = HP added to +8 and +0x1A4 here */
+static int s_hpsNext;
+static int s_hpsVer = -1;
+
+static int hps_find(const uint8_t *a)
+{
+    int i;
+    if (!a) return -1;
+    for (i = 0; i < HPS_SEEN; i++) if (s_hps[i].actor == a) return i;
+    return -1;
+}
+/* remember an actor this PC tracks or mirrors on this visit (adding `delta` to what it already carries) */
+static void hps_note(uint8_t *a, int32_t delta)
+{
+    int i = hps_find(a);
+    if (!a) return;
+    if (i < 0) {
+        for (i = 0; i < HPS_SEEN && s_hps[i].actor; i++) {}
+        if (i == HPS_SEEN) { i = s_hpsNext; s_hpsNext = (s_hpsNext + 1) % HPS_SEEN; }   /* full: the oldest goes */
+        s_hps[i].actor = a;
+        s_hps[i].delta = 0;
+    }
+    s_hps[i].delta += delta;
+}
+static void hps_forget(const uint8_t *a)
+{
+    int i = hps_find(a);
+    if (i >= 0) { s_hps[i].actor = NULL; s_hps[i].delta = 0; }
+}
+static void hps_clear(void) { memset(s_hps, 0, sizeof s_hps); s_hpsNext = 0; }
+
+/* players in the session: everyone in the world (mp_player_room; the echo test counts as two) */
+static int hps_players(void)
+{
+    int i, n = 0;
+    for (i = 0; i < MON_PLAYERS; i++) n += mp_player_room(i) >= 0;
+    if (s_echo && n < 2) n = 2;
+    return n;
+}
+
+static void hps_read(const uint8_t *st, HpsStats *s)
+{
+    s->hp = AT(int32_t, st, S_HP); s->max = AT(int32_t, st, S_HP_MAX); s->base = AT(int32_t, st, S_BASE_HP);
+}
+static void hps_write(uint8_t *st, const HpsStats *s)
+{
+    AT(int32_t, st, S_HP) = s->hp; AT(int32_t, st, S_HP_MAX) = s->max; AT(int32_t, st, S_BASE_HP) = s->base;
+}
+
+/* trk_update: the authority just started tracking id; `fresh` = hps_find was -1 before trk_begin */
+static void hps_scale(int id, int fresh)
+{
+    Trk *t = &s_trk[id];
+    uint8_t *st;
+    HpsStats s;
+    int on = options_get(OPT_HP_SCALE), pct, players;
+    int32_t old, d;
+    if (!fresh || !on || !t->actor || t->gone || !(st = AT(uint8_t *, t->actor, A_STATS))) return;
+    pct = options_value(t->boss ? OPTV_HP_BOSS : OPTV_HP_MONSTER);
+    players = hps_players();
+    hps_read(st, &s);
+    if (!hps_should_scale(on, players, pct, s.hp, s.max, 0)) return;
+    old = s.max;
+    d = hps_apply(&s, hps_mult_q12(pct, players));
+    if (d <= 0) return;
+    hps_write(st, &s);
+    hps_note(t->actor, d);
+    t->hp = s.hp;
+    mp_log("monsters: id %d (char %u%s): HP %d -> %d (+%d%% x %d extra players)", id, t->chr, t->boss ? ", boss" : "",
+           old, s.max, pct, players - 1);
+}
+
+/* a scaled monster became this player's companion (tamed): its own HP back, the share of HP kept */
+static void hps_unscale(uint8_t *a, const char *why)
+{
+    int i = hps_find(a);
+    uint8_t *st;
+    HpsStats s;
+    int32_t old;
+    if (i < 0 || s_hps[i].delta <= 0 || !(st = AT(uint8_t *, a, A_STATS))) return;
+    hps_read(st, &s);
+    old = s.max;
+    hps_unapply(&s, s_hps[i].delta);
+    hps_write(st, &s);
+    s_hps[i].delta = 0;
+    mp_log("monsters: char %u %s: HP scaling undone, max HP %d -> %d", AT(uint32_t, a, A_CHAR), why, old, s.max);
+}
+static void hps_party_tick(void)
+{
+    int i, j;
+    for (j = 1; j < 3; j++) {
+        uint8_t *p = party(j);
+        if (!p) continue;
+        for (i = 0; i < HPS_SEEN; i++) if (s_hps[i].actor == p && s_hps[i].delta > 0) hps_unscale(p, "joined the party");
+    }
+}
+static void hps_options_tick(void)
+{
+    int v = options_version();
+    if (v == s_hpsVer) return;
+    if (s_hpsVer != -1 || options_get(OPT_HP_SCALE))
+        mp_log("monsters: HP scaling %s (monsters +%d%%, bosses +%d%% per extra player; applies to monsters that appear from now on)",
+               options_get(OPT_HP_SCALE) ? "on" : "off", options_value(OPTV_HP_MONSTER), options_value(OPTV_HP_BOSS));
+    s_hpsVer = v;
+}
+/* a mirror made real (adoption, unbinding, a tame): the base that makes its own Actor_RecomputeStats give the
+ * max HP the stream wrote (an authority's scaled max), so a later recompute does not shrink it */
+static void hp_rebase(Mir *m)
+{
+    uint8_t *st = m->actor ? AT(uint8_t *, m->actor, A_STATS) : NULL;
+    int32_t nb, d;
+    if (!st || !m->natSaved || AT(int32_t, st, S_HP_MAX) <= 0) return;
+    nb = hps_rebase(AT(int32_t, st, S_HP_MAX), m->natExtra);
+    d = nb - AT(int32_t, st, S_BASE_HP);
+    if (!d) return;
+    AT(int32_t, st, S_BASE_HP) = nb;
+    hps_note(m->actor, d);
+}
+
 static void trk_drop(int id, int sendEvent)
 {
     Trk *t = &s_trk[id];
@@ -1367,6 +1502,7 @@ static void trk_begin(int id, uint8_t *a, int s, uint8_t gen)
     t->hp = hp_of(a);
     t->x = AT(int32_t, a, A_X);
     t->y = AT(int32_t, a, A_Y);
+    hps_note(a, 0);   /* hpscale: tracked on this visit, never scaled again */
     if (is_boss_id(id)) {
         t->boss = 1;
         t->slot = -1;
@@ -1385,6 +1521,7 @@ static void trk_tick(int id)
         if (!t->gone && !t->boss && slot_actor(gate_mng(), t->slot) == t->actor) t->hp = hp_of(t->actor);
         send_event(id, t, t->hp <= 0 ? ME_KILL : ME_DESPAWN);
         t->killSent = 1;
+        hps_forget(t->actor);   /* dying or freed (the address may be reused by a new monster) */
         return;
     }
     t->hp = hp_of(t->actor);
@@ -1481,11 +1618,14 @@ static void trk_update(void)
         n = boss_scan(bosses, 8);
         for (i = 0; i < n; i++) {
             int id;
+            int fresh;
             if (trk_any_of(bosses[i]) >= 0 || hp_of(bosses[i]) <= 0) continue;
             for (id = MON_BOSS_ID0; id < MON_IDS && s_trk[id].actor; id++) {}
             if (id == MON_IDS) break;
+            fresh = hps_find(bosses[i]) < 0;
             trk_begin(id, bosses[i], -1, 0);
             if (!s_trk[id].gone) mp_log("monsters: boss char %u tracked as id %d", s_trk[id].chr, id);
+            hps_scale(id, fresh);
         }
     }
     /* new actors: gates, and kill-list monsters that a live gate spawned (all of them, see above) */
@@ -1496,7 +1636,11 @@ static void trk_update(void)
         if (!a || trk_any_of(a) >= 0 || mir_by_actor(a)) continue;
         /* monspawn.c: a scene-spawned (event) monster it put into the kill list is shared too */
         if (actor_gone(a) || !share_filter(a) || (s < 10 && !all && !gate_member(gm, a) && !monspawn_track(a))) continue;
-        if ((id = trk_alloc(s)) >= 0) trk_begin(id, a, s, 0);
+        if ((id = trk_alloc(s)) >= 0) {
+            int fresh = hps_find(a) < 0;
+            trk_begin(id, a, s, 0);
+            hps_scale(id, fresh);
+        }
     }
     for (i = 0; i < MON_IDS; i++) trk_tick(i);
 }
@@ -2322,6 +2466,7 @@ static void __fastcall mir_destroy(void *actor, void *arg)
     /* an entry reclaimed by mir_free (or lost) falls back to the default actor destroy */
     DestroyFn orig = (m && m->origDestroy) ? m->origDestroy : (DestroyFn)RF4(MON_RVA_Actor_DestroyAndFreeResources);
     puppet_shadow_forget(actor);   /* the shadow list is not emptied while the pool is paused (puppet.h) */
+    hps_forget((uint8_t *)actor);  /* hpscale: freed (the address may be reused) */
     if (m) {
         int i;
         uint8_t *gm = gate_mng();
@@ -2364,6 +2509,11 @@ static void mir_save_orig(Mir *m)
     m->had40 = (AT(uint32_t, m->actor, A_CONTROL) & 0x40) != 0;
     if (v) { m->bodyCh = AT(uint8_t, v, HV_CHANNEL); m->bodyMask = AT(uint8_t, v, HV_TESTMASK); m->bodyCb = AT(void *, v, HV_CB_ATTACKER); }
     m->origSaved = 1;
+    {   /* hpscale: +8 - +0x1A4 = the HP bonuses Actor_RecomputeStats adds (hp_rebase); a mirror is never scaled */
+        uint8_t *st = AT(uint8_t *, m->actor, A_STATS);
+        if (st) { m->natExtra = AT(int32_t, st, S_HP_MAX) - AT(int32_t, st, S_BASE_HP); m->natSaved = 1; }
+        hps_note(m->actor, 0);
+    }
 }
 
 static void install_hooks(Mir *m)
@@ -3512,6 +3662,7 @@ static void promote_restore(Mir *m, uint8_t *leader)
     if (!m->bound) AT(uint32_t, task, T_FLAGS) = (AT(uint32_t, task, T_FLAGS) & ~0x5000000u) | 0x2000000u;
     for (i = 0; i < m->nkeep; i++) ((ReleaseFn)RF4(MON_RVA_nsFileArchive_Release))(m->keep[i], 0);
     m->nkeep = 0;
+    hp_rebase(m);   /* hpscale: its own recomputes keep the streamed max HP */
 }
 
 /* the Gen archive of this room, as Encounter_TickMonsterSpawnSlots computes it; 0 = none */
@@ -3576,7 +3727,12 @@ static uint8_t *gate_create(const MonGate *g, int slot, int32_t dx)
     if (st && g->level > AT(uint16_t, st, S_LEVEL))
         ((LevelFn)RF4(MON_RVA_Actor_AdvanceLevelByDays))(a, (uint32_t)(g->level - AT(uint16_t, st, S_LEVEL)));
     if (st) {
-        if (g->hp_max > 0) AT(int32_t, st, S_HP_MAX) = g->hp_max;
+        if (g->hp_max > 0) {   /* hpscale: and the base that keeps it through Actor_RecomputeStats */
+            int32_t extra = AT(int32_t, st, S_HP_MAX) - AT(int32_t, st, S_BASE_HP), nb = hps_rebase(g->hp_max, extra);
+            hps_note(a, nb - AT(int32_t, st, S_BASE_HP));
+            AT(int32_t, st, S_BASE_HP) = nb;
+            AT(int32_t, st, S_HP_MAX) = g->hp_max;
+        }
         AT(int32_t, st, S_HP) = g->hp > 0 ? g->hp : 1;
     }
     AT(int32_t, a, A_X) = ((int32_t)g->x << 12) + dx;
@@ -4000,6 +4156,7 @@ static void finish_tames(void)
         a = m->actor;
         promote_restore(m, a);
         memset(m, 0, sizeof *m);
+        hps_unscale(a, "tamed");   /* hpscale: the stream's scaled HP is the authority's, not a companion's */
         ((StashFn)RF4(MON_RVA_MonsterTame_Stash))(a, (uint16_t)s_tameOk[i].roll);
         mp_log("monsters: tamed id %d: finishing it here", s_tameOk[i].id);
     }
@@ -5171,6 +5328,7 @@ void monsters_tick(void)
         if (s_role == ROLE_AUTH && s_room && !s_echo) send_presence_room(s_room, s_place, 0);
         mir_remove_all(room != s_room ? "room changed" : "maze cell changed");
         trk_clear_all(0);
+        hps_clear();
         memset(s_deadGen, 0, sizeof s_deadGen);
         memset(s_gateRec, 0, sizeof s_gateRec);
         s_streamFrom = -1;
@@ -5210,6 +5368,8 @@ void monsters_tick(void)
     if (fok && s_role == ROLE_MIRROR && maze_room(room)) maze_cell_sync();
     if (fok && (s_role == ROLE_MIRROR || s_echo)) { fx_tick(); num_tick(); } else s_fxN = s_numN = 0;
     if (fok) tame_reaction_tick();
+    hps_options_tick();
+    if (fok) hps_party_tick();   /* hpscale: a scaled monster tamed here gets its own HP back */
     if (s_role == ROLE_AUTH && s_settle >= SETTLE_TICKS) { rearm_spawner(); s_spawned = 1; }
 
     /* presence: every PRESENCE_EVERY ticks and on a change (also while paused or fading: the others
@@ -5304,6 +5464,7 @@ void monsters_world_unloading(void)
     s_bossKilledN = s_bossDefeatedN = 0; s_bossDone = 0;
     s_inHitN = s_inAtkN = s_outN = s_inTameN = s_tameOkN = s_inItemN = 0;
     s_fxN = s_numN = 0;
+    hps_clear();
     tame_reaction_reset();
     monspawn_world_unloading();   /* v11: the event-actor copies go with the world */
 }

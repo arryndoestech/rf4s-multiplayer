@@ -12,6 +12,8 @@
 #include <stdlib.h>
 #include "options.h"
 #include "uilayout.h"
+#include "proto.h"
+#include "hpscale.h"
 
 typedef struct { const char *key, *label; int session, def; } OptDesc;
 
@@ -29,6 +31,8 @@ static const OptDesc s_desc[OPT_COUNT] = {
     { "show_status",      "Show connection status (lower left)",      0, 1 },
     { "solid_players",    "Players are solid (no walking through each other)", 1, 1 },
     { "throw_items",      "Thrown items reach other players (food, medicine)", 1, 1 },
+    /* hpscale: monster / boss HP scaling with the player count (the factors: s_vdesc below) */
+    { "hp_scale",         "Monsters and bosses get more HP with more players", 1, 0 },
 };
 
 static volatile LONG s_val[OPT_COUNT];
@@ -40,6 +44,7 @@ static volatile LONG s_ui[UI_COUNT];   /* [ui] sizes in percent */
 static const char *const s_uiKey[UI_COUNT] = { "menu_size", "hud_size" };
 
 static void load_positions(void);
+static void load_values(void);
 
 static int ui_clamp(int v) { return v < 50 ? 50 : v > 250 ? 250 : v; }
 
@@ -57,6 +62,7 @@ void options_load(const char *ini, int isGuest)
     for (i = 0; i < UI_COUNT; i++) s_ui[i] = ui_clamp(GetPrivateProfileIntA("ui", s_uiKey[i], 100, s_ini));
     if (GetEnvironmentVariableA("RF4MP_MODEL", env, sizeof env)) s_model = atoi(env);
     load_positions();
+    load_values();
     InterlockedIncrement(&s_version);
 }
 
@@ -164,6 +170,79 @@ void options_apply_session_bits(uint32_t b)
 }
 
 const char *options_label(int id) { return id >= 0 && id < OPT_COUNT ? s_desc[id].label : "?"; }
+
+/* ---------------------------------------------------------------- session values (hpscale)
+ * Numbers the host decides, like the session options: [options] key in its rf4mp.ini, sent after the
+ * bits of M_OPTIONS (MsgOptionsEx), defaults on a guest until the host's arrive, never stored there. */
+typedef struct { const char *key, *label; int def; } OptValDesc;
+static const OptValDesc s_vdesc[OPTV_COUNT] = {
+    { "hp_scale_monsters", "Monsters: extra HP per extra player", HPS_PCT_DEF },
+    { "hp_scale_bosses",   "Bosses: extra HP per extra player",   HPS_PCT_DEF },
+};
+static volatile LONG s_vval[OPTV_COUNT];
+
+static int value_clamp(int id, int v) { (void)id; return hps_pct_clamp(v); }
+
+static void load_values(void)
+{
+    int i;
+    for (i = 0; i < OPTV_COUNT; i++)
+        s_vval[i] = s_isGuest ? s_vdesc[i].def : value_clamp(i, GetPrivateProfileIntA("options", s_vdesc[i].key, s_vdesc[i].def, s_ini));
+}
+
+int options_value(int id) { return id >= 0 && id < OPTV_COUNT ? (int)s_vval[id] : 0; }
+const char *options_value_label(int id) { return id >= 0 && id < OPTV_COUNT ? s_vdesc[id].label : "?"; }
+
+void options_set_value(int id, int v)
+{
+    char b[16];
+    if (id < 0 || id >= OPTV_COUNT) return;
+    v = value_clamp(id, v);
+    if (s_vval[id] == v) return;
+    s_vval[id] = v;
+    if (!s_isGuest) {   /* a guest never stores the host's choices */
+        snprintf(b, sizeof b, "%d", v);
+        WritePrivateProfileStringA("options", s_vdesc[id].key, b, s_ini);
+    }
+    InterlockedIncrement(&s_version);
+}
+
+int options_session_msg(void *buf, int cap)
+{
+    MsgOptionsEx m;
+    int i, n = OPTV_COUNT < OPTV_WIRE_MAX ? OPTV_COUNT : OPTV_WIRE_MAX;
+    int len = (int)(sizeof m - sizeof m.vals) + 2 * n;
+    if (!buf || cap < len) return 0;
+    memset(&m, 0, sizeof m);
+    m.type = M_OPTIONS;
+    m.bits = options_session_bits();
+    m.nvals = (uint8_t)n;
+    for (i = 0; i < n; i++) m.vals[i] = (uint16_t)s_vval[i];
+    memcpy(buf, &m, len);
+    return len;
+}
+
+void options_apply_session_msg(const void *msg, int len)
+{
+    MsgOptionsEx m;
+    int i, n;
+    if (!msg || len < (int)sizeof(MsgOptions)) return;
+    memset(&m, 0, sizeof m);
+    memcpy(&m, msg, len < (int)sizeof m ? len : (int)sizeof m);
+    options_apply_session_bits(m.bits);
+    n = len >= (int)(sizeof m - sizeof m.vals) ? m.nvals : 0;
+    if (n > OPTV_WIRE_MAX) n = OPTV_WIRE_MAX;
+    for (i = 0; i < n && i < OPTV_COUNT && (int)(sizeof m - sizeof m.vals) + 2 * (i + 1) <= len; i++)
+        options_set_value(i, m.vals[i]);
+}
+
+uint32_t options_session_sig(void)
+{
+    uint32_t h = options_session_bits() * 2654435761u;
+    int i;
+    for (i = 0; i < OPTV_COUNT; i++) h = (h ^ (uint32_t)s_vval[i]) * 16777619u;
+    return h;
+}
 
 /* Options that are no longer offered and stay at their default: "show the other players on my map" is
  * always on (the user, 2026-10-21: switched off, the other players vanished and it looked like a bug). */

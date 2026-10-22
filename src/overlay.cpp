@@ -33,6 +33,7 @@
 
 extern "C" {
 #include "options.h"
+#include "hpscale.h"   /* hpscale: HPS_PCT_MAX */
 #include "emotes.h"
 #include "chat.h"
 #include "overlay.h"
@@ -371,6 +372,29 @@ static void draw_character_combo(void)
 
 /* "UI" tab: this PC's menu and HUD sizes. A size is applied when the slider is let go (the menu
  * size rebuilds the font), and kept in rf4mp.ini [ui]. */
+/* hpscale: the two factors of "Monsters and bosses get more HP with more players" (OPT_HP_SCALE), under
+ * its checkbox while it is on; the host sets them (applied when a slider is let go), a guest sees them */
+static void draw_hp_scale(int guest)
+{
+    static int edit[OPTV_COUNT], editing = -1;
+    int i;
+    if (!options_get(OPT_HP_SCALE)) return;
+    ImGui::Indent();
+    for (i = 0; i < OPTV_COUNT; i++) {
+        if (editing != i) edit[i] = options_value(i);
+        ImGui::BeginDisabled(guest != 0);
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
+        ImGui::SliderInt(options_value_label(i), &edit[i], 0, HPS_PCT_MAX, "+%d%%", ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::IsItemActivated()) editing = i;
+        if (ImGui::IsItemDeactivated()) { options_set_value(i, edit[i]); editing = -1; }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Max HP added for each player beyond the first (steps of 10%%). Applies to monsters that appear\n"
+                              "from now on; companions and barn monsters are never scaled.");
+    }
+    ImGui::Unindent();
+}
+
 static void draw_ui_tab(void)
 {
     static const char *const label[UI_COUNT] = { "Menu size", "HUD text size" };
@@ -565,6 +589,7 @@ static void draw_panel(void)
         ImGui::BeginDisabled(guest != 0);
         if (ImGui::Checkbox(options_label(i), &v)) options_set(i, v);
         ImGui::EndDisabled();
+        if (i == OPT_HP_SCALE) draw_hp_scale(guest);   /* hpscale: its factors */
     }
     ImGui::EndTabItem();
     }

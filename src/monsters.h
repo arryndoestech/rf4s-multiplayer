@@ -427,3 +427,4 @@ int  mp_map_others(void);       /* number of OTHER players in the field on this 
 int  mp_player_index(void);     /* this PC's player index (0 = host) */
 int  mp_world_ready(void);      /* a save is loaded and the first arrival finished (mp.c world_ready()) */
 void mp_monster_send(int reliable, const void *msg, int len);   /* to every other player on this map */
+int  mp_player_room(int i);     /* hpscale: the room player i is in, -1 when not in the world (counts the session's players) */
