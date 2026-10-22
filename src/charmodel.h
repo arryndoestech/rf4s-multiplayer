@@ -32,6 +32,18 @@ void charmodel_capture_anim(PuppetState *o);
 int  charmodel_is_model_file(uint32_t file_index);   /* path ends in .bfres */
 int  charmodel_is_clip_file(uint32_t file_index);    /* path ends in .bfskl */
 
+/* The main character, Lest or Frey (DESIGN.md section 6 "Frey or Lest"): control flag +0x238 bit 0x8000000 of
+ * this PC's own player. A guest in the host's world plays its own choice, rf4mp.ini [mp] gender=lest|frey
+ * (RF4MP_GENDER overrides; empty = its record's, a new character the host's); the host's and every own save's
+ * player keep their gender. */
+int  charmodel_gender_now(void);              /* this PC's player: 0 Lest, 1 Frey, -1 none (written by the tick) */
+int  charmodel_gender_pref(void);             /* the choice: 0 Lest, 1 Frey, -1 none */
+int  charmodel_gender_live(void);             /* 1: a guest in the host's world, a choice switches now */
+void charmodel_set_gender(int frey);          /* panel (any thread): stores the choice; the tick switches when it is live */
+int  charmodel_gender_target(void *actor, int record);   /* mp.c: the gender a character gets (record = is_frey, -1 new) */
+int  charmodel_switch_gender(void *actor, int frey);     /* mp.c (game thread): the game's own switch; 0 = unavailable */
+int  charmodel_hidden(int i);                 /* panel: list entry i is not offered now (a main character's own body) */
+
 /* mp.c glue */
 void charmodel_suspend(void);                 /* back to the save's character now (apply_self runs next) */
 void charmodel_resume(void);                  /* re-apply the choice on the next frame */
