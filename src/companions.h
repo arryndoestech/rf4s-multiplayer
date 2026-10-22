@@ -149,6 +149,34 @@ typedef char comp_msg_size_check[(sizeof(MsgCompanions) == 512) ? 1 : -1];
 #define COMP_MSG_HDR 8
 #define COMP_MSG_LEN(count) (COMP_MSG_HDR + (count) * (int)sizeof(CompState) + (int)sizeof(PlayerFxBlock))
 
+/* Healing other players (partyheal, DESIGN.md section 7 "Healing other players"): the caster's PC sends one
+ * PartyHeal to each other player its Cure / Cure All / Medi* reached (M_PVP_HEAL, reliable, caster -> host ->
+ * target); the target's PC applies it to its own player and party companions. */
+#define PHEAL_VER     1
+#define PHT_PLAYER    0x01    /* PartyHeal.targets: the target's player (g_playerActor[0]) */
+#define PHT_PARTY1    0x02    /* its g_playerActor[1] (CSLOT_PARTY1), char id in comp_char[0] */
+#define PHT_PARTY2    0x04    /* its g_playerActor[2] (CSLOT_PARTY2), char id in comp_char[1] */
+#pragma pack(push, 1)
+typedef struct {
+    uint8_t  version;       /* PHEAL_VER */
+    uint8_t  targets;       /* PHT_* */
+    uint16_t kind;          /* effect kind: 46 Cure, 47 Cure All, 50..52 Medi Poison / Paralysis / Seal */
+    int16_t  level;         /* g_currentEffectLevel (+0xE956A8) of the cast (the Medi spells cure more from 4 and 9) */
+    uint16_t room;          /* caster's g_currentRoomId: applied only on the same room */
+    uint16_t serial;        /* caster's heal counter (+1 per cast that reaches another player) */
+    uint16_t comp_char[2];  /* char ids (actor +0x08) of the reached party companions as the caster saw them */
+    int32_t  amount;        /* Actor_DecrementHP argument for each target (negative = heal; 0 = no HP change) */
+    int32_t  pct_q12;       /* nonzero: a share of each target's hp_max instead (spellfx.h sfx_heal_share) */
+    uint8_t  reserved[2];
+} PartyHeal;                /* 24 bytes */
+typedef struct { uint8_t type, from, to; PartyHeal h; } MsgPartyHeal;   /* M_PVP_HEAL (proto.h) */
+#pragma pack(pop)
+typedef char comp_heal_size_check[(sizeof(PartyHeal) == 24 && sizeof(MsgPartyHeal) == 27) ? 1 : -1];
+/* Caster: the next heal for another player; out->to = its puppet slot (1..3), type / from left to mp.c. 1 = got one. */
+int  companions_take_heal(MsgPartyHeal *out);
+/* Target: a heal from puppet slot `from` (queued; applied in companions_tick when still on that room, alive, new). */
+void companions_apply_heal(int from, const PartyHeal *h);
+
 /* Once, after puppet_install(). Verifies code bytes; 0 = companion puppets disabled. */
 int  companions_install(void);
 /* Sender: fill *m for this PC (type/from left to mp.c). Returns the byte length to send (header +

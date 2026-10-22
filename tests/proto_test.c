@@ -47,6 +47,7 @@ int main(void)
         { M_PEERLEFT, "M_PEERLEFT" },
         { M_FLIGHT, "M_FLIGHT" },
         { M_SYNCCHK, "M_SYNCCHK" },
+        { M_PVP_HEAL, "M_PVP_HEAL" },
     };
     int n = (int)(sizeof ids / sizeof ids[0]), i, j;
 

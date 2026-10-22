@@ -43,6 +43,7 @@ typedef struct { uint8_t type, from, to; PvpHit h; } MsgPvpHit;             /* a
 typedef struct { uint8_t type, from, to; PvpResult r; } MsgPvpResult;       /* victim -> attacker */
 #define M_PVP_NUMBERS 35   /* both, reliable: MsgPvpNumbers, to everyone (the host relays a guest's) */
 typedef struct { uint8_t type, from; PvpNumbers n; } MsgPvpNumbers;
+#define M_PVP_HEAL 63      /* caster -> target (the host relays), reliable: MsgPartyHeal (companions.h), partyheal */
 typedef struct { uint8_t type, from; char name[24]; } MsgName;                /* reliable, UTF-8 */
 typedef struct { uint8_t type, from; uint16_t room; int32_t hp, hp_max, rp, rp_max;
                  uint8_t in_field, reserved[3]; } MsgVitals;                  /* unreliable, every 30 frames */

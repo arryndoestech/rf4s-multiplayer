@@ -46,6 +46,10 @@
  * the cast, at the cast's position and facings with the sender's RNG, visual only (companions_pair_filter
  * covers the puppet body's subtree too; the healing spells are rebuilt from their caster-side visuals).
  * The pure rules are in spellfx.h.
+ * Healing other players (partyheal): when this PC's player or a party companion casts Cure, Cure All or a Medi
+ * spell, every other player (and its party companions) whose puppet the spell reaches here gets one PartyHeal
+ * (the HP change computed with the game's own formula for a party member, the kind and level); that player's
+ * PC applies it to its own actors with the game's dispatch slot and Actor_DecrementHP (heal_send / heal_run).
  * companions_install() checks the first bytes of every function used. */
 #include <windows.h>
 #include <string.h>
@@ -57,6 +61,7 @@
 #include "companions.h"
 #include "charmodel.h"
 #include "spellfx.h"
+#include "pvp.h"
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs */
 #define CMP_RVA_g_playerActor            0xE15078  /* Actor_t*[3]: 0 player, 1..2 companions (index 2 = g_companion2Actor) */
@@ -114,8 +119,16 @@
 #define CMP_RVA_Action_TriggerAttacker              0xB55B0   /* (parent task, action id, payload[112]) */
 #define CMP_RVA_Kind0Handler                        0xED750   /* g_effectKindSpawnTable[0]: Effect_Sfx1002255_TriggerDisp0 (table check) */
 #define CMP_RVA_Kind46Handler                       0xF0A40   /* [46]: Combat_BroadcastAlertNearbyHostilesAndCompanions (Cure) */
+#define CMP_RVA_Kind47Handler                       0xF0D80   /* [47]: Combat_BroadcastAlertToAllHostilesAndCompanions (Cure All) */
 #define CMP_RVA_Kind50Handler                       0xF1240   /* [50]: Combat_BroadcastAlertActionFToAllHostilesAndPerCompanionSfx (Medi*) */
 /* v4: boss companions (char 200..253): the two global side effects of Actor_SpawnByCharId's boss branch, undone */
+/* partyheal: healing other players (spellfx.h "healing other players") */
+#define CMP_RVA_nsFileArchive_GetData               0x241D70  /* (index) -> the loaded file's data, NULL while it streams */
+#define CMP_ARC_rf3ParamMagic                       14817     /* 0x39E1, read by EffectTask_BindDescriptorAndApply +0xED5D9 */
+#define CMP_RVA_g_effectLevelDamageTable            0x4BB7B0  /* i16[11], indexed by g_currentEffectLevel (+0xED6DE) */
+#define CMP_RVA_Actor_DecrementHP                   0xB1C60   /* (actor, amount): negative heals, clamped to hp_max */
+#define CMP_RVA_DamageNumber_SpawnWithStyle         0xB5790   /* (actor, value, x, y, crit): value < 0 = heal style 2 */
+#define CMP_RVA_Player_DeathTickCallback            0x17A440  /* a fainted player's task tick: a target in it gets no heal */
 #define CMP_RVA_g_currentBossState                  0xE95CF0  /* -> the maze's "dung" work: +200 = boss BGM id playing (0 = none) */
 #define CMP_RVA_g_currentPlayerTaskForCamera        0xE12D68  /* Task_t*: work +40 / +48 = the kill aggregate's attacker slots */
 #define CMP_RVA_BossBgmTest                         0x15B63A  /* in it: test rdx,rdx; jz; cmp [rdx+0C8h], r12d (r12d = 0); jnz = no switch */
@@ -161,6 +174,9 @@ static const uint8_t s_pvpPairPatch[7] = {0x48,0x8B,0xCB,0x48,0x8B,0xD7,0xE8};  
 static const uint8_t s_sigOp42[13]    = {0x48,0x89,0x5C,0x24,0x10,0x57,0x48,0x81,0xEC,0xA0,0x00,0x00,0x00};  /* AnimEvent_Op42 */
 static const uint8_t s_sigDispatch[12] = {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48}; /* MagicEffect_TriggerByDispatchIndex */
 static const uint8_t s_sigTrigger[10] = {0x48,0x89,0x6C,0x24,0x10,0x48,0x89,0x74,0x24,0x20};           /* Action_TriggerAttacker */
+static const uint8_t s_sigGetData[13] = {0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x20,0x48,0x8B,0x1D}; /* nsFileArchive_GetData */
+static const uint8_t s_sigDecHp[10]   = {0x48,0x8B,0x81,0x30,0x01,0x00,0x00,0x48,0x85,0xC0};           /* Actor_DecrementHP */
+static const uint8_t s_sigNumStyle[10] = {0x48,0x83,0xEC,0x48,0x45,0x33,0xD2,0x4C,0x8B,0xD9};          /* DamageNumber_SpawnWithStyle */
 /* v4, boss companions: a mismatch keeps bosses out */
 static const uint8_t s_sigBossBgm[16] = {0x48,0x85,0xD2,0x0F,0x84,0xDA,0x00,0x00,0x00,0x44,0x39,0xA2,0xC8,0x00,0x00,0x00};
 static const uint8_t s_sigBossAggr[26] = {0xF7,0x47,0x10,0x00,0x08,0x00,0x00,0x74,0x11,0x81,0x7F,0x08,0xED,0x00,0x00,0x00,0x74,0x08,
@@ -199,6 +215,10 @@ static const uint8_t s_sigBossAggr[26] = {0xF7,0x47,0x10,0x00,0x08,0x00,0x00,0x7
 #define A_HELD         0x108      /* rider: the mount */
 #define T_PARENT       0x58       /* Task_t: parent task */
 #define A_STATS        0x130      /* stats +0 = HP (i32) */
+#define A_SKILLS       0x138      /* SkillSlot_t[] (8 bytes each, +0 level): the healing formula reads [12] */
+#define S_HP_MAX       0x08       /* stats +8 hp_max (u32) */
+#define S_INT          0x14       /* stats +0x14 int_base */
+#define S_MAT          0x24       /* stats +0x24 mat_total */
 #define A_INNER        0x1A8      /* players: ActorInner_t* (+1832 u16 action flags) */
 #define I_ACTION_WORD  1832       /* the light spells' slots 1 / 2 OR 0x800 into a player caster's (put back on a puppet) */
 #define A_EMOTE        0x140      /* u32 +320: speech-bubble icon (Actor_ShowEmote); stays set after a one-shot bubble ends */
@@ -271,6 +291,9 @@ typedef void  (__fastcall *EffectFn)(void *task, uint16_t kind, int16_t level);
 typedef void  (__fastcall *KindFn)(void *task, void *actor);                  /* g_effectKindSpawnTable entry */
 typedef int64_t (__fastcall *DispatchFn)(void *task, uint16_t slot, void *payload);
 typedef int64_t (__fastcall *TriggerFn)(void *task, uint16_t id, void *payload);
+typedef uint8_t *(__fastcall *GetDataFn)(int index);
+typedef void  (__fastcall *DecHpFn)(void *actor, int amount);
+typedef void  (__fastcall *NumStyleFn)(void *actor, int value, int x, int y, int16_t crit);
 
 /* ---------------------------------------------------------------- tuning */
 #define RING           16         /* messages kept per peer */
@@ -297,6 +320,7 @@ typedef int64_t (__fastcall *TriggerFn)(void *task, uint16_t id, void *payload);
 #define EMOTE_MAX      28         /* ActionConstructor_EmotionIcon (+0xC6920) handles icons 1..0x1C */
 #define PFXQ           12         /* v5: queued player effects per peer */
 #define PFX_LOGS       24         /* v5: casts logged per session (both ends) */
+#define HEALQ          8          /* partyheal: heals waiting to be sent / applied */
 
 typedef struct {
     uint8_t  *actor;              /* NULL = free entry */
@@ -349,6 +373,9 @@ typedef struct {
     uint8_t  pfxSeq;              /* PlayerFxBlock.seq last queued */
     int      pfxN;
     struct { PlayerFx f; uint32_t at; } pfxQ[PFXQ];   /* oldest first; at = s_tick when queued */
+    /* partyheal: the heals this player's casts sent to this PC (spellfx.h sfx_heal_new) */
+    int      healInit;
+    uint16_t healLast;
 } Peer;
 
 /* a barn actor suspended while another player has its monster out */
@@ -390,6 +417,13 @@ static int      s_okPfx;                /* v5: receiver casts player effects on 
 static uint8_t  s_pfxSeq;               /* sender: the player's effects seen (mod 256) */
 static PlayerFx s_pfxRec[PFX_MAX];      /* sender: the newest ones, newest first (op 0 = none) */
 static int      s_pfxLogTx, s_pfxLogRx;
+static int      s_okHeal;               /* partyheal: heals are sent and applied (functions as expected, s_okPfx) */
+static uint16_t s_healSerial;           /* sender: heals sent (each cast that reached another player) */
+static MsgPartyHeal s_healOut[HEALQ];   /* sender: to send (oldest first) */
+static int      s_healOutN;
+static struct { int from; PartyHeal h; } s_healIn[HEALQ];   /* target: to apply in companions_tick */
+static int      s_healInN;
+static int      s_healLogTx, s_healLogRx, s_healNoData;
 
 static uint8_t **party(void)  { return (uint8_t **)RF4(CMP_RVA_g_playerActor); }
 static uint32_t gsf(void)     { return RF4V(uint32_t, CMP_RVA_g_globalGameStateFlags); }
@@ -991,6 +1025,8 @@ static void pfx_push(uint8_t op, uint16_t id, int16_t level, const uint8_t *a, u
     (void)a;
 }
 
+static void heal_send(uint8_t *caster, uint16_t k, int16_t level);
+
 static int64_t __fastcall op43_hook(void *animTask)
 {
     uint8_t *t = (uint8_t *)animTask, *a = NULL, *op = NULL;
@@ -1024,6 +1060,8 @@ static int64_t __fastcall op43_hook(void *animTask)
             f.level = RF4V(int16_t, CMP_RVA_g_currentEffectLevel);
             if (slot >= 0) fx_push(slot, &f);
             else pfx_push(PFX_OP_EFFECT, k, f.level, a, f.face9c, f.face9e, f.rng, pos);
+            /* partyheal: Cure / Cure All / Medi* of this player or a party companion reach the other players too */
+            if (sfx_heal_reach(k)) __try { heal_send(a, k, f.level); } __except (EXCEPTION_EXECUTE_HANDLER) {}
         }
     }
     return r;
@@ -1084,6 +1122,195 @@ static void pfx_party(int peer, uint8_t *a, const SfxParty *P)
         if (P->soundEach) ((SfxFn)RF4(CMP_RVA_Sfx_PlayAtWorldPos))(P->sound, AT(int32_t, c, A_X), AT(int32_t, c, A_Y), 1.0f);
         if (P->srcAt40) AT(uint8_t *, pl, 40) = a;
         dispatch_quiet(c, P->slot, pl);
+    }
+}
+
+/* ---------------------------------------------------------------- healing other players (partyheal)
+ * The game's healing spells act on g_playerActor only (spellfx.h "healing other players"), so another player is
+ * never healed or cured by them. Caster: right after the cast (op43_hook, g_currentEffectKind / Level still those
+ * of the cast) heal_send applies the spell's own reach to every other player's puppet and to the puppets of its
+ * party companions here, computes the HP change the game gives a party member (sfx_heal_amount: the row of the
+ * kind in rf3ParamMagic, the caster's INT and skill 12 or MAT, g_effectLevelDamageTable), draws on each reached
+ * puppet what the game draws on a party member (the sound for Medi*, slot 14 / 15 with the stats hidden: bursts
+ * only, nothing changes here) and queues one PartyHeal per player (mp.c: M_PVP_HEAL, reliable, through the
+ * host). Target: heal_run applies it once (serial), only in the field on the caster's room with no scene here,
+ * to each reached actor of its own party that is not fainted (task tick Player_DeathTickCallback: the party loops
+ * test only the caster for it, the receiver keeps a fainted player out; a KO'd companion at HP 0 is healed as by
+ * the game, it has no such tick): the sound for Medi*, the kind's slot with the stats hidden
+ * (slot 14's bursts; slot 15's MagicCureTask_Tick +0x103230 then clears the conditions after 60 frames by kind
+ * and level, as on a party member), and for Cure / Cure All Actor_DecrementHP(actor, amount) and
+ * DamageNumber_SpawnWithStyle (+0xB5790) as the contact branch of EffectTask_BindDescriptorAndApply does
+ * (+0xED6EC..+0xED72C). The number over this PC's player is recorded by pvp.c for everyone (M_PVP_NUMBERS),
+ * the new HP and conditions reach them through M_VITALS. Friendly fire plays no part. */
+
+/* a target whose task ticks Player_DeathTickCallback (a fainted player, warping home) is not healed */
+static int heal_target_ok(uint8_t *t)
+{
+    uint8_t *task;
+    if (!t || task_killed(t) || !(task = AT(uint8_t *, t, A_TASK)) || !AT(uint8_t *, t, A_STATS)) return 0;
+    return AT(void *, task, T_TICK) != RF4(CMP_RVA_Player_DeathTickCallback);
+}
+
+/* the visual the kind handler gives a party member, on `t` (a puppet on the caster's PC, or the target's own
+ * actor): the sound again at it for Medi*, then the slot with t's stats hidden (dispatch_quiet). The cast's
+ * g_currentEffectKind / Level must be set (MagicEffect_TriggerByDispatchIndex stores the kind at the task's
+ * +8, the Medi task reads it and the level +580 when it cures). */
+static void heal_visual(uint8_t *t, const SfxParty *P, uint8_t *caster)
+{
+    uint8_t pl[112];
+    memset(pl, 0, sizeof pl);
+    memcpy(pl, t + A_X, 8);
+    memcpy(pl + 8, t + A_DEPTH, 4);
+    AT(int32_t, pl, 24) = P->w24;
+    if (P->srcAt40) AT(uint8_t *, pl, 40) = caster;
+    if (P->soundEach) ((SfxFn)RF4(CMP_RVA_Sfx_PlayAtWorldPos))(P->sound, AT(int32_t, t, A_X), AT(int32_t, t, A_Y), 1.0f);
+    dispatch_quiet(t, P->slot, pl);
+}
+
+/* caster: the cast of kind k (level) by `caster` (this PC's player or a party companion) */
+static void heal_send(uint8_t *caster, uint16_t k, int16_t level)
+{
+    int reach = sfx_heal_reach(k), how, peer, j;
+    SfxParty P;
+    SfxMagicRow row;
+    SfxCaster c;
+    int16_t tbl[11];
+    int32_t amount = 0, pct = 0;
+    uint8_t *data, *st, *sk;
+    if (!s_okHeal || !reach || !sfx_party_kind(k, &P) || !caster || !(st = AT(uint8_t *, caster, A_STATS))) return;
+    for (peer = 1; peer <= PUPPET_MAX_PEERS && !puppet_actor(peer); peer++) {}
+    if (peer > PUPPET_MAX_PEERS) return;   /* nobody else here */
+    if (!(data = ((GetDataFn)RF4(CMP_RVA_nsFileArchive_GetData))(CMP_ARC_rf3ParamMagic))) {
+        if (!s_healNoData++) mp_log("companions: rf3ParamMagic not loaded; a heal for the other players is skipped");
+        return;
+    }
+    data += 28 + 148 * (uint32_t)k;
+    row.base = AT(int32_t, data, 32);
+    row.pct = AT(int32_t, data, 36);
+    row.scale = AT(int32_t, data, 40);
+    sk = AT(uint8_t *, caster, A_SKILLS);
+    c.player = (AT(uint32_t, caster, A_STATUS) & SF_PLAYER) != 0;
+    c.skills = sk != NULL;
+    c.skill12 = sk ? AT(uint16_t, sk, 12 * 8) : 0;
+    c.intel = AT(int32_t, st, S_INT);
+    c.mat = AT(int32_t, st, S_MAT);
+    memcpy(tbl, RF4(CMP_RVA_g_effectLevelDamageTable), sizeof tbl);
+    how = sfx_heal_amount(k, &row, &c, (uint16_t)level, tbl, &amount, &pct);
+    for (peer = 1; peer <= PUPPET_MAX_PEERS; peer++) {
+        uint8_t *body = (uint8_t *)puppet_actor(peer);
+        int fl = puppet_flags(peer);
+        MsgPartyHeal m;
+        if (!body || fl < 0 || !(fl & PST_IN_FIELD) || (fl & (PST_BUSY | PST_HIDDEN))) continue;
+        memset(&m, 0, sizeof m);
+        if (sfx_heal_in_reach(reach, AT(int32_t, caster, A_X) - AT(int32_t, body, A_X), AT(int32_t, caster, A_Y) - AT(int32_t, body, A_Y))) {
+            m.h.targets |= PHT_PLAYER;
+            heal_visual(body, &P, caster);
+        }
+        for (j = CSLOT_PARTY1; j <= CSLOT_PARTY2; j++) {
+            uint8_t *cp = (uint8_t *)companions_actor(peer, j);
+            const Act *e = cp ? act_of(cp) : NULL;
+            if (!cp || !e || e->hide) continue;
+            if (!sfx_heal_in_reach(reach, AT(int32_t, caster, A_X) - AT(int32_t, cp, A_X), AT(int32_t, caster, A_Y) - AT(int32_t, cp, A_Y))) continue;
+            m.h.targets |= j == CSLOT_PARTY1 ? PHT_PARTY1 : PHT_PARTY2;
+            m.h.comp_char[j] = (uint16_t)AT(uint32_t, cp, A_CHAR);
+            heal_visual(cp, &P, caster);
+        }
+        if (!m.h.targets) continue;
+        m.to = (uint8_t)peer;
+        m.h.version = PHEAL_VER;
+        m.h.kind = k;
+        m.h.level = level;
+        m.h.room = room_id();
+        m.h.serial = ++s_healSerial;
+        m.h.amount = how == 1 ? amount : 0;
+        m.h.pct_q12 = how == 2 ? pct : 0;
+        if (s_healOutN == HEALQ) { memmove(&s_healOut[0], &s_healOut[1], sizeof s_healOut[0] * (HEALQ - 1)); s_healOutN--; }
+        s_healOut[s_healOutN++] = m;
+        if (s_healLogTx < PFX_LOGS) {
+            s_healLogTx++;
+            mp_log("companions: my %s's effect kind %u (level %d) reaches player slot %d (targets 0x%X, HP %d%s), heal %u goes out",
+                   c.player ? "player" : "companion", k, level, peer, m.h.targets, m.h.amount, m.h.pct_q12 ? " + share" : "", m.h.serial);
+        }
+    }
+}
+
+int companions_take_heal(MsgPartyHeal *out)
+{
+    if (!s_healOutN || !out) return 0;
+    *out = s_healOut[0];
+    memmove(&s_healOut[0], &s_healOut[1], sizeof s_healOut[0] * (HEALQ - 1));
+    s_healOutN--;
+    return 1;
+}
+
+void companions_apply_heal(int from, const PartyHeal *h)
+{
+    if (!s_ok || !h || from < 1 || from > PUPPET_MAX_PEERS) return;
+    if (s_healInN == HEALQ) { memmove(&s_healIn[0], &s_healIn[1], sizeof s_healIn[0] * (HEALQ - 1)); s_healInN--; }
+    s_healIn[s_healInN].from = from;
+    s_healIn[s_healInN].h = *h;
+    s_healInN++;
+}
+
+/* target: one reached actor of this PC's party */
+static int32_t heal_one(uint8_t *t, int isMe, const SfxParty *P, const PartyHeal *h)
+{
+    uint8_t *st = AT(uint8_t *, t, A_STATS);
+    int32_t amt = h->pct_q12 ? sfx_heal_share(AT(uint32_t, st, S_HP_MAX), h->pct_q12) : h->amount, hp0 = AT(int32_t, st, 0);
+    heal_visual(t, P, NULL);
+    if (amt && AT(uint8_t *, t, A_STATS) == st) {
+        int32_t v = amt < -99999 ? -99999 : amt > 99999 ? 99999 : amt;   /* the clamp at +0xED6F7 */
+        ((DecHpFn)RF4(CMP_RVA_Actor_DecrementHP))(t, amt);
+        if (isMe) pvp_numbers_begin(t);
+        ((NumStyleFn)RF4(CMP_RVA_DamageNumber_SpawnWithStyle))(t, v, AT(int32_t, t, A_X),
+            AT(int32_t, t, A_Y) - ((int32_t)(AT(uint16_t, t, A_HEAD_H) & 0xFFFE) << 11), 0);
+        if (isMe) pvp_numbers_end();
+    }
+    return AT(int32_t, st, 0) - hp0;
+}
+
+static void heal_run(void)
+{
+    int i, k, n = s_healInN;
+    s_healInN = 0;
+    for (i = 0; i < n; i++) {
+        const PartyHeal *h = &s_healIn[i].h;
+        Peer *p = &s_peer[s_healIn[i].from];
+        SfxParty P;
+        uint8_t **pa = party(), *me = pa[0];
+        const char *why = NULL;
+        int done = 0;
+        int32_t got = 0;
+        uint16_t kind0 = RF4V(uint16_t, CMP_RVA_g_currentEffectKind);
+        int16_t lvl0 = RF4V(int16_t, CMP_RVA_g_currentEffectLevel);
+        if (h->version != PHEAL_VER || !sfx_heal_reach(h->kind) || !sfx_party_kind(h->kind, &P)) why = "not a healing spell";
+        else if (!sfx_heal_new(&p->healInit, &p->healLast, h->serial)) why = "already applied";
+        else if (!s_okHeal) why = "heals off here";
+        else if (!field_ok() || scene_on() || !me) why = "not in the field";
+        else if (h->room != room_id()) why = "another place";
+        if (!why) {
+            RF4V(uint16_t, CMP_RVA_g_currentEffectKind) = h->kind;
+            RF4V(int16_t, CMP_RVA_g_currentEffectLevel) = h->level;
+            __try {
+                if ((h->targets & PHT_PLAYER) && heal_target_ok(me)) { got = heal_one(me, 1, &P, h); done |= PHT_PLAYER; }
+                for (k = 1; k <= 2; k++) {
+                    uint8_t *c = pa[k];
+                    if (!(h->targets & (k == 1 ? PHT_PARTY1 : PHT_PARTY2)) || !c || c == me || !heal_target_ok(c)) continue;
+                    if ((uint16_t)AT(uint32_t, c, A_CHAR) != h->comp_char[k - 1]) continue;   /* another companion now */
+                    heal_one(c, 0, &P, h);
+                    done |= k == 1 ? PHT_PARTY1 : PHT_PARTY2;
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) { why = "fault"; }
+            RF4V(uint16_t, CMP_RVA_g_currentEffectKind) = kind0;
+            RF4V(int16_t, CMP_RVA_g_currentEffectLevel) = lvl0;
+            if (!why && !done) why = "fainted or companion gone";
+        }
+        if (s_healLogRx < PFX_LOGS) {
+            s_healLogRx++;
+            if (why) mp_log("companions: heal %u from player slot %d (effect kind %u) not applied (%s)", h->serial, s_healIn[i].from, h->kind, why);
+            else mp_log("companions: heal %u from player slot %d (effect kind %u, level %d) applied to 0x%X of 0x%X (my HP %+d)",
+                        h->serial, s_healIn[i].from, h->kind, h->level, done, h->targets, got);
+        }
     }
 }
 
@@ -1541,6 +1768,14 @@ int companions_install(void)
               && RF4V(void *, CMP_RVA_g_effectKindSpawnTable + 8u * 46) == RF4(CMP_RVA_Kind46Handler)
               && RF4V(void *, CMP_RVA_g_effectKindSpawnTable + 8u * 50) == RF4(CMP_RVA_Kind50Handler);
     if (!s_okPfx) mp_log("companions: %s; other players' spells are not shown here", s_pairOk ? "effect dispatch has unexpected bytes" : "pvp pair handler not in");
+    /* partyheal: needs the dispatch (s_okPfx), the op 43 entry (to see the casts), Cure All's handler still in
+     * kind 47 and the functions the heal itself calls */
+    s_healOutN = s_healInN = 0;
+    s_okHeal = s_okPfx && s_capFx && !memcmp(RF4(CMP_RVA_nsFileArchive_GetData), s_sigGetData, sizeof s_sigGetData)
+               && !memcmp(RF4(CMP_RVA_Actor_DecrementHP), s_sigDecHp, sizeof s_sigDecHp)
+               && !memcmp(RF4(CMP_RVA_DamageNumber_SpawnWithStyle), s_sigNumStyle, sizeof s_sigNumStyle)
+               && RF4V(void *, CMP_RVA_g_effectKindSpawnTable + 8u * 47) == RF4(CMP_RVA_Kind47Handler);
+    if (!s_okHeal) mp_log("companions: healing other players is off (functions not as expected)");
     s_ok = 1;
     mp_log("companions: installed (state %u bytes, message up to %u; status icons %s, sounds %s, effects %s, bosses %s, player effects %s/%s)", (unsigned)sizeof(CompState),
            (unsigned)sizeof(MsgCompanions), s_okIcon ? "on" : "off", !s_okSfx ? "off" : s_capSfx ? "on" : "played, not sent",
@@ -1708,6 +1943,7 @@ void companions_tick(void)
         own_actors(own, &mount);
         for (k = 0; k < COMP_MAX; k++) emote_watch(k, own[k]);
     }
+    if (s_healInN) heal_run();   /* partyheal: heals other players' spells gave this PC's party */
     for (i = 1; i <= PUPPET_MAX_PEERS; i++) {
         Peer *p = &s_peer[i];
         uint8_t *mountNow = NULL;
@@ -1810,6 +2046,7 @@ void companions_world_unloading(void)
         s_peer[i].mountSet = NULL;
         s_peer[i].pfxN = 0;   /* v5: nothing in flight survives a teardown */
     }
+    s_healInN = s_healOutN = 0;   /* partyheal: a heal belongs to the place it was cast on */
     for (i = 0; i < MAX_ACT; i++) if (s_act[i].actor) s_act[i].dying = 1;
     for (i = 0; i < MAX_SUSP; i++) if (s_susp[i].actor) s_susp[i].orphan = 1;   /* susp_destroy still chains */
     memset(s_capActor, 0, sizeof s_capActor);
@@ -1827,6 +2064,7 @@ void companions_forget_peer(int peer)
     p->any = 0;
     p->pfxInit = 0;
     p->pfxN = 0;
+    p->healInit = 0;   /* partyheal: a rejoined game numbers its heals from 1 again */
     memset(p->held, 0, sizeof p->held);   /* its monsters stop counting as out: barn_tick resumes them */
     /* now, not on the next tick: a session end (mp.c) may run companions_world_unloading right after this,
      * which would orphan the suspensions and leave those barn monsters hidden until the map unloads */
