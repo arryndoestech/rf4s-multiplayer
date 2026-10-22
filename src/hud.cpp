@@ -1022,7 +1022,7 @@ static void draw_list(ImDrawList *dl, const GameRect &r, int show)
      * as wide as its widest row (sizes follow the font, not the window). Its anchor is the box's upper-left
      * corner; default: under the HP panel at hud_list_x / hud_list_y (logical px of the 400 x 240 image). */
     float k = r.h / 240.0f, size = hud_px() * 0.8f;
-    float x, y, lineH = size + 4.0f, ax, ay;
+    float x, y, lineH = size + 4.0f, whereH = size * 0.85f + 3.0f, ax, ay;   /* whereH: the room, a line under the name */
     float bw = size * 5.0f, bh = (float)(int)(size * 0.18f + 1.0f), indent = size * 0.8f, wmax = 0.0f;
     uint16_t myRoom = RF4V(uint16_t, RVA_g_currentRoomId);
     int i, rows = 0;
@@ -1043,20 +1043,21 @@ static void draw_list(ImDrawList *dl, const GameRect &r, int show)
         else snprintf(where[i], sizeof where[i], "%s", s_pl[i].v.room == myRoom ? "here" : "elsewhere");   /* no map names */
         wn = ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, names[i]).x;
         ww = ImGui::GetFont()->CalcTextSizeA(size * 0.85f, FLT_MAX, 0.0f, where[i]).x;
-        {   /* status conditions and the food buff behind where they are */
+        {   /* status conditions and the food buff behind the name; the room has a line of its own under it */
             float cw = status_chips(dl, size * 0.7f, 0, 0, i, 1, 0);
-            if (cw > 0.0f) ww += size * 0.4f + cw;
+            if (cw > 0.0f) wn += size * 0.5f + cw;
         }
-        if (indent + wn + size * 0.5f + ww > wmax) wmax = indent + wn + size * 0.5f + ww;
+        if (indent + wn > wmax) wmax = indent + wn;
+        if (indent + ww > wmax) wmax = indent + ww;
         if (indent + bw > wmax) wmax = indent + bw;
-        h += lineH;
+        h += lineH + whereH;
         if (s_pl[i].haveVitals && s_pl[i].v.hp_max > 0) h += bh * 2.0f + 6.0f;
         rows++;
     }
     piece_anchor(UIP_LIST, r, r.x + s_listX * (r.w / 400.0f) - 6.0f, r.y + s_listY * k - 4.0f, &ax, &ay);
     if (!rows) {
-        if (s_layout) sample_box(dl, size, piece_place(UIP_LIST, r, ax, ay, size * 9.0f, (lineH + bh * 2.0f + 6.0f) * 2.0f, 0, 0),
-                                 size * 9.0f, (lineH + bh * 2.0f + 6.0f) * 2.0f, options_get(OPT_SHOW_PLAYER_LIST) ? "Player list" : "Player list (off)");
+        if (s_layout) sample_box(dl, size, piece_place(UIP_LIST, r, ax, ay, size * 9.0f, (lineH + whereH + bh * 2.0f + 6.0f) * 2.0f, 0, 0),
+                                 size * 9.0f, (lineH + whereH + bh * 2.0f + 6.0f) * 2.0f, options_get(OPT_SHOW_PLAYER_LIST) ? "Player list" : "Player list (off)");
         return;
     }
     {
@@ -1068,13 +1069,13 @@ static void draw_list(ImDrawList *dl, const GameRect &r, int show)
         if (!names[i]) continue;
         dl->AddCircleFilled(ImVec2(x + size * 0.3f, y + size * 0.55f), size * 0.28f, s_color[i]);
         text_outlined(dl, size, ImVec2(x + indent, y), s_color[i], names[i]);
-        {
+        {   /* the status tags beside the name, the room on the line under it */
             float nx = x + indent + ImGui::GetFont()->CalcTextSizeA(size, FLT_MAX, 0.0f, names[i]).x + size * 0.5f;
-            text_outlined(dl, size * 0.85f, ImVec2(nx, y + size * 0.1f), IM_COL32(230, 230, 230, 230), where[i]);
-            nx += ImGui::GetFont()->CalcTextSizeA(size * 0.85f, FLT_MAX, 0.0f, where[i]).x + size * 0.4f;
             status_chips(dl, size * 0.7f, floorf(nx), floorf(y + size * 0.15f), i, 1, 1);
         }
         y += lineH;
+        text_outlined(dl, size * 0.85f, ImVec2(x + indent, y - 2.0f), IM_COL32(230, 230, 230, 230), where[i]);
+        y += whereH;
         if (s_pl[i].haveVitals && s_pl[i].v.hp_max > 0) {
             float f = (float)s_pl[i].v.hp / (float)s_pl[i].v.hp_max;
             bar(dl, x + indent, y, bw, bh, f, hp_color(f));
