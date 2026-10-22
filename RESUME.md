@@ -2,7 +2,10 @@
 
 Branch `state-sync` (committed, not pushed; see `git log`). All agent branches are merged and
 their worktrees removed. Build clean, all offline tests pass (`tests\build_tests.bat`,
-`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-22-6e0aa27-8592f43d.zip` (installed 2026-10-22; before it the game folder ran 0b90bc4).
+`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-22-0f94a55-337807b6.zip` (NOT installed; the game folder runs 6e0aa27).
+0f94a55 = 6e0aa27 + launcher window (launcherui), healing/curing other players (partyheal, M_PVP_HEAL 63),
+joining from the title after a failed boot join + links surviving short drops (latejoin; [mp] join_retry,
+link_timeout).
 6e0aa27 = 0b90bc4 + a guest can play the other main character (F9 Character, [mp] gender=lest|frey; agent/gender).
 0b90bc4 = 4f703e4 + robustness round: desync checks with targeted repairs (desync.c, M_SYNCCHK,
 [mp] desync_every), fault reports with warnings / F9 list / restarts (fault.h), crash reports in rf4mp\crashes
@@ -36,7 +39,7 @@ Install: copy `rf4mp.exe` + `rf4mpdriver.dll` from the zip into `Documents\rf4s\
 - Dedicated server (§19): blocked on nights without the host's bed, saving outside the save menu, and the
   server's own player; leads listed there.
 - Small known limits: search actors used up a second time by the other player; the purse debt is not saved
-  (reloading forgives it); a guest whose first join failed at boot needs a restart to join; join codes are
+  (reloading forgives it); join codes are
   IPv4 only and symmetric NATs need the relay; the relay's Linux build is untested.
 
 ## In-game checks for the new release
