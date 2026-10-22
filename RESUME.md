@@ -2,7 +2,7 @@
 
 Branch `state-sync` (committed, not pushed; see `git log`). All agent branches are merged and
 their worktrees removed. Build clean, all offline tests pass (`tests\build_tests.bat`,
-`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-22-0b90bc4-a86448cd.zip` (NOT installed; the game folder runs 4f703e4).
+`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-22-0b90bc4-a86448cd.zip` (installed 2026-10-22; before it the game folder ran 4f703e4).
 0b90bc4 = 4f703e4 + robustness round: desync checks with targeted repairs (desync.c, M_SYNCCHK,
 [mp] desync_every), fault reports with warnings / F9 list / restarts (fault.h), crash reports in rf4mp\crashes
 and the Ctrl+F12 / F9 bug report zip (crashdump.c, bugreport.c). 4f703e4 = 2dcd573 + chat with T when alone.
