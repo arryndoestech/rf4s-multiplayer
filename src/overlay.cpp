@@ -35,6 +35,7 @@ extern "C" {
 #include "overlay.h"
 #include "hud.h"
 #include "charmodel.h"
+#include "fault.h"
 void mp_log(const char *fmt, ...);
 void *mp_hook_import(const char *dll, const char *func, void *dest);
 void mp_on_quit(void);                         /* the game is closing: leave the session now */
@@ -461,6 +462,20 @@ static void draw_panel(void)
     if (mp_files_line(line, sizeof line)) ImGui::TextDisabled("%s", line);
     for (i = 0; i < 4; i++) if (mp_player_row(i, line, sizeof line)) { overlay_note_text(line); ImGui::BulletText("%s", line); }
     if (events_busy_text(line, sizeof line)) ImGui::TextDisabled("%s", line);
+    if (mp_fault_header(line, sizeof line)) {   /* what switched itself off (mp.c fault guards), and why */
+        int k, n = mp_fault_count();
+        ImGui::Spacing();
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 34);
+        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.25f, 1.0f), "%s", line);
+        for (k = 0; k < n; k++) {
+            int sev = mp_fault_line(k, line, sizeof line);
+            if (!sev) continue;
+            overlay_note_text(line);
+            if (sev == 2) ImGui::BulletText("%s", line);
+            else { ImGui::Bullet(); ImGui::TextDisabled("%s", line); }
+        }
+        ImGui::PopTextWrapPos();
+    }
     if (int own = events_chain_line(line, sizeof line)) {   /* town events belong to their starter (DESIGN.md section 13) */
         ImGui::TextUnformatted(line);
         if (own == 2) {

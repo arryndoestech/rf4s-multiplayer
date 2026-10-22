@@ -47,6 +47,9 @@ void overlay_note_text(const char *utf8);
 /* toasts: one line each, shown for about 4 seconds, newest at the bottom (at most 4 at once) */
 void hud_toast(const char *utf8);
 void hud_toastf(const char *fmt, ...);
+/* a warning (something switched itself off, mp.c fault guards): amber, about 12 seconds; also any thread */
+void hud_warn(const char *utf8);
+void hud_warnf(const char *fmt, ...);
 
 /* other players (mp.c) */
 void hud_set_player(int player, int slot, const char *utf8Name);   /* M_NAME received / player known */
