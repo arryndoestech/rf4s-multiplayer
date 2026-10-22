@@ -22,6 +22,11 @@ typedef struct {
     uint32_t stamp;
     uint32_t t_out, t_in, t_conf;   /* traffic: runs sent, runs applied, host conflicts */
     int16_t *fmap;         /* region with fields: per logical bit, the field index or -1 */
+    /* desync checks (syncguard): ver[p] changes with every write to snap[p] (desync.c caches its hashes
+     * by it); oseq[p] (host) = number of the last message to guest p that carried this region, or of the
+     * next one after a crossing guest message (its echo) */
+    uint32_t ver[SS_MAX_PEERS];
+    uint32_t oseq[SS_MAX_PEERS];
 } ss_rstate;
 
 /* a guest message the host holds for later (ssx_defer_from_peer) */
@@ -257,6 +262,7 @@ static void gather(ss_ctx *c, int i)
             if (bp && !c->is_host && c->valid[0]) {
                 /* a re-created object: take it as the baseline and ask for the host's copy */
                 memcpy(s->snap[0] + (size_t)b * s->block_bytes, dst, s->block_bytes);
+                s->ver[0]++;
                 c->need_full = 1;
             }
             /* host: keep the snapshots, the new content goes out as changes */
@@ -424,6 +430,8 @@ void ssx_reset(ss_ctx *c)
     int i;
     memset(c->valid, 0, sizeof c->valid);
     for (i = 0; i < c->n; i++) {
+        int p;
+        for (p = 0; p < SS_MAX_PEERS; p++) c->rs[i].ver[p]++;
         memset(c->rs[i].lastptr, 0, c->tab[i].ptr_count * sizeof(uintptr_t));
         memset(c->rs[i].present, 0, c->tab[i].ptr_count);
         if (c->rs[i].deficit) memset(c->rs[i].deficit, 0, c->rs[i].lsize / c->tab[i].width * sizeof(uint32_t));
@@ -473,7 +481,7 @@ void ssx_rebaseline(ss_ctx *c)
         ss_rstate *s = &c->rs[i];
         gather(c, i);
         for (p = 0; p < c->npeers; p++)
-            if (c->peer_on[p]) memcpy(s->snap[p], s->live, s->lsize);
+            if (c->peer_on[p]) { memcpy(s->snap[p], s->live, s->lsize); s->ver[p]++; }
     }
     for (p = 0; p < c->npeers; p++)
         if (c->peer_on[p]) c->valid[p] = 1;
@@ -558,6 +566,8 @@ static int emit_delta(ss_ctx *c, int i, int p, uint8_t *out, int cap, int pos)
         }
         pos += pl;
         memcpy(snap + start, s->live + start, len);
+        s->ver[p]++;
+        s->oseq[p] = c->sent[p] + 1;   /* this message's number (collect counts it when it is not empty) */
         c->st.runs_out++;
         s->t_out++;
         off = end;
@@ -598,7 +608,7 @@ int ssx_collect_for_peer(ss_ctx *c, int peer, uint8_t *out, int cap)
     }
     if (!c->valid[peer]) {
         /* guest's first collect: baseline its own memory */
-        for (i = 0; i < c->n; i++) memcpy(c->rs[i].snap[peer], c->rs[i].live, c->rs[i].lsize);
+        for (i = 0; i < c->n; i++) { memcpy(c->rs[i].snap[peer], c->rs[i].live, c->rs[i].lsize); c->rs[i].ver[peer]++; }
         c->valid[peer] = 1;
         return 0;
     }
@@ -647,6 +657,8 @@ int ssx_full_snapshot_for_peer(ss_ctx *c, int peer, uint8_t *out, int cap)
             pos = put_varint(out, cap, pos, len);
             memcpy(out + pos, s->live + start, len);
             memcpy(s->snap[peer] + start, s->live + start, len);
+            s->ver[peer]++;
+            s->oseq[peer] = c->sent[peer] + 1;
             pos += (int)len;
             c->st.runs_out++;
         }
@@ -664,7 +676,7 @@ int ssx_full_snapshot_for_peer(ss_ctx *c, int peer, uint8_t *out, int cap)
 static int validate(ss_ctx *c, const uint8_t *msg, int len, int *kind, uint32_t *ack)
 {
     int pos = SS_HDR_BYTES;
-    if (!msg || len < SS_HDR_BYTES || msg[0] != SS_WIRE_VERSION || msg[1] > 1) return -1;
+    if (!msg || len < SS_HDR_BYTES || msg[0] != SS_WIRE_VERSION || msg[1] > 2) return -1;
     *kind = msg[1];
     *ack = rd_le(msg + 2, 4);
     while (pos < len) {
@@ -697,6 +709,8 @@ static void apply_run(ss_ctx *c, int peer, int i, uint32_t off, uint32_t n,
     if (s->stamp != c->stamp) gather(c, i);
     c->st.runs_in++;
     s->t_in++;
+    s->ver[peer]++;
+    if (host && crossing) s->oseq[peer] = c->sent[peer] + 1;   /* its snapshot waits for the echo */
 #define TOUCH(a, b) do { if ((a) < lo) lo = (a); if ((b) > hi) hi = (b); } while (0)
     if (full) {
         /* guest: absolute values */
@@ -806,6 +820,65 @@ static void apply_run(ss_ctx *c, int peer, int i, uint32_t off, uint32_t n,
     if (lo < hi) put_live(c, i, lo, hi - lo);
 }
 
+/* Guest: one run of a repair (kind 2, ssx_repair_for_peer): the host's values, except where this PC has a
+ * change of its own it has not sent yet (live != snapshot): such a unit keeps it by the region's rule, and
+ * the next collect sends it against the repaired baseline. A host-only region takes the host's value. */
+static void apply_repair_run(ss_ctx *c, int i, uint32_t off, uint32_t n, const uint8_t *pl)
+{
+    const ss_region_t *r = &c->tab[i];
+    ss_rstate *s = &c->rs[i];
+    uint8_t *live = s->live, *snap = s->snap[0];
+    uint32_t k, u = s->unit, lo = 0xFFFFFFFF, hi = 0, nkeep = 0;
+    uint32_t *keepv = NULL;
+    uint16_t *keepf = NULL;
+    int w = (int)u, plain = (r->flags & SSF_HOST_ONLY) != 0;
+    if (s->stamp != c->stamp) gather(c, i);
+    c->st.runs_in++;
+    s->t_in++;
+    s->ver[0]++;
+#define TOUCH(a, b) do { if ((a) < lo) lo = (a); if ((b) > hi) hi = (b); } while (0)
+    /* a field wholly in the run with a change of this PC's own keeps that value whole (read before the run) */
+    if (s->fmap && !plain && unit_present(s, off)) {
+        keepv = (uint32_t *)malloc(r->nfields * sizeof *keepv);
+        keepf = (uint16_t *)malloc(r->nfields * sizeof *keepf);
+        if (keepv && keepf)
+            for (k = 0; k < r->nfields; k++) {
+                const ss_field_t *f = &r->fields[k];
+                uint32_t L;
+                if (fld_lo(f) < off || fld_hi(f) > off + n) continue;
+                L = fld_get(live, 0, f);
+                if (L != fld_get(snap, 0, f)) { keepf[nkeep] = (uint16_t)k; keepv[nkeep++] = L; }
+            }
+    }
+    for (k = 0; k < n; k += u) {
+        uint32_t a = off + k;
+        if (!unit_present(s, a)) continue;
+        if (plain || !memcmp(live + a, snap + a, u)) {
+            if (memcmp(live + a, pl + k, u)) { memcpy(live + a, pl + k, u); TOUCH(a, a + u); }
+        } else if (r->rule == SS_SUM) {
+            uint32_t d = rd_le(live + a, w) - rd_le(snap + a, w);
+            wr_le(live + a, w, (rd_le(pl + k, w) + d) & width_mask(w));
+            TOUCH(a, a + u);
+        } else if (r->rule == SS_BITS) {
+            uint8_t pend = (uint8_t)(live[a] ^ snap[a]), nl = (uint8_t)((pl[k] & ~pend) | (live[a] & pend));
+            if (nl != live[a]) { live[a] = nl; TOUCH(a, a + 1); }
+        } else if (r->rule == SS_MAX) {
+            if (rd_le(pl + k, w) > rd_le(live + a, w)) { memcpy(live + a, pl + k, u); TOUCH(a, a + u); }
+        } else if (r->rule == SS_MAX_LEX) {
+            if (lex_greater(pl + k, live + a, u)) { memcpy(live + a, pl + k, u); TOUCH(a, a + u); }
+        }   /* SS_HOST_WINS: this PC's change stands (the host takes it: its own value is the baseline now) */
+        memcpy(snap + a, pl + k, u);
+    }
+    for (k = 0; k < nkeep; k++) {
+        const ss_field_t *f = &r->fields[keepf[k]];
+        if (fld_get(live, 0, f) != keepv[k]) { fld_put(live, 0, f, keepv[k]); TOUCH(fld_lo(f), fld_hi(f)); }
+    }
+#undef TOUCH
+    free(keepv);
+    free(keepf);
+    if (lo < hi) put_live(c, i, lo, hi - lo);
+}
+
 static int apply_msg(ss_ctx *c, int peer, const uint8_t *msg, int len)
 {
     int kind, pos = SS_HDR_BYTES, crossing = 0;
@@ -837,8 +910,12 @@ static int apply_msg(ss_ctx *c, int peer, const uint8_t *msg, int len)
             /* paused here: the host's value becomes the baseline, the live bytes stay as they are */
             ss_rstate *ps = &c->rs[reg];
             if (ps->stamp != c->stamp) gather(c, (int)reg);
-            if (kind == 1 || c->tab[reg].rule == SS_HOST_WINS) memcpy(ps->snap[peer] + off, msg + pos, n);
-        } else if (!c->rs[reg].disabled && !c->rs[reg].paused) apply_run(c, peer, (int)reg, off, n, msg + pos, kind == 1, crossing);
+            if (kind != 0 || c->tab[reg].rule == SS_HOST_WINS) memcpy(ps->snap[peer] + off, msg + pos, n);
+            ps->ver[peer]++;
+        } else if (!c->rs[reg].disabled && !c->rs[reg].paused) {
+            if (kind == 2) apply_repair_run(c, (int)reg, off, n, msg + pos);
+            else apply_run(c, peer, (int)reg, off, n, msg + pos, kind == 1, crossing);
+        }
         pos += (int)((kind == 0 && c->tab[reg].rule == SS_BITS) ? 2 * n : n);
     }
     if (kind == 1) {
@@ -850,6 +927,7 @@ static int apply_msg(ss_ctx *c, int peer, const uint8_t *msg, int len)
         for (i = 0; i < c->n; i++) {
             if (c->rs[i].stamp != c->stamp) gather(c, i);
             memcpy(c->rs[i].snap[peer], c->rs[i].live, c->rs[i].lsize);
+            c->rs[i].ver[peer]++;
         }
         c->valid[peer] = 1;
     }
@@ -958,7 +1036,7 @@ void ssx_region_agree(ss_ctx *c, int region)
     s = &c->rs[region];
     c->stamp++;
     gather(c, region);
-    for (p = 0; p < c->npeers; p++) if (c->peer_on[p]) memcpy(s->snap[p], s->live, s->lsize);
+    for (p = 0; p < c->npeers; p++) if (c->peer_on[p]) { memcpy(s->snap[p], s->live, s->lsize); s->ver[p]++; }
 }
 
 /* ------------------------------------------------------------------ held guest messages (host) */
@@ -1039,7 +1117,7 @@ void ssx_set_region_enabled(ss_ctx *c, int region, int on)
     if (on && world_ready(c)) {
         c->stamp++;
         gather(c, region);
-        for (p = 0; p < c->npeers; p++) memcpy(s->snap[p], s->live, s->lsize);
+        for (p = 0; p < c->npeers; p++) { memcpy(s->snap[p], s->live, s->lsize); s->ver[p]++; }
     }
 }
 
@@ -1074,6 +1152,121 @@ uint32_t ssx_region_deficit(ss_ctx *c, int region, uint32_t off)
 const char *ssx_region_name(ss_ctx *c, int region)
 {
     return (c && region >= 0 && region < c->n) ? c->tab[region].name : "";
+}
+
+/* ------------------------------------------------------------------ desync checks (desync.c) */
+
+static int region_ok(const ss_ctx *c, int region) { return c && region >= 0 && region < c->n; }
+
+uint32_t ssx_snap_version(ss_ctx *c, int peer, int region)
+{
+    return region_ok(c, region) && peer >= 0 && peer < c->npeers ? c->rs[region].ver[peer] : 0;
+}
+
+uint32_t ssx_snap_hash(ss_ctx *c, int peer, int region, uint32_t off, uint32_t len, uint32_t seed)
+{
+    const ss_region_t *r;
+    const uint8_t *p;
+    uint32_t h = (2166136261u ^ seed) * 16777619u, k;
+    if (!region_ok(c, region) || peer < 0 || peer >= c->npeers) return 0;
+    r = &c->tab[region];
+    if (off > c->rs[region].lsize || len > c->rs[region].lsize - off) return 0;
+    p = c->rs[region].snap[peer];
+    if (has_ign(r)) for (k = off; k < off + len; k++) { h ^= (uint8_t)(p[k] & ~ign_bits(r, k)); h *= 16777619u; }
+    else for (k = off; k < off + len; k++) { h ^= p[k]; h *= 16777619u; }
+    return h;
+}
+
+const uint8_t *ssx_snap_bytes(ss_ctx *c, int peer, int region)
+{
+    return region_ok(c, region) && peer >= 0 && peer < c->npeers ? c->rs[region].snap[peer] : NULL;
+}
+
+uint32_t ssx_region_unit(ss_ctx *c, int region) { return region_ok(c, region) ? c->rs[region].unit : 1; }
+int  ssx_region_paused(ss_ctx *c, int region) { return region_ok(c, region) && c->rs[region].paused; }
+int  ssx_region_disabled(ss_ctx *c, int region) { return region_ok(c, region) && c->rs[region].disabled; }
+uint32_t ssx_msgs_applied(ss_ctx *c) { return c ? c->recv : 0; }
+
+int ssx_region_comparable(ss_ctx *c, int peer, int region, uint32_t guest_applied)
+{
+    const ss_rstate *s;
+    const ss_held *h;
+    uint32_t b;
+    if (!region_ok(c, region) || peer < 0 || peer >= c->npeers || !c->peer_on[peer] || !c->valid[peer]) return 0;
+    s = &c->rs[region];
+    if (s->disabled || s->paused) return 0;
+    for (b = 0; b < c->tab[region].ptr_count; b++) if (!s->present[b]) return 0;
+    if (!c->is_host) return !c->need_full;
+    for (h = c->held; h; h = h->next) if (h->peer == peer) return 0;   /* applied later: its snapshot lags */
+    return (int32_t)(guest_applied - s->oseq[peer]) >= 0;
+}
+
+int ssx_repair_for_peer(ss_ctx *c, int peer, const uint32_t *ranges, int nranges, uint8_t *out, int cap)
+{
+    int64_t need = SS_HDR_BYTES;
+    int k, pos, any = 0;
+    if (!c || !c->is_host || peer < 0 || peer >= c->npeers || !c->peer_on[peer] || !c->valid[peer] || !out
+        || nranges < 0 || (nranges && !ranges)) return -1;
+    for (k = 0; k < nranges; k++) {   /* check everything first: a refused repair changes nothing */
+        uint32_t reg = ranges[3 * k], off = ranges[3 * k + 1], len = ranges[3 * k + 2];
+        const ss_rstate *s;
+        if (reg >= (uint32_t)c->n) return -1;
+        s = &c->rs[reg];
+        if (!len || off > s->lsize || len > s->lsize - off || off % s->unit || len % s->unit) return -1;
+        need += (int64_t)(len / s->block_bytes + 2) * 12 + len;
+    }
+    if (need > cap) return -1;
+    if (!world_ready(c)) return 0;
+    pos = put_hdr(out, cap, 2, 0);
+    c->stamp++;
+    for (k = 0; k < nranges; k++) {
+        uint32_t reg = ranges[3 * k], a = ranges[3 * k + 1], end = a + ranges[3 * k + 2];
+        ss_rstate *s = &c->rs[reg];
+        if (s->disabled || s->paused) continue;
+        if (s->stamp != c->stamp) gather(c, (int)reg);
+        while (a < end) {
+            uint32_t bend = (a / s->block_bytes + 1) * s->block_bytes, e = end < bend ? end : bend;
+            if (!unit_present(s, a)) { a = e; continue; }
+            out[pos] = (uint8_t)reg;
+            out[pos + 1] = (uint8_t)(reg >> 8);
+            pos = put_varint(out, cap, pos + 2, a);
+            pos = put_varint(out, cap, pos, e - a);
+            memcpy(out + pos, s->live + a, e - a);
+            memcpy(s->snap[peer] + a, s->live + a, e - a);
+            pos += (int)(e - a);
+            s->ver[peer]++;
+            s->oseq[peer] = c->sent[peer] + 1;
+            s->t_out++;
+            c->st.runs_out++;
+            any = 1;
+            a = e;
+        }
+    }
+    if (!any) return 0;
+    c->sent[peer]++;
+    c->st.msgs_out++;
+    c->st.bytes_out += (uint32_t)pos;
+    return pos;
+}
+
+int ssx_debug_poke(ss_ctx *c, int region, uint32_t off, uint8_t xor_mask)
+{
+    const ss_region_t *r;
+    ss_rstate *s;
+    int p;
+    if (!region_ok(c, region) || off >= c->rs[region].lsize || !world_ready(c)) return 0;
+    r = &c->tab[region];
+    s = &c->rs[region];
+    xor_mask &= (uint8_t)~ign_bits(r, off);
+    /* not through a write hook or an overdraft: the byte must land exactly as poked */
+    if (!xor_mask || (r->flags & SSF_CUSTOM) || s->deficit) return 0;
+    c->stamp++;
+    gather(c, region);
+    if (!unit_present(s, off)) return 0;
+    s->live[off] ^= xor_mask;
+    put_live(c, region, off, 1);
+    for (p = 0; p < c->npeers; p++) if (c->peer_on[p]) { s->snap[p][off] ^= xor_mask; s->ver[p]++; }
+    return 1;
 }
 
 /* ------------------------------------------------------------------ global API */
@@ -1138,6 +1331,7 @@ int  ss_region_index(const char *name) { return ssx_region_index(g_ss, name); }
 int  ss_region_count(void) { return g_ss ? g_ss->n : 0; }
 const char *ss_region_name(int region) { return ssx_region_name(g_ss, region); }
 uint32_t ss_region_deficit(int region, uint32_t off) { return ssx_region_deficit(g_ss, region, off); }
+ss_ctx *ss_context(void) { return g_ss; }
 void ss_region_traffic(int region, uint32_t *runs_out, uint32_t *runs_in, uint32_t *conflicts)
 {
     ssx_region_traffic(g_ss, region, runs_out, runs_in, conflicts);

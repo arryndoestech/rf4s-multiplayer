@@ -47,6 +47,7 @@
 #include "grounditems.h"
 #include "monspawn.h"
 #include "barnsync.h"
+#include "desync.h"
 int  chests_install(void);   /* chests.c */
 void chests_tick(void);
 void chests_on_message(int from, const uint8_t *msg, int len);
@@ -1743,6 +1744,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
     if (world_on_message(peer, msg, len)) return;
     if (grounditems_on_message(peer, msg, len)) return;
     if (barnsync_on_message(peer, msg, len)) return;
+    if (desync_on_message(peer, msg, len)) return;   /* M_SYNCCHK: desync checks (syncguard) */
     switch (msg[0]) {
     case M_PLAYER:
         if (len >= (int)sizeof(MsgPlayer)) {
@@ -1833,6 +1835,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             s_applyingFull = 0;
             world_on_full_applied();
             grounditems_on_full_applied();   /* its ground follows the host's list (DESIGN.md section 5, Ground items) */
+            desync_on_full_applied();        /* a desync check once it has settled (syncguard) */
             ship_pending_bin();
             s_night = m->night;
             s_guestSynced = 1;
@@ -2392,8 +2395,10 @@ static void session_frame(void)
                 send_resync();
                 mp_log("world out of step; asking the host for a full snapshot");
             }
+            GUARDED("desync", desync_after_collect());   /* a due check follows its last delta (syncguard) */
         }
     }
+    GUARDED("desync", desync_tick());
     if (ready && s_tick % 600 == 0) upload_self(0);
     if (ready) GUARDED("cache self", cache_self());
     if (s_tick % 600 == 0) guest_settings_writeback();
@@ -2591,6 +2596,10 @@ static void host_morning(void)
     for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_full(i);
     mp_log("night %u: the morning was sent to everyone%s", s_night, ready ? "" : " (some guests did not sleep in time)");
 }
+
+/* desync.c (syncguard): no night, lone night, morning or resync after a lone night in progress, so the agreed
+ * copies are comparable (deltas stop or are held meanwhile and a full snapshot follows) */
+int mp_sync_settled(void) { return !s_inNight && !s_loneNight && !s_loneResync && !s_morningPending; }
 
 /* ------------------------------------------------------------------ shared state for feature files (patch.h) */
 
@@ -2831,7 +2840,7 @@ void mp_resync_now(void)
     if (!mp_resync_available()) return;
     s_guestSynced = 0;
     send_resync();
-    mp_log("F9: asking the host for a full snapshot");
+    mp_log("F9 Resync or a desync check: asking the host for a full snapshot");
     hud_toast("Asking the host for the whole world again");
 }
 void mp_reconnect_now(void)
@@ -2955,6 +2964,11 @@ void mp_init(void)
     net_init(mp_log);
     ss_init(cfg.mode != MODE_GUEST, g_base, NULL, 0, ss_ready, NULL);
     ss_set_write_hook(write_hook, NULL);
+    if (cfg.mode == MODE_HOST || cfg.mode == MODE_GUEST) {   /* desync checks (syncguard): [mp] desync_every= */
+        char ini[MAX_PATH];
+        snprintf(ini, sizeof ini, "%s\\rf4mp.ini", s_dir);
+        desync_init(ini, cfg.mode == MODE_GUEST);
+    }
     mp_log("rf4mp loaded: mode %s, exe %08X/%u", cfg.mode == MODE_HOST ? "host" : cfg.mode == MODE_GUEST ? "guest" : "local",
            s_exeStamp, s_exeSize);
 

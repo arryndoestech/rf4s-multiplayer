@@ -17,7 +17,8 @@
  *
  * Wire format (little-endian, SS_WIRE_VERSION = 1):
  *   u8  version
- *   u8  kind          0 = delta, 1 = full snapshot
+ *   u8  kind          0 = delta, 1 = full snapshot, 2 = repair (host -> guest only: absolute values of the
+ *                     ranges a desync check found different, see ssx_repair_for_peer; counted like a delta)
  *   u32 ack           guest->host: number of host messages the guest had applied when it
  *                     collected (lets the host detect crossing messages); host->guest: 0 in a
  *                     delta, in a full snapshot the host's message count for that guest
@@ -28,7 +29,7 @@
  *     varint length in bytes
  *     payload: delta SS_BITS: length mask bytes, then length value bytes
  *              delta SS_SUM: length bytes of per-element deltas (two's complement, width w)
- *              everything else (and every run of a full snapshot): length value bytes
+ *              everything else (and every run of a full snapshot or a repair): length value bytes
  *
  * Multi-bit fields in an SS_BITS region (ss_region_t.fields: the game flags' REG_ numbers): a delta
  * run always covers every byte of a field it touches, and its value bytes hold all of the sender's
@@ -178,6 +179,42 @@ int  ssx_defer_from_peer(ss_ctx *c, int peer, const uint8_t *msg, int len);
 int  ssx_apply_deferred(ss_ctx *c);
 int  ssx_deferred_count(ss_ctx *c);
 
+/* ---- desync checks (desync.c; syncguard 2026-10-22) ----
+ * What is compared is the agreed copy, never live memory: a guest's snapshot (what it and the host agreed
+ * on) against the host's snapshot for that guest (what the host believes the guest has). With no message in
+ * flight the two are byte-equal under every rule (own bits read 0 in both), whatever either PC changed
+ * locally since its last collect; a difference is a divergence the engine cannot see by itself (a delta
+ * dropped outside the engine, memory taken as agreed on one side only, a region re-enabled on one side).
+ * Messages in flight are handled per region: the host records the number of the last message to each guest
+ * that carried the region (or that will echo it after a crossing guest message), and compares a region only
+ * when the guest's report says it had applied that message. Guest messages are ordered ahead of its report
+ * on the reliable channel, so the host has applied them all when the report arrives (not while it holds
+ * deferred ones). */
+uint32_t ssx_snap_version(ss_ctx *c, int peer, int region);   /* changes whenever that snapshot changes */
+/* FNV-1a 32 of logical bytes [off, off + len) of the snapshot of peer (a guest: 0), own bits masked, seeded */
+uint32_t ssx_snap_hash(ss_ctx *c, int peer, int region, uint32_t off, uint32_t len, uint32_t seed);
+const uint8_t *ssx_snap_bytes(ss_ctx *c, int peer, int region);   /* read only, lsize bytes; NULL if out of range */
+uint32_t ssx_region_unit(ss_ctx *c, int region);   /* run alignment (bytes) */
+int  ssx_region_paused(ss_ctx *c, int region);
+int  ssx_region_disabled(ss_ctx *c, int region);
+uint32_t ssx_msgs_applied(ss_ctx *c);              /* guest: host messages applied (its ack) */
+/* 1 = region may be compared now. Guest (peer 0): synced (a baseline, no full needed), not disabled or
+ * paused, every block present at the last gather. Host: that guest's snapshot is valid, the region is not
+ * disabled or paused here, every block present, no held message of that guest, and every message that
+ * carried the region to it is among the first guest_applied ones. */
+int  ssx_region_comparable(ss_ctx *c, int peer, int region, uint32_t guest_applied);
+/* Host: a repair message (kind 2) for peer: the host's live values of each range (region, logical offset,
+ * length: triples in ranges[3 * k], unit-aligned), which also become that guest's snapshot. A guest applies
+ * it as absolute values except where it has a change of its own not sent yet (live != its snapshot): those
+ * units stay (SUM: its difference is added; BITS: its changed bits; fields: its value whole; MAX: the
+ * larger) and go to the host with the next collect. Returns the length, 0 = nothing to send, -1 = error
+ * or too big for cap (nothing changed then). */
+int  ssx_repair_for_peer(ss_ctx *c, int peer, const uint32_t *ranges, int nranges, uint8_t *out, int cap);
+/* Test aid (RF4MP_DESYNC_TEST, the offline tests): flip bits of logical byte off in memory AND in every
+ * snapshot of this PC, so the engine never sees a change: a silent divergence. Own bits are left alone.
+ * Returns 1 if a byte was changed. */
+int  ssx_debug_poke(ss_ctx *c, int region, uint32_t off, uint8_t xor_mask);
+
 /* ---- global API (one engine per process) ---- */
 /* table NULL = the built-in g_state_regions catalogue */
 int  ss_init(int is_host, uint8_t *image_base, const ss_region_t *table, int count,
@@ -225,3 +262,4 @@ int  ss_region_count(void);
 const char *ss_region_name(int region);
 void ss_region_traffic(int region, uint32_t *runs_out, uint32_t *runs_in, uint32_t *conflicts);
 uint32_t ss_region_deficit(int region, uint32_t off);
+ss_ctx *ss_context(void);         /* the global engine (desync.c uses the context API on it); NULL before ss_init */

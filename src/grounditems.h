@@ -98,6 +98,11 @@ void grounditems_on_full_applied(void);
 void grounditems_session_end(void);
 /* The world was unloaded (title, reload): forget everything, touch nothing. */
 void grounditems_reset(void);
+
+/* desync.c (syncguard 2026-10-22): the shared items this PC lists on (room, place) -- the host its table, a
+ * guest the copies and own shared items it tracks there (only its settled current place): their count and
+ * the XOR of their mixed ids. 0 ok, -1 not sharing now. Read only. */
+int  grounditems_place_digest(uint16_t room, uint32_t place, uint16_t *count, uint32_t *xr);
 /* barnsync.c: share an item actor this PC just dropped (a barn produce roll that ran on this PC only)
  * once it rests, like a maze floor item. Does nothing while nobody shares the world. */
 void grounditems_share_item(void *itemActor);

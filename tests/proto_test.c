@@ -20,6 +20,7 @@
 #include "net.h"
 #include "state_sync.h"
 #include "flight_logic.h"
+#include "desync.h"
 
 #define M_CHESTS 30   /* chests.c keeps its own define */
 
@@ -45,6 +46,7 @@ int main(void)
         { M_WOBJ, "M_WOBJ" },
         { M_PEERLEFT, "M_PEERLEFT" },
         { M_FLIGHT, "M_FLIGHT" },
+        { M_SYNCCHK, "M_SYNCCHK" },
     };
     int n = (int)(sizeof ids / sizeof ids[0]), i, j;
 
