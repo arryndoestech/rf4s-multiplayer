@@ -2,7 +2,8 @@
 
 Branch `state-sync` (committed, not pushed; see `git log`). All agent branches are merged and
 their worktrees removed. Build clean, all offline tests pass (`tests\build_tests.bat`,
-`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-22-6c12cf1-578466d5.zip` (installed 2026-10-22). 6c12cf1 = c295124 +
+`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-22-78a6497-f03cb34b.zip` (installed 2026-10-22). 78a6497 = 6c12cf1 +
+an app icon (src/rf4mp.ico, two turnips; rf4mp.exe + launcher window). 6c12cf1 = c295124 +
 redesigned launcher (launcher2), Character Lest/Frey only, automatic guest numbers on one PC (claim_guest_slot),
 "Allow a different mod version" under Advanced. c295124 (installed before it): c295124 = 0f94a55 + third
 players see the heal bursts + hook thunk pool 4 KB -> 64 KB (a guest ran out: portrait layout and two bed hooks
