@@ -2,7 +2,8 @@
 
 Branch `state-sync` (committed, not pushed; see `git log`). All agent branches are merged and
 their worktrees removed. Build clean, all offline tests pass (`tests\build_tests.bat`,
-`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-22-2dcd573-d7d2e23c.zip` (installed 2026-10-22; before it the game folder ran 4e60181).
+`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-22-4f703e4-86cef657.zip` (installed 2026-10-22; = 2dcd573 + chat opens with T also when
+alone). 2dcd573 (installed before it):
 2dcd573 = 4e60181 + no costume icon / remote markers on the title screen, the bed waits for everyone again
 (stale PF_IN_BED; one night = one day; daybugs), the carried-furniture walk no longer faults and switches ground
 items off (the Lumber Box; lumberbox). Open: Volkanon named Handicraft on Bean Toss day (REG_FESTA 17), cause
