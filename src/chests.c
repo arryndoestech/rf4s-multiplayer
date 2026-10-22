@@ -51,7 +51,17 @@
  *   8), so a player who arrives later (and spawns them again) removes them too;
  * - a carrier that goes away: its object goes back where it stood before the lift, on every other PC.
  * The game's own carry tick (Actor_TickHeldItem_FollowOrThrowOrDrop) is not used on a puppet: its slip
- * and busy paths call Player_DecrementItemStackAfterUse on this PC's item pages. */
+ * and busy paths call Player_DecrementItemStackAfterUse on this PC's item pages.
+ *
+ * A crate hit by a weapon (DESIGN.md section 5 "Crates broken by a hit"): Combat_ResolveHit +0xA2A50 gives
+ * it an upward speed and Actor_OnHitDispatchKnockbackOrDefeat +0xA7530 its hop tick
+ * (Actor_TickKnockedIntoAirAndLand +0xA77C0: the landing puff and break sound, Actor_OnLanded), then
+ * Actor_TickKnockdownRecover +0xA7BF0 -> Actor_OnDefeatedCleanup +0xA8E00 drops its loot, sets its flag and
+ * destroys it - all on the hitter's PC only. That PC sees its own crate's tick turn to the hop and sends the
+ * launch state (kind 10); every other PC on the room runs the same game path on its copy with those
+ * values, its loot slots and flag cleared first (the hitter's PC rolled the loot and sets the flag), and
+ * leaves it to its own landing: the flag and gone removal wait for that (LF_HOP_HOLD frames at most).
+ * Once its crate breaks, the hitter's PC says so (kind 7), so a flagless crate is gone for the others too. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
@@ -118,6 +128,13 @@ void mp_monster_send(int reliable, const void *msg, int len);
 #define SFX_CHEST   0x10000E7
 #define SFX_CRATE   0x10000D2
 #define MAZE_MAX    16
+#define RVA_Actor_OnHitDispatchKnockbackOrDefeat 0xA7530   /* (actor): hop tick (Actor_OnHitReceived's launched-actor path) */
+#define RVA_Actor_TickKnockedIntoAirAndLand 0xA77C0        /* the hop: gravity, landing puff 0x26 / 0xF + 0x10000D2, Actor_OnLanded */
+#define RVA_Actor_TickKnockdownRecover 0xA7BF0             /* after the landing: status 0x2000000 -> Actor_OnDefeatedCleanup */
+#define RVA_Actor_TickWaterFloatingState 0x14BF20          /* f9 crate after the landing: destroyed 10 frames later */
+#define RVA_RestTick                0x19530                /* guard_check_icall_nop: a resting crate's task tick (MapEntity_TickTreasure) */
+#define ST_LOOT     288        /* stats u32 x 4: the crate's rolled items (MapEntity_SpawnTreasure; Actor_OnDefeatedCleanup drops them) */
+#define HIT_MAX     8
 
 typedef void (__fastcall *InitFn)(void *actor, void *desc);
 typedef void (__fastcall *OpenFn)(void *a1, void *a2, void *target);
@@ -130,7 +147,7 @@ static struct { uint8_t *actor; int16_t flag; DestroyFn orig; uint8_t lift; Lift
 static int s_ok, s_tick, s_liftOk;
 
 #pragma pack(push, 1)
-typedef struct { uint16_t chr; int16_t x, y; } MazeChest;   /* x/y in whole units (actor Q12 >> 12) */
+typedef LiftRec MazeChest;   /* {u16 chr, i16 x, i16 y}: x/y in whole units (actor Q12 >> 12) */
 typedef struct { uint8_t type, kind, from, n; uint16_t room, pad; uint32_t place; MazeChest c[MAZE_MAX]; } MsgChests;
 #pragma pack(pop)
 /* this place's maze chests: our copies (actor + destroy wrapper), the last list, the opened ones */
@@ -159,6 +176,14 @@ static LiftHold s_hold[LF_HOLDS];     /* host: who holds which object */
 static LiftGone s_gone;               /* the objects gone on this PC's place this visit */
 static DWORD    s_goneSentAt;
 static struct { int active, granted; uint8_t *actor; LiftKey k; uint16_t room; int sentAt, grantedAt; } s_claim;   /* guest */
+/* crates knocked by a hit: copies hopping here for another player's hit; this PC's own, followed to the break */
+static struct { uint8_t *actor; int start, gone, expired; } s_hop[HIT_MAX];   /* freed when the copy is destroyed */
+static struct { int used; uint8_t *actor; LiftKey k; uint16_t room; uint32_t place; int16_t flag; uint8_t landed; } s_hit[HIT_MAX];
+/* the launch state of kind 10 (lf_hop_pack order): x, y, depth, z, speeds x / y / z, knockback speed and
+ * angle (Combat_ResolveHit +148 / +168), facing +156/+158, hit stop +48/+50, knock frames +576 */
+static const struct { uint16_t off, size; } s_hopField[LF_HOP_N] = {
+    { 0x58, 4 }, { 0x5C, 4 }, { 0x60, 4 }, { 0x50, 4 }, { 112, 4 }, { 116, 4 }, { 120, 4 },
+    { 148, 4 }, { 168, 2 }, { 156, 4 }, { 48, 4 }, { 576, 2 } };
 
 static int flag_set(int id)
 {
@@ -196,6 +221,10 @@ static void __fastcall obj_destroy(void *actor, void *arg)
     if (i >= 0) s_obj[i].actor = NULL;
     for (i = 0; i < MAZE_MAX; i++) if (s_copy[i].actor == actor) { if (!orig) orig = s_copy[i].orig; s_copy[i].actor = NULL; }
     for (i = 0; i < CARRY_MAX; i++) if (s_carry[i].actor == actor) s_carry[i].actor = NULL;
+    for (i = 0; i < HIT_MAX; i++) {
+        if (s_hop[i].actor == actor) s_hop[i].actor = NULL;
+        if (s_hit[i].used && s_hit[i].actor == actor) s_hit[i].actor = NULL;   /* hit_tick decides what it was */
+    }
     if (s_myCrate == actor || s_flyCrate == actor) {
         s_lost.pending = 1;
         s_lost.held = s_myCrate == actor && RF4V(uint8_t *, RVA_g_playerActor)
@@ -556,12 +585,130 @@ static void host_note(int kind, uint16_t room, const LiftKey *k)
     else lf_release(s_hold, room, monsters_place_key(), k, 0);
 }
 
+/* ---------------------------------------------------------------- crates knocked by a hit */
+
+static int hop_of(const uint8_t *a)
+{
+    int i;
+    for (i = 0; i < HIT_MAX; i++) if (s_hop[i].actor == a) return i;
+    return -1;
+}
+
+static int hit_of(const uint8_t *a)
+{
+    int i;
+    for (i = 0; i < HIT_MAX; i++) if (s_hit[i].used && s_hit[i].actor == a) return i;
+    return -1;
+}
+
+static void *tick_of(const uint8_t *a) { return AT(void *, AT(uint8_t *, a, 0), T_TICK); }
+
+/* this PC's crate turned to the hop (a hit here): the room gets its launch state (kind 10) */
+static void hit_start(int i, uint8_t *a)
+{
+    MazeChest c[1 + LF_HOP_N];
+    int32_t v[LF_HOP_N];
+    int j, f = -1, n;
+    for (j = 0; j < HIT_MAX; j++) if (!s_hit[j].used) { f = j; break; }
+    if (f < 0) return;
+    for (j = 0; j < LF_HOP_N; j++)
+        v[j] = s_hopField[j].size == 2 ? (int32_t)AT(uint16_t, a, s_hopField[j].off) : AT(int32_t, a, s_hopField[j].off);
+    s_hit[f].used = 1;
+    s_hit[f].actor = a;
+    s_hit[f].k = s_obj[i].k;
+    s_hit[f].room = cur_room();
+    s_hit[f].place = monsters_place_key();
+    s_hit[f].flag = s_obj[i].flag;
+    s_hit[f].landed = 0;
+    n = lf_hop_pack(c, &s_obj[i].k, v);
+    send_lift(10, s_hit[f].room, c, n, 1);
+    mp_log("chests: object %u (spawn %d,%d) knocked into the air here; the room hops it too", s_obj[i].k.chr, s_obj[i].k.sx, s_obj[i].k.sy);
+}
+
+/* another player's crate hop (kind 10): the game's own hop on this PC's copy, at rest here, with the
+ * hitter's launch state. Its loot slots and flag are cleared first, so its Actor_OnDefeatedCleanup at the
+ * landing drops nothing and sets nothing (the hitter's PC drops the loot through the shared drop site
+ * +0xA96FF and sets the flag). */
+static void hop_start(uint8_t *a, const MazeChest *c, int n, int from)
+{
+    LiftKey k;
+    int32_t v[LF_HOP_N];
+    uint8_t *st = AT(uint8_t *, a, A_STATS);
+    int i, f = -1;
+    if (!lf_hop_unpack(c, n, &k, v) || !st || dying(a) || carry_of(a) >= 0 || hop_of(a) >= 0 || hit_of(a) >= 0) return;
+    if (tick_of(a) != RF4(RVA_RestTick)) return;   /* not at rest here (knocked here as well, or carried) */
+    if (!(AT(uint32_t, a, A_STATUS) & SF_CARRY) || (AT(uint32_t, a, A_STATUS) & 0x10000)) return;
+    for (i = 0; i < HIT_MAX; i++) if (!s_hop[i].actor) { f = i; break; }
+    if (f < 0) return;
+    for (i = 0; i < 4; i++) AT(uint32_t, st, ST_LOOT + 4 * i) = 0;
+    AT(int16_t, st, ST_FLAG) = 0;
+    for (i = 0; i < LF_HOP_N; i++) {
+        if (s_hopField[i].size == 2) AT(uint16_t, a, s_hopField[i].off) = (uint16_t)v[i];
+        else AT(int32_t, a, s_hopField[i].off) = v[i];
+    }
+    if (!AT(int32_t, a, 0x50)) AT(int32_t, a, 0x50) = -1;   /* off the ground, as Combat_ResolveHit */
+    s_hop[f].actor = a;
+    s_hop[f].start = s_tick;
+    s_hop[f].gone = 0;
+    s_hop[f].expired = 0;
+    ((ActorFn)RF4(RVA_Actor_OnHitDispatchKnockbackOrDefeat))(a);
+    mp_log("chests: player %d knocked object %u (spawn %d,%d) into the air; it hops here too", from + 1, k.chr, k.sx, k.sy);
+}
+
+/* every frame: this PC's crates that a hit here knocked into the air, followed to the break; new ones */
+static void hit_tick(void)
+{
+    uint8_t *me = me_actor(), *held = me ? AT(uint8_t *, me, A_CARRIED) : NULL;
+    int i;
+    for (i = 0; i < HIT_MAX; i++) {
+        uint8_t *a = s_hit[i].actor;
+        int same;
+        if (!s_hit[i].used) continue;
+        if (a && !dying(a)) {
+            void *tk = tick_of(a);
+            if (tk == RF4(RVA_Actor_TickKnockdownRecover) || tk == RF4(RVA_Actor_TickWaterFloatingState)) s_hit[i].landed = 1;
+            continue;
+        }
+        same = cur_room() == s_hit[i].room && monsters_place_key() == s_hit[i].place;
+        if (lf_hit_broke(s_hit[i].flag, s_hit[i].flag > 0 && flag_set(s_hit[i].flag), s_hit[i].landed, same)) {
+            send_key(7, s_hit[i].room, &s_hit[i].k, 1);
+            lf_gone_add(&s_gone, s_hit[i].room, s_hit[i].place, &s_hit[i].k);
+            mp_log("chests: object %u (spawn %d,%d) broke after the hit here; told the room", s_hit[i].k.chr, s_hit[i].k.sx, s_hit[i].k.sy);
+        }
+        s_hit[i].used = 0;
+    }
+    for (i = 0; i < MAX_OBJ; i++) {
+        uint8_t *a = s_obj[i].actor;
+        if (!a || !s_obj[i].lift || dying(a) || a == held || a == s_myCrate || a == s_flyCrate
+            || carry_of(a) >= 0 || hop_of(a) >= 0 || hit_of(a) >= 0) continue;
+        if (tick_of(a) == RF4(RVA_Actor_TickKnockedIntoAirAndLand)) hit_start(i, a);
+    }
+}
+
+/* every 6 frames: a copy whose hop ran too long goes the old way (flag below, or gone: removed now); its
+ * entry stays until it is destroyed, so hit_tick never takes it for a knock of this PC's own */
+static void hop_expire(void)
+{
+    int i;
+    for (i = 0; i < HIT_MAX; i++) {
+        uint8_t *a = s_hop[i].actor;
+        if (!a || s_hop[i].expired || lf_hop_holds(s_hop[i].start, s_tick)) continue;
+        s_hop[i].expired = 1;
+        if (s_hop[i].gone && !dying(a)) remove_obj(a, "did not land after another player's hit");
+    }
+}
+
 /* gone on this place: remembered (a later visitor of this place removes it too) and removed here */
 static void gone_here(const LiftKey *k, int fx, const char *why)
 {
     uint8_t *a, *me = me_actor();
+    int h;
     lf_gone_add(&s_gone, cur_room(), monsters_place_key(), k);
     if (!(a = obj_by_key(k)) || (me && AT(uint8_t *, me, A_CARRIED) == a)) return;
+    if ((h = hop_of(a)) >= 0 && !s_hop[h].expired) {   /* hopping here: it breaks where it lands */
+        s_hop[h].gone = 1;
+        return;
+    }
     carry_end(a, 0, 0, 0);
     if (fx) remove_obj(a, why);
     else {
@@ -584,6 +731,7 @@ static void carry_message(int from, int kind, const MazeChest *c, int n)
         return;
     }
     if (!(a = obj_by_key(&k)) || (me && AT(uint8_t *, me, A_CARRIED) == a)) return;
+    if (kind == 10) { hop_start(a, c, n, from); return; }
     if (kind == 4) {   /* in flight: drawn where the thrower's PC has it (parked: it cannot be picked up here) */
         int i = carry_of(a);
         /* only an existing carry: the pickup (kind 2) is reliable and comes first, and a flight message
@@ -806,6 +954,8 @@ static void carry_reset(void)
     s_flyCrate = NULL;
     s_lost.pending = 0;
     memset(&s_claim, 0, sizeof s_claim);
+    memset(s_hop, 0, sizeof s_hop);
+    memset(s_hit, 0, sizeof s_hit);
     memset(s_hold, 0, sizeof s_hold);
     s_gone.n = 0;
 }
@@ -824,7 +974,7 @@ void chests_on_message(int from, const uint8_t *msg, int len)
     if (!s_ok || len < (int)offsetof(MsgChests, c) || !mp_world_ready()) return;
     n = m->n > MAZE_MAX ? MAZE_MAX : m->n;
     if (len < (int)(offsetof(MsgChests, c) + sizeof(MazeChest) * n)) return;
-    if (m->kind >= 2 && m->kind <= 9) {
+    if (m->kind >= 2 && m->kind <= 10) {
         __try {
             if (mp_is_host()) host_message(from, m, n);   /* any room: the host decides every lift */
             if (m->kind == 6 && !mp_is_host()) grant_message(m, n);
@@ -895,17 +1045,19 @@ int chests_install(void)
 void chests_tick(void)
 {
     uint8_t *me;
-    int i;
+    int i, j;
     if (!s_ok || !mp_world_ready() || !mp_others_present()) { if (s_ok) carry_reset(); return; }
     __try { carry_tick(); if (!mp_is_host()) claim_tick(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    __try { hit_tick(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     if (++s_tick % 6) return;
     maze_tick();
-    __try { gone_tick(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    __try { gone_tick(); hop_expire(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     me = RF4V(uint8_t *, RVA_g_playerActor);
     for (i = 0; i < MAX_OBJ; i++) {
         uint8_t *a = s_obj[i].actor;
         if (!a) continue;
         if (dying(a)) continue;                                   /* its destroy wrapper forgets it */
+        if ((j = hop_of(a)) >= 0 && !s_hop[j].expired) continue;  /* hopping for another player's hit: it breaks where it lands */
         if (!flag_set(s_obj[i].flag)) continue;
         if (me && AT(uint8_t *, me, A_CARRIED) == a) continue;     /* carried here: this player throws it */
         carry_end(a, 0, 0, 0);                                     /* carried by a puppet: back first */

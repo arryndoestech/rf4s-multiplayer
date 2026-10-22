@@ -86,6 +86,34 @@ int main(void)
     { LiftKey first = { 1064, 0, 1 }, last = { 1064, LF_GONE_MAX + 2, 1 };
       CHECK(!lf_gone_has(&g, 300, 0, &first) && lf_gone_has(&g, 300, 0, &last)); }
 
+    /* a crate knocked into the air (kind 10): every launch field crosses whole, signs and high halves too */
+    { LiftRec c[1 + LF_HOP_N + 2], sw;
+      LiftKey k;
+      int32_t v[LF_HOP_N], w[LF_HOP_N];
+      int n;
+      for (i = 0; i < LF_HOP_N; i++) v[i] = (int32_t)(0x12345 * (i + 1)) * (i & 1 ? -1 : 1);
+      v[3] = -1; v[6] = -12288; v[8] = 0xC000; v[10] = 655370;
+      n = lf_hop_pack(c, &crate, v);
+      CHECK(n == 1 + LF_HOP_N && n <= 16);              /* fits one MsgChests (16 records) */
+      memset(w, 0, sizeof w);
+      CHECK(lf_hop_unpack(c, n, &k, w) && lf_key_eq(&k, &crate) && !memcmp(v, w, sizeof v));
+      sw = c[2]; c[2] = c[5]; c[5] = sw;                 /* any order */
+      memset(w, 0, sizeof w);
+      CHECK(lf_hop_unpack(c, n, &k, w) && !memcmp(v, w, sizeof v));
+      CHECK(!lf_hop_unpack(c, n - 1, &k, w));            /* a field missing */
+      c[n] = c[1];
+      CHECK(!lf_hop_unpack(c, n + 1, &k, w));            /* a field twice */
+      c[n].chr = LF_HOP_N;
+      CHECK(!lf_hop_unpack(c, n + 1, &k, w));            /* an unknown field */
+    }
+    /* the copy's own hop keeps it from the flag / gone removal for LF_HOP_HOLD frames */
+    CHECK(lf_hop_holds(100, 100) && lf_hop_holds(100, 100 + LF_HOP_HOLD - 1));
+    CHECK(!lf_hop_holds(100, 100 + LF_HOP_HOLD) && !lf_hop_holds(100, 99));
+    /* the hitter's PC: broken = its flag set (flagged), or seen landed (no flag), in the room of the hit */
+    CHECK(lf_hit_broke(760, 1, 0, 1) && !lf_hit_broke(760, 0, 1, 1));
+    CHECK(lf_hit_broke(-1, 0, 1, 1) && !lf_hit_broke(-1, 0, 0, 1));
+    CHECK(!lf_hit_broke(760, 1, 1, 0) && !lf_hit_broke(-1, 0, 1, 0));
+
     if (fails) { printf("lift_test: %d FAILED\n", fails); return 1; }
     printf("lift_test: all passed\n");
     return 0;

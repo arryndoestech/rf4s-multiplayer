@@ -126,3 +126,59 @@ static __inline int lf_gone_add(LiftGone *g, uint16_t room, uint32_t place, cons
     g->k[g->n++] = *k;
     return 1;
 }
+
+/* ---- a crate knocked into the air by a hit (M_CHESTS kind 10): the launch state of the hitter's crate
+ * travels as records {u16 field index, i16 low half, i16 high half} after the key, so every field keeps
+ * all 32 bits (Q12 positions and speeds). The other PCs start the game's own hop on their copy with
+ * these values; the hop breaks it where it lands. */
+
+typedef struct { uint16_t chr; int16_t x, y; } LiftRec;   /* = chests.c's MsgChests record */
+
+#define LF_HOP_N        12        /* launch fields sent (chests.c s_hopField) */
+#define LF_HOP_HOLD     240       /* frames a copy's own hop keeps it from the flag / gone removal */
+
+/* c[0] = the key, c[1..LF_HOP_N] = the fields; returns the record count */
+static __inline int lf_hop_pack(LiftRec *c, const LiftKey *k, const int32_t *v)
+{
+    int i;
+    c[0].chr = k->chr; c[0].x = k->sx; c[0].y = k->sy;
+    for (i = 0; i < LF_HOP_N; i++) {
+        c[1 + i].chr = (uint16_t)i;
+        c[1 + i].x = (int16_t)(uint16_t)((uint32_t)v[i] & 0xFFFF);
+        c[1 + i].y = (int16_t)(uint16_t)((uint32_t)v[i] >> 16);
+    }
+    return 1 + LF_HOP_N;
+}
+
+/* 1 = a complete launch (every field once, in any order); the key and the fields are filled */
+static __inline int lf_hop_unpack(const LiftRec *c, int n, LiftKey *k, int32_t *v)
+{
+    uint32_t seen = 0;
+    int i;
+    if (n < 1 + LF_HOP_N) return 0;
+    k->chr = c[0].chr; k->sx = c[0].x; k->sy = c[0].y;
+    for (i = 1; i < n; i++) {
+        unsigned f = c[i].chr;
+        if (f >= LF_HOP_N || (seen & (1u << f))) return 0;
+        seen |= 1u << f;
+        v[f] = (int32_t)((uint32_t)(uint16_t)c[i].x | ((uint32_t)(uint16_t)c[i].y << 16));
+    }
+    return seen == (1u << LF_HOP_N) - 1;
+}
+
+/* a copy hopping since frame `start`: 1 = leave it to its own landing (it breaks itself, without loot);
+ * 0 = too long, the flag / gone removal may take it (a hop that never landed) */
+static __inline int lf_hop_holds(int start, int now)
+{
+    return now - start >= 0 && now - start < LF_HOP_HOLD;
+}
+
+/* the hitter's PC: what to tell the room once its own knocked crate is destroyed or marked.
+ * flag > 0: broken iff its flag is set (Actor_OnDefeatedCleanup sets it at the break);
+ * no flag: broken iff it was seen landed (knockdown or water tick) in the room it was hit in.
+ * 1 = it broke (kind 7, gone on this place), 0 = it went another way (a room change): say nothing */
+static __inline int lf_hit_broke(int flag, int flagSet, int seenLanded, int sameRoom)
+{
+    if (!sameRoom) return 0;
+    return flag > 0 ? flagSet : seenLanded;
+}
