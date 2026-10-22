@@ -3,6 +3,7 @@
  *   cmd //c "C:\abs\path\tests\build_state_sync_test.bat" */
 #include "state_sync.h"
 #include "state_regions.h"
+#include "desync.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -685,6 +686,342 @@ static void test_scene_results(void)
     SH.c = SG.c = SG2.c = NULL;
 }
 
+/* ---- desync checks (desync.c, syncguard): a host and a guest engine with a reliable ordered queue each way.
+ * The guest hashes its agreed copy, the host compares with its snapshot of that guest, answers and repairs.
+ * Silent divergences (a byte changed on one side without the engine knowing) are found and repaired; deltas
+ * in flight either way, crossing messages and own bits give no false positive. */
+enum { D_OWN, D_BIG, D_PURSE, D_HW4, D_HO, D_REC, D_N };
+static const uint8_t k_dOwn[4] = { 0x0F, 0x00, 0x00, 0x80 };      /* own bits: byte 4k low nibble, byte 4k+3 0x80 */
+static const ss_field_t k_dFields[] = { { 8, 4, SS_FIELD_VALUE }, { 16, 8, SS_FIELD_SUM } };
+static const ss_region_t TD[] = {
+    { "own_flags", 0x100, 0, SS_BITS, 0, 0, 0, 1, 0, 0, 64, 1, 0, 4, 0, 0, k_dOwn, k_dFields, 2 },
+    SSR_DIRECT("big",   0x200, 2000, SS_HOST_WINS, 0, 0),   /* 4 chunks */
+    SSR_DIRECT("purse", 0xA00, 8,    SS_SUM, 4, SSF_CLAMP0),
+    SSR_DIRECT("hw4",   0xA10, 16,   SS_HOST_WINS, 4, 0),
+    SSR_DIRECT("ho",    0xA30, 8,    SS_HOST_WINS, 0, SSF_HOST_ONLY),
+    SSR_DIRECT("rec",   0xA40, 8,    SS_MAX, 1, 0),
+};
+typedef struct dmsg { struct dmsg *next; int len; uint8_t b[1]; } dmsg;
+typedef struct dside {
+    uint8_t img[0x1000];
+    ss_ctx *c;
+    ds_ctx *d;
+    dmsg *head, **tail;          /* inbox */
+    struct dside *other;
+    char log[65536];
+    int loglen, toasts, resyncs;
+    DsExtras x;
+    int gi_ok;
+    uint16_t gi_cnt;
+    uint32_t gi_xr;
+} dside_t;
+static dside_t DH, DG;
+static uint32_t g_now = 1000;
+
+static void dq_push(dside_t *to, const void *m, int len, int delta)
+{
+    dmsg *q = (dmsg *)malloc(sizeof *q + (size_t)len + 1);
+    if (!q) return;
+    q->next = NULL;
+    q->len = len + (delta ? 1 : 0);
+    if (delta) q->b[0] = 4;   /* M_DELTA */
+    memcpy(q->b + (delta ? 1 : 0), m, (size_t)len);
+    *to->tail = q;
+    to->tail = &q->next;
+}
+static void d_send(void *u, int player, const void *m, int len) { (void)player; dq_push(((dside_t *)u)->other, m, len, 0); }
+static void d_send_repair(void *u, int player, const void *m, int len) { (void)player; dq_push(((dside_t *)u)->other, m, len, 1); }
+static void d_log(void *u, const char *line)
+{
+    dside_t *s = (dside_t *)u;
+    int n = (int)strlen(line);
+#ifdef SST_VERBOSE
+    printf("    [%s] %s\n", s == &DH ? "host" : "guest", line);
+#endif
+    if (s->loglen + n + 2 < (int)sizeof s->log) { memcpy(s->log + s->loglen, line, (size_t)n); s->loglen += n; s->log[s->loglen++] = '\n'; s->log[s->loglen] = 0; }
+}
+static void d_toast(void *u, const char *line) { (void)line; ((dside_t *)u)->toasts++; }
+static void d_resync(void *u) { ((dside_t *)u)->resyncs++; }
+static void d_extras(void *u, DsExtras *x) { *x = ((dside_t *)u)->x; }
+static int d_gi(void *u, uint16_t room, uint32_t place, uint16_t *cnt, uint32_t *xr)
+{
+    dside_t *s = (dside_t *)u;
+    (void)room; (void)place;
+    if (!s->gi_ok) return -1;
+    *cnt = s->gi_cnt;
+    *xr = s->gi_xr;
+    return 0;
+}
+static int log_count(dside_t *s, const char *what)
+{
+    int n = 0;
+    const char *p = s->log;
+    while ((p = strstr(p, what)) != NULL) { n++; p++; }
+    return n;
+}
+static uint8_t *dm(dside_t *s, int r) { return s->img + TD[r].base_rva; }
+
+static void dside_init(dside_t *s, int host, dside_t *other)
+{
+    ds_io io;
+    memset(s, 0, sizeof *s);
+    s->tail = &s->head;
+    s->other = other;
+    s->c = ssx_create(host, s->img, TD, D_N, NULL, NULL);
+    memset(&io, 0, sizeof io);
+    io.user = s; io.send = d_send; io.send_repair = d_send_repair; io.log = d_log; io.toast = d_toast;
+    io.resync = d_resync; io.extras = d_extras; io.gi_digest = d_gi;
+    s->d = dsx_create(s->c, host, &io);
+    memset(s->x.owner, -1, sizeof s->x.owner);
+}
+
+/* deliver what is queued for s, in order (host_can: the host may compare now) */
+static int d_deliver(dside_t *s, int host_can)
+{
+    dmsg *m;
+    int n = 0;
+    while ((m = s->head) != NULL) {
+        s->head = m->next;
+        if (!s->head) s->tail = &s->head;
+        if (m->b[0] == 4) CHECK(ssx_apply_from_peer(s->c, 0, m->b + 1, m->len - 1) == 0, "%s applies a world message", s == &DH ? "host" : "guest");
+        else dsx_on_message(s->d, s == &DH ? 1 : 0, m->b, m->len, g_now, host_can);
+        free(m);
+        n++;
+    }
+    return n;
+}
+static int d_collect(dside_t *s)
+{
+    int n = ssx_collect_for_peer(s->c, 0, buf, sizeof buf);
+    if (n > 0) dq_push(s->other, buf, n, 1);
+    return n > 0;
+}
+static void d_settle(void)
+{
+    int k;
+    for (k = 0; k < 20; k++) {
+        int moved = d_collect(&DG) + d_collect(&DH);
+        moved += d_deliver(&DH, 1) + d_deliver(&DG, 1);
+        if (!moved) return;
+    }
+    CHECK(0, "desync harness: no quiescence");
+}
+/* one check: the guest collects, reports right after, the host answers (and repairs), the guest takes it */
+static void d_check(int host_can)
+{
+    g_now += 1000;
+    dsx_tick(DH.d, g_now);
+    dsx_tick(DG.d, g_now);
+    dsx_check_soon(DG.d, g_now, 0);
+    d_collect(&DG);
+    CHECK(dsx_guest_after_collect(DG.d, g_now, 1) == 1, "guest sends a report");
+    d_deliver(&DH, host_can);
+    d_deliver(&DG, 1);
+}
+static int d_mem_same(void)
+{
+    int r, ok = 1;
+    uint32_t k;
+    for (r = 0; r < D_N; r++)
+        for (k = 0; k < TD[r].size; k++) {
+            uint8_t own = r == D_OWN ? k_dOwn[k % 4] : 0;
+            if ((dm(&DH, r)[k] & ~own) != (dm(&DG, r)[k] & ~own)) {
+                if (ok) printf("  %s +%u: host %02X guest %02X\n", TD[r].name, k, dm(&DH, r)[k], dm(&DG, r)[k]);
+                ok = 0;
+            }
+        }
+    return ok;
+}
+
+static void test_desync(void)
+{
+    const ds_stats *hs, *gs;
+    uint32_t mism, rep, k, cmp;
+    int n;
+    dside_init(&DH, 1, &DG);
+    dside_init(&DG, 0, &DH);
+    CHECK(DH.c && DG.c && DH.d && DG.d, "desync create");
+    hs = dsx_stats(DH.d);
+    gs = dsx_stats(DG.d);
+    for (k = 0; k < 2000; k++) dm(&DH, D_BIG)[k] = (uint8_t)(k * 7);
+    for (k = 0; k < 64; k++) { dm(&DH, D_OWN)[k] = (uint8_t)(0x5A + k); dm(&DG, D_OWN)[k] = (uint8_t)(0xA5 - k); }
+    ((int32_t *)dm(&DH, D_PURSE))[0] = 500;
+    memset(dm(&DH, D_HO), 3, 8);
+    memset(dm(&DG, D_BIG), 0xEE, 2000);   /* guest garbage before the join */
+    /* join */
+    ssx_peer_join(DH.c, 0);
+    n = ssx_full_snapshot_for_peer(DH.c, 0, buf, sizeof buf);
+    CHECK(n > 0 && ssx_apply_from_peer(DG.c, 0, buf, n) == 0, "desync: join");
+    d_settle();
+    CHECK(d_mem_same(), "desync: equal after the join");
+
+    /* a. clean: every region compared, nothing differs; own bits differ on purpose (k_dOwn) */
+    dm(&DH, D_OWN)[0] ^= 0x0F; dm(&DG, D_OWN)[3] ^= 0x80; dm(&DH, D_OWN)[7] ^= 0x80;   /* own bits only */
+    d_settle();
+    d_check(1);
+    CHECK(hs->compared == D_N && hs->mismatches == 0 && gs->results == 1, "desync a: clean (compared %u, mism %u, results %u)",
+          hs->compared, hs->mismatches, gs->results);
+    CHECK(log_count(&DG, "agree with the host") == 1, "desync a: the clean check is logged");
+
+    /* b. in flight both ways: host deltas not delivered yet, guest deltas crossing them, a field mid-merge */
+    dm(&DH, D_BIG)[700] ^= 0x11;
+    ((int32_t *)dm(&DH, D_PURSE))[1] += 9;
+    d_collect(&DH);                             /* host -> guest in flight */
+    dm(&DG, D_REC)[2] = 200;
+    dm(&DG, D_HW4)[4] ^= 0x01;
+    dm(&DG, D_OWN)[1] ^= 0x55;                  /* the VALUE field at bits 8..11 changes (bits 12..15 too) */
+    ((int32_t *)dm(&DG, D_PURSE))[0] -= 20;
+    g_now += 1000;
+    dsx_check_soon(DG.d, g_now, 0);
+    d_collect(&DG);                              /* guest -> host, crossing the host's message (its ack is older) */
+    CHECK(dsx_guest_after_collect(DG.d, g_now, 1) == 1, "desync b: report");
+    mism = hs->mismatches;
+    cmp = hs->compared;
+    d_deliver(&DH, 1);                           /* the guest's delta, then its report */
+    CHECK(hs->mismatches == mism, "desync b: no false positive with deltas in flight (%u)", hs->mismatches - mism);
+    CHECK(hs->compared - cmp < D_N && hs->skipped > 0, "desync b: the regions in flight were skipped (compared %u)", hs->compared - cmp);
+    d_settle();
+    CHECK(d_mem_same(), "desync b: equal after the deltas");
+    d_check(1);
+    CHECK(hs->mismatches == mism, "desync b: clean afterwards");
+    /* b2. the guest's own delta ahead of its report, no host message crossing it: compared, equal */
+    dm(&DG, D_REC)[3] = 201;
+    dm(&DG, D_OWN)[5] ^= 0x22;
+    cmp = hs->compared;
+    d_check(1);
+    CHECK(hs->compared - cmp == D_N && hs->mismatches == mism, "desync b2: compared %u, mism %u", hs->compared - cmp, hs->mismatches - mism);
+
+    /* c. a silent divergence on the guest: found in the right chunk, repaired, verified */
+    CHECK(ssx_debug_poke(DG.c, D_BIG, 1234, 0x40), "desync c: poke");
+    CHECK(dm(&DG, D_BIG)[1234] != dm(&DH, D_BIG)[1234], "desync c: memory differs");
+    d_settle();                                  /* the engine sees no change: nothing moves */
+    CHECK(dm(&DG, D_BIG)[1234] != dm(&DH, D_BIG)[1234], "desync c: the engine did not notice");
+    mism = hs->mismatches; rep = hs->repairs;
+    d_check(1);
+    CHECK(hs->mismatches == mism + 1 && hs->repairs == rep + 1, "desync c: found and repaired (%u, %u)", hs->mismatches - mism, hs->repairs - rep);
+    CHECK(dm(&DG, D_BIG)[1234] == dm(&DH, D_BIG)[1234], "desync c: repaired byte");
+    CHECK(log_count(&DH, "big +0x400..+0x5FF (512 B) differs") == 1, "desync c: host log names the chunk");
+    CHECK(log_count(&DG, "+0x4D2 (1 B): host") == 1, "desync c: guest log has both values");
+    CHECK(DG.toasts == 1 && DH.toasts == 1, "desync c: one toast each (%d %d)", DG.toasts, DH.toasts);
+    d_settle();
+    CHECK(d_mem_same(), "desync c: equal");
+    g_now += 9000;                               /* the verify check */
+    d_check(1);
+    CHECK(hs->mismatches == mism + 1 && log_count(&DG, "in sync again") == 1, "desync c: verified");
+
+    /* d. a silent divergence on the host (its memory and snapshot), in the bit region beside own bits */
+    CHECK(ssx_debug_poke(DH.c, D_OWN, 2, 0x81), "desync d: poke");
+    CHECK(!ssx_debug_poke(DH.c, D_OWN, 0, 0x0F), "desync d: own bits are never poked");
+    mism = hs->mismatches;
+    g_now += 11000;
+    d_check(1);
+    CHECK(hs->mismatches == mism + 1, "desync d: found");
+    d_settle();
+    CHECK(d_mem_same(), "desync d: repaired");
+
+    /* e. a repair keeps this PC's change that was not sent yet (HW byte in the chunk, the purse's spend) */
+    CHECK(ssx_debug_poke(DG.c, D_BIG, 100, 0x01), "desync e: poke");
+    ((int32_t *)dm(&DG, D_PURSE))[0] += 50;
+    ssx_region_agree(DG.c, D_PURSE);             /* silently: the purse is 50 higher here only */
+    g_now += 11000;
+    dsx_check_soon(DG.d, g_now, 0);
+    d_collect(&DG);
+    CHECK(dsx_guest_after_collect(DG.d, g_now, 1) == 1, "desync e: report");
+    mism = hs->mismatches;
+    d_deliver(&DH, 1);                           /* host: two ranges, repair queued for the guest */
+    CHECK(hs->mismatches == mism + 2, "desync e: two ranges (%u)", hs->mismatches - mism);
+    dm(&DG, D_BIG)[110] = 0x77;                  /* the guest's game changes a byte of that chunk meanwhile */
+    ((int32_t *)dm(&DG, D_PURSE))[0] -= 10;      /* and spends 10 */
+    d_deliver(&DG, 1);                           /* result, then the repair */
+    CHECK(dm(&DG, D_BIG)[100] == dm(&DH, D_BIG)[100], "desync e: diverged byte repaired");
+    CHECK(dm(&DG, D_BIG)[110] == 0x77, "desync e: the unsent change stays");
+    CHECK(((int32_t *)dm(&DG, D_PURSE))[0] == ((int32_t *)dm(&DH, D_PURSE))[0] - 10, "desync e: purse = host's - the spend (%d %d)",
+          ((int32_t *)dm(&DG, D_PURSE))[0], ((int32_t *)dm(&DH, D_PURSE))[0]);
+    d_settle();
+    CHECK(d_mem_same() && dm(&DH, D_BIG)[110] == 0x77, "desync e: the change reached the host");
+
+    /* f. rate limit: a second divergence within 10 s of a repair waits, then is repaired */
+    CHECK(ssx_debug_poke(DG.c, D_REC, 5, 0x02), "desync f: poke");
+    g_now += 2000;
+    rep = hs->repairs;
+    d_check(1);
+    CHECK(hs->repairs == rep && hs->limited == 1, "desync f: held back (%u, %u)", hs->repairs - rep, hs->limited);
+    g_now += 11000;
+    d_check(1);
+    CHECK(hs->repairs == rep + 1, "desync f: repaired after the gap");
+    d_settle();
+    CHECK(d_mem_same(), "desync f: equal");
+
+    /* g. a region that keeps diverging is logged loudly once */
+    for (k = 0; k < 3; k++) {
+        CHECK(ssx_debug_poke(DG.c, D_HW4, 8, 0x10), "desync g: poke %u", k);
+        g_now += 11000;
+        d_check(1);
+        d_settle();
+    }
+    CHECK(log_count(&DH, "BUG SIGNAL") == 1 && log_count(&DH, "hw4 keeps diverging") == 1, "desync g: loud once");
+    CHECK(d_mem_same(), "desync g: equal");
+
+    /* h. the host busy (night, held messages): nothing compared, the guest tries again */
+    mism = hs->mismatches;
+    cmp = hs->compared;
+    d_check(0);
+    CHECK(hs->busy == 1 && gs->busy == 1 && hs->compared == cmp, "desync h: busy");
+
+    /* i. a paused region is not reported, nor right after the pause */
+    ssx_set_region_paused(DG.c, D_REC, 1);
+    d_check(1);
+    ssx_set_region_paused(DG.c, D_REC, 0);
+    cmp = hs->compared;
+    d_check(1);
+    CHECK(hs->compared - cmp == D_N - 1, "desync i: cooling after the pause (%u)", hs->compared - cmp);
+    g_now += 11000;
+    cmp = hs->compared;
+    d_check(1);
+    CHECK(hs->compared - cmp == D_N, "desync i: compared again (%u)", hs->compared - cmp);
+    CHECK(hs->mismatches == mism, "desync i: no false positive");
+
+    /* j. non-region facts: two authorities on one place, two reports in a row: logged once */
+    DH.x.valid = DG.x.valid = 1;
+    DH.x.room = DG.x.room = 12;
+    DH.x.role = DG.x.role = 1;
+    DH.x.owner[5] = 1; DG.x.owner[5] = 1;            /* agree (the guest's scene seen on the host) */
+    DG.x.gi_ok = 1; DG.x.gi_count = 3; DG.x.gi_xor = 0x1234;
+    DH.gi_ok = 1; DH.gi_cnt = 3; DH.gi_xr = 0x1234;
+    g_now += 11000;
+    d_check(1);
+    CHECK(hs->extra_mismatches == 0, "desync j: not after one report");
+    g_now += 11000;
+    d_check(1);
+    CHECK(hs->extra_mismatches == 1 && log_count(&DH, "monster roles disagree") == 1, "desync j: logged (%u)", hs->extra_mismatches);
+    DG.x.role = 2; DG.x.stream_from = 0;             /* fixed: the guest mirrors the host */
+    DH.gi_cnt = 4;                                   /* the host lists one more item */
+    g_now += 11000;
+    d_check(1);
+    g_now += 11000;
+    d_check(1);
+    CHECK(log_count(&DH, "monster roles agree again") == 1 && log_count(&DH, "ground items on room 12") == 1,
+          "desync j: roles agree, ground items logged");
+    CHECK(hs->mismatches == mism, "desync j: regions still clean");
+
+    /* k. repair arguments: refused whole (bad range, too small a buffer), nothing changed */
+    {
+        uint32_t bad[3] = { D_BIG, 1999, 2 }, ok[3] = { D_BIG, 0, 512 };
+        uint8_t small[64];
+        uint32_t v = ssx_snap_version(DH.c, 0, D_BIG);
+        CHECK(ssx_repair_for_peer(DH.c, 0, bad, 1, buf, sizeof buf) == -1, "desync k: out of range");
+        CHECK(ssx_repair_for_peer(DH.c, 0, ok, 1, small, sizeof small) == -1, "desync k: too small");
+        CHECK(ssx_snap_version(DH.c, 0, D_BIG) == v, "desync k: nothing changed");
+        CHECK(ssx_repair_for_peer(DG.c, 0, ok, 1, buf, sizeof buf) == -1, "desync k: guests never repair");
+    }
+    printf("desync: host compared %u skipped %u, %u ranges differed, %u repairs, %u limited, %u busy\n",
+           hs->compared, hs->skipped, hs->mismatches, hs->repairs, hs->limited, hs->busy);
+    dsx_destroy(DH.d); dsx_destroy(DG.d);
+    ssx_destroy(DH.c); ssx_destroy(DG.c);
+    while (DH.head) { dmsg *m = DH.head; DH.head = m->next; free(m); }
+    while (DG.head) { dmsg *m = DG.head; DG.head = m->next; free(m); }
+}
+
 int main(void)
 {
     int n, before;
@@ -1054,6 +1391,7 @@ int main(void)
     test_own_bits();
     test_hw_units();
     test_scene_results();
+    test_desync();
 
     /* global API smoke test */
     {

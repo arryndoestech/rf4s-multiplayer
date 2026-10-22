@@ -2148,6 +2148,25 @@ void grounditems_reset(void)
     s_active = s_paused = 0;
 }
 
+/* desync.c (syncguard): what this PC lists on a place, as a count and an id digest (grounditems.h) */
+int grounditems_place_digest(uint16_t room, uint32_t place, uint16_t *count, uint32_t *xr)
+{
+    uint32_t x = 0;
+    int i, n = 0;
+    if (!s_ok || !s_active || s_paused) return -1;
+    if (mp_is_host()) {
+        for (i = 0; i < MAX_ENTRIES; i++)
+            if (s_ent[i].used && s_ent[i].room == room && s_ent[i].place == place) { n++; x ^= (uint32_t)(s_ent[i].id ^ (s_ent[i].id >> 32)) * 2654435761u; }
+    } else {
+        if (!s_settled || s_room != room || s_place != place) return -1;
+        for (i = 0; i < MAX_COPIES; i++)
+            if (s_copy[i].used && !s_copy[i].gone && s_copy[i].room == room && s_copy[i].place == place) { n++; x ^= (uint32_t)(s_copy[i].id ^ (s_copy[i].id >> 32)) * 2654435761u; }
+    }
+    if (count) *count = (uint16_t)n;
+    if (xr) *xr = x;
+    return 0;
+}
+
 void grounditems_on_full_applied(void)
 {
     if (!s_ok || mp_is_host()) return;
