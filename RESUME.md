@@ -2,7 +2,12 @@
 
 Branch `state-sync` (committed, not pushed; see `git log`). All agent branches are merged and
 their worktrees removed. Build clean, all offline tests pass (`tests\build_tests.bat`,
-`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-22-fcad5c4-24653253.zip` (installed 2026-10-22). fcad5c4 = b1c714e +
+`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-22-ebdbbd6-3ea55618.zip` (installed 2026-10-22). ebdbbd6 = fcad5c4 +
+thrown crates hit players with friendly fire (cratehit), weapon-hit crates hop and break everywhere (cratebreak),
+rf4mp.exe --suspended / --install-direct-start (Archipelago), ap_session.json sync to guests (apsession, M_APSESSION 37),
+session summaries + clock lines in the logs + tools/sessionlog.py (sessrep). Test checklist page:
+https://claude.ai/artifact/GCquexA8voExyUWCa2PK4U ; AP maintainer page: https://claude.ai/artifact/TCthFGCuatRQFGXGbTMGPg.
+fcad5c4 = b1c714e +
 no rf4mp.ini in the zip (rf4mp.exe writes src/rf4mp_default.ini when missing). b1c714e = 78a6497 +
 every log in rf4mp\logs (the current one too; leftovers next to RF4S.exe move in). 78a6497 = 6c12cf1 +
 an app icon (src/rf4mp.ico, two turnips; rf4mp.exe + launcher window). 6c12cf1 = c295124 +
