@@ -756,4 +756,11 @@ void desync_on_full_applied(void)
 }
 
 void desync_player_left(int player) { dsx_peer_left(s_d, player); }
+int desync_stats_copy(ds_stats *out)
+{
+    const ds_stats *st = s_d ? dsx_stats(s_d) : NULL;
+    if (!st) return 0;
+    *out = *st;
+    return 1;
+}
 #endif

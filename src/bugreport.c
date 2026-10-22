@@ -14,6 +14,7 @@
 #include "bugreport.h"
 #include "zipwrite.h"
 #include "report_core.h"
+#include "sessrep.h"
 
 int mp_status(char *buf, int n);          /* mp.c: the F9 panel's session line */
 int mp_status_short(char *buf, int n);    /* mp.c: the HUD's status line */
@@ -294,6 +295,7 @@ static DWORD WINAPI write_job(LPVOID p)
     if (j->bmp && zip_add(&z.z, "screenshot.bmp", j->bmp, j->bmpLen, 1, t, d)) listed(&z, "screenshot.bmp", j->bmpLen, 0);
     snprintf(sub, sizeof sub, "%s\\rf4mp\\logs", dir);   /* every role's current log and the kept ones */
     add_matching(&z, sub, "*.log", "logs", LOG_CAP, 0);
+    add_matching(&z, sub, "session_*.txt", "logs", LOG_CAP, 0);   /* the session summaries (sessrep.c) */
     snprintf(sub, sizeof sub, "%s\\rf4mp\\crashes", dir);
     add_matching(&z, sub, "*.txt", "crashes", LOG_CAP, 0);
     add_matching(&z, sub, "*.dmp", "crashes", DUMP_CAP, DUMPS_KEPT);
@@ -366,6 +368,7 @@ void bugreport_frame(void)
     rc_stamp(stamp, sizeof stamp, j->at.wYear, j->at.wMonth, j->at.wDay, j->at.wHour, j->at.wMinute, j->at.wSecond);
     snprintf(j->name, sizeof j->name, "bugreport_%s_%s", crashdump_role(), stamp);
     j->bmp = capture_bmp(&j->bmpLen);
+    sessrep_write_now();   /* the running session's summary, fresh, before the thread zips rf4mp\logs */
     describe(j);
     mp_log("bug report requested%s%s", s_note[0] ? ": " : "", s_note);
     set_last("Writing the bug report ...");

@@ -57,6 +57,7 @@ void chests_on_message(int from, const uint8_t *msg, int len);
 #include "fault.h"
 #include "fault_logic.h"
 #include "crashdump.h"
+#include "sessrep.h"
 
 uint8_t *g_base;
 
@@ -72,22 +73,34 @@ static void  fault_capture(const char *line);
 void mp_log(const char *fmt, ...)
 {
     va_list ap;
+    static DWORD clockAt;   /* the last "clock:" line (sessrep.c, DESIGN.md section 16b): at the start and every 60 s */
+    static int clockOnce;
+    DWORD now;
     if (!s_log) return;
     EnterCriticalSection(&s_logLock);   /* the network thread logs too */
-    fprintf(s_log, "[%6lu] ", (unsigned long)(GetTickCount() % 1000000));
+    now = GetTickCount();
+    if (!clockOnce || now - clockAt >= 60000) {   /* the wall clock for this [ms] (tools/sessionlog.py aligns on it) */
+        char c[96];
+        clockOnce = 1;
+        clockAt = now;
+        sessrep_clock(c, sizeof c);
+        fprintf(s_log, "[%6lu] %s\n", (unsigned long)(now % 1000000), c);
+    }
+    fprintf(s_log, "[%6lu] ", (unsigned long)(now % 1000000));
     va_start(ap, fmt);
     vfprintf(s_log, fmt, ap);
     va_end(ap);
     fputc('\n', s_log);
     fflush(s_log);
     LeaveCriticalSection(&s_logLock);
-    if (s_installCapture) {
+    {
         char line[300];
         va_start(ap, fmt);
         vsnprintf(line, sizeof line, fmt, ap);
         va_end(ap);
         line[sizeof line - 1] = 0;
-        fault_capture(line);
+        if (s_installCapture) fault_capture(line);
+        sessrep_line(line);   /* the session summary's counters (sessrep.c) */
     }
 }
 
@@ -3632,6 +3645,7 @@ static void __fastcall tick_hook(void *block)
     static int firstFrame = 1;
     s_origInputTick(block);
     if (block) return;   /* explicit-block calls are not the frame poll */
+    sessrep_frame(s_netUp);   /* the session summary (sessrep.c): every mode, also a late join's title */
     GUARDED("apsession", apsession_tick(cfg.mode == MODE_HOST, s_netUp && (cfg.mode == MODE_HOST || s_peer[0].connected), !s_rejoinCheck));
     if (cfg.mode == MODE_OFF) { if (s_lateJoin) late_frame(); return; }
     if (overlay_wants_input()) blank_pad();
@@ -3724,6 +3738,7 @@ void mp_init(void)
         mp_log("rf4mp build %s (id %016llX, %s)%s", version_label(), (unsigned long long)version_id(), version_source(),
                version_ignore() ? "; ignore_version on: a different mod build may join" : "");
         crashdump_init(s_dir, role);   /* crash reports in rf4mp\crashes (crashdump.c, DESIGN.md section 16b) */
+        sessrep_init(s_dir, role);     /* session summaries in rf4mp\logs (sessrep.c, DESIGN.md section 16b) */
         fixes_apply(path);
         options_load(path, cfg.mode == MODE_GUEST);
         hud_init(path, cfg.mode == MODE_GUEST);
@@ -3829,6 +3844,7 @@ void mp_on_quit(void)
 {
     if (!s_netUp) return;
     mp_log("the game is closing: leaving the session");
+    sessrep_end("the game is closing");
     upload_and_drain();
     net_shutdown();
     s_netUp = 0;
@@ -3839,6 +3855,7 @@ void mp_shutdown(void)
     apsession_shutdown();   /* a guest's game without the host's Archipelago patches */
     upnp_stop();
     guest_settings_writeback();
+    sessrep_end("the mod unloaded (the game closed)");
     if (s_netUp) { upload_self(1); net_shutdown(); }
     if (s_log) { mp_log("unloaded"); fclose(s_log); s_log = NULL; }
 }

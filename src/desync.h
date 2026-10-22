@@ -102,4 +102,5 @@ void desync_tick(void);                                  /* every frame of a ses
 void desync_after_collect(void);                         /* guest: right after its collect went out */
 void desync_on_full_applied(void);                       /* guest: an M_FULL was applied (join, resync, morning) */
 void desync_player_left(int player);                     /* host: a guest left or reloaded */
+int  desync_stats_copy(ds_stats *out);                   /* the session summary (sessrep.c): 0 = no checks here */
 #endif
