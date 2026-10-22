@@ -22,17 +22,39 @@ INSTALL (both players)
 ----------------------
 1. In Steam: right-click Rune Factory 4 Special > Manage > Browse local files.
    That opens the folder with RF4S.exe.
-2. Copy rf4mp.exe, rf4mpdriver.dll and rf4mp.ini into that folder.
-3. Open rf4mp.ini with Notepad and set it up (see below).
+2. Copy rf4mp.exe and rf4mpdriver.dll into that folder. The first time, copy
+   rf4mp.ini too (later, keep your own: it remembers your settings and your
+   player).
 
-To uninstall: delete those three files (and any rf4mp_*.log files).
+To uninstall: delete those three files (and any rf4mp_*.log files and the
+rf4mp folder).
+
+
+STARTING: THE WINDOW
+--------------------
+Double-click rf4mp.exe. A small window opens (its title shows the mod build):
+  Play solo     - the normal game with your own saves, plus the mod's fixes
+  Host a game   - your save is the world; friends join you
+  Join a game   - play in a friend's world
+Fill in what is asked, press Start: the window closes and the game starts.
+The window remembers everything for next time (it writes rf4mp.ini).
+  Your name            - shown above your character to the other players
+  Character            - (guests) play as Lest or Frey in the host's world,
+                         or "As saved"
+  Port                 - leave it at 47774 unless the host says otherwise
+  Open the port (UPnP) - (host) asks your router to open the port
+  Extra game on this PC - see HOST AND GUEST ON THE SAME PC
+The buttons: "Open logs folder" (the game folder, newest log selected),
+"Bug report..." (how to make one, and the reports folder), "Help" (this file).
+Under Wine / CrossOver (Mac) it is the same window: start rf4mp.exe in the
+bottle that has the game.
 
 
 HOST (the player whose save is the world)
 -----------------------------------------
-1. In rf4mp.ini set:   mode=host
-2. Start rf4mp.exe and load your save (or start a New Game and save it once at
-   the diary on day 1 - a guest can only join a world that has been saved once).
+1. Start rf4mp.exe, choose "Host a game", press Start.
+2. Load your save (or start a New Game and save it once at the diary on
+   day 1 - a guest can only join a world that has been saved once).
 3. Press F9 in game. The panel shows your "Join address". Give it to the guest.
    - If it says the router did not open the port, forward UDP port 47774 to the
      PC shown there in your router's settings.
@@ -45,13 +67,12 @@ HOST (the player whose save is the world)
 
 GUEST (joining a friend)
 ------------------------
-1. In rf4mp.ini set:   mode=guest
-                       host=<the host's join address, without the :47774>
-                       name=<your name>
-   (or host=<the host's join code>: then send the host the reply code your
-    join window shows, with its Copy button, and wait while the host lets
-    you in)
-2. Wait until the host is in their world, then start rf4mp.exe.
+1. Wait until the host is in their world.
+2. Start rf4mp.exe, choose "Join a game", put the host's join address (without
+   the :47774) or join code into the first field (copy it, then press Paste),
+   enter your name, press Start.
+   With a join code: send the host the reply code your join window shows (its
+   Copy button) and wait while the host lets you in.
    The game downloads the host's saves while it starts (your own saves are not
    touched - the guest plays on a copy in the game folder's rf4mp\guest folder).
 3. On the title screen press STORY MODE: you join the host's world directly.
@@ -61,11 +82,29 @@ GUEST (joining a friend)
    host's PC whenever the host saves.
 
 
+WITHOUT THE WINDOW
+------------------
+Everything still works as before the window existed:
+- The .bat files that come with the mod start the game without the window
+  (see HOST AND GUEST ON THE SAME PC).
+- "rf4mp.exe --no-launcher" starts with rf4mp.ini as it is, no window (for
+  a shortcut, or Steam's launch options). Edit rf4mp.ini with Notepad then:
+  mode=host / mode=guest / mode=off, host=<join address or join code>,
+  name=<your name>, gender=lest or frey (guests), port, upnp, relay.
+- When the variable RF4MP_MODE is set (the .bat files set it), there is no
+  window either.
+
+
 HOST AND GUEST ON THE SAME PC
 -----------------------------
 Two copies of the game can run on one PC (e.g. to test, or for two people
-taking turns at one PC). The rf4mp.ini settings stay as they are; the two
-.bat files override them:
+taking turns at one PC).
+With the window:
+1. Start rf4mp.exe, "Host a game", Start, and load your save in that window.
+2. When the host is in its world, start rf4mp.exe again: "Join a game" with
+   the address 127.0.0.1, Start.
+3. In the second window press STORY MODE: it joins the first window's world.
+With the .bat files (they leave rf4mp.ini as it is):
 1. Double-click "Start host.bat" and load your save in that window.
 2. When the host is in its world, double-click "Start guest (same PC).bat".
 3. In the second window press STORY MODE: it joins the first window's world.
@@ -74,10 +113,14 @@ The guest plays on a copy of the host's saves, so your own saves are only ever
 written by the host window.
 
 Up to 4 games on one PC (a 4-player test): after the first guest has joined,
-double-click "Start guest 2 (same PC).bat", press STORY MODE in that window, then
-the same with "Start guest 3 (same PC).bat". Each extra guest has its own player
-(guest_id_2 / guest_id_3 in rf4mp.ini, made on its first start), its own copy of
-the host's files (rf4mp\guest2, rf4mp\guest3) and its own log (rf4mp_guest2.log,
+start rf4mp.exe again, choose "Join a game" and under Advanced set "Extra game
+on this PC" to "A second guest game here (guest 2)" (it fills in 127.0.0.1
+and the name "Player 3"), press Start and STORY MODE in that window; then the
+same with "A third guest game here (guest 3)". Such a start saves nothing in
+rf4mp.ini. "Start guest 2 (same PC).bat" and "Start guest 3 (same PC).bat"
+do the same. Each extra guest has its own player (guest_id_2 / guest_id_3 in
+rf4mp.ini, made on its first start), its own copy of the host's files
+(rf4mp\guest2, rf4mp\guest3) and its own log (rf4mp_guest2.log,
 rf4mp_guest3.log). Four games need a lot of memory and graphics power.
 
 
@@ -86,10 +129,11 @@ IF NOTHING CONNECTS: THE RELAY
 Some routers (and mobile or "carrier-grade" internet) cannot be punched
 through. Then one of you, or a friend with a server, runs rf4mp_relay.exe
 (or rf4mp_relay on Linux) on a machine both can reach, with UDP port 47775
-open there. Both players put relay=<that machine's address>:47775 in
-rf4mp.ini; the guest joins with the host's join code as above and the game
-goes through the relay by itself when nothing else works (no reply code
-needed). The F9 panel shows each link: direct, UPnP, punched or relayed.
+open there. Both players put <that machine's address>:47775 into the window's
+Relay field (or relay= in rf4mp.ini); the guest joins with the host's join
+code as above and the game goes through the relay by itself when nothing else
+works (no reply code needed). The F9 panel shows each link: direct, UPnP,
+punched or relayed.
 
 
 IN GAME
