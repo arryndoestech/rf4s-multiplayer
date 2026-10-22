@@ -306,6 +306,34 @@ static int name_matches(const char *name, const char *filter)
     return 0;
 }
 
+/* "Character" (charmodel.c, DESIGN.md section 6 "Frey or Lest"): Lest or Frey. A guest plays its own in the
+ * host's world (switched now when it is there, else when it joins); the host keeps its save's. */
+static void draw_gender_combo(int guest)
+{
+    static const char *const names[3] = { "As saved (new: the host's)", "Lest", "Frey" };
+    int now = charmodel_gender_now(), pref = charmodel_gender_pref(), live = charmodel_gender_live(), i;
+    if (!guest) {
+        if (now < 0) return;
+        ImGui::TextDisabled("Character: %s (your save's)", now ? "Frey" : "Lest");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Each guest picks Lest or Frey for itself here.\nTo look like the other one, pick it under Model.");
+        return;
+    }
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
+    if (ImGui::BeginCombo("Character", live && now >= 0 ? names[1 + now] : names[1 + pref])) {
+        for (i = live ? 0 : -1; i < 2; i++) {
+            bool sel = live && now >= 0 ? i == now : i == pref;
+            if (ImGui::Selectable(names[1 + i], sel)) charmodel_set_gender(i);
+            if (sel) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip(live ? "Your main character in the host's world: body, voice, portrait and the lines that\n"
+                                 "name you. Changes after the current scene. The host's save keeps its own."
+                               : "Your main character in the host's world, set when you join.\n"
+                                 "As saved: your character's own (a new one starts as the host's).");
+}
+
 /* "Model" (charmodel.c): the model this PC's player wears; the others see it too */
 static void draw_character_combo(void)
 {
@@ -324,7 +352,7 @@ static void draw_character_combo(void)
             int id = charmodel_id(i), kind = charmodel_kind(i);
             bool sel = id == cur;
             const char *name = charmodel_name(i);
-            if (i && !name_matches(name, filter)) continue;
+            if (i && (!name_matches(name, filter) || (charmodel_hidden(i) && !sel))) continue;
             if (kind != lastKind && kind) {
                 ImGui::SeparatorText(kind == 1 ? "People" : "Monsters (own moves)");
                 lastKind = kind;
@@ -519,6 +547,7 @@ static void draw_panel(void)
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Leave, go back to the title and join the host again (then press Story Mode).");
     }
     ImGui::Spacing();
+    draw_gender_combo(guest);   /* Lest or Frey: a guest's own (charmodel.c) */
     draw_character_combo();   /* the others see it, so it is with the session */
     ImGui::Separator();
     ImGui::TextDisabled(guest ? "Session (set by the host)" : "Session (sent to every player)");

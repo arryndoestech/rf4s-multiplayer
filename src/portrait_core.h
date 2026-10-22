@@ -1,4 +1,5 @@
-/* portrait_core.h: the pure rules of the costume portrait (charmodel.c; tested by tests/portrait_test.c).
+/* portrait_core.h: the pure rules of the costume portrait and of the main character's gender (charmodel.c;
+ * tested by tests/portrait_test.c).
  *
  * Story-mode dialogue portraits are two sprites EmotePortrait_ComposeContent (RF4S.exe+0x1D9D50) picks from
  * the row table at +0x4DA980 (30 rows of 6 u16: body file, then the face set of each portrait state
@@ -133,4 +134,49 @@ static __inline int pc_face_count(uint16_t base, const uint16_t *rows, const wch
     for (i = base; i < end; i++)
         if (!pc_same_stem(path(base), path(i), L"_face_")) break;
     return (int)(i - base);
+}
+
+/* ---------------------------------------------------------------- the main character (Lest / Frey)
+ * Lest and Frey are one player actor: control flag +0x238 bit 0x8000000 set = Lest
+ * (Player_SetCharacterVariantLestOrFrey +0x166060: model 1217 NPC_PLAYER_00 / 1233 NPC_PLAYER_01, clip set
+ * 14497 / 14255, scale 4096 / 3904). The same bodies are rf3NpcParam chars 310 / 311, which the costume list
+ * offers (charmodel.c). Worn as a costume they show that character's own icons: the HUD face (face_PC00 4032 /
+ * face_PC01 4033: the transform's default, and the status window's 0FC1h - 1 / + 0) and the minimap's
+ * (4062 / 4063); the dialogue portrait follows by itself (EmotePortrait_ResolveSpriteRow +0x1D9E70 picks
+ * row 0 / 1 by the player's model 1217 / 1233). 0 = not a main character's body. */
+#define PC_MODEL_LEST  1217
+#define PC_MODEL_FREY  1233
+static __inline int pc_mc_hud_icon(int model) { return model == PC_MODEL_LEST ? 4032 : model == PC_MODEL_FREY ? 4033 : 0; }
+static __inline int pc_mc_map_icon(int model) { return model == PC_MODEL_LEST ? 4062 : model == PC_MODEL_FREY ? 4063 : 0; }
+static __inline int pc_mc_scale(int model)    { return model == PC_MODEL_FREY ? 3904 : 4096; }   /* char 311's own is 3686 */
+
+/* rf4mp.ini [mp] gender: "lest" 0, "frey" 1 (any case, surrounding blanks ignored), anything else -1 = none */
+static __inline int pc_gender_parse(const char *s)
+{
+    static const char *const names[2] = { "lest", "frey" };
+    int g, k;
+    if (!s) return -1;
+    while (*s == ' ' || *s == '\t') s++;
+    for (g = 0; g < 2; g++) {
+        for (k = 0; names[g][k]; k++)
+            if ((s[k] | 0x20) != names[g][k]) break;
+        if (!names[g][k]) {
+            const char *t = s + k;
+            while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') t++;
+            if (!*t) return g;
+        }
+    }
+    return -1;
+}
+
+/* The gender (0 Lest, 1 Frey) this PC's player gets when its character is put in place (mp.c apply_self) or
+ * changed in the panel: in the host's world a guest plays its own choice (pref 0 / 1); else its record's
+ * (the payload's is_frey; -1 = a new character, which has none); else the player as the world loaded it
+ * (cur). Outside the host's world (the host, solo, a guest playing its own save) the choice never applies,
+ * so a save's own player keeps its gender. */
+static __inline int pc_gender_target(int pref, int guestWorld, int record, int cur)
+{
+    if (guestWorld && (pref == 0 || pref == 1)) return pref;
+    if (record == 0 || record == 1) return record;
+    return cur;
 }

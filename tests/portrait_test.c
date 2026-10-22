@@ -75,6 +75,19 @@ int main(void)
     CHECK(!pc_same_stem(L"rom:/face/02_CLORICA_face_000.bntx", L"rom:/face/03_VOLCANON_face_000.bntx", L"_face_"));
     CHECK(!pc_same_stem(L"rom:/face/02_CLORICA_body_00.bntx", L"rom:/face/02_CLORICA_face_000.bntx", L"_face_"));
 
+    /* the main characters (Lest / Frey) */
+    CHECK(pc_mc_hud_icon(1217) == 4032 && pc_mc_hud_icon(1233) == 4033 && pc_mc_hud_icon(1218) == 0);
+    CHECK(pc_mc_map_icon(1217) == 4062 && pc_mc_map_icon(1233) == 4063 && pc_mc_map_icon(0) == 0);
+    CHECK(pc_mc_scale(1217) == 4096 && pc_mc_scale(1233) == 3904);
+    CHECK(pc_gender_parse("lest") == 0 && pc_gender_parse("Frey") == 1 && pc_gender_parse(" FREY \r\n") == 1);
+    CHECK(pc_gender_parse("") == -1 && pc_gender_parse(NULL) == -1 && pc_gender_parse("freya") == -1 && pc_gender_parse("les") == -1);
+    CHECK(pc_gender_target(1, 1, 0, 0) == 1);    /* a guest in the host's world: its choice beats its record */
+    CHECK(pc_gender_target(0, 1, -1, 1) == 0);   /* ... and a new character's host-given gender */
+    CHECK(pc_gender_target(-1, 1, 1, 0) == 1);   /* no choice: the record */
+    CHECK(pc_gender_target(-1, 1, -1, 0) == 0);  /* no choice, new character: as the world loaded it (the host's) */
+    CHECK(pc_gender_target(1, 0, 0, 0) == 0);    /* the host / solo / its own save: never the choice */
+    CHECK(pc_gender_target(1, 0, -1, 0) == 0);
+
     if (fails) { printf("portrait_test: %d failed\n", fails); return 1; }
     printf("portrait_test: all passed\n");
     return 0;

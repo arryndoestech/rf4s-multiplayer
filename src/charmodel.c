@@ -27,7 +27,11 @@
  *
  * Portraits: the player's dialogue portrait (speaker slot 0) shows the costume character's portrait when it
  * has one (cm_portrait_compose, rules in portrait_core.h); the HUD face icon, the minimap's player icon and
- * the menus' status-window face show its face icons (keep_icons, the status-window thunk). */
+ * the menus' status-window face show its face icons (keep_icons, the status-window thunk).
+ *
+ * The main character (Lest / Frey): the list offers the other main character's body as a costume (chars
+ * 310 / 311); a guest in the host's world switches its own player's gender for real with the game's
+ * Player_SetCharacterVariantLestOrFrey (gender_tick, charmodel_switch_gender; DESIGN.md section 6). */
 #include <windows.h>
 #include <string.h>
 #include <wchar.h>
@@ -80,6 +84,12 @@
 #define CM_RVA_StatusFaceIconSite           0x68848   /* StatusWindow_SpawnPlayerFaceIcon (+0x68790): add ecx, 0FC1h; mov [rax+4], ecx */
 #define CM_RVA_EmotePortrait_SetPosition    0x1D83B0  /* (portrait, x, y): body/face widget positions, face offset and pivot by row and slot */
 #define CM_RVA_g_saveConfigFlags            0xE704B0  /* bit 0x40: Newlywed mode (E-mote portraits) */
+/* the main character's gender (DESIGN.md section 6 "Frey or Lest") */
+#define CM_RVA_g_saveBody_genderIsFrey      0xE7292E  /* u8, slot file +0x36: 1 Frey. Written only by rf3BackupSaveDataBuild
+                                                       * (+0x7DC96, from the player's flag), read only by PlayerSetup_PostLoadFinalize
+                                                       * (+0x83FC0: 1 = Player_SetCharacterVariantLestOrFrey(player, 0, ..) after the
+                                                       * world boots and after a faint's respawn, Game_OnReturnFromCutsceneOrLoad_
+                                                       * RelinkAndDispatch +0x8852D) */
 #define CM_ARC_EMO_SHY                      2145      /* rom:/effect/tex/emo_SHY_<row>: ActionConstructor_Action186 loads 2145 + row */
 
 #define CM_ARC_NPC_PARAM    14812   /* rom:/param/rf3NpcParam.bin: record = data + 308*id + 28 */
@@ -183,6 +193,16 @@ static int s_count;
 
 /* ---------------------------------------------------------------- state */
 static int  s_ok;
+/* the main character's gender */
+static const uint8_t s_variantHead[12] = { 0x48,0x89,0x6C,0x24,0x10,0x48,0x89,0x74,0x24,0x18,0x57,0x48 };   /* Player_SetCharacterVariantLestOrFrey */
+static int  s_genderOk;               /* its bytes are as expected */
+static volatile LONG s_genderPref = -1;   /* [mp] gender: 0 Lest, 1 Frey, -1 none */
+static volatile LONG s_genderNow = -1;    /* this PC's player (the tick) */
+static volatile LONG s_genderLive;        /* a guest in the host's world */
+static volatile LONG s_genderTries;
+static uint32_t s_genderFrame, s_genderLast;
+static char s_ini[MAX_PATH];
+int mp_guest_in_host_world(void);     /* mp.c: a guest playing the host's world (its redirected save folder) */
 static volatile LONG s_want;     /* chosen char id */
 static volatile LONG s_suspended;
 static int  s_test;              /* RF4MP_TEST_MODEL: not stored */
@@ -307,6 +327,17 @@ static void build_list(void)
     s_list[0].kind = 0;
     strcpy_s(s_list[0].name, sizeof s_list[0].name, "Default (your save's character)");
     n = 1;
+    for (id = 310; id <= 311; id++) {   /* the main characters' own bodies (rf3NpcParam "Earthmate" 310 Lest / 311 Frey) */
+        const uint8_t *rec = data + 308 * id + 28;
+        int16_t mi = *(const int16_t *)(rec + 272), si = *(const int16_t *)(rec + 274);
+        uint16_t model = (uint16_t)(mi + 933);
+        if (mi == -1 || si != -1 || (model != PC_MODEL_LEST && model != PC_MODEL_FREY) || !path_ends(model, L".bfres")) continue;
+        s_list[n].id = (uint16_t)id;
+        s_list[n].model = model;
+        s_list[n].kind = 1;
+        strcpy_s(s_list[n].name, sizeof s_list[n].name, model == PC_MODEL_LEST ? "Lest" : "Frey");
+        n++;
+    }
     for (int pass = 1; pass <= 2; pass++) {   /* human rigs first, then own rigs */
         for (id = 1; id < CM_PARAM_COUNT && n < MAX_ENTRIES; id++) {
             const uint8_t *rec = data + 308 * id + 28;   /* = the CharTemplate (Char_GetTemplate) */
@@ -317,7 +348,7 @@ static void build_list(void)
             if (mi == -1 || si == 0) continue;
             model = (uint16_t)(mi + ((uint16_t)(id - 48) <= 0xCD ? 12584 : 933));   /* as the transform computes it */
             if (!path_ends(model, L".bfres")) continue;                             /* texture rows crash Resource_AttachToTask */
-            if (model == 1217 || model == 1233) continue;                           /* Lest / Frey themselves ("Earthmate" 310/311) */
+            if (model == PC_MODEL_LEST || model == PC_MODEL_FREY) continue;         /* Lest / Frey: added above */
             kind = si == -1 ? 1 : 2;
             if (kind != pass) continue;
             if (kind == 2) {
@@ -946,13 +977,13 @@ static void __fastcall cm_portrait_setpos(void *portrait, uint32_t x, uint32_t y
 /* the costume's face icons (0 = Lest/Frey): its own, else those of the person whose portrait it shows */
 static int hud_icon_of(const Entry *e)
 {
-    int i = e ? pc_hud_icon(e->id) : 0;
+    int i = e ? (pc_mc_hud_icon(e->model) ? pc_mc_hud_icon(e->model) : pc_hud_icon(e->id)) : 0;
     return (!i && e && e->pslot) ? pc_hud_icon(pc_char_of_slot(e->pslot)) : i;
 }
 
 static int map_icon_of(const Entry *e)
 {
-    int i = e ? pc_map_icon(e->id) : 0;
+    int i = e ? (pc_mc_map_icon(e->model) ? pc_mc_map_icon(e->model) : pc_map_icon(e->id)) : 0;
     return (!i && e && e->pslot) ? pc_map_icon(pc_char_of_slot(e->pslot)) : i;
 }
 
@@ -1069,6 +1100,8 @@ static void apply(uint8_t *a, const Entry *e)
     AT(uint16_t, a, A_OUTFIT) = 0;          /* char_change attaches +0x220, never +0x22C - 1 + outfit */
     ((TransformFn)RF4(CM_RVA_Player_TransformToCharacterById))(a, e->id);
     AT(int32_t, a, A_OUTFIT_BASE) = OUTFIT_LOCK;
+    if (pc_mc_hud_icon(e->model))            /* the other main character: the player's own size of that body, not char 311's */
+        AT(int32_t, a, A_SCALE) = AT(int32_t, a, A_SCALE + 4) = AT(int32_t, a, A_SCALE + 8) = pc_mc_scale(e->model);
     if (e->kind == 2)                        /* own rig: keep the player's own clip set (state machine, weapon tables) */
         AT(uint16_t, a, A_ANIM_BASE) = (AT(uint32_t, a, A_CONTROL) & CF_LEST) ? 14497 : 14255;
     s_cur = e->id;
@@ -1094,7 +1127,9 @@ static void revert(uint8_t *a)
         base = AT(uint16_t, a, A_MODEL_BASE);
         if (app && app < CM_PARAM_COUNT)           /* the save's own appearance change, as PlayerSetup_PostLoadFinalize applies it */
             ((TransformFn)RF4(CM_RVA_Player_TransformToCharacterById))(a, (uint16_t)app);
-        else if (base != 1217 && base != 1233)     /* only while transformed: with 0 it flips Lest/Frey by the model */
+        else if (base != ((AT(uint32_t, a, A_CONTROL) & CF_LEST) ? PC_MODEL_LEST : PC_MODEL_FREY))
+            /* only while transformed (also into the other main character): with 0 it sets the player's own
+             * Lest/Frey again from the model and puts the control flag back */
             ((TransformFn)RF4(CM_RVA_Player_TransformToCharacterById))(a, 0);
         mp_log("charmodel: back to your own character");
     }
@@ -1105,12 +1140,125 @@ static void revert(uint8_t *a)
     InterlockedExchange(&s_statusIcon, 0);
 }
 
+/* ---------------------------------------------------------------- the main character's gender */
+
+typedef void (__fastcall *VariantFn)(void *actor, int16_t lest, char skipRebuild);
+
+static int gender_of(const uint8_t *a) { return (AT(uint32_t, a, A_CONTROL) & CF_LEST) ? 0 : 1; }
+
+int charmodel_gender_target(void *actor, int record)
+{
+    int cur = actor ? gender_of((const uint8_t *)actor) : 0;
+    return pc_gender_target((int)s_genderPref, s_genderOk && mp_guest_in_host_world(), record, cur);
+}
+
+/* The game's own switch, as PlayerSetup_PostLoadFinalize (+0x83FC0) makes a Frey save's player:
+ * Player_SetCharacterVariantLestOrFrey(actor, lest, 0) (+0x166060: control flag, model 1217 / 1233, clip set,
+ * scale, HUD and minimap icons, then the char_change transform, Actor_ReapplyEquipmentAndRecomputeStats and
+ * Actor_RecomputeStats), or with the save's own appearance change (g_playerAppearanceCharId) the variant
+ * without the rebuild and then Player_TransformToCharacterById(actor, appearance). Everything else that
+ * depends on the gender reads that flag of this PC's own player: the portrait row, voices, the lines'
+ * he/she and default name, the camp menu figure, the marriage candidates (the host's, section 10c).
+ * In the host's world the save body's gender byte becomes this player's too, so the faint respawn's
+ * PostLoadFinalize does not turn a Lest guest of a Frey host into Frey; that copy of the host's save is
+ * never written (section 6), and the host's own save is never touched. Costume reverted first by the caller. */
+int charmodel_switch_gender(void *actor, int frey)
+{
+    uint8_t *a = (uint8_t *)actor;
+    uint32_t app;
+    frey = frey != 0;
+    if (!a || !s_genderOk) return 0;
+    if (gender_of(a) != frey) {
+        app = RF4V(uint32_t, CM_RVA_g_playerAppearanceCharId);
+        if (s_ok && app && app < CM_PARAM_COUNT) {
+            ((VariantFn)RF4(RVA_Player_SetCharacterVariantLestOrFrey))(a, (int16_t)(frey ? 0 : 1), 1);
+            ((TransformFn)RF4(CM_RVA_Player_TransformToCharacterById))(a, (uint16_t)app);
+        } else {
+            ((VariantFn)RF4(RVA_Player_SetCharacterVariantLestOrFrey))(a, (int16_t)(frey ? 0 : 1), 0);
+        }
+        mp_log("your character is %s: model switched", frey ? "Frey" : "Lest");
+    }
+    if (mp_guest_in_host_world()) RF4V(uint8_t, CM_RVA_g_saveBody_genderIsFrey) = (uint8_t)frey;
+    InterlockedExchange(&s_genderNow, frey);
+    return 1;
+}
+
+/* Every frame: a guest in the host's world whose player is not its chosen gender switches, once the map is
+ * settled and no scene runs; a costume is taken off first (the next frames put it back on). Returns 1 while a
+ * switch is under way, so the costume waits. */
+static int gender_tick(uint8_t *a)
+{
+    int pref = (int)s_genderPref, now;
+    s_genderFrame++;
+    if (!a || (gsf() & 0x401000u)) {
+        InterlockedExchange(&s_genderNow, -1);
+        InterlockedExchange(&s_genderLive, 0);
+        return 0;
+    }
+    now = gender_of(a);
+    InterlockedExchange(&s_genderNow, now);
+    InterlockedExchange(&s_genderLive, s_genderOk && mp_guest_in_host_world());
+    if (!s_genderLive || (pref != 0 && pref != 1) || now == pref) { InterlockedExchange(&s_genderTries, 0); return 0; }
+    if (!RF4V(void *, CM_RVA_g_currentMapTask) || (gsf() & GSF_BUSY) || RF4V(void *, CM_RVA_g_currentScene) || s_suspended) return 0;
+    if (AT(uint32_t, a, A_CONTROL) & CF_CHAR_CHANGE) return 1;   /* a model change is still being attached */
+    if (s_genderTries >= 5) return 0;
+    if (s_ok && s_cur) { revert(a); return 1; }
+    if (s_genderTries && s_genderFrame - s_genderLast < 60) return 1;
+    s_genderLast = s_genderFrame;
+    InterlockedIncrement(&s_genderTries);
+    charmodel_switch_gender(a, pref);
+    return 1;
+}
+
+int charmodel_gender_now(void)  { return (int)s_genderNow; }
+int charmodel_gender_pref(void) { return (int)s_genderPref; }
+int charmodel_gender_live(void) { return (int)s_genderLive; }
+
+void charmodel_set_gender(int frey)
+{
+    if (frey != 0 && frey != 1) frey = -1;
+    InterlockedExchange(&s_genderPref, frey);
+    InterlockedExchange(&s_genderTries, 0);
+    if (s_ini[0]) WritePrivateProfileStringA("mp", "gender", frey < 0 ? NULL : frey ? "frey" : "lest", s_ini);   /* NULL deletes the key */
+    mp_log("charmodel: your character in the host's world: %s", frey < 0 ? "as saved" : frey ? "Frey" : "Lest");
+}
+
+/* the panel does not offer a main character's body as a costume where it is the player's own, or while the
+ * real switch is there (a guest in the host's world) */
+int charmodel_hidden(int i)
+{
+    const Entry *e;
+    if (!s_listReady || i <= 0 || i >= s_count) return 0;
+    e = &s_list[i];
+    if (!pc_mc_hud_icon(e->model)) return 0;
+    if (s_genderLive) return 1;
+    return s_genderNow >= 0 && e->model == (s_genderNow ? PC_MODEL_FREY : PC_MODEL_LEST);
+}
+
+static void gender_install(void)
+{
+    char buf[16], *slash;
+    if (GetModuleFileNameA(NULL, s_ini, sizeof s_ini) && (slash = strrchr(s_ini, '\\')) != NULL && (size_t)(slash - s_ini) + 12 < sizeof s_ini)
+        strcpy_s(slash, sizeof s_ini - (size_t)(slash - s_ini), "\\rf4mp.ini");   /* where mp.c keeps it: next to RF4S.exe */
+    else
+        s_ini[0] = 0;
+    buf[0] = 0;
+    if (!GetEnvironmentVariableA("RF4MP_GENDER", buf, sizeof buf) && s_ini[0])
+        GetPrivateProfileStringA("mp", "gender", "", buf, sizeof buf, s_ini);
+    s_genderPref = pc_gender_parse(buf);
+    s_genderOk = !memcmp(RF4(RVA_Player_SetCharacterVariantLestOrFrey), s_variantHead, sizeof s_variantHead);
+    if (!s_genderOk) mp_log("charmodel: Player_SetCharacterVariantLestOrFrey at +%X has unexpected bytes; a guest keeps the host's Lest/Frey",
+                            RVA_Player_SetCharacterVariantLestOrFrey);
+    else if (s_genderPref >= 0) mp_log("charmodel: your character in the host's world: %s", s_genderPref ? "Frey" : "Lest");
+}
+
 /* ---------------------------------------------------------------- API */
 
 void charmodel_install(void)
 {
     char buf[32];
     int i;
+    gender_install();
     s_ok = 0;
     for (i = 0; i < (int)(sizeof s_sig / sizeof s_sig[0]); i++)
         if (memcmp(RF4(s_sig[i].rva), s_sig[i].b, s_sig[i].n)) {
@@ -1193,10 +1341,11 @@ void charmodel_tick(void)
 {
     uint8_t *a;
     const Entry *e;
-    int want, settled;
+    int want, settled, switching;
+    a = party()[0];
+    switching = gender_tick(a);                /* before the costume: it waits while the gender changes */
     if (!s_ok) return;
     s_frame++;
-    a = party()[0];
     if (!s_listReady && a && !(gsf() & 0x401000u)) build_list();   /* text and params are up once a world exists */
     s_settled = 0;
     if (s_actor && a && a != s_actor) {      /* the player was rebuilt (load, title): nothing of ours is on it */
@@ -1224,7 +1373,7 @@ void charmodel_tick(void)
         s_varFails++;                        /* reset once the file is seen attached; 5 tries otherwise */
         attach_costume_file(a, s_wantRes);
     }
-    if (s_suspended || RF4V(void *, CM_RVA_g_currentScene)) return;   /* changes wait for the end of scenes */
+    if (s_suspended || RF4V(void *, CM_RVA_g_currentScene) || switching) return;   /* changes wait for the end of scenes */
 
     want = (int)s_want;
     e = entry_of(want);
