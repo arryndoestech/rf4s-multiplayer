@@ -97,6 +97,7 @@ IN GAME
 F9          options panel: shared gold / materials / shipping bin, friendly fire,
             "My character" (play as any villager or monster), player list
 Shift+F10   leave the session
+Ctrl+F12    make a bug report (see REPORTING A BUG)
 - The night passes when everyone is in bed (option in F9).
 - Story events play for the player who triggers them; the others see a note.
 - A storage box can be open on one PC at a time.
@@ -104,15 +105,29 @@ Shift+F10   leave the session
 
 IF SOMETHING GOES WRONG
 -----------------------
-The logs are next to RF4S.exe: rf4mp_host.log or rf4mp_guest.log.
-Send them to the host along with what happened.
+Press Ctrl+F12 in game: it packs everything needed into one zip (see
+REPORTING A BUG below). Send that zip along with what happened.
 
 This is a test build: back up your save folder before playing
 (%APPDATA%\Rune Factory 4 Special).
 
 REPORTING A BUG
 ---------------
-Each game writes rf4mp_host.log / rf4mp_guest.log (guest2, guest3, ...) next to
-RF4S.exe. When a game starts again, the previous log moves to rf4mp\logs\ as
-rf4mp_host-1.log (the run before that is -2, up to 5 are kept). Send the logs of
-every game that was in the session, and say roughly what happened when.
+Something odd happened: press Ctrl+F12 right away (the game window must be in
+front), or open F9 > "Bug report", write a few words on what happened and press
+"Make bug report". A message at the top says where the zip went:
+  rf4mp\reports\bugreport_<host/guest>_<date>_<time>.zip  (in the game folder)
+It holds a screenshot, your logs (this run and the last 5), any crash reports
+and your rf4mp.ini - nothing else from your PC. Send that zip. If the other
+players saw the problem too, they should press Ctrl+F12 as well and send theirs.
+
+If the game crashes, it writes a crash report into rf4mp\crashes (in the game
+folder) before it closes. The next time you start the game, a message says so:
+please send the newest files from that folder (or just press Ctrl+F12 once the
+game is running again: the bug report includes them). This works the same under
+Wine / CrossOver on a Mac.
+
+The logs themselves: each game writes rf4mp_host.log / rf4mp_guest.log (guest2,
+guest3, ...) next to RF4S.exe. When a game starts again, the previous log moves
+to rf4mp\logs\ as rf4mp_host-1.log (the run before that is -2, up to 5 are
+kept).

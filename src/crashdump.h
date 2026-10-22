@@ -7,7 +7,7 @@
  * minidump next to it when dbghelp's MiniDumpWriteDump works (it may not under Wine; the text report
  * never depends on it). The report is written by a thread started at init, so a crash with little
  * stack left (stack overflow) still gets one; the filter is re-installed every second when the game's
- * CRT (__scrt_set_unhandled_exception_filter +0x3F9A27) or anything else replaced it, and chains to
+ * CRT (__scrt_set_unhandled_exception_filter +0x3F9A20) or anything else replaced it, and chains to
  * whatever it replaced. The mod's own fault guards (__try/__except in mp.c's GUARDED) handle their
  * faults first and never reach it. The next start toasts that a report is waiting. */
 #pragma once

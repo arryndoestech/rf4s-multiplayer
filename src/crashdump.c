@@ -37,7 +37,7 @@ static ULONGLONG s_startTick;
 static HANDLE    s_go, s_done;
 static MiniDumpWriteDumpFn s_miniDump;
 static LPTOP_LEVEL_EXCEPTION_FILTER volatile s_prev;   /* the filter ours replaced (chained) */
-static volatile LONG  s_claimed;
+static volatile LONG  s_claimed, s_writerUp;   /* s_writerUp: the writer thread runs (not before DllMain returned) */
 static volatile DWORD s_inFilterTid, s_crashTid;
 static EXCEPTION_POINTERS *volatile s_ep;
 
@@ -341,14 +341,16 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep)
     LONG r = EXCEPTION_CONTINUE_SEARCH;
     if (s_inFilterTid == me) return EXCEPTION_CONTINUE_SEARCH;   /* a chained filter called back into this one */
     if (InterlockedCompareExchange(&s_claimed, 1, 0) != 0) {    /* another thread is reporting: let it finish */
-        if (s_done) WaitForSingleObject(s_done, 60000);
+        if (s_done) WaitForSingleObject(s_done, 30000);
         return EXCEPTION_CONTINUE_SEARCH;
     }
     s_inFilterTid = me;
     s_crashTid = me;
     s_ep = ep;
-    if (s_go && s_done && s_writerTid && me != s_writerTid && SetEvent(s_go)) {
-        WaitForSingleObject(s_done, 60000);   /* the writer has its own stack (stack overflow); 60 s if it hangs */
+    /* the writer has its own stack (a stack overflow leaves little here); 30 s if it hangs (a minidump
+     * under Wine). Before it runs (a crash inside DllMain, holding the loader lock) the report is written here. */
+    if (s_go && s_done && s_writerUp && me != s_writerTid && SetEvent(s_go)) {
+        WaitForSingleObject(s_done, 30000);
     } else {
         __try { write_report(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
         if (s_done) SetEvent(s_done);
@@ -366,7 +368,7 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep)
 }
 
 /* Put ours back on top when something replaced it (the game's CRT does at startup, after DllMain:
- * pre_cpp_initialization +0x3F93B0 -> __scrt_set_unhandled_exception_filter +0x3F9A20). */
+ * pre_cpp_initialization +0x3F93AC calls __scrt_set_unhandled_exception_filter +0x3F9A20 at +0x3F93B0). */
 static void rearm(void)
 {
     LPTOP_LEVEL_EXCEPTION_FILTER old = SetUnhandledExceptionFilter(crash_filter);
@@ -382,6 +384,7 @@ static DWORD WINAPI writer_main(LPVOID unused)
     wchar_t sys[MAX_PATH];
     HMODULE dh;
     (void)unused;
+    InterlockedExchange(&s_writerUp, 1);
     /* dbghelp from the system folder, loaded here (never in DllMain, never while crashing) */
     if (GetSystemDirectoryW(sys, MAX_PATH - 16)) {
         wcscat(sys, L"\\dbghelp.dll");
