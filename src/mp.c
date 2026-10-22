@@ -33,6 +33,7 @@
 #include "world.h"
 #include "hud.h"
 #include "vitals.h"
+#include "clock_logic.h"
 #include "events.h"
 #include "upnp.h"
 #include "companions.h"
@@ -1243,15 +1244,18 @@ static int s_applyingHeld;
  * minute 59, so the game rolls the hour itself and the next delta catches up. */
 static int clock_write_hook(void *ctx, int region, uint32_t off, void *dst, const void *src, uint32_t len)
 {
-    uint32_t cur[5], want[5];
-    int later;
+    uint32_t *w, want[5];
     (void)ctx;
     if (strcmp(g_state_regions[region].name, "clock") || off + len > sizeof want) return 0;
     if (s_applyingFull) return 0;
-    memcpy(cur, (uint8_t *)dst - off, sizeof cur);   /* dst is the run's start inside the element */
-    memcpy(want, cur, sizeof want);
+    w = (uint32_t *)((uint8_t *)dst - off) - 1;   /* dst is the run's start inside the element; work +0 = seconds */
+    memcpy(want, w + 1, sizeof want);
     memcpy((uint8_t *)want + off, src, len);
-    if (want[2] != cur[2] || want[3] != cur[3] || want[4] != cur[4]) {
+    /* the same day: minutes copied, a later hour rolled by this PC's own clock, the seconds restarted
+     * (clock_logic.h; clockpause 2026-10-23: the pure rule moved there for tests/clock_test.c, unchanged).
+     * A PC in a menu or a scene follows the others' time this way while its own clock stands. */
+    if (clk_merge_same_day(w, want)) return 1;
+    {
         /* another day. A guest copies it (its daily work is skipped; the host's world follows).
          * The host runs it through the calendar, so every crossed hour fires its callbacks, 6:00
          * (the day's work) included; world.c then sends the new day to everyone. */
@@ -1270,20 +1274,6 @@ static int clock_write_hook(void *ctx, int region, uint32_t off, void *dst, cons
         mp_log("clock: a guest's later day reached the host (%u-%u-%u %u:%02u)", want[4], want[3], want[2] + 1, want[1], want[0]);
         return 1;
     }
-    later = want[1] > cur[1];
-    if (later) { want[1] = cur[1]; want[0] = 59; }
-    memcpy((uint8_t *)dst - off, want, sizeof want);
-    /* the seconds (work +0, Q12, not synced) start again with the minute taken from the other PC: left
-     * running, this PC still rolled its own minute 60 s after its last one, so a minute was added
-     * whenever either PC rolled -- with both clocks running the game time went at about double speed
-     * (2026-10-21: "clock 68/68" runs out/in per real minute). Restarted, this PC rolls in step behind
-     * the other and the later time wins as before.
-     * Not for a later hour: there the seconds are put just short of the roll (Calendar_NormalizeTimeCarry
-     * +0x19BF60 rolls at 245760 = 60.0), so the hour rolls at the next tick. Restarted at 0, this PC
-     * needed a full minute at :59 while the other PC's next minute (a later hour again: back to :59, 0)
-     * came one minute after the last -- the hour could stay unrolled for as long as that race went on. */
-    *(uint32_t *)((uint8_t *)dst - off - 4) = later ? 245760u - 1 : 0;
-    return 1;
 }
 
 static int write_hook(void *ctx, int region, uint32_t off, void *dst, const void *src, uint32_t len)
