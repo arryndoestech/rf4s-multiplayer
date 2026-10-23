@@ -267,7 +267,7 @@ static void test_fields(void)
     CHECK(!(lc_fields(LC_HOST, 1) & (LCF_HOST | LCF_GENDER | LCF_SLOT)));
     /* join: address, name, character; relay, port and the extra game under Advanced; never UPnP */
     CHECK(lc_fields(LC_JOIN, 0) == (LCF_HOST | LCF_NAME | LCF_GENDER | LCF_ADVANCED));
-    CHECK(lc_fields(LC_JOIN, 1) == (LCF_HOST | LCF_NAME | LCF_GENDER | LCF_ADVANCED | LCF_RELAY | LCF_PORT | LCF_IGNOREVER | LCF_PASSWORD));
+    CHECK(lc_fields(LC_JOIN, 1) == (LCF_HOST | LCF_NAME | LCF_GENDER | LCF_ADVANCED | LCF_RELAY | LCF_PORT | LCF_IGNOREVER | LCF_PASSWORD | LCF_APTRUST));
     CHECK(!(lc_fields(LC_JOIN, 1) & LCF_UPNP));
     /* a collapsed Advanced hides exactly the fields under it */
     CHECK((lc_fields(LC_HOST, 1) & ~lc_fields(LC_HOST, 0)) == (lc_fields_used(LC_HOST) & LCF_UNDER_ADVANCED));
