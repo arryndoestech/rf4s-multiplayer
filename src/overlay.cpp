@@ -28,12 +28,15 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
 #include <math.h>
 #include "imgui.h"
 #include "backends/imgui_impl_opengl3.h"
 #include "backends/imgui_impl_win32.h"
+#include <imm.h>                /* cjkchat: the IME (input contexts, composition and candidate windows) */
+#include "fontpick_logic.h"     /* cjkchat: the font atlas logic */
 
 extern "C" {
 #include "options.h"
@@ -89,11 +92,14 @@ static char    s_chatBuf[CHAT_TEXT_BYTES];
 static int     s_chatFocus;               /* frames to (re)focus the chat box's text field */
 static int     s_chatUp;                  /* frames with the closing keys up (s_chat 2) */
 static int     s_hadInput;                /* the last swap had the panel or the chat box open */
+static volatile LONG s_imeOn;             /* cjkchat: a text field of ours has the IME (typing: the IME and paste) */
+static int ime_message(UINT m);
 
 static LRESULT CALLBACK overlay_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     if (m == WM_CLOSE) mp_on_quit();   /* the game thread pumps this window: leave the session now */
     if (s_ready && (s_open || s_chat) && ImGui_ImplWin32_WndProcHandler(h, m, wp, lp)) return 1;
+    if (s_imeOn && ime_message(m)) return DefWindowProcW(h, m, wp, lp);   /* cjkchat: the system IME, not SDL's (fonts / typing below) */
     return CallWindowProcW(s_origWndProc, h, m, wp, lp);
 }
 
@@ -110,19 +116,53 @@ static const char *glsl_version(void)
 }
 
 /* ------------------------------------------------------------------ fonts
- * The atlas holds Segoe UI's Latin, Greek and Cyrillic, plus only the other characters that some
- * drawn text actually used (overlay_note_text): those are merged in from the Windows fonts that cover
- * their script (Meiryo / MS Gothic for kana and kanji, Microsoft YaHei / JhengHei for the remaining
- * hanzi, Malgun Gothic for Hangul, Leelawadee UI for Thai, Nirmala UI for Indic scripts, Segoe UI and
- * Segoe UI Symbol for the rest). A new character marks the atlas dirty; it is rebuilt before the next
- * frame. The font files and the CPU copy of the texture are freed after each build, so the cost is the
- * glyphs in use (a 48 px CJK glyph is about 2.5 KB of texture). */
-static volatile LONG s_want[0x10000 / 32];   /* characters some text needs */
-static uint32_t      s_have[0x10000 / 32];   /* characters the current atlas was built with (or tried) */
-static volatile LONG s_fontDirty;
+ * cjkchat (2026-10-23): where the glyphs come from, batched rebuilds off the game thread.
+ * The atlas holds a base font's Latin, Greek and Cyrillic, plus only the other characters that some drawn
+ * text actually used (overlay_note_text: chat lines and their senders, names, toasts, map and item names,
+ * panel rows, the text being typed). Base: Segoe UI (<Windows>\Fonts\segoeui.ttf), else the first of
+ * Segoe UI / Tahoma / Arial / Lucida Grande that the font registry or GDI has (Wine and CrossOver have no
+ * Segoe UI; Wine's own Tahoma is always there), else the game's Noto Sans CJK, else ImGui's built-in font
+ * scaled. The other characters are merged in from these sources, earlier ones winning, each one only read
+ * when one of its scripts is needed and only used for the characters its cmap has (fontpick_logic.h):
+ *   the base font itself;
+ *   the game's own "Noto Sans.ttc" (Noto Sans CJK: kana, kanji, hanzi, Hangul, CJK symbols), from a loose
+ *   Bundle\<folder>\Noto Sans.ttc, else out of the .mbundle at the offset Bundle\Manifest.plist gives (read
+ *   only); its face follows the UI language (Chinese Traditional / Hong Kong / Macau: TC, other Chinese:
+ *   SC, Korean: KR, else JP). Every install has it, Windows or CrossOver, so CJK never needs a system font;
+ *   the Windows fonts (Meiryo / MS Gothic, Microsoft YaHei / SimSun, Microsoft JhengHei / MingLiU, Malgun
+ *   Gothic / Gulim, Leelawadee UI, Nirmala UI, Segoe UI Symbol);
+ *   fonts by face name, through the font registry (HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts:
+ *   a file in the Fonts folder or a full path) or GDI's GetFontData (whatever font Wine loaded: macOS's own
+ *   Hiragino / PingFang / Apple SD Gothic Neo under CrossOver, WenQuanYi / Noto CJK in a Linux prefix,
+ *   Arial Unicode MS, DejaVu Sans, ...).
+ * A character no source has is remembered (s_none) and drawn as ImGui's fallback glyph ('?'); it never
+ * starts another search. A new character marks the atlas dirty; fp_rebuild_due batches the rebuilds (a
+ * committed IME word, a chat line and its sender come together) and a worker thread makes the new atlas
+ * (font files read, glyphs rasterised, the RGBA texture converted) while the game runs; the swap hook
+ * installs it between two frames (one texture upload) and deletes the old one. The extra characters are
+ * capped to what a GL texture holds (fp_glyph_budget; past it: '?'). Font files stay in memory while
+ * rebuilds come and are freed FONT_KEEP_MS after the last one. Only the worker touches the font files
+ * while it runs (s_build set); ImGui's allocation counters (DebugAllocHook) are bumped from that thread
+ * too, a harmless race on debug statistics. */
+#pragma comment(lib, "advapi32")   /* the font registry */
+#define FONT_KEEP_MS   60000
+#define FONT_FILE_MAX  (192u << 20)
+#define FONT_BLOBS     40
+#define FONT_SRC_MAX   40
+#define FONT_TAG_TTCF  0x66637474u   /* 'ttcf' as GetFontData wants a table tag */
+#define FONT_TAG_NAME  0x656D616Eu   /* 'name' */
+
+static volatile LONG s_want[FP_WORDS];      /* characters some text needs */
+static uint32_t      s_have[FP_WORDS];      /* characters the current atlas was built with (or tried) */
+static uint32_t      s_none[FP_WORDS];      /* characters no font source has (from the last build) */
+static volatile LONG s_fontDirty;           /* GetTickCount of the first new character since the last build start; 0 = none */
+static volatile LONG s_lastNote;            /* GetTickCount of the newest new character */
+static DWORD         s_lastBuild;           /* GetTickCount of the last installed atlas */
 static float         s_fontPx = 20.0f;
-static int           s_fontScaled;           /* no TTF at all: the built-in font scaled */
-static int           s_fontFreePending;      /* the first build: free the CPU data after the first frame uploaded it */
+static int           s_fontScaled;          /* no TTF at all: the built-in font scaled */
+static int           s_fontFreePending;     /* the first build: free the CPU data after the first frame uploaded it */
+static int           s_fontResize;          /* the size changed: rebuild at once */
+static int           s_maxTex = 4096;       /* GL_MAX_TEXTURE_SIZE */
 
 static int utf8_next(const unsigned char **ps)
 {
@@ -140,6 +180,7 @@ static int utf8_next(const unsigned char **ps)
     return c;
 }
 
+/* any thread (chat lines arrive on the network thread) */
 extern "C" void overlay_note_text(const char *utf8)
 {
     const unsigned char *s = (const unsigned char *)utf8;
@@ -149,28 +190,382 @@ extern "C" void overlay_note_text(const char *utf8)
         if (c < 0x80 || c > 0xFFFF) continue;                    /* ASCII is always there; ImWchar is 16 bits */
         if (s_have[c >> 5] & (1u << (c & 31))) continue;
         if (!(s_want[c >> 5] & (1 << (c & 31)))) {
+            LONG now = (LONG)(GetTickCount() | 1);
             InterlockedOr(&s_want[c >> 5], (LONG)(1u << (c & 31)));
-            InterlockedExchange(&s_fontDirty, 1);
+            InterlockedExchange(&s_lastNote, now);
+            InterlockedCompareExchange(&s_fontDirty, now, 0);
         }
     }
 }
 
-static int font_path(char *out, int n, const char *file)
+/* ---- font files ---- */
+typedef struct {
+    char     key[64];   /* "file:...", "face:...", "game" */
+    uint8_t *data;
+    uint32_t size;
+    int      face;      /* the face of a collection */
+    int      state;     /* 0 not read (or freed), 1 in memory, 2 not there / not usable */
+} FontBlob;
+static FontBlob s_blob[FONT_BLOBS];
+static int      s_blobCount;
+
+static uint8_t *read_file_w(const wchar_t *path, uint64_t off, uint32_t want, uint32_t *n)
 {
-    GetWindowsDirectoryA(out, n);
-    strcat_s(out, n, "\\Fonts\\");
-    strcat_s(out, n, file);
-    return GetFileAttributesA(out) != INVALID_FILE_ATTRIBUTES;
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    LARGE_INTEGER sz, at;
+    uint8_t *d = NULL;
+    DWORD got = 0;
+    uint32_t total = 0;
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0) {
+        if (!want && (uint64_t)sz.QuadPart <= FONT_FILE_MAX) want = (uint32_t)sz.QuadPart;
+        at.QuadPart = (LONGLONG)off;
+        if (want && want <= FONT_FILE_MAX && off <= (uint64_t)sz.QuadPart && (uint64_t)sz.QuadPart - off >= want
+            && SetFilePointerEx(h, at, NULL, FILE_BEGIN) && (d = (uint8_t *)malloc(want)) != NULL) {
+            while (total < want && ReadFile(h, d + total, want - total, &got, NULL) && got) total += got;
+            if (total != want) { free(d); d = NULL; }
+            else *n = want;
+        }
+    }
+    CloseHandle(h);
+    return d;
 }
 
-static int in_ranges(int c, const ImWchar *r)
+static void fonts_dir_w(wchar_t *out, int n, const wchar_t *file)
 {
-    for (; r[0]; r += 2) if (c >= r[0] && c <= r[1]) return 1;
+    UINT k = GetWindowsDirectoryW(out, (UINT)n);
+    if (!k || k >= (UINT)n) out[0] = 0;
+    wcscat_s(out, n, L"\\Fonts\\");
+    wcscat_s(out, n, file);
+}
+
+/* the font registry: value names like "MS Gothic & MS UI Gothic & MS PGothic (TrueType)", the data a file
+ * name in the Fonts folder or a full path (Wine also lists its own fonts and, as a path, the host's).
+ * *index = the part the face was (a collection's faces are usually in that order). */
+static int reg_font_path(const char *face, wchar_t *out, int n, int *index)
+{
+    HKEY k;
+    wchar_t wface[64], name[256], data[MAX_PATH];
+    DWORD i, nl, dl, type;
+    int found = 0;
+    if (!MultiByteToWideChar(CP_UTF8, 0, face, -1, wface, 64)) return 0;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts", 0, KEY_READ, &k) != ERROR_SUCCESS) return 0;
+    for (i = 0; !found && i < 4096; i++) {
+        LONG r;
+        wchar_t *s, *paren;
+        int part = 0;
+        nl = 256; dl = sizeof data - sizeof(wchar_t);
+        r = RegEnumValueW(k, i, name, &nl, NULL, &type, (BYTE *)data, &dl);
+        if (r == ERROR_NO_MORE_ITEMS) break;
+        if (r != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) || !dl) continue;
+        data[dl / sizeof(wchar_t)] = 0;
+        if ((paren = wcsstr(name, L" (")) != NULL) *paren = 0;
+        for (s = name;; part++) {
+            wchar_t *amp = wcsstr(s, L" & ");
+            if (amp) *amp = 0;
+            if (!_wcsicmp(s, wface)) { found = 1; *index = part; break; }
+            if (!amp) break;
+            s = amp + 3;
+        }
+    }
+    RegCloseKey(k);
+    if (!found) return 0;
+    if (data[0] == L'/') { wcscpy_s(out, n, L"\\\\?\\unix"); wcscat_s(out, n, data); }   /* a host path (Wine) */
+    else if (wcschr(data, L'\\') || wcschr(data, L':')) wcscpy_s(out, n, data);
+    else fonts_dir_w(out, n, data);
+    return 1;
+}
+
+/* the font GDI gives for a face name (any font Wine or Windows loaded), the whole collection when it is
+ * one, *index = the face GDI picked (by its 'name' table) */
+static uint8_t *gdi_font_data(const char *face, uint32_t *n, int *index)
+{
+    LOGFONTW lf;
+    HDC dc;
+    HFONT f, old;
+    DWORD sz;
+    uint8_t *d = NULL;
+    memset(&lf, 0, sizeof lf);
+    lf.lfHeight = -32;
+    lf.lfCharSet = DEFAULT_CHARSET;
+    if (!MultiByteToWideChar(CP_UTF8, 0, face, -1, lf.lfFaceName, LF_FACESIZE)) return NULL;
+    if (!(dc = CreateCompatibleDC(NULL))) return NULL;
+    if (!(f = CreateFontIndirectW(&lf))) { DeleteDC(dc); return NULL; }
+    old = (HFONT)SelectObject(dc, f);
+    *index = 0;
+    sz = GetFontData(dc, FONT_TAG_TTCF, 0, NULL, 0);
+    if (sz != GDI_ERROR && sz > 12 && sz <= FONT_FILE_MAX) {   /* a collection: the whole file */
+        if ((d = (uint8_t *)malloc(sz)) != NULL && GetFontData(dc, FONT_TAG_TTCF, 0, d, sz) == sz) {
+            DWORD nl = GetFontData(dc, FONT_TAG_NAME, 0, NULL, 0);
+            uint8_t *nm = nl != GDI_ERROR && nl && nl < (16u << 20) ? (uint8_t *)malloc(nl) : NULL;
+            if (nm && GetFontData(dc, FONT_TAG_NAME, 0, nm, nl) == nl) {
+                int k = fp_face_by_name(d, sz, nm, nl);
+                if (k >= 0) *index = k;
+            }
+            free(nm);
+        } else { free(d); d = NULL; }
+    } else {
+        sz = GetFontData(dc, 0, 0, NULL, 0);
+        if (sz != GDI_ERROR && sz > 12 && sz <= FONT_FILE_MAX && (d = (uint8_t *)malloc(sz)) != NULL && GetFontData(dc, 0, 0, d, sz) != sz) { free(d); d = NULL; }
+    }
+    SelectObject(dc, old);
+    DeleteObject(f);
+    DeleteDC(dc);
+    if (d) *n = sz;
+    return d;
+}
+
+/* the game's Noto Sans CJK collection: a loose Bundle\<folder>\Noto Sans.ttc (the folder that sorts first by
+ * bytes, as the game's own loose-file index picks), else out of the .mbundle the manifest names. Read only. */
+static uint8_t *game_font_data(uint32_t *n)
+{
+    wchar_t dir[MAX_PATH], path[MAX_PATH], best[MAX_PATH] = L"", bestDir[MAX_PATH] = L"", *slash;
+    WIN32_FIND_DATAW fd;
+    HANDLE h;
+    uint8_t *d = NULL, *m;
+    uint32_t mn = 0;
+    DWORD k = GetModuleFileNameW(NULL, dir, MAX_PATH);
+    if (!k || k >= MAX_PATH || !(slash = wcsrchr(dir, L'\\'))) return NULL;
+    wcscpy_s(slash, MAX_PATH - (slash - dir), L"\\Bundle");
+    swprintf_s(path, MAX_PATH, L"%s\\*", dir);
+    if ((h = FindFirstFileW(path, &fd)) != INVALID_HANDLE_VALUE) {
+        do {
+            wchar_t p[MAX_PATH];
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.') continue;
+            swprintf_s(p, MAX_PATH, L"%s\\%s\\Noto Sans.ttc", dir, fd.cFileName);
+            if (GetFileAttributesW(p) == INVALID_FILE_ATTRIBUTES) continue;
+            if (!best[0] || wcscmp(fd.cFileName, bestDir) < 0) { wcscpy_s(best, MAX_PATH, p); wcscpy_s(bestDir, MAX_PATH, fd.cFileName); }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    if (best[0] && (d = read_file_w(best, 0, 0, n)) != NULL) return d;
+    swprintf_s(path, MAX_PATH, L"%s\\Manifest.plist", dir);
+    if ((m = read_file_w(path, 0, 0, &mn)) != NULL) {
+        char bundle[96];
+        uint64_t off = 0, size = 0;
+        if (fp_manifest_find(m, mn, "Noto Sans.ttc", bundle, sizeof bundle, &off, &size) && size > 12 && size <= FONT_FILE_MAX) {
+            wchar_t wb[96];
+            if (MultiByteToWideChar(CP_UTF8, 0, bundle, -1, wb, 96)) {
+                swprintf_s(path, MAX_PATH, L"%s\\%s", dir, wb);
+                d = read_file_w(path, off, (uint32_t)size, n);
+            }
+        }
+        free(m);
+    }
+    return d;
+}
+
+/* the game font's face for this PC: 0 JP, 1 KR, 2 SC, 3 TC (the order of the faces in Noto Sans.ttc) */
+static int game_font_face(void)
+{
+    LANGID l = GetUserDefaultUILanguage();
+    int sub = SUBLANGID(l);
+    if (PRIMARYLANGID(l) == LANG_CHINESE)
+        return sub == SUBLANG_CHINESE_TRADITIONAL || sub == SUBLANG_CHINESE_HONGKONG || sub == SUBLANG_CHINESE_MACAU ? 3 : 2;
+    return PRIMARYLANGID(l) == LANG_KOREAN ? 1 : 0;
+}
+
+enum { FK_FILE, FK_FACE, FK_GAME };
+typedef struct { int kind; const char *a, *b; const ImWchar *when; } FontSrc;   /* when NULL = any character */
+
+/* the source's font file, read once (worker thread or the first build; never while s_build runs elsewhere) */
+static FontBlob *blob_get(const FontSrc *src)
+{
+    char key[64];
+    FontBlob *b = NULL;
+    FpFont ff;
+    int i, idx = 0;
+    snprintf(key, sizeof key, "%s%s", src->kind == FK_FILE ? "file:" : src->kind == FK_FACE ? "face:" : "game", src->a ? src->a : "");
+    for (i = 0; i < s_blobCount; i++) if (!strcmp(s_blob[i].key, key)) { b = &s_blob[i]; break; }
+    if (!b) {
+        if (s_blobCount == FONT_BLOBS) return NULL;
+        b = &s_blob[s_blobCount++];
+        memset(b, 0, sizeof *b);
+        strcpy_s(b->key, sizeof b->key, key);
+    }
+    if (b->state) return b->state == 1 ? b : NULL;
+    if (src->kind == FK_FILE) {
+        wchar_t w[64], path[MAX_PATH];
+        const char *names[2] = { src->a, src->b };
+        for (i = 0; i < 2 && !b->data; i++)
+            if (names[i] && MultiByteToWideChar(CP_UTF8, 0, names[i], -1, w, 64)) { fonts_dir_w(path, MAX_PATH, w); b->data = read_file_w(path, 0, 0, &b->size); }
+    } else if (src->kind == FK_FACE) {
+        wchar_t path[MAX_PATH];
+        if (reg_font_path(src->a, path, MAX_PATH, &idx)) b->data = read_file_w(path, 0, 0, &b->size);
+        if (b->data && idx >= fp_face_count(b->data, b->size)) idx = 0;
+        if (!b->data) b->data = gdi_font_data(src->a, &b->size, &idx);
+    } else {
+        b->data = game_font_data(&b->size);
+        idx = game_font_face();
+        if (b->data && idx >= fp_face_count(b->data, b->size)) idx = 0;
+    }
+    b->face = idx;
+    if (b->data && !fp_open(&ff, b->data, b->size, idx)) { free(b->data); b->data = NULL; }
+    for (i = 0; b->data && i < s_blobCount; i++) {   /* GDI substitutes a missing face: the same font twice is no use */
+        FontBlob *o = &s_blob[i];
+        if (o != b && o->state == 1 && o->size == b->size && o->face == b->face && !memcmp(o->data, b->data, b->size < 4096 ? b->size : 4096)) { free(b->data); b->data = NULL; }
+    }
+    b->state = b->data ? 1 : 2;
+    return b->state == 1 ? b : NULL;
+}
+
+static int blobs_loaded(void)
+{
+    int i;
+    for (i = 0; i < s_blobCount; i++) if (s_blob[i].state == 1) return 1;
     return 0;
 }
 
-/* upload = the GL objects exist (a rebuild between frames); the first build is uploaded by the
- * backend's first NewFrame (ImGui_ImplOpenGL3_CreateDeviceObjects) and freed after that frame */
+static void blobs_free(void)   /* "not there" stays known */
+{
+    int i;
+    for (i = 0; i < s_blobCount; i++)
+        if (s_blob[i].state == 1) { free(s_blob[i].data); s_blob[i].data = NULL; s_blob[i].size = 0; s_blob[i].state = 0; }
+}
+
+/* ---- one atlas ---- */
+typedef struct FontBuild {
+    ImFontAtlas *atlas;
+    float px;
+    int scaled, nExtra, nWanted, nFonts, nNone, ms;
+    uint32_t want[FP_WORDS];          /* the characters asked for (a snapshot of s_want) */
+    uint32_t none[FP_WORDS];          /* in: known to be in no font; out: plus the ones no source had */
+    ImVector<ImWchar> baseRanges, ranges[FONT_SRC_MAX];
+    char used[200];                   /* the sources used, for the log */
+    volatile LONG done;               /* 0 building, 1 done, 2 failed, 3 crashed (the atlas is leaked) */
+} FontBuild;
+static FontBuild *s_build;            /* the worker's (game thread owns the pointer) */
+static FontBuild *s_firstBuild;       /* the first build's, kept until its inputs are freed */
+
+static void used_add(FontBuild *b, const char *what)
+{
+    size_t n = strlen(b->used);
+    if (n + strlen(what) + 3 < sizeof b->used) snprintf(b->used + n, sizeof b->used - n, "%s%s", n ? ", " : "", what);
+}
+
+static void font_build_run(FontBuild *b)
+{
+    static const ImWchar baseExtra[] = { 0x0100, 0x024F, 0x0370, 0x03FF, 0x2000, 0x206F, 0x20A0, 0x20CF, 0x2100, 0x214F, 0x2190, 0x21FF, 0 };
+    static const ImWchar cjk[]    = { 0x2E80, 0x2FDF, 0x3000, 0x30FF, 0x3190, 0x31FF, 0x3200, 0x33FF, 0x3400, 0x4DBF, 0x4E00, 0x9FFF, 0xF900, 0xFAFF, 0xFE30, 0xFE4F, 0xFF00, 0xFFEF, 0 };
+    static const ImWchar cjkAll[] = { 0x1100, 0x11FF, 0x2000, 0x2BFF, 0x2E80, 0x9FFF, 0xA960, 0xA97F, 0xAC00, 0xD7FF, 0xF900, 0xFAFF, 0xFE30, 0xFE4F, 0xFF00, 0xFFEF, 0 };
+    static const ImWchar hanzi[]  = { 0x3400, 0x4DBF, 0x4E00, 0x9FFF, 0xF900, 0xFAFF, 0 };
+    static const ImWchar hangul[] = { 0x1100, 0x11FF, 0x3130, 0x318F, 0xA960, 0xA97F, 0xAC00, 0xD7FF, 0 };
+    static const ImWchar thai[]   = { 0x0E00, 0x0EFF, 0x1780, 0x17FF, 0 };
+    static const ImWchar indic[]  = { 0x0900, 0x0DFF, 0 };
+    static const FontSrc baseSrc[] = {
+        { FK_FILE, "segoeui.ttf", NULL, NULL }, { FK_FACE, "Segoe UI", NULL, NULL }, { FK_FACE, "Tahoma", NULL, NULL },
+        { FK_FACE, "Arial", NULL, NULL }, { FK_FACE, "Lucida Grande", NULL, NULL }, { FK_GAME, NULL, NULL, NULL },
+    };
+    static const FontSrc mergeSrc[] = {
+        { FK_GAME, NULL,           NULL,           cjkAll },   /* the game's Noto Sans CJK: on every install */
+        { FK_FILE, "meiryo.ttc",   "msgothic.ttc", cjk    },
+        { FK_FILE, "msyh.ttc",     "simsun.ttc",   hanzi  },
+        { FK_FILE, "msjh.ttc",     "mingliub.ttc", hanzi  },
+        { FK_FILE, "malgun.ttf",   "gulim.ttc",    hangul },
+        { FK_FILE, "LeelawUI.ttf", "leelawad.ttf", thai   },
+        { FK_FILE, "Nirmala.ttf",  "mangal.ttf",   indic  },
+        { FK_FILE, "seguisym.ttf", NULL,           NULL   },
+        { FK_FACE, "Hiragino Sans",             NULL, cjk    },   /* macOS fonts as CrossOver / Wine show them */
+        { FK_FACE, "Hiragino Kaku Gothic ProN", NULL, cjk    },
+        { FK_FACE, "PingFang SC",               NULL, cjk    },
+        { FK_FACE, "PingFang TC",               NULL, cjk    },
+        { FK_FACE, "Apple SD Gothic Neo",       NULL, hangul },
+        { FK_FACE, "Noto Sans CJK JP",          NULL, cjkAll },   /* Linux prefixes */
+        { FK_FACE, "Source Han Sans",           NULL, cjkAll },
+        { FK_FACE, "WenQuanYi Micro Hei",       NULL, cjkAll },
+        { FK_FACE, "WenQuanYi Zen Hei",         NULL, cjkAll },
+        { FK_FACE, "Droid Sans Fallback",       NULL, cjkAll },
+        { FK_FACE, "Thonburi",                  NULL, thai   },
+        { FK_FACE, "Tahoma",                    NULL, NULL   },   /* Wine's own */
+        { FK_FACE, "Arial Unicode MS",          NULL, NULL   },
+        { FK_FACE, "DejaVu Sans",               NULL, NULL   },
+        { FK_FACE, "Apple Symbols",             NULL, NULL   },
+        { FK_FACE, "Segoe UI Symbol",           NULL, NULL   },
+    };
+    ImFontGlyphRangesBuilder bb;
+    ImFontAtlas *a;
+    FontBlob *base = NULL;
+    uint16_t *ext;
+    uint8_t *covered;
+    int i, k, budget, left;
+    float mergePx;
+    DWORD t0 = GetTickCount();
+    unsigned char *pix;
+    int tw, th;
+
+    a = b->atlas = IM_NEW(ImFontAtlas)();
+    bb.AddRanges(a->GetGlyphRangesDefault());
+    bb.AddRanges(a->GetGlyphRangesCyrillic());
+    bb.AddRanges(baseExtra);
+    bb.BuildRanges(&b->baseRanges);
+    budget = fp_glyph_budget(b->px, s_maxTex);
+    ext = (uint16_t *)malloc(sizeof(uint16_t) * (budget > 0 ? budget : 1));
+    covered = (uint8_t *)calloc(budget > 0 ? budget : 1, 1);
+    if (!ext || !covered) { free(ext); free(covered); InterlockedExchange(&b->done, 2); return; }
+    b->nWanted = fp_extras(b->want, b->none, (const uint16_t *)b->baseRanges.Data, ext, budget, &b->nExtra);
+    for (i = 0; i < (int)(sizeof baseSrc / sizeof baseSrc[0]) && !base; i++) {   /* the base: a font with Latin */
+        FontBlob *f = blob_get(&baseSrc[i]);
+        FpFont ff;
+        ImFontConfig cfg;
+        if (!f || !fp_open(&ff, f->data, f->size, f->face) || !fp_has(&ff, 'A') || !fp_has(&ff, 'a') || !fp_has(&ff, '0')) continue;
+        cfg.FontDataOwnedByAtlas = false;   /* ImGui copies it; the copy goes with the build's inputs */
+        cfg.FontNo = f->face;
+        if (a->AddFontFromMemoryTTF(f->data, (int)f->size, b->px, &cfg, b->baseRanges.Data)) { base = f; used_add(b, f->key); }
+    }
+    if (!base) { a->AddFontDefault(); b->scaled = 1; used_add(b, "built-in"); }
+    mergePx = b->scaled ? 13.0f : b->px;   /* the built-in font is scaled by FontGlobalScale: so are its merges */
+
+    left = b->nExtra;
+    for (k = -1; left > 0 && k < (int)(sizeof mergeSrc / sizeof mergeSrc[0]) && k + 1 < FONT_SRC_MAX; k++) {
+        const FontSrc *src = k < 0 ? NULL : &mergeSrc[k];
+        ImFontGlyphRangesBuilder rb;
+        FontBlob *f;
+        FpFont ff;
+        int got = 0, j;
+        if (k < 0 && !base) continue;       /* first the base font itself, for anything */
+        if (src) {                          /* read it only when one of its scripts is still missing */
+            for (j = 0; j < b->nExtra && !got; j++) got = !covered[j] && (!src->when || fp_in_ranges(ext[j], (const uint16_t *)src->when));
+            if (!got) continue;
+            got = 0;
+        }
+        f = src ? blob_get(src) : base;
+        if (!f || !fp_open(&ff, f->data, f->size, f->face)) continue;
+        for (j = 0; j < b->nExtra; j++) {
+            if (covered[j] || (src && src->when && !fp_in_ranges(ext[j], (const uint16_t *)src->when)) || !fp_has(&ff, ext[j])) continue;
+            covered[j] = 1; rb.AddChar((ImWchar)ext[j]); got++; left--;
+        }
+        if (!got) continue;
+        rb.BuildRanges(&b->ranges[k + 1]);
+        {
+            ImFontConfig cfg;
+            cfg.MergeMode = true;
+            cfg.OversampleH = 1;
+            cfg.OversampleV = 1;
+            cfg.PixelSnapH = true;
+            cfg.FontDataOwnedByAtlas = false;
+            cfg.FontNo = f->face;
+            if (a->AddFontFromMemoryTTF(f->data, (int)f->size, mergePx, &cfg, b->ranges[k + 1].Data)) { b->nFonts++; if (src) used_add(b, f->key); }
+        }
+    }
+    for (i = 0; i < b->nExtra; i++)
+        if (!covered[i]) { b->none[ext[i] >> 5] |= 1u << (ext[i] & 31); b->nNone++; }
+    free(ext);
+    free(covered);
+    if (!a->Build() || a->TexWidth > s_maxTex || a->TexHeight > s_maxTex) { InterlockedExchange(&b->done, 2); return; }
+    a->GetTexDataAsRGBA32(&pix, &tw, &th);   /* the RGBA copy here, not on the game thread */
+    b->ms = (int)(GetTickCount() - t0);
+    InterlockedExchange(&b->done, 1);
+}
+
+static DWORD WINAPI font_thread(void *p)
+{
+    FontBuild *b = (FontBuild *)p;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    __try { font_build_run(b); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { InterlockedExchange(&b->done, 3); }   /* a broken font file: keep the atlas we have */
+    return 0;
+}
+
 /* Free the font files after the atlas is built. ImFontAtlas::ClearInputData also drops the custom
  * rects (the mouse-cursor and line shapes, which stay valid in the uploaded texture), and the panel's
  * own cursor then asserts in ImFontAtlasGetMouseCursorTexData: keep them across the call. */
@@ -186,77 +581,223 @@ static void free_font_inputs(void)
     a->ClearTexData();
 }
 
-static void build_fonts(int upload)
+static FontBuild *font_build_new(void)
 {
-    static const ImWchar baseExtra[] = { 0x0100, 0x024F, 0x0370, 0x03FF, 0x2000, 0x206F, 0x20A0, 0x20CF, 0x2100, 0x214F, 0x2190, 0x21FF, 0 };
-    static const ImWchar cjk[]    = { 0x3000, 0x30FF, 0x31F0, 0x31FF, 0x3400, 0x4DBF, 0x4E00, 0x9FFF, 0xF900, 0xFAFF, 0xFF00, 0xFFEF, 0 };
-    static const ImWchar hanzi[]  = { 0x3400, 0x4DBF, 0x4E00, 0x9FFF, 0xF900, 0xFAFF, 0 };
-    static const ImWchar hangul[] = { 0x1100, 0x11FF, 0x3130, 0x318F, 0xA960, 0xA97F, 0xAC00, 0xD7FF, 0 };
-    static const ImWchar thai[]   = { 0x0E00, 0x0EFF, 0x1780, 0x17FF, 0 };
-    static const ImWchar indic[]  = { 0x0900, 0x0DFF, 0 };
-    static const struct { const char *file, *alt; const ImWchar *when; } merge[] = {
-        { "segoeui.ttf",  NULL,           NULL   },   /* NULL = any extra character (Arabic, Hebrew, Armenian, ...) */
-        { "meiryo.ttc",   "msgothic.ttc", cjk    },
-        { "msyh.ttc",     "simsun.ttc",   hanzi  },
-        { "msjh.ttc",     "mingliub.ttc", hanzi  },
-        { "malgun.ttf",   "gulim.ttc",    hangul },
-        { "LeelawUI.ttf", "leelawad.ttf", thai   },
-        { "Nirmala.ttf",  "mangal.ttf",   indic  },
-        { "seguisym.ttf", NULL,           NULL   },
-    };
-    static ImVector<ImWchar> baseRanges, extraRanges;
-    ImGuiIO &io = ImGui::GetIO();
-    ImFontGlyphRangesBuilder bb, eb;
-    char path[MAX_PATH];
-    uint32_t want[0x10000 / 32];
-    int c, i, nExtra = 0, nFonts = 0;
-    ImFont *font;
-
-    for (i = 0; i < 0x10000 / 32; i++) want[i] = (uint32_t)s_want[i];
-    InterlockedExchange(&s_fontDirty, 0);
-    bb.AddRanges(io.Fonts->GetGlyphRangesDefault());
-    bb.AddRanges(io.Fonts->GetGlyphRangesCyrillic());
-    bb.AddRanges(baseExtra);
-    baseRanges.clear(); bb.BuildRanges(&baseRanges);
-    for (c = 0x80; c < 0x10000; c++)
-        if ((want[c >> 5] & (1u << (c & 31))) && !in_ranges(c, baseRanges.Data)) { eb.AddChar((ImWchar)c); nExtra++; }
-    extraRanges.clear(); eb.BuildRanges(&extraRanges);
-
-    io.Fonts->Clear();
-    s_fontScaled = 0;
-    font = font_path(path, sizeof path, "segoeui.ttf") ? io.Fonts->AddFontFromFileTTF(path, s_fontPx, NULL, baseRanges.Data) : NULL;
-    if (!font) {
-        io.Fonts->AddFontDefault();
-        s_fontScaled = 1;
-    } else if (nExtra) {
-        for (i = 0; i < (int)(sizeof merge / sizeof merge[0]); i++) {
-            int use = !merge[i].when, k;
-            ImFontConfig cfg;
-            for (k = 0; !use && k < extraRanges.Size - 1 && extraRanges[k]; k += 2) {
-                int a = extraRanges[k], b = extraRanges[k + 1];
-                for (c = a; c <= b && !use; c++) use = in_ranges(c, merge[i].when);
-            }
-            if (!use) continue;
-            if (!font_path(path, sizeof path, merge[i].file) && !(merge[i].alt && font_path(path, sizeof path, merge[i].alt))) continue;
-            cfg.MergeMode = true;
-            cfg.OversampleH = 1;
-            cfg.OversampleV = 1;
-            cfg.PixelSnapH = true;
-            if (io.Fonts->AddFontFromFileTTF(path, s_fontPx, &cfg, extraRanges.Data)) nFonts++;   /* earlier sources win */
-        }
-    }
-    io.FontGlobalScale = s_fontScaled ? s_fontPx / 13.0f : 1.0f;
-    io.Fonts->Build();
-    if (upload) {
-        ImGui_ImplOpenGL3_DestroyFontsTexture();
-        ImGui_ImplOpenGL3_CreateFontsTexture();
-        free_font_inputs();   /* the font files and the CPU copy: the GL texture has it */
-    } else s_fontFreePending = 2;   /* counted down by swap_hook: freed one frame after the upload */
-    for (i = 0; i < 0x10000 / 32; i++) s_have[i] |= want[i];   /* tried: never rebuilt for a glyph no font has */
-    for (i = 0; i + 1 < baseRanges.Size && baseRanges[i]; i += 2)   /* the base ranges never trigger a rebuild */
-        for (c = baseRanges[i]; c <= baseRanges[i + 1]; c++) s_have[c >> 5] |= 1u << (c & 31);
-    mp_log("overlay: font atlas %d px, %d extra characters from %d more fonts", (int)s_fontPx, nExtra, nFonts);
+    FontBuild *b = IM_NEW(FontBuild)();
+    int i;
+    b->px = s_fontPx;
+    InterlockedExchange(&s_fontDirty, 0);   /* characters noted from now on start the next one */
+    for (i = 0; i < FP_WORDS; i++) { b->want[i] = (uint32_t)s_want[i]; b->none[i] = s_none[i]; }
+    return b;
 }
+
+/* the build's atlas becomes io.Fonts; upload = the GL objects exist (between frames), else the backend's
+ * first NewFrame uploads it */
+static void font_take(FontBuild *b, int upload)
+{
+    ImGuiIO &io = ImGui::GetIO();
+    ImFontAtlas *old = io.Fonts;
+    int i, c;
+    if (upload) ImGui_ImplOpenGL3_DestroyFontsTexture();
+    io.Fonts = b->atlas;
+    b->atlas = NULL;
+    s_fontScaled = b->scaled;
+    io.FontGlobalScale = s_fontScaled ? s_fontPx / 13.0f : 1.0f;
+    if (upload) {
+        ImGui_ImplOpenGL3_CreateFontsTexture();
+        free_font_inputs();   /* the font copies and the CPU texture: the GL texture has it */
+    }
+    if (old) IM_DELETE(old);
+    for (i = 0; i < FP_WORDS; i++) { s_have[i] |= b->want[i]; s_none[i] = b->none[i]; }   /* tried: never rebuilt for a glyph no font has */
+    for (i = 0; i + 1 < b->baseRanges.Size && b->baseRanges[i]; i += 2)   /* the base ranges never trigger a rebuild */
+        for (c = b->baseRanges[i]; c <= b->baseRanges[i + 1]; c++) s_have[c >> 5] |= 1u << (c & 31);
+    s_lastBuild = GetTickCount() | 1;
+    mp_log("overlay: font atlas %d px, %dx%d, %d extra characters (%d wanted, %d in no font) from %d more fonts in %d ms; %s",
+           (int)s_fontPx, io.Fonts->TexWidth, io.Fonts->TexHeight, b->nExtra - b->nNone, b->nWanted, b->nNone, b->nFonts, b->ms, b->used);
+}
+
+static void font_drop(FontBuild *b)
+{
+    if (b->atlas && b->done != 3) IM_DELETE(b->atlas);   /* a crashed build's atlas may be half made: leaked */
+    IM_DELETE(b);
+}
+
+/* the first atlas, on the game thread before the first frame */
+static void fonts_first(void)
+{
+    FontBuild *b = font_build_new();
+    font_build_run(b);
+    if (b->done != 1) {   /* only a GL limit below the base font could do this */
+        mp_log("overlay: font atlas failed; the built-in font is used");
+        if (b->atlas) IM_DELETE(b->atlas);
+        b->atlas = IM_NEW(ImFontAtlas)();
+        b->atlas->AddFontDefault();
+        b->atlas->Build();
+        b->scaled = 1;
+    }
+    font_take(b, 0);
+    s_fontFreePending = 2;   /* counted down by swap_hook: freed one frame after the upload */
+    s_firstBuild = b;
+}
+
+/* between frames (swap_hook, before NewFrame): install a finished atlas, start the next one when the
+ * size changed or new characters settled, free the font files when no rebuild came for a while */
+static void fonts_frame(void)
+{
+    DWORD now = GetTickCount();
+    if (s_build) {
+        LONG d = s_build->done;
+        if (!d) return;
+        if (d == 1 && s_build->px == s_fontPx) font_take(s_build, 1);
+        else {
+            if (d == 1) s_fontResize = 1;   /* made for the old size */
+            else {   /* failed: its characters count as tried, or every frame would try again */
+                int i;
+                for (i = 0; i < FP_WORDS; i++) s_have[i] |= s_build->want[i];
+                mp_log("overlay: font atlas rebuild %s; the characters added since stay '?'", d == 3 ? "crashed in a font file" : "failed (texture limit)");
+            }
+            s_lastBuild = now | 1;
+        }
+        font_drop(s_build);
+        s_build = NULL;
+    }
+    if (s_fontResize || fp_rebuild_due(now, (uint32_t)s_fontDirty, (uint32_t)s_lastNote, s_lastBuild)) {
+        FontBuild *b = font_build_new();
+        HANDLE t;
+        s_fontResize = 0;
+        s_build = b;
+        t = CreateThread(NULL, 0, font_thread, b, 0, NULL);
+        if (t) CloseHandle(t);
+        else font_thread(b);   /* no thread: build here */
+        return;
+    }
+    if (s_lastBuild && now - s_lastBuild > FONT_KEEP_MS && blobs_loaded()) blobs_free();
+}
+
+/* ------------------------------------------------------------------ typing: the IME and paste
+ * cjkchat (2026-10-23). The game switches the IME off for its window on every event pump:
+ * EventLoop_PumpEvents (+0x3E9980) asks Input_NeedsTextInput (+0x322C00: the byte at +0x551D15, set to 1
+ * by MageApplication_ctor through Input_SetMouseEnabled +0x324A50) and, with no MUTextField focused
+ * (Input_GetActiveTextFocus +0x321960), calls SDL_StopTextInput (the call at +0x3E9B79; SDL_StartTextInput
+ * at +0x3E9B38 and SDL_SetTextInputRect at +0x3E9B64 only for the game's own text fields). SDL 2.0.16's
+ * Windows StopTextInput takes the window's input context away (ImmAssociateContext(hwnd, NULL)), so a
+ * Japanese / Chinese / Korean IME could not even be switched on in the chat box: only directly typed
+ * characters arrived. While a text field of ours has the keyboard (the chat box, a panel text field), the
+ * hooked SDL_StopTextInput import does nothing, the window gets its default input context back
+ * (ImmAssociateContextEx IACE_DEFAULT), and the WM_IME_* messages skip SDL's window procedure for
+ * DefWindowProcW: the system IME (Microsoft IME, Pinyin, ...; under Wine / CrossOver the macOS input method
+ * through winemac.drv) draws its own composition and candidate windows at ImGui's text cursor
+ * (Platform_SetImeDataFn: ImmSetCompositionWindow, ImmSetCandidateWindow), and the committed text arrives as
+ * WM_IME_CHAR -> WM_CHAR, which the Win32 backend gives ImGui as UTF-16. SDL's text input stays stopped, so
+ * no SDL_TEXTINPUT reaches the game. When our field lets go, an open composition is cancelled and the
+ * context taken away again, as the game's next pump would. (The game also sets SDL_IME_SHOW_UI = 1 in
+ * Muteki_main, the call at +0x3EB8F7; SDL's own IME code is never active for the chat box, so it does not
+ * matter here.) */
+#pragma comment(lib, "imm32")
+typedef void (*VoidFn)(void);
+static VoidFn s_origStopText;
+static int s_imeAssoc;                      /* we gave the window its input context back */
+static ImGuiPlatformImeData s_imeData;      /* where ImGui's text cursor is */
+static const char *(*s_origGetClip)(ImGuiContext *);
+static int s_pasteBytes = -1, s_pasteChars = -1, s_pasteOneLine;   /* the field being drawn: room left (-1 = no limit) */
+
+static void stop_text_hook(void)
+{
+    if (s_imeOn) return;   /* our field has the IME: the game's per-pump stop would take it away */
+    s_origStopText();
+}
+
+static int ime_message(UINT m)
+{
+    return (m >= WM_IME_STARTCOMPOSITION && m <= WM_IME_COMPOSITION) || (m >= WM_IME_SETCONTEXT && m <= WM_IME_KEYUP);
+}
+
+static void ime_place(void)
+{
+    HIMC h;
+    if (!s_imeOn || !s_hwnd || !s_imeData.WantVisible || !(h = ImmGetContext(s_hwnd))) return;
+    {
+        LONG x = (LONG)s_imeData.InputPos.x, y = (LONG)s_imeData.InputPos.y, lh = (LONG)(s_imeData.InputLineHeight + 0.5f);
+        COMPOSITIONFORM cf;
+        CANDIDATEFORM cand;
+        memset(&cf, 0, sizeof cf);
+        cf.dwStyle = CFS_FORCE_POSITION;
+        cf.ptCurrentPos.x = x; cf.ptCurrentPos.y = y;
+        ImmSetCompositionWindow(h, &cf);
+        memset(&cand, 0, sizeof cand);
+        cand.dwIndex = 0;
+        cand.dwStyle = CFS_EXCLUDE;   /* below the line, or above it when there is no room (the box is low on the screen) */
+        cand.ptCurrentPos.x = x; cand.ptCurrentPos.y = y + lh;
+        cand.rcArea.left = x; cand.rcArea.top = y; cand.rcArea.right = x + lh; cand.rcArea.bottom = y + lh;
+        ImmSetCandidateWindow(h, &cand);
+    }
+    ImmReleaseContext(s_hwnd, h);
+}
+
+static void ime_set_data(ImGuiContext *, ImGuiViewport *, ImGuiPlatformImeData *d)
+{
+    s_imeData = *d;
+    ime_place();
+}
+
+/* swap_hook, before NewFrame: want = the chat box is open, or the panel's text field has the keyboard */
+static void ime_frame(int want)
+{
+    HIMC h;
+    if (want == (s_imeOn != 0) || !s_hwnd) return;
+    if (want) {
+        InterlockedExchange(&s_imeOn, 1);
+        if ((h = ImmGetContext(s_hwnd)) != NULL) ImmReleaseContext(s_hwnd, h);
+        else {   /* taken by the game's SDL_StopTextInput: give it back */
+            static int logged;
+            s_imeAssoc = ImmAssociateContextEx(s_hwnd, NULL, IACE_DEFAULT) != FALSE;
+            if (!logged++) mp_log("overlay: IME: the game window had no input context; restored for the chat box (%s)", s_imeAssoc ? "ok" : "failed");
+        }
+        ime_place();
+        return;
+    }
+    if ((h = ImmGetContext(s_hwnd)) != NULL) {   /* a word still being composed is not typed into the game */
+        ImmNotifyIME(h, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+        ImmReleaseContext(s_hwnd, h);
+    }
+    if (s_imeAssoc) ImmAssociateContext(s_hwnd, NULL);   /* as the game's next SDL_StopTextInput would */
+    s_imeAssoc = 0;
+    InterlockedExchange(&s_imeOn, 0);
+}
+
+/* Ctrl+V: ImGui 1.91 drops a paste that does not fit the buffer whole; cut it to the room left (whole
+ * characters), and in a one-line field line breaks and tabs become spaces (ImGui would drop them and
+ * join the words) */
+static const char *clip_get(ImGuiContext *ctx)
+{
+    static ImVector<char> buf;
+    const char *t = s_origGetClip ? s_origGetClip(ctx) : NULL;
+    int i, o = 0, n;
+    if (!t || (s_pasteBytes < 0 && !s_pasteOneLine)) return t;
+    n = (int)strlen(t);
+    buf.resize(n + 1);
+    for (i = 0; i < n; i++) {
+        char c = t[i];
+        if (s_pasteOneLine && (c == '\r' || c == '\n' || c == '\t')) {
+            if (c == '\r' && t[i + 1] == '\n') i++;
+            c = ' ';
+        }
+        buf[o++] = c;
+    }
+    buf[o] = 0;
+    if (s_pasteBytes >= 0) buf[fp_utf8_fit(buf.Data, s_pasteBytes, s_pasteChars)] = 0;
+    return buf.Data;
+}
+
+/* the room the next text field has for a paste (bytes, characters; -1 = no limit) */
+static void paste_room(const char *cur, int bytes, int chars, int oneLine)
+{
+    int used = cur ? (int)strlen(cur) : 0;
+    s_pasteBytes = bytes < 0 ? -1 : bytes > used ? bytes - used : 0;
+    s_pasteChars = chars < 0 ? -1 : chars > fp_utf8_chars(cur) ? chars - fp_utf8_chars(cur) : 0;
+    s_pasteOneLine = oneLine;
+}
+static void paste_room_clear(void) { s_pasteBytes = -1; s_pasteChars = -1; s_pasteOneLine = 0; }
 
 /* The UI size: 20 px at 720 lines (more on a taller window), times this PC's menu size. It is
  * re-read every frame, so a window that grows after the overlay started (fullscreen, a resize) or a
@@ -299,7 +840,18 @@ static int init_once(void)
         mp_log("overlay: ImGui backend init failed; panel disabled");
         return 0;
     }
-    build_fonts(0);
+    {   /* cjkchat: the atlas cap, the IME position and the paste cut */
+        typedef void (WINAPI *GetIntFn)(unsigned, int *);
+        GetIntFn getInt = gl ? (GetIntFn)GetProcAddress(gl, "glGetIntegerv") : NULL;
+        int maxTex = 0;
+        ImGuiPlatformIO &pio = ImGui::GetPlatformIO();
+        if (getInt) getInt(0x0D33, &maxTex);   /* GL_MAX_TEXTURE_SIZE */
+        if (maxTex >= 1024) s_maxTex = maxTex;
+        pio.Platform_SetImeDataFn = ime_set_data;
+        s_origGetClip = pio.Platform_GetClipboardTextFn;
+        pio.Platform_GetClipboardTextFn = clip_get;
+    }
+    fonts_first();
     s_origWndProc = (WNDPROC)SetWindowLongPtrW(s_hwnd, GWLP_WNDPROC, (LONG_PTR)overlay_wndproc);
     s_ready = 1;
     mp_log("overlay: ready");
@@ -506,8 +1058,10 @@ static void draw_chat_box(void)
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) { chat_close(); ImGui::End(); return; }
         if (s_chatFocus > 0 || !ImGui::IsAnyItemActive()) { ImGui::SetWindowFocus(); ImGui::SetKeyboardFocusHere(); if (s_chatFocus > 0) s_chatFocus--; }
         ImGui::SetNextItemWidth(-1);
+        paste_room(s_chatBuf, CHAT_TEXT_BYTES - 1, CHAT_MAX_CHARS, 1);   /* cjkchat: a long paste is cut, not dropped */
         send = ImGui::InputTextWithHint("##chatline", "Say something (Enter sends, Escape cancels)", s_chatBuf, sizeof s_chatBuf,
                                         ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackEdit, chat_limit_cb);
+        paste_room_clear();
         overlay_note_text(s_chatBuf);
         if (send) { chat_send(s_chatBuf); chat_close(); }
     }
@@ -538,10 +1092,12 @@ static void draw_chat_tab(void)
     ImGui::EndChild();
     ImGui::BeginDisabled(false);
     ImGui::SetNextItemWidth(fs * 24);
+    paste_room(buf, CHAT_TEXT_BYTES - 1, CHAT_MAX_CHARS, 1);   /* cjkchat */
     if (ImGui::InputText("##chatpanel", buf, sizeof buf, ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackEdit, chat_limit_cb)) {
         chat_send(buf); buf[0] = 0;
         ImGui::SetKeyboardFocusHere(-1);
     }
+    paste_room_clear();
     overlay_note_text(buf);
     ImGui::SameLine();
     if (ImGui::Button("Send")) { chat_send(buf); buf[0] = 0; }
@@ -560,7 +1116,9 @@ static void draw_report_tab(void)
                         "Ctrl+F12 makes one at any time. Send it with a few words on what happened.");
     ImGui::PopTextWrapPos();
     ImGui::TextUnformatted("What happened? (optional)");
+    paste_room(note, (int)sizeof note - 1, -1, 0);   /* cjkchat */
     ImGui::InputTextMultiline("##reportnote", note, sizeof note, ImVec2(fs * 28, ImGui::GetTextLineHeight() * 4.5f));
+    paste_room_clear();
     overlay_note_text(note);
     ImGui::BeginDisabled(busy != 0);
     if (ImGui::Button("Make bug report")) { bugreport_request(note); note[0] = 0; }
@@ -781,6 +1339,7 @@ static void swap_hook(void *window)
     chat = s_chat == 1 && !panel;
     if (chat && !init_once()) { InterlockedExchange(&s_chat, 0); chat = 0; }   /* no ImGui: no box (it would hold the keyboard for good) */
     if (panel && !init_once()) { s_open = 0; panel = 0; }   /* same for the panel (F9 cannot close it once s_failed is set) */
+    if (s_ready) ime_frame(chat || (panel && ImGui::GetIO().WantTextInput));   /* cjkchat: our text field has the IME (also with nothing drawn) */
     input = s_open || s_chat;   /* ImGui is fed the window's messages (overlay_wndproc) */
     fresh = input && !s_hadInput;
     s_hadInput = input;
@@ -794,11 +1353,11 @@ static void swap_hook(void *window)
         }
         if (s_fontFreePending && --s_fontFreePending == 0) {   /* the previous frame uploaded the first atlas */
             free_font_inputs();
-            s_fontFreePending = 0;
+            if (s_firstBuild) { font_drop(s_firstBuild); s_firstBuild = NULL; }
         } else if (!s_fontFreePending) {
             float px = target_px();
-            if (px != s_fontPx) { apply_style(px); build_fonts(1); }    /* new size: restyle and rebuild */
-            else if (s_fontDirty) build_fonts(1);                       /* new characters: rebuild between frames */
+            if (px != s_fontPx) { apply_style(px); s_fontResize = 1; }   /* new size: restyle now, the atlas follows */
+            fonts_frame();                                                /* cjkchat: batched, built off the game thread, installed here */
         }
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplWin32_NewFrame();
@@ -872,6 +1431,9 @@ extern "C" void overlay_install(void)
 {
     s_origSwap = (SwapFn)mp_hook_import("SDL2.dll", "SDL_GL_SwapWindow", (void *)swap_hook);
     s_origPoll = (PollFn)mp_hook_import("SDL2.dll", "SDL_PollEvent", (void *)poll_hook);
+    /* cjkchat: the game's per-pump SDL_StopTextInput (EventLoop_PumpEvents, the call at +0x3E9B79) must not
+     * take the IME away from the chat box (fonts / typing above) */
+    if (s_origSwap && s_origPoll) s_origStopText = (VoidFn)mp_hook_import("SDL2.dll", "SDL_StopTextInput", (void *)stop_text_hook);
     if (!s_origSwap || !s_origPoll) mp_log("overlay: SDL imports not found; the in-game panel is off");
     else pad_install();   /* controller support (pad.cpp): nothing to draw or close it without the swap hook */
 }
