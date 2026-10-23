@@ -21,17 +21,27 @@
 #define NAT_RELAY_PORT   47775                         /* when relay= names no port; the relay's default */
 
 /* ------------------------------------------------------------------ join codes
- * 12 bytes: [0] 0x10 | kind, [1..4] IPv4 (network order), [5..6] port (big-endian), [7..10] session
- * (little-endian), [11] check byte (FNV-1a of bytes 0..10, low byte). Written as 20 Crockford base32
- * characters in groups of five: "XXXXX-XXXXX-XXXXX-XXXXX". Decoding ignores '-', spaces and case and
- * reads O as 0 and I / L as 1; a mistyped character fails the check byte (255 in 256). */
+ * Version 1 (reply codes; host codes of builds before netcrypt): 12 bytes: [0] 0x10 | kind, [1..4] IPv4
+ * (network order), [5..6] port (big-endian), [7..10] session (little-endian), [11] check byte (FNV-1a of
+ * bytes 0..10, low byte). Written as 20 Crockford base32 characters in groups of five:
+ * "XXXXX-XXXXX-XXXXX-XXXXX".
+ * Version 2 (netcrypt, host codes): 22 bytes: [0] 0x20 | kind, [1..10] as above, [11..20] the host key's
+ * fingerprint (netcrypt.h nc_fingerprint, 80 bits: the guest refuses any other key at that address),
+ * [21] check byte over bytes 0..20. 36 characters (176 bits + 4 zero bits) in groups of six:
+ * "XXXXXX-XXXXXX-XXXXXX-XXXXXX-XXXXXX-XXXXXX".
+ * Decoding ignores '-', spaces and case and reads O as 0 and I / L as 1; a mistyped character fails the
+ * check byte (255 in 256). A version 1 host code decodes (ver 1) but carries no host identity: net.c
+ * refuses to join with it ("an old join code"). */
 enum { JC_HOST = 1,    /* the host's code: its public endpoint, given to guests (host= in rf4mp.ini) */
        JC_REPLY = 2 }; /* a guest's reply: its public endpoint + the host's session, given to the host */
-#define JC_BYTES   12
-#define JC_CHARS   20
-#define JC_TEXTLEN 24   /* 20 characters, 3 dashes, NUL */
+#define JC_BYTES    12  /* version 1 */
+#define JC_CHARS    20
+#define JC2_BYTES   22  /* version 2 */
+#define JC2_CHARS   36
+#define JC_FP_BYTES 10  /* = NC_FP_BYTES */
+#define JC_TEXTLEN  42  /* the longest text: 36 characters, 5 dashes, NUL */
 
-typedef struct { int kind; uint32_t ip; uint16_t port; uint32_t session; } JoinCode;
+typedef struct { int kind; uint32_t ip; uint16_t port; uint32_t session; int ver; uint8_t fp[JC_FP_BYTES]; } JoinCode;
 
 NATP uint32_t natp_fnv(const uint8_t *p, int n)
 {
@@ -40,22 +50,24 @@ NATP uint32_t natp_fnv(const uint8_t *p, int n)
     return h;
 }
 
+/* A host code is written as version 2 (with jc->fp), a reply code as version 1. */
 NATP void jc_encode(const JoinCode *jc, char out[JC_TEXTLEN])
 {
     static const char A[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-    uint8_t b[JC_BYTES];
+    uint8_t b[JC2_BYTES];
     uint32_t acc = 0;
-    int i, bits = 0, k = 0, o = 0;
-    b[0] = (uint8_t)(0x10 | (jc->kind & 15));
+    int i, bits = 0, k = 0, o = 0, v2 = jc->kind == JC_HOST, nb = v2 ? JC2_BYTES : JC_BYTES, grp = v2 ? 6 : 5;
+    b[0] = (uint8_t)((v2 ? 0x20 : 0x10) | (jc->kind & 15));
     memcpy(b + 1, &jc->ip, 4);
     b[5] = (uint8_t)(jc->port >> 8);
     b[6] = (uint8_t)jc->port;
     for (i = 0; i < 4; i++) b[7 + i] = (uint8_t)(jc->session >> (8 * i));
-    b[11] = (uint8_t)natp_fnv(b, 11);
-    for (i = 0; i < JC_BYTES || bits > 0; ) {
-        if (bits < 5 && i < JC_BYTES) { acc = (acc << 8) | b[i++]; bits += 8; }
+    if (v2) memcpy(b + 11, jc->fp, JC_FP_BYTES);
+    b[nb - 1] = (uint8_t)natp_fnv(b, nb - 1);
+    for (i = 0; i < nb || bits > 0; ) {
+        if (bits < 5 && i < nb) { acc = (acc << 8) | b[i++]; bits += 8; }
         if (bits < 5) { acc <<= 5 - bits; bits = 5; }   /* the last character: zero padding */
-        if (k && k % 5 == 0) out[o++] = '-';
+        if (k && k % grp == 0) out[o++] = '-';
         out[o++] = A[(acc >> (bits - 5)) & 31];
         bits -= 5;
         k++;
@@ -77,31 +89,37 @@ NATP int jc_char(int ch)
     return -1;
 }
 
-/* 1 = s is a valid join code (of either kind); fills *jc. */
+/* 1 = s is a valid join code (of either kind and version); fills *jc (ver 1: no fingerprint, fp zero). */
 NATP int jc_decode(const char *s, JoinCode *jc)
 {
-    uint8_t b[JC_BYTES + 1];
+    uint8_t b[JC2_BYTES + 1];
     uint32_t acc = 0;
-    int bits = 0, n = 0, k = 0, v;
+    int bits = 0, n = 0, k = 0, v, nb;
     if (!s) return 0;
     for (; *s; s++) {
         if (*s == '-' || *s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') continue;
-        if ((v = jc_char((unsigned char)*s)) < 0 || ++k > JC_CHARS) return 0;
+        if ((v = jc_char((unsigned char)*s)) < 0 || ++k > JC2_CHARS) return 0;
         acc = (acc << 5) | (uint32_t)v;
         bits += 5;
         if (bits >= 8) {
-            if (n >= JC_BYTES) return 0;
+            if (n >= JC2_BYTES) return 0;
             b[n++] = (uint8_t)(acc >> (bits - 8));
             bits -= 8;
         }
     }
-    if (k != JC_CHARS || n != JC_BYTES || (acc & ((1u << bits) - 1))) return 0;   /* padding must be zero */
-    if ((b[0] & 0xF0) != 0x10 || b[11] != (uint8_t)natp_fnv(b, 11)) return 0;
+    if (k == JC_CHARS && n == JC_BYTES) nb = JC_BYTES;
+    else if (k == JC2_CHARS && n == JC2_BYTES) nb = JC2_BYTES;
+    else return 0;
+    if (acc & ((1u << bits) - 1)) return 0;   /* padding must be zero */
+    if ((b[0] & 0xF0) != (nb == JC_BYTES ? 0x10 : 0x20) || b[nb - 1] != (uint8_t)natp_fnv(b, nb - 1)) return 0;
     jc->kind = b[0] & 15;
     if (jc->kind != JC_HOST && jc->kind != JC_REPLY) return 0;
+    if (nb == JC2_BYTES && jc->kind != JC_HOST) return 0;   /* reply codes stay version 1 */
+    jc->ver = nb == JC_BYTES ? 1 : 2;
     memcpy(&jc->ip, b + 1, 4);
     jc->port = (uint16_t)(b[5] << 8 | b[6]);
     jc->session = (uint32_t)b[7] | (uint32_t)b[8] << 8 | (uint32_t)b[9] << 16 | (uint32_t)b[10] << 24;
+    if (nb == JC2_BYTES) memcpy(jc->fp, b + 11, JC_FP_BYTES); else memset(jc->fp, 0, JC_FP_BYTES);
     return jc->ip != 0 && jc->port != 0;
 }
 

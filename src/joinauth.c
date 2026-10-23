@@ -129,6 +129,12 @@ void joinauth_init(const char *ini, int isHost, joinauth_admit_fn admit, joinaut
 int joinauth_is_host(void)       { return s_init && s_isHost; }
 int joinauth_ask(void)           { return s_ask; }
 int joinauth_has_password(void)  { return s_hasPw; }
+int joinauth_password(uint8_t *out, int cap)   /* netcrypt: the handshake mixes it into its keys (net.c) */
+{
+    int n = s_pwLen < cap ? s_pwLen : cap;
+    if (n > 0) memcpy(out, s_pw, (size_t)n);
+    return n > 0 ? n : 0;
+}
 
 void joinauth_set_ask(int on)
 {

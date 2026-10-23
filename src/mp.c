@@ -819,8 +819,9 @@ static int accept_guest(int peer, const void *blob, int len, void *reply, int *r
     memset(r, 0, sizeof *r);
     r->proto = PROTO;
     *replyLen = sizeof *r;
-    if (len < (int)sizeof *b || b->proto != PROTO) {   /* joinapprove: say which side must update (an older guest shows why) */
+    if (peer == NET_PEER_LEGACY || len < (int)sizeof *b || b->proto != PROTO) {   /* joinapprove: say which side must update (an older guest shows why); netcrypt: a guest without encryption is always older */
         uint32_t gp = len >= 4 ? b->proto : 0;
+        if (peer == NET_PEER_LEGACY && gp >= PROTO) gp = PROTO - 1;
         strcpy(r->why, gp && gp < PROTO ? "different mod version: yours is older - update the mod"
                        : gp > PROTO ? "different mod version: yours is newer - the host must update" : "different mod version");
         return 0;
@@ -869,6 +870,34 @@ static void older_host_why(JoinReply *r, int res)
         snprintf(r->why, sizeof r->why, "different mod version: the host's is older - the host must update");
 }
 
+/* netcrypt (net.c, DESIGN.md section 4 Encryption): the host's identity key is not the one this PC saw at
+ * that address before (known_hosts). A warning; the player decides. 1 = trust the new key and join again. */
+static int ask_new_host_key(void)
+{
+    char detail[1200];
+    wchar_t w[1200];
+    if (net_security(NULL, 0, detail, sizeof detail) != NET_SEC_KEY_CHANGED) return 0;
+    if (MultiByteToWideChar(CP_UTF8, 0, detail, -1, w, 1200) <= 0) return 0;
+    w[1199] = 0;
+    if (MessageBoxW(NULL, w, L"RF4S multiplayer - security warning",
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND | MB_TOPMOST) != IDYES) {
+        mp_log("netcrypt: the host's identity key changed; the player kept the known one (not joining)");
+        return 0;
+    }
+    mp_log("netcrypt: the host's identity key changed; the player accepts the new one");
+    return net_trust_key();
+}
+
+/* netcrypt: the transport stopped the join (NET_SECURITY: the host's identity, the session password, an
+ * old host or an old join code). Its reason goes into r->why as a refusal's would; returns NET_REJECTED. */
+static int security_refusal(JoinReply *r)
+{
+    char detail[600];
+    net_security(r->why, sizeof r->why, detail, sizeof detail);
+    mp_log("join: stopped by the encryption handshake: %s", detail);
+    return NET_REJECTED;
+}
+
 /* Guest, after the first MageEngine_GetStoragePath: connect, then receive the host's save folder and
  * the files it shares (sharedfiles.c). */
 static void build_join_blob(JoinBlob *b)   /* the CONNECT blob: at boot and when joining again (rejoin_start) */
@@ -885,7 +914,7 @@ static int guest_join(const char *folder)
     JoinBlob b;
     JoinReply r;
     NetEvent ev;
-    int rl = sizeof r, res, savesOk = -1;
+    int rl = sizeof r, res, savesOk = -1, secBox = 0;
     DWORD start = GetTickCount();
     build_join_blob(&b);
     memset(&r, 0, sizeof r);
@@ -896,6 +925,19 @@ static int guest_join(const char *folder)
         joinwin_open(line);
     }
     res = net_connect(cfg.host, (uint16_t)cfg.port, &b, sizeof b, 120000, &r, &rl);
+    if (res == NET_SECURITY) {   /* netcrypt: a changed host key asks the player; anything else is a refusal */
+        joinwin_close();
+        if (ask_new_host_key()) {
+            joinwin_open("Connecting to the host (new identity accepted) ...");
+            rl = sizeof r;
+            memset(&r, 0, sizeof r);
+            res = net_connect(cfg.host, (uint16_t)cfg.port, &b, sizeof b, 120000, &r, &rl);
+        }
+        if (res == NET_SECURITY) {
+            secBox = net_security(NULL, 0, NULL, 0) != NET_SEC_KEY_CHANGED;   /* a declined key change was answered already */
+            res = security_refusal(&r);
+        }
+    }
     if (res == NET_OK) joinauth_guest_connected(&r, rl, cfg.guest_id);   /* joinapprove: the password answer */
     older_host_why(&r, res);
     if (res != NET_OK) {
@@ -905,7 +947,7 @@ static int guest_join(const char *folder)
         joinwin_close();
         snprintf(s_joinFailed, sizeof s_joinFailed, "%s", res == NET_REJECTED ? (r.why[0] ? r.why : "the host refused")
                  : res == NET_FULL ? "the session is full" : "the host did not answer");
-        if (res == NET_REJECTED && !strncmp(r.why, "different", 9)) version_show_refusal(r.why);
+        if (res == NET_REJECTED && (secBox || !strncmp(r.why, "different", 9))) version_show_refusal(r.why);
         if (res == NET_REJECTED) s_lateRefused = 1;   /* trying again by itself would only be refused again */
         return 0;
     }
@@ -1577,6 +1619,7 @@ int mp_quickjoin_line(char *buf, int n)
 static volatile LONG s_rejoinState;    /* 0 idle, 1 connecting (thread), 2 the connect returned */
 static HANDLE   s_rejoinThread;
 static int      s_rejoinRes;
+static int      s_rejoinSec;           /* netcrypt: the NET_SEC_* that stopped the last connect (0 none) */
 static JoinBlob s_rejoinBlob;
 static JoinReply s_rejoinReply;
 static int      s_rejoinCheck;         /* RJ_*: answers still awaited after the connect (tentative definition above) */
@@ -1590,6 +1633,8 @@ static DWORD WINAPI rejoin_thread(LPVOID arg)
     (void)arg;
     memset(&s_rejoinReply, 0, sizeof s_rejoinReply);
     s_rejoinRes = net_connect(cfg.host, (uint16_t)cfg.port, &s_rejoinBlob, sizeof s_rejoinBlob, 30000, &s_rejoinReply, &rl);
+    s_rejoinSec = s_rejoinRes == NET_SECURITY ? net_security(NULL, 0, NULL, 0) : 0;   /* netcrypt: a refusal (rejoin_tick) */
+    if (s_rejoinRes == NET_SECURITY) s_rejoinRes = security_refusal(&s_rejoinReply);
     if (s_rejoinRes == NET_OK) joinauth_guest_connected(&s_rejoinReply, rl, s_rejoinBlob.guestId);   /* joinapprove */
     older_host_why(&s_rejoinReply, s_rejoinRes);
     InterlockedExchange(&s_rejoinState, 2);
@@ -1742,6 +1787,11 @@ static void rejoin_tick(void)
     s_rejoinThread = NULL;
     s_rejoinState = 0;
     if (s_rejoinRes != NET_OK) {
+        if (s_rejoinSec == NET_SEC_KEY_CHANGED && ask_new_host_key()) {   /* netcrypt: the warning, at the title */
+            s_rejoinSec = 0;
+            rejoin_start(0);
+            return;
+        }
         s_rejoinReply.why[63] = 0;
         snprintf(s_joinFailed, sizeof s_joinFailed, "%s", s_rejoinRes == NET_REJECTED ? (s_rejoinReply.why[0] ? s_rejoinReply.why : "the host refused")
                  : s_rejoinRes == NET_FULL ? "the session is full" : "the host did not answer");
@@ -3900,6 +3950,16 @@ void mp_init(void)
             snprintf(ini, sizeof ini, "%s\\rf4mp\\%s", s_dir, s_guestSub); CreateDirectoryA(ini, NULL);
             snprintf(ini, sizeof ini, "%s\\rf4mp\\%s\\join_ticket.bin", s_dir, s_guestSub);
             joinauth_guest_ticket_file(ini);
+        }
+        {   /* netcrypt (net.c, DESIGN.md section 4 Encryption): rf4mp\host_key.bin / known_hosts, and the
+             * session password in the handshake's keys */
+            uint8_t pw[128];
+            int n = joinauth_password(pw, sizeof pw);
+            snprintf(ini, sizeof ini, "%s\\rf4mp", s_dir);
+            CreateDirectoryA(ini, NULL);
+            net_set_key_dir(ini);
+            net_set_password(pw, n);
+            SecureZeroMemory(pw, sizeof pw);
         }
     }
     if (cfg.mode == MODE_GUEST && cfg.guest_slot > 1) mp_log("guest number %d on this PC (own identity, rf4mp\\%s, its own log)", cfg.guest_slot, s_guestSub);

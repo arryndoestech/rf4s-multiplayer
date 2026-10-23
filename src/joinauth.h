@@ -61,6 +61,7 @@ int  joinauth_is_host(void);
 int  joinauth_ask(void);                     /* "Ask before a new player joins" */
 void joinauth_set_ask(int on);               /* kept in rf4mp.ini [mp] ask_join */
 int  joinauth_has_password(void);            /* a session password is set on this PC */
+int  joinauth_password(uint8_t *out, int cap);   /* netcrypt: its UTF-8 bytes (for net_set_password), the length */
 
 /* ---- guest */
 /* mp_init: where this guest game keeps the host's rejoin ticket (rf4mp\<guest>\join_ticket.bin) */
