@@ -47,6 +47,7 @@ extern "C" {
 #include "bugreport.h"
 #include "pad.h"
 #include "stats.h"
+#include "noescape_logic.h"
 void mp_log(const char *fmt, ...);
 void *mp_hook_import(const char *dll, const char *func, void *dest);
 void mp_on_quit(void);                         /* the game is closing: leave the session now */
@@ -389,7 +390,7 @@ static void draw_hp_scale(int guest)
     int i;
     if (!options_get(OPT_HP_SCALE)) return;
     ImGui::Indent();
-    for (i = 0; i < OPTV_COUNT; i++) {
+    for (i = OPTV_HP_MONSTER; i <= OPTV_HP_BOSS; i++) {   /* only the two HP factors (noescape: not OPTV_NO_ESCAPE) */
         if (editing != i) edit[i] = options_value(i);
         ImGui::BeginDisabled(guest != 0);
         ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
@@ -402,6 +403,26 @@ static void draw_hp_scale(int guest)
                               "from now on; companions and barn monsters are never scaled.");
     }
     ImGui::Unindent();
+}
+
+/* noescape: "Disable Escape" (OPTV_NO_ESCAPE), three values in a combo under the session options; the
+ * host picks (applied at once), a guest sees the host's value greyed out */
+static void draw_no_escape(int guest)
+{
+    int v = ne_clamp(options_value(OPTV_NO_ESCAPE)), k;
+    ImGui::BeginDisabled(guest != 0);
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
+    if (ImGui::BeginCombo(options_value_label(OPTV_NO_ESCAPE), ne_value_name(v))) {
+        for (k = 0; k < NE_COUNT; k++)
+            if (ImGui::Selectable(ne_value_name(k), k == v)) options_set_value(OPTV_NO_ESCAPE, k);
+        ImGui::EndCombo();
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("The Escape spell, for every player:\n"
+                          "Off: works as in the game.\n"
+                          "Boss battles: refused while a boss fight runs in that player's room.\n"
+                          "Always: refused everywhere while others share the world.");
 }
 
 static void draw_ui_tab(void)
@@ -676,6 +697,7 @@ static void draw_panel(void)
         ImGui::EndDisabled();
         if (i == OPT_HP_SCALE) draw_hp_scale(guest);   /* hpscale: its factors */
     }
+    draw_no_escape(guest);   /* noescape: a three-way session value */
     ImGui::EndTabItem();
     }
     if (ImGui::BeginTabItem("This PC")) {

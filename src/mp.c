@@ -62,6 +62,7 @@ void chests_on_message(int from, const uint8_t *msg, int len);
 #include "sessrep.h"
 #include "pad.h"
 #include "stats.h"
+#include "noescape.h"
 
 uint8_t *g_base;
 
@@ -3837,6 +3838,7 @@ void mp_init(void)
     stats_install();   /* session stats (stats.c): its own game hooks */
     charmodel_install();
     sleep_install();
+    noescape_install();   /* noescape: the host's "Disable Escape" (noescape.c) */
     s_installCapture = 0;
     mp_log("hooks installed (thunk memory %d of %d bytes used)%s", s_thunkUsed, THUNK_POOL,
            fault_startup_count() ? "; some features are off (listed in the F9 panel's Session tab)" : "");

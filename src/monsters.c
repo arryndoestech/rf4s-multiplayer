@@ -5001,6 +5001,27 @@ int monsters_boss_fight_state(void)
     return 0;
 }
 
+/* noescape (noescape.c, "Disable Escape: Boss battles"): is a boss fight running in this PC's room? Unlike
+ * monsters_boss_fight_state this also counts this PC's own bosses (it may be the authority) and only live
+ * ones: boss_scan = the kill list (maze bosses) and the event actor list (event bosses), char 200..253 with
+ * the boss-class flag 0x800, not gone, HP > 0; on a mirror the authority's boss (a live boss mirror, a
+ * streamed boss not mirrored yet) or a peer on this room whose presence says MPF_BOSS. Game thread. */
+int monsters_boss_active(void)
+{
+    uint8_t *b[8];
+    int i, n, p;
+    if (!s_ok || !field_ok()) return 0;
+    n = boss_scan(b, 8);
+    for (i = 0; i < n; i++) if (hp_of(b[i]) > 0) return 1;
+    if (s_echo || !s_okBoss) return 0;
+    for (i = 0; i < MAX_MIR; i++)
+        if (s_mir[i].actor && s_mir[i].boss && !s_mir[i].released && !s_mir[i].parked) return 1;
+    for (i = 0; i < MON_IDS - MON_BOSS_ID0; i++) if (s_bossPend[i].have) return 1;
+    for (p = 0; p < MON_PLAYERS; p++)
+        if (p != me_player() && peer_on_room(p) && (s_peers[p].flags & MPF_BOSS)) return 1;
+    return 0;
+}
+
 int monsters_place_role(int *stream_from)
 {
     int on = s_ok && !s_echo && mp_world_ready();

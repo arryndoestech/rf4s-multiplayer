@@ -57,7 +57,11 @@ void options_reset_ui_pos(void);                         /* every piece back to 
  * rf4mp.ini [options], sent with M_OPTIONS (MsgOptionsEx, proto.h), never stored by a guest.
  * OPTV_HP_MONSTER / OPTV_HP_BOSS: percent of the max HP added per player beyond the first (0..300,
  * steps of 10, default 50; hpscale.h), used while OPT_HP_SCALE is on. */
-enum { OPTV_HP_MONSTER, OPTV_HP_BOSS, OPTV_COUNT };
+enum { OPTV_HP_MONSTER, OPTV_HP_BOSS,
+       /* noescape: "Disable Escape", one of three values (noescape_logic.h NE_OFF / NE_BOSS / NE_ALWAYS,
+        * rf4mp.ini [options] no_escape = 0 / 1 / 2, default 0 Off); every PC enforces it for its own player */
+       OPTV_NO_ESCAPE,
+       OPTV_COUNT };
 int  options_value(int id);
 void options_set_value(int id, int v);
 const char *options_value_label(int id);
