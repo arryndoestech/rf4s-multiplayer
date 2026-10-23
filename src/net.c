@@ -1297,7 +1297,7 @@ static void on_hello(NetCtx *c, const SOCKADDR_IN *from, uint32_t token, const u
     uint8_t rnd[32], sk[32], *o;
     Pend *e;
     int i, k = 0;
-    if (!token || len < 2 + 32 || body[0] != NC_HS_VER || !c->id) return;
+    if (!token || len < CONNECT_BODY || body[0] != NC_HS_VER || !c->id) return;   /* unpadded: the HELLO would be larger */
     if (find_token(c, token)) return;             /* a guest never reuses the token of a live link */
     if ((e = pend_find(c, token)) != NULL && !memcmp(e->ge, body + 2, 32)) {   /* our HELLO was lost */
         e->addr = *from;
@@ -1585,7 +1585,7 @@ static int recv_all(NetCtx *c, uint64_t now)
             if (h->type == T_HELLO || h->type == T_HSFAIL || h->type == T_SBYE) continue;
             /* netcrypt: a link is its token and its keys; only a datagram that opens counts (and moves it) */
             if (!(p = find_token(c, h->token))) {
-                if (h->type != T_BYE && !pend_find(c, h->token)) send_sbye(c, &from, h->token, now);
+                if (h->type != T_BYE && n >= HDR + NC_OVERHEAD && !pend_find(c, h->token)) send_sbye(c, &from, h->token, now);
                 continue;
             }
             if ((len = open_live(p, b, n, pt)) < 0) continue;
