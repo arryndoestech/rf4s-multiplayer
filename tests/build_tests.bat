@@ -29,6 +29,7 @@ cl /nologo /W4 pvp_crate_test.c /I..\src /Fo..\build\ /Fe:..\build\pvp_crate_tes
 cl /nologo /W4 apsession_test.c /I..\src /Fo..\build\ /Fe:..\build\apsession_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 sessrep_test.c /I..\src /Fo..\build\ /Fe:..\build\sessrep_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 hpscale_test.c /I..\src /Fo..\build\ /Fe:..\build\hpscale_test.exe || (echo BUILD FAILED & exit /b 1)
+cl /nologo /W4 lvlscale_test.c /I..\src /Fo..\build\ /Fe:..\build\lvlscale_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 bossaggro_test.c /I..\src /Fo..\build\ /Fe:..\build\bossaggro_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 rewardbox_test.c /I..\src /Fo..\build\ /Fe:..\build\rewardbox_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 pad_test.c /I..\src /Fo..\build\ /Fe:..\build\pad_test.exe || (echo BUILD FAILED & exit /b 1)
@@ -66,6 +67,7 @@ set "FAILED="
 ..\build\apsession_test.exe || set "FAILED=1"
 ..\build\sessrep_test.exe || set "FAILED=1"
 ..\build\hpscale_test.exe || set "FAILED=1"
+..\build\lvlscale_test.exe || set "FAILED=1"
 ..\build\bossaggro_test.exe || set "FAILED=1"
 ..\build\rewardbox_test.exe || set "FAILED=1"
 ..\build\pad_test.exe || set "FAILED=1"

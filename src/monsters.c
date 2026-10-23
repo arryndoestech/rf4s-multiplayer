@@ -37,6 +37,7 @@
 #include "adaptdelay.h"
 #include "options.h"
 #include "hpscale.h"
+#include "lvlscale.h"   /* lvlscale: the level scaling arithmetic */
 #include "bossaggro.h"   /* bossaggro: the threat split's choice */
 #include "stats.h"
 
@@ -1485,6 +1486,248 @@ static void hp_rebase(Mir *m)
     hps_note(m->actor, d);
 }
 
+/* ---------------------------------------------------------------- level scaling with the player count (lvlscale)
+ * Session option OPT_LVL_SCALE (options.c; factors OPTV_LVL_MONSTER / OPTV_LVL_BOSS, percent of the level per
+ * player beyond the first, lvlscale.h). The sibling of hpscale: the authority raises a monster once, when
+ * trk_update starts tracking it, under hps_scale's rules (fresh on this visit, unhurt), with the game's own
+ * Actor_AdvanceLevelByDays (+0xB32D0: base HP, str / int / vit, atk / def / mat / mdf, kill XP +444 per
+ * level, then Actor_RecomputeStats +0xB0180), BEFORE hps_scale, so the HP factor applies to the raised max.
+ * The resist bumps that function adds once per call (+0x30 +8, +0x4C +4: +0xB3A27..+0xB3A69) are put back,
+ * so only the level-driven stats change. Mirrors spawn at the streamed (raised) level as before; the levels
+ * added travel in MonState.lvl_added, so a mirror splits its own raise (natural first, then the added part,
+ * recorded the same way) and a bound own boss or scene copy gets the same raise. Not raised: gates (their
+ * wave members copy the gate's level when it is 16+ above theirs, +0x1E8EF8..+0x1E8F10, so a raised gate
+ * would raise its members twice) and a summon or minion whose level matches a raised caster's
+ * (lvs_summon_like: it copied the raise). A raised monster that becomes a companion (tamed) gets its
+ * natural stats back; the tame roll sees the natural level (lvs_tame_push). */
+#define LVS_SEEN 96
+typedef struct {
+    uint8_t  *actor;
+    uint16_t  chr;     /* actor +0x08 when raised (a form change rebuilds the stats: no undo then) */
+    uint16_t  raised;  /* stats +440 right after the raise */
+    LvsDelta  d;       /* what the raise added (d.level 0 = nothing) */
+} LvsRec;
+static LvsRec s_lvs[LVS_SEEN];
+static int s_lvsNext;
+static int s_lvsVer = -1;
+static int s_lvsOk = -1;   /* Actor_RecomputeStats has the expected bytes (checked once) */
+
+#define MON_RVA_Actor_RecomputeStats              0xB0180   /* (actor): totals from the base stats, +0 kept */
+#define S_RES_WILL     0x30       /* lvlscale: will resist Q12 (+8 per Actor_AdvanceLevelByDays call, +0xB3A27) */
+#define S_RES_CRIT     0x4C       /* lvlscale: crit resist Q12 (+4 per call, +0xB3A4E) */
+#define S_BASE_STR     0x1AC      /* lvlscale: BaseStatRec_t +0x0C / +0x10 / +0x14, low 24 bits */
+#define S_BASE_INT     0x1B0
+#define S_BASE_VIT     0x1B4
+#define S_BASE_ATK     0x1C4      /* lvlscale: BaseStatRec_t +0x24 / +0x26 / +0x28 / +0x2A, u16 */
+#define S_BASE_DEF     0x1C6
+#define S_BASE_MAT     0x1C8
+#define S_BASE_MDF     0x1CA
+
+static int lvs_ok(void)
+{
+    static const uint8_t sig[10] = {0x48,0x8B,0xC4,0x53,0x55,0x41,0x56,0x41,0x57,0x48};
+    if (s_lvsOk < 0) {
+        s_lvsOk = !memcmp(RF4(MON_RVA_Actor_RecomputeStats), sig, sizeof sig);
+        if (!s_lvsOk) mp_log("monsters: Actor_RecomputeStats at +%X has unexpected bytes; level scaling off", MON_RVA_Actor_RecomputeStats);
+    }
+    return s_lvsOk;
+}
+
+static LvsRec *lvs_find(const uint8_t *a)
+{
+    int i;
+    if (!a) return NULL;
+    for (i = 0; i < LVS_SEEN; i++) if (s_lvs[i].actor == a) return &s_lvs[i];
+    return NULL;
+}
+static LvsRec *lvs_slot(uint8_t *a)
+{
+    LvsRec *r = lvs_find(a);
+    int i;
+    if (r) return r;
+    for (i = 0; i < LVS_SEEN && s_lvs[i].actor; i++) {}
+    if (i == LVS_SEEN) { i = s_lvsNext; s_lvsNext = (s_lvsNext + 1) % LVS_SEEN; }   /* full: the oldest goes */
+    memset(&s_lvs[i], 0, sizeof s_lvs[i]);
+    s_lvs[i].actor = a;
+    return &s_lvs[i];
+}
+static void lvs_forget(const uint8_t *a)
+{
+    LvsRec *r = lvs_find(a);
+    if (r) memset(r, 0, sizeof *r);
+}
+static void lvs_clear(void) { memset(s_lvs, 0, sizeof s_lvs); s_lvsNext = 0; }
+
+static void lvs_read(const uint8_t *st, LvsBase *b)
+{
+    b->hp = AT(int32_t, st, S_BASE_HP);
+    b->str = AT(uint32_t, st, S_BASE_STR); b->intl = AT(uint32_t, st, S_BASE_INT); b->vit = AT(uint32_t, st, S_BASE_VIT);
+    b->level = AT(uint16_t, st, S_LEVEL);
+    b->xp = AT(uint32_t, st, S_KILL_XP);
+    b->atk = AT(uint16_t, st, S_BASE_ATK); b->def = AT(uint16_t, st, S_BASE_DEF);
+    b->mat = AT(uint16_t, st, S_BASE_MAT); b->mdf = AT(uint16_t, st, S_BASE_MDF);
+}
+static void lvs_write(uint8_t *st, const LvsBase *b)
+{
+    AT(int32_t, st, S_BASE_HP) = b->hp;
+    AT(uint32_t, st, S_BASE_STR) = b->str; AT(uint32_t, st, S_BASE_INT) = b->intl; AT(uint32_t, st, S_BASE_VIT) = b->vit;
+    AT(uint16_t, st, S_LEVEL) = b->level;
+    AT(uint32_t, st, S_KILL_XP) = b->xp;
+    AT(uint16_t, st, S_BASE_ATK) = b->atk; AT(uint16_t, st, S_BASE_DEF) = b->def;
+    AT(uint16_t, st, S_BASE_MAT) = b->mat; AT(uint16_t, st, S_BASE_MDF) = b->mdf;
+}
+
+/* raise actor a by k levels with the game's function and record what it added; returns the levels added */
+static int lvs_raise(uint8_t *a, int k)
+{
+    uint8_t *st = AT(uint8_t *, a, A_STATS);
+    LvsBase b0, b1;
+    LvsRec *r;
+    int32_t will, crit;
+    if (k <= 0 || !st || !lvs_ok()) return 0;
+    lvs_read(st, &b0);
+    will = AT(int32_t, st, S_RES_WILL);
+    crit = AT(int32_t, st, S_RES_CRIT);
+    ((LevelFn)RF4(MON_RVA_Actor_AdvanceLevelByDays))(a, (uint32_t)k);
+    if (!(st = AT(uint8_t *, a, A_STATS))) return 0;
+    AT(int32_t, st, S_RES_WILL) = will;   /* its once-per-call bumps: not level-driven */
+    AT(int32_t, st, S_RES_CRIT) = crit;
+    lvs_read(st, &b1);
+    r = lvs_slot(a);
+    r->chr = (uint16_t)AT(uint32_t, a, A_CHAR);
+    r->raised = b1.level;
+    r->d = lvs_diff(&b0, &b1);
+    return r->d.level;
+}
+
+/* the levels this PC added to actor a that are still in place (MonState.lvl_added) */
+static uint8_t lvs_sent(const uint8_t *a)
+{
+    const LvsRec *r = lvs_find(a);
+    const uint8_t *st = a ? AT(uint8_t *, a, A_STATS) : NULL;
+    if (!r || r->d.level <= 0 || !st || AT(uint16_t, st, S_LEVEL) != r->raised) return 0;
+    return (uint8_t)(r->d.level > LVS_ADD_MAX ? LVS_ADD_MAX : r->d.level);
+}
+
+/* trk_update: the authority just started tracking id; `fresh` as for hps_scale (call it first) */
+static void lvs_scale(int id, int fresh)
+{
+    Trk *t = &s_trk[id];
+    uint8_t *st, *gm = gate_mng();
+    int on = options_get(OPT_LVL_SCALE), pct, players, lv, k, i;
+    if (!fresh || !on || !t->actor || t->gone || is_gate_id(id) || !(st = AT(uint8_t *, t->actor, A_STATS))) return;
+    pct = options_value(t->boss ? OPTV_LVL_BOSS : OPTV_LVL_MONSTER);
+    players = hps_players();
+    if (!lvs_should_scale(on, players, pct, AT(int32_t, st, S_HP), AT(int32_t, st, S_HP_MAX), 0)) return;
+    lv = AT(uint16_t, st, S_LEVEL);
+    if (!t->boss && gm && !gate_member(gm, t->actor) && !monspawn_track(t->actor))
+        for (i = 0; i < LVS_SEEN; i++) {   /* a summon or minion of a raised caster carries its raise already */
+            const LvsRec *r = &s_lvs[i];
+            if (r->actor && r->actor != t->actor && r->d.level > 0 && trk_id_of(r->actor) >= 0 && lvs_summon_like(lv, r->raised)) {
+                mp_log("monsters: id %d (char %u, level %d): not raised (copied the raised level %u of a caster)", id, t->chr, lv, r->raised);
+                return;
+            }
+        }
+    k = lvs_add_levels(lv, pct, players);
+    if ((k = lvs_raise(t->actor, k)) <= 0) return;
+    /* it was unhurt (lvs_should_scale): it stays so (Actor_DecrementHP(-gain) at the end of the raise caps
+     * +0 at +8; this also holds if a bonus grew +8 by more than the base gain), so hps_scale takes it next */
+    AT(int32_t, st, S_HP) = AT(int32_t, st, S_HP_MAX);
+    t->hp = hp_of(t->actor);
+    mp_log("monsters: id %d (char %u%s): level %d -> %d (+%d%% x %d extra players; max HP %d)", id, t->chr, t->boss ? ", boss" : "",
+           lv, lv + k, pct, players - 1, AT(int32_t, st, S_HP_MAX));
+}
+
+/* mirror spawn (mir_spawn): from the char's own level up to the streamed one, the authority's added levels
+ * (s->lvl_added) as a separate, recorded raise; nothing added = the one call as before */
+static void lvs_mirror_level(uint8_t *a, const MonState *s)
+{
+    uint8_t *st = AT(uint8_t *, a, A_STATS);
+    int lv, add = s->lvl_added, nat;
+    if (!st || s->level <= (lv = AT(uint16_t, st, S_LEVEL))) return;
+    nat = s->level - add;
+    if (add <= 0 || nat < lv || !lvs_ok()) {
+        ((LevelFn)RF4(MON_RVA_Actor_AdvanceLevelByDays))(a, (uint32_t)(s->level - lv));
+        return;
+    }
+    if (nat > lv) ((LevelFn)RF4(MON_RVA_Actor_AdvanceLevelByDays))(a, (uint32_t)(nat - lv));
+    lvs_raise(a, add);
+}
+/* a bound own boss or scene copy (boss_bind, event_bind): its own level, plus what the authority added */
+static void lvs_bound_raise(uint8_t *a, const MonState *s)
+{
+    uint8_t *st = AT(uint8_t *, a, A_STATS);
+    int lv, k;
+    if (!st || s->lvl_added == 0 || lvs_find(a)) return;
+    lv = AT(uint16_t, st, S_LEVEL);
+    k = s->level > lv ? s->level - lv : 0;
+    if (k > s->lvl_added) k = s->lvl_added;
+    if ((k = lvs_raise(a, k)) > 0)
+        mp_log("monsters: bound copy of id %d (char %u): level %d -> %d (the authority's level scaling)", s->id, s->char_id, lv, lv + k);
+}
+
+/* a raised monster became this player's companion (tamed): its natural stats back, the share of HP kept */
+static void lvs_unscale(uint8_t *a, const char *why)
+{
+    LvsRec *r = lvs_find(a);
+    uint8_t *st;
+    LvsBase b;
+    int32_t hp, max0, max1;
+    if (!r || r->d.level <= 0 || !(st = AT(uint8_t *, a, A_STATS)) || !lvs_ok()) return;
+    if (AT(uint16_t, st, S_LEVEL) != r->raised || (uint16_t)AT(uint32_t, a, A_CHAR) != r->chr) {
+        mp_log("monsters: char %u %s: level scaling not undone (level or form changed since)", AT(uint32_t, a, A_CHAR), why);
+        memset(&r->d, 0, sizeof r->d);
+        return;
+    }
+    hp = AT(int32_t, st, S_HP);
+    max0 = AT(int32_t, st, S_HP_MAX);
+    lvs_read(st, &b);
+    lvs_undo(&b, &r->d);
+    lvs_write(st, &b);
+    ((ActorFn)RF4(MON_RVA_Actor_RecomputeStats))(a);   /* the totals from the natural bases (+0 kept) */
+    max1 = AT(int32_t, st, S_HP_MAX);
+    AT(int32_t, st, S_HP) = hps_prop(hp, max0, max1);
+    mp_log("monsters: char %u %s: level scaling undone, level %u -> %u, max HP %d -> %d", AT(uint32_t, a, A_CHAR), why,
+           r->raised, b.level, max0, max1);
+    memset(&r->d, 0, sizeof r->d);
+}
+static void lvs_party_tick(void)
+{
+    int j;
+    for (j = 1; j < 3; j++) {
+        uint8_t *p = party(j);
+        const LvsRec *r = lvs_find(p);
+        if (r && r->d.level > 0) lvs_unscale(p, "joined the party");
+    }
+}
+static void lvs_options_tick(void)
+{
+    int v = options_version();
+    if (v == s_lvsVer) return;
+    if (s_lvsVer != -1 || options_get(OPT_LVL_SCALE))
+        mp_log("monsters: level scaling %s (monsters +%d%%, bosses +%d%% of the level per extra player; applies to monsters that appear from now on)",
+               options_get(OPT_LVL_SCALE) ? "on" : "off", options_value(OPTV_LVL_MONSTER), options_value(OPTV_LVL_BOSS));
+    s_lvsVer = v;
+}
+/* the tame roll (tame_roll_hook, tame_roll_on) sees the natural level of a raised monster, so taming
+ * is not made harder (chance >> (gap / 2) above the player's level, +0x97187); returns the level to
+ * put back, 0 = nothing changed */
+static uint16_t lvs_tame_push(uint8_t *mon)
+{
+    const LvsRec *r = lvs_find(mon);
+    uint8_t *st = mon ? AT(uint8_t *, mon, A_STATS) : NULL;
+    uint16_t cur;
+    if (!r || !st || r->d.level <= 0 || (uint16_t)AT(uint32_t, mon, A_CHAR) != r->chr) return 0;
+    cur = AT(uint16_t, st, S_LEVEL);
+    AT(uint16_t, st, S_LEVEL) = (uint16_t)lvs_tame_level(cur, r->raised, r->d.level);
+    return AT(uint16_t, st, S_LEVEL) != cur ? cur : 0;
+}
+static void lvs_tame_pop(uint8_t *mon, uint16_t lv)
+{
+    uint8_t *st = mon ? AT(uint8_t *, mon, A_STATS) : NULL;
+    if (lv && st) AT(uint16_t, st, S_LEVEL) = lv;
+}
+
 static void trk_drop(int id, int sendEvent)
 {
     Trk *t = &s_trk[id];
@@ -1528,6 +1771,7 @@ static void trk_tick(int id)
         send_event(id, t, t->hp <= 0 ? ME_KILL : ME_DESPAWN);
         t->killSent = 1;
         hps_forget(t->actor);   /* dying or freed (the address may be reused by a new monster) */
+        lvs_forget(t->actor);   /* lvlscale: the same */
         return;
     }
     {   /* stats.c: HP this PC's party took off it since the last tick (a remote player's hit points +288 at its puppet) */
@@ -1635,6 +1879,7 @@ static void trk_update(void)
             fresh = hps_find(bosses[i]) < 0;
             trk_begin(id, bosses[i], -1, 0);
             if (!s_trk[id].gone) mp_log("monsters: boss char %u tracked as id %d", s_trk[id].chr, id);
+            lvs_scale(id, fresh);   /* lvlscale: the level first, then the HP factor on the new max */
             hps_scale(id, fresh);
         }
     }
@@ -1649,6 +1894,7 @@ static void trk_update(void)
         if ((id = trk_alloc(s)) >= 0) {
             int fresh = hps_find(a) < 0;
             trk_begin(id, a, s, 0);
+            lvs_scale(id, fresh);   /* lvlscale: the level first, then the HP factor on the new max */
             hps_scale(id, fresh);
         }
     }
@@ -1755,6 +2001,7 @@ static void capture_and_send(int reliable)
         o->gen = t->gen;
         o->char_id = t->chr;
         o->level = stats ? AT(uint16_t, stats, S_LEVEL) : 1;
+        o->lvl_added = lvs_sent(a);   /* lvlscale: the levels of that added here (0 = none) */
         if (is_boss_id(i)) o->flags |= MSF_BOSS;
         else if (i >= MON_GATE_ID0) o->flags |= MSF_GATE;
         else if (gm) { int g = gate_id_of_member(gm, a); o->gate = (uint8_t)(g >= 0 ? g - MON_GATE_ID0 + 1 : 0); }
@@ -2690,6 +2937,7 @@ static void __fastcall mir_destroy(void *actor, void *arg)
     DestroyFn orig = (m && m->origDestroy) ? m->origDestroy : (DestroyFn)RF4(MON_RVA_Actor_DestroyAndFreeResources);
     puppet_shadow_forget(actor);   /* the shadow list is not emptied while the pool is paused (puppet.h) */
     hps_forget((uint8_t *)actor);  /* hpscale: freed (the address may be reused) */
+    lvs_forget((uint8_t *)actor);  /* lvlscale: the same */
     if (m) {
         int i;
         uint8_t *gm = gate_mng();
@@ -2908,7 +3156,7 @@ static void mir_enter_kill_list(Mir *m, int pref)
 static Mir *mir_spawn(const MonState *s, int32_t dx, uint32_t epoch)
 {
     Mir *m;
-    uint8_t *task, *a, *stats, *gm = gate_mng();
+    uint8_t *task, *a, *gm = gate_mng();
     if (!gm) return NULL;
     if (!((s->char_id >= 48 && s->char_id <= 253) || (s->char_id >= 359 && s->char_id < 392))) return NULL;
     if (!(m = mir_free())) return NULL;
@@ -2924,9 +3172,7 @@ static Mir *mir_spawn(const MonState *s, int32_t dx, uint32_t epoch)
     m->epoch = epoch;
     m->born = s_tick;
     install_hooks(m);
-    stats = AT(uint8_t *, a, A_STATS);
-    if (stats && s->level > AT(uint16_t, stats, S_LEVEL))
-        ((LevelFn)RF4(MON_RVA_Actor_AdvanceLevelByDays))(a, (uint32_t)(s->level - AT(uint16_t, stats, S_LEVEL)));
+    lvs_mirror_level(a, s);   /* lvlscale: Actor_AdvanceLevelByDays to the sent level (the added part recorded) */
     memset(a + A_VEL, 0, 12);
     AT(int32_t, a, A_X) = s->x + dx;
     AT(int32_t, a, A_Y) = s->y;
@@ -2968,6 +3214,7 @@ static Mir *boss_bind(const MonState *s, uint32_t epoch)
     m->scriptTask = ctx ? child_task(task, NULL, ctx) : NULL;
     if (m->scriptTask) AT(void *, m->scriptTask, T_TICK) = (void *)mir_noop;
     install_hooks(m);
+    lvs_bound_raise(a, s);   /* lvlscale: the levels the authority added */
     memset(a + A_VEL, 0, 20);
     mp_log("monsters: own boss char %u bound to the authority's boss id %d (demoted in place)", s->char_id, s->id);
     return m;
@@ -3011,6 +3258,7 @@ static Mir *event_bind(const MonState *s, uint32_t epoch, uint8_t *a)
     m->scriptTask = ctx ? child_task(task, NULL, ctx) : NULL;
     if (m->scriptTask) AT(void *, m->scriptTask, T_TICK) = (void *)mir_noop;
     install_hooks(m);
+    lvs_bound_raise(a, s);   /* lvlscale: the levels the authority added */
     memset(a + A_VEL, 0, 20);
     if (s->id < 10) mir_enter_kill_list(m, s->id);
     mp_log("monsters: own scene monster char %u bound to the authority's id %d (demoted in place%s)", s->char_id, s->id,
@@ -4225,7 +4473,12 @@ static int16_t __fastcall tame_roll_hook(uint8_t *mon, uint8_t *item)
         send_tame(m, MT_ITEM, (uint16_t)(AT(uint16_t, item, 0) & 0x7FF), AT(uint8_t, item, 4));
         return -1;
     }
-    return ((RollFn)RF4(MON_RVA_MonsterTame_Roll))(mon, item);
+    {   /* lvlscale: the roll sees a raised monster's natural level */
+        uint16_t lv = lvs_tame_push(mon);
+        int16_t r = ((RollFn)RF4(MON_RVA_MonsterTame_Roll))(mon, item);
+        lvs_tame_pop(mon, lv);
+        return r;
+    }
 }
 
 /* v7: Player_TickFieldInteraction's give in hand (+0x166DC4..+0x166E2E) calls Item_UseOnActor(target,
@@ -4267,7 +4520,11 @@ static int16_t tame_roll_on(uint8_t *a, uint8_t *rec, uint16_t giver_level, int 
     uint16_t lv0 = AT(uint16_t, ms, S_LEVEL);
     int16_t roll;
     AT(uint16_t, ms, S_LEVEL) = giver_level;
-    roll = ((RollFn)RF4(MON_RVA_MonsterTame_Roll))(a, rec);
+    {   /* lvlscale: the roll sees a raised monster's natural level */
+        uint16_t lv = lvs_tame_push(a);
+        roll = ((RollFn)RF4(MON_RVA_MonsterTame_Roll))(a, rec);
+        lvs_tame_pop(a, lv);
+    }
     AT(uint16_t, ms, S_LEVEL) = lv0;
     send_tame_result(from, t, roll);
     if (roll > 180) ((ActorFn)RF4(MON_RVA_Task_MarkForDestruction))(a);
@@ -4382,6 +4639,7 @@ static void finish_tames(void)
         promote_restore(m, a);
         memset(m, 0, sizeof *m);
         hps_unscale(a, "tamed");   /* hpscale: the stream's scaled HP is the authority's, not a companion's */
+        lvs_unscale(a, "tamed");   /* lvlscale: and its natural level and stats */
         ((StashFn)RF4(MON_RVA_MonsterTame_Stash))(a, (uint16_t)s_tameOk[i].roll);
         mp_log("monsters: tamed id %d: finishing it here", s_tameOk[i].id);
     }
@@ -5581,6 +5839,7 @@ void monsters_tick(void)
         mir_remove_all(room != s_room ? "room changed" : "maze cell changed");
         trk_clear_all(0);
         hps_clear();
+        lvs_clear();   /* lvlscale */
         memset(s_deadGen, 0, sizeof s_deadGen);
         memset(s_gateRec, 0, sizeof s_gateRec);
         s_streamFrom = -1;
@@ -5622,6 +5881,8 @@ void monsters_tick(void)
     if (fok) tame_reaction_tick();
     hps_options_tick();
     if (fok) hps_party_tick();   /* hpscale: a scaled monster tamed here gets its own HP back */
+    lvs_options_tick();
+    if (fok) lvs_party_tick();   /* lvlscale: and its natural level */
     if (s_role == ROLE_AUTH && s_settle >= SETTLE_TICKS) { rearm_spawner(); s_spawned = 1; }
 
     /* presence: every PRESENCE_EVERY ticks and on a change (also while paused or fading: the others
@@ -5719,6 +5980,7 @@ void monsters_world_unloading(void)
     s_inHitN = s_inAtkN = s_outN = s_inTameN = s_tameOkN = s_inItemN = 0;
     s_fxN = s_numN = 0;
     hps_clear();
+    lvs_clear();   /* lvlscale */
     tame_reaction_reset();
     monspawn_world_unloading();   /* v11: the event-actor copies go with the world */
 }

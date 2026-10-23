@@ -38,6 +38,7 @@
 extern "C" {
 #include "options.h"
 #include "hpscale.h"   /* hpscale: HPS_PCT_MAX */
+#include "lvlscale.h"   /* lvlscale: LVS_PCT_MAX */
 #include "bossaggro.h" /* bossaggro: BA_SECS_MIN / BA_SECS_MAX */
 #include "emotes.h"
 #include "chat.h"
@@ -426,6 +427,30 @@ static void draw_hp_scale(int guest)
     ImGui::Unindent();
 }
 
+/* lvlscale: the two factors of "Monsters and bosses gain levels with more players" (OPT_LVL_SCALE), under its
+ * checkbox while it is on; the host sets them (applied when a slider is let go), a guest sees them */
+static void draw_lvl_scale(int guest)
+{
+    static int edit[OPTV_COUNT], editing = -1;
+    int i;
+    if (!options_get(OPT_LVL_SCALE)) return;
+    ImGui::Indent();
+    for (i = OPTV_LVL_MONSTER; i <= OPTV_LVL_BOSS; i++) {
+        if (editing != i) edit[i] = options_value(i);
+        ImGui::BeginDisabled(guest != 0);
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
+        ImGui::SliderInt(options_value_label(i), &edit[i], 0, LVS_PCT_MAX, "+%d%% of the level", ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::IsItemActivated()) editing = i;
+        if (ImGui::IsItemDeactivated()) { options_set_value(i, edit[i]); editing = -1; }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Levels added for each player beyond the first, as a share of the monster's level (steps of 5%%,\n"
+                              "at least one level): more HP, harder hits, more XP. Applies to monsters that appear from now on;\n"
+                              "taming is not made harder, and a tamed monster gets its own level back.");
+    }
+    ImGui::Unindent();
+}
+
 /* noescape: "Disable Escape" (OPTV_NO_ESCAPE), three values in a combo under the session options; the
  * host picks (applied at once), a guest sees the host's value greyed out */
 static void draw_no_escape(int guest)
@@ -718,6 +743,7 @@ static void draw_panel(void)
         ImGui::EndDisabled();
         if (i == OPT_HP_SCALE) draw_hp_scale(guest);   /* hpscale: its factors */
         if (i == OPT_BOSS_THREAT) draw_boss_threat(guest);   /* bossaggro: its interval */
+        if (i == OPT_LVL_SCALE) draw_lvl_scale(guest);   /* lvlscale: its factors */
     }
     draw_no_escape(guest);   /* noescape: a three-way session value */
     ImGui::EndTabItem();
