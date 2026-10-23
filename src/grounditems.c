@@ -111,6 +111,8 @@ static const struct { uint32_t site; const char *what; } s_dropSite[] = {
 #define INNER_COOLDOWN  1859       /* u8, interaction cooldown (Player_TickFieldInteraction) */
 #define INNER_ACTION    1880       /* u32 action flags; & 0x108 = input locked */
 #define A_RECORD        380        /* 28-byte Save_Item_t */
+#define A_ROOM_ID       0x54       /* u16 room of an actor (Actor_AllocTask: the map's base id; Actor_RecomputePerFrameVisibilityFlags
+                                      hides other rooms; a map exit moves a thrown item to its destination, flight_logic.h) */
 #define A_REST_TIMER    580        /* u32 resting item's expiry timer */
 #define REST_TIMER_FULL 360
 #define GSF_NO_WORLD    0x401000u
@@ -539,24 +541,37 @@ static int can_share(void)
     return s_settled && field_ok() && !in_scene() && (mp_is_host() || s_enterValid);
 }
 
+/* The item is shared where it lies: the room of its actor (mapjthrow 2026-10-23). That is this
+ * player's room, except for an item a map exit moved to the neighbouring map (it rests at the exit's
+ * arrival point there, flight_logic.h) or one that came to rest after the player left the room;
+ * before, both were shared on this player's place at their coordinates there, so nobody saw the item
+ * in the room it was in, and the copies spawned at those coordinates in the wrong room could vanish
+ * (GI_GONE) and take the thrower's real item with them. In another maze room (the cell is unknown
+ * here) it stays local. */
 static void share(uint8_t *a)
 {
     MsgGround m;
-    Copy *c = copy_new();
+    Copy *c;
     uint64_t id;
-    if (!c) { mp_log("ground items: too many shared items here; item %u stays local", AT(uint16_t, a, A_RECORD) & 0x7FF); return; }
+    uint16_t room = AT(uint16_t, a, A_ROOM_ID);
+    uint32_t place;
+    if (!fl_item_place(room, s_room, s_place, &place)) {
+        mp_log("ground items: item %u rests in maze room %u, not on this place; it stays local", AT(uint16_t, a, A_RECORD) & 0x7FF, room);
+        return;
+    }
+    if (!(c = copy_new())) { mp_log("ground items: too many shared items here; item %u stays local", AT(uint16_t, a, A_RECORD) & 0x7FF); return; }
     if (!++s_serial) ++s_serial;
     id = ((uint64_t)(uint8_t)s_me << 32) | s_serial;
-    c->id = id; c->actor = a; c->origin = 1; c->room = s_room; c->place = s_place;
+    c->id = id; c->actor = a; c->origin = 1; c->room = room; c->place = place;
     msg_init(&m, GI_SPAWN, id);
-    m.room = s_room; m.place = s_place;
+    m.room = room; m.place = place;
     m.x = AT(int32_t, a, A_X); m.y = AT(int32_t, a, A_Y);
     memcpy(m.item, a + A_RECORD, sizeof m.item);
     if (mp_is_host()) {
         if (host_spawn(0, &m) <= 0) { c->used = 0; mp_log("ground items: the table is full; item %u stays local", AT(uint16_t, a, A_RECORD) & 0x7FF); return; }
     } else mp_ground_send(0, &m, sizeof m);
-    mp_log("ground items: shared item %u x%u as %u/%u at (%d, %d) room %u", AT(uint16_t, a, A_RECORD) & 0x7FF, AT(uint16_t, a, A_RECORD) >> 11,
-           (unsigned)s_me, s_serial, m.x >> 12, m.y >> 12, s_room);
+    mp_log("ground items: shared item %u x%u as %u/%u at (%d, %d) room %u%s", AT(uint16_t, a, A_RECORD) & 0x7FF, AT(uint16_t, a, A_RECORD) >> 11,
+           (unsigned)s_me, s_serial, m.x >> 12, m.y >> 12, room, room != s_room ? " (not this player's room)" : "");
 }
 
 /* After the game's pickup ran on a shared item: it is in the hand now (this player's own item from
@@ -1011,13 +1026,12 @@ static void scan_watches(void)
  * (run_pending: then it goes at once, so the item is never there twice for longer than a tick) or
  * FL_HOLD ticks pass; a gone one goes at once. A scene, a fade or another place removes every
  * visual. The pure rules are flight_logic.h (tests/flight_test.c). */
-typedef struct { uint8_t *actor; uint16_t fid, word; uint32_t at; int32_t last[4]; uint8_t used; } FlOut;
+typedef struct { uint8_t *actor; FlLeg leg; uint16_t word; int32_t last[4]; uint8_t used; } FlOut;   /* leg: fid, room, place, since */
 static FlOut    s_flOut[FL_MAX];      /* thrower: this player's items in flight */
 static uint16_t s_flSerial;
 static FlWatch  s_flw;                /* watcher: the other players' items in flight, drawn here */
 static int      s_flLogged;
 
-#define A_ROOM_ID      0x54       /* u16 room of an actor (Actor_RecomputePerFrameVisibilityFlags hides other rooms) */
 #define A_Z            0x50       /* height (Q12, negative = up) */
 #define A_DEPTH        0x60
 #define A_PREV_POS     0x64       /* x, y, depth of the previous tick */
@@ -1107,12 +1121,13 @@ static void flight_copy_spawned(int owner, uint16_t word, int32_t x, int32_t y)
     if (i >= 0) { fl_kill((uint8_t *)s_flw.v[i].actor); s_flw.v[i].actor = NULL; s_flw.v[i].state = FLV_FREE; }
 }
 
-static void fl_send(int kind, const uint8_t *buf, int n)
+/* to the players on (room, place): the room the item flies in, not always the thrower's (mapjthrow) */
+static void fl_send(int kind, const uint8_t *buf, int n, uint16_t room, uint32_t place)
 {
     int len = (int)sizeof(MsgFlightHdr) + n * (int)sizeof(FlightRec), p;
     if (mp_is_host()) {
         for (p = 1; p < 4; p++)
-            if (peer_on(p, s_room, s_place)) { if (kind == FLK_END) mp_ground_send(p, buf, len); else mp_ground_send_unreliable(p, buf, len); }
+            if (peer_on(p, room, place)) { if (kind == FLK_END) mp_ground_send(p, buf, len); else mp_ground_send_unreliable(p, buf, len); }
     } else if (mp_peer_synced(0)) {
         if (kind == FLK_END) mp_ground_send(0, buf, len); else mp_ground_send_unreliable(0, buf, len);
     }
@@ -1132,45 +1147,60 @@ static void fl_take(int kind, int from, const FlightRec *r, int n, int32_t dx)
     }
 }
 
-/* thrower: one tick of each followed item */
+/* thrower: one tick of each followed item. An item is followed per leg (fl_leg_step), in the room its
+ * actor is in (mapjthrow): it flies on where it was thrown when the thrower leaves that room, and an
+ * item a map exit moved ends its leg there as gone (it vanished into the exit for the players there)
+ * and goes on under a new flight id in the neighbouring room, where it falls at the exit's arrival
+ * point for the players there (not followed into another maze room: its cell is unknown here). One
+ * message per kind and (room, place). */
 static void flight_send_tick(void)
 {
-    struct { MsgFlightHdr h; FlightRec r[FL_MAX]; } pos, end;
-    int i, np = 0, ne = 0;
+    struct { FlightRec r; FlLeg g; uint8_t kind, sent; } q[FL_MAX];
+    int i, j, n = 0;
     for (i = 0; i < FL_MAX; i++) {
         FlOut *o = &s_flOut[i];
         uint8_t *a = o->actor;
-        int alive = a && !dying(a), st;
-        FlightRec r;
+        int alive = a && !dying(a), st, more;
+        uint16_t room = alive ? AT(uint16_t, a, A_ROOM_ID) : o->leg.room;
+        uint16_t nextFid = (uint16_t)(s_flSerial + 1u);
+        FlLeg was;
         if (!o->used) continue;
-        if (alive) {
+        if (!nextFid) nextFid = 1;
+        if (alive && room == o->leg.room) {   /* (moved: the leg ends where it was last seen, before the exit) */
             o->last[0] = AT(int32_t, a, A_X); o->last[1] = AT(int32_t, a, A_Y);
             o->last[2] = AT(int32_t, a, A_Z); o->last[3] = AT(int32_t, a, A_DEPTH);
         }
-        st = fl_sender_step(alive, alive && tick_of(a) == RF4(GI_RVA_ItemFlightTick), tick() - o->at);
-        memset(&r, 0, sizeof r);
-        r.fid = o->fid; r.word = o->word;
-        r.x = o->last[0]; r.y = o->last[1]; r.z = o->last[2]; r.depth = o->last[3];
-        if (st == FLS_POS) { pos.r[np++] = r; continue; }
-        r.gone = (uint8_t)(st == FLS_END_GONE);
-        end.r[ne++] = r;
-        o->used = 0;
-        o->actor = NULL;
+        st = fl_leg_step(&o->leg, &was, alive, alive && tick_of(a) == RF4(GI_RVA_ItemFlightTick), tick(), room,
+                         s_room, s_place, nextFid, &more);
+        if (!s_haveRoom && alive && room != was.room) more = 0;   /* this PC's place is not known yet */
+        memset(&q[n], 0, sizeof q[n]);
+        q[n].r.fid = was.fid; q[n].r.word = o->word;
+        q[n].r.x = o->last[0]; q[n].r.y = o->last[1]; q[n].r.z = o->last[2]; q[n].r.depth = o->last[3];
+        q[n].r.gone = (uint8_t)(st == FLS_END_GONE);
+        q[n].g = was;
+        q[n].kind = (uint8_t)(st == FLS_POS ? FLK_POS : FLK_END);
+        n++;
+        if (alive && room != was.room) {
+            if (more) {
+                s_flSerial = nextFid;
+                mp_log("ground items: thrown item %u went through a map exit from room %u to room %u", o->word & 0x7FF, was.room, room);
+            } else mp_log("ground items: thrown item %u went from room %u to room %u; not followed there", o->word & 0x7FF, was.room, room);
+        }
+        if (!more) { o->used = 0; o->actor = NULL; }
     }
     if (!s_haveRoom) return;
-    if (np) {
-        memset(&pos.h, 0, sizeof pos.h);
-        pos.h.type = M_FLIGHT; pos.h.kind = FLK_POS; pos.h.from = (uint8_t)s_me; pos.h.n = (uint8_t)np;
-        pos.h.room = s_room; pos.h.ver = FL_VER; pos.h.place = s_place;
-        if (s_echo) fl_take(FLK_POS, s_me, pos.r, np, ECHO_DX);   /* drawn here too, 32 units to the right */
-        else fl_send(FLK_POS, (const uint8_t *)&pos, np);
-    }
-    if (ne) {
-        memset(&end.h, 0, sizeof end.h);
-        end.h.type = M_FLIGHT; end.h.kind = FLK_END; end.h.from = (uint8_t)s_me; end.h.n = (uint8_t)ne;
-        end.h.room = s_room; end.h.ver = FL_VER; end.h.place = s_place;
-        if (s_echo) fl_take(FLK_END, s_me, end.r, ne, ECHO_DX);
-        else fl_send(FLK_END, (const uint8_t *)&end, ne);
+    for (i = 0; i < n; i++) {
+        struct { MsgFlightHdr h; FlightRec r[FL_MAX]; } m;
+        int k = 0;
+        if (q[i].sent) continue;
+        for (j = i; j < n; j++)
+            if (!q[j].sent && q[j].kind == q[i].kind && q[j].g.room == q[i].g.room && q[j].g.place == q[i].g.place) { m.r[k++] = q[j].r; q[j].sent = 1; }
+        memset(&m.h, 0, sizeof m.h);
+        m.h.type = M_FLIGHT; m.h.kind = q[i].kind; m.h.from = (uint8_t)s_me; m.h.n = (uint8_t)k;
+        m.h.room = q[i].g.room; m.h.ver = FL_VER; m.h.place = q[i].g.place;
+        if (s_echo) {   /* drawn here too, 32 units to the right (a position only on this place, as a watcher would) */
+            if (q[i].kind == FLK_END || (q[i].g.room == s_room && q[i].g.place == s_place)) fl_take(q[i].kind, s_me, m.r, k, ECHO_DX);
+        } else fl_send(q[i].kind, (const uint8_t *)&m, k, q[i].g.room, q[i].g.place);
     }
 }
 
@@ -1245,6 +1275,7 @@ void grounditems_on_throw(void *item)
     if (!(AT(uint32_t, a, A_STATUS) & SF_ITEM) || AT(uint8_t *, a, A_CARRIER) != p || tick_of(a) != RF4(GI_RVA_ItemFlightTick)) return;
     if (!(AT(uint16_t, a, A_RECORD) & 0x7FF) || !hook_destroy(a)) return;
     watch_add(a);   /* where it rests it is shared, like the carried item (also a Golden Bullet's extra four) */
+    if (!s_haveRoom || AT(uint16_t, a, A_ROOM_ID) != s_room) return;   /* its place is not known yet: only shared where it rests */
     for (i = 0; i < FL_MAX; i++) {
         if (s_flOut[i].used && s_flOut[i].actor == a) return;
         if (!s_flOut[i].used && f < 0) f = i;
@@ -1254,9 +1285,11 @@ void grounditems_on_throw(void *item)
     if (!++s_flSerial) ++s_flSerial;
     s_flOut[f].used = 1;
     s_flOut[f].actor = a;
-    s_flOut[f].fid = s_flSerial;
+    s_flOut[f].leg.fid = s_flSerial;
+    s_flOut[f].leg.room = AT(uint16_t, a, A_ROOM_ID);
+    s_flOut[f].leg.place = s_place;
+    s_flOut[f].leg.since = tick();
     s_flOut[f].word = AT(uint16_t, a, A_RECORD);
-    s_flOut[f].at = tick();
     mp_log("ground items: threw item %u; its flight is shown to the others", s_flOut[f].word & 0x7FF);
 }
 
@@ -1662,13 +1695,18 @@ static void furn_mine_tick(void)
     if (tick() - s_fMine.since > FURN_FOLLOW_TTL) { furn_report_down(s_fMine.slot, a); s_fMine.actor = NULL; s_fMine.slot = -1; return; }
     if (tick_of(a) == RF4(GI_RVA_ItemFlightTick) && s_haveRoom) {   /* thrown: its flight to the others */
         struct { MsgFlightHdr h; FlightRec r[1]; } f;
+        uint16_t room = AT(uint16_t, a, A_ROOM_ID);
+        uint32_t place;
+        /* to the players in the room it flies in (a map exit moves a thrown piece too, flight_logic.h):
+         * the old room's parked copies stop where it went into the exit, and GI_FURN_DOWN names the new room */
+        if (!fl_item_place(room, s_room, s_place, &place)) return;
         memset(&f, 0, sizeof f);
         f.h.type = M_FLIGHT; f.h.kind = FLK_POS; f.h.from = (uint8_t)s_me; f.h.n = 1;
-        f.h.room = s_room; f.h.ver = FL_VER; f.h.place = s_place;
+        f.h.room = room; f.h.ver = FL_VER; f.h.place = place;
         f.r[0].fid = (uint16_t)s_fMine.slot; f.r[0].furn = 1;
         f.r[0].x = AT(int32_t, a, A_X); f.r[0].y = AT(int32_t, a, A_Y);
         f.r[0].z = AT(int32_t, a, A_Z); f.r[0].depth = AT(int32_t, a, A_DEPTH);
-        fl_send(FLK_POS, (const uint8_t *)&f, 1);
+        fl_send(FLK_POS, (const uint8_t *)&f, 1, room, place);
     }
 }
 
@@ -1817,8 +1855,10 @@ static void run_pending(void)
 
 /* Leaving a place: the claim ends; items (copies and this player's own) stay tracked, since the game
  * keeps their actors (in their room) until it destroys them; the destroy wrapper forgets them then.
- * Watches go, except the carried item (scan_hand watches it again): a watched item resting on the
- * old place must not be shared under the new one. */
+ * Watches of items in a maze room go, except the carried item (scan_hand watches it again): an item
+ * resting on the old cell must not be shared under the new one. A watched item in any other room
+ * stays watched (mapjthrow): share() takes its room from the actor, so an item thrown just before the
+ * player went through an exit is shared where it comes to rest, on the place it was thrown on. */
 static void place_changed(void)
 {
     int i;
@@ -1830,7 +1870,8 @@ static void place_changed(void)
     /* an item made this tick or the last stays watched: it belongs to the new place (a maze cell's
      * floor items spawn as the cell is entered) */
     for (i = 0; i < MAX_WATCH; i++)
-        if (s_watch[i].used && s_watch[i].actor != h && tick() - s_watch[i].since > 1) s_watch[i].used = 0;
+        if (s_watch[i].used && s_watch[i].actor != h && tick() - s_watch[i].since > 1
+            && (!s_watch[i].actor || fl_maze_room(AT(uint16_t, s_watch[i].actor, A_ROOM_ID)))) s_watch[i].used = 0;
 }
 
 static void arrived(void)

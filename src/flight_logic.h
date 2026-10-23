@@ -27,9 +27,10 @@ typedef struct {
     uint8_t  kind;           /* FLK_* */
     uint8_t  from;           /* thrower's player index (the host checks it against the link) */
     uint8_t  n;              /* records that follow, 1..FL_MAX */
-    uint16_t room;           /* g_currentRoomId of the thrower */
+    uint16_t room;           /* the room the records' items fly in (their leg, fl_leg_step): the thrower's
+                                g_currentRoomId at the throw; another after a map exit moved them */
     uint16_t ver;            /* FL_VER */
-    uint32_t place;          /* monsters_place_key() of the thrower */
+    uint32_t place;          /* that room's place: monsters_place_key() of the thrower there, else 0 (fl_item_place) */
 } MsgFlightHdr;              /* 12 bytes */
 typedef struct {
     uint16_t fid;            /* flight id: the thrower's serial, one per thrown item */
@@ -56,6 +57,52 @@ static __inline int fl_sender_step(int alive, int flying, uint32_t ticks)
     if (!alive) return FLS_END_GONE;
     if (!flying || ticks > FL_TTL) return FLS_END_LANDED;
     return FLS_POS;
+}
+
+/* Map exits (mapjthrow, 2026-10-23). A MAPJ record's warp widget ("m_move_obj",
+ * Map_SpawnEntityByCategoryAndIdx +0x13FAB0) touching an actor whose tick is the flight tick
+ * (Collision_HandleEntityHit_TriggerDeathOrUpdateProjectile +0x140340): an item on a maze floor (room
+ * 442..453) is destroyed (+0x14054C); any other one is put at the exit's arrival point (x/y << 12, in
+ * the destination map's coordinates), its x/y velocity and tile bits +228 zeroed and its room (actor
+ * +0x54) set to the destination (+0x140561..+0x140597), and it falls on there: the item now lies in
+ * the neighbouring map, where a player coming through that exit arrives. So an item of this PC lies in
+ * the room of its actor, which need not be this player's (thrown through an exit, or the thrower left). */
+#define FL_MAZE_FIRST 442
+#define FL_MAZE_LAST  453
+static __inline int fl_maze_room(uint16_t room) { return (uint16_t)(room - FL_MAZE_FIRST) <= FL_MAZE_LAST - FL_MAZE_FIRST; }
+
+/* The place of an item of this PC in room itemRoom: this PC's place in this PC's room; outside the maze
+ * a place is its room (monsters_place_key() is 0 there); in another maze room the cell's key is not
+ * known here: returns 0 (not shared, not followed). */
+static __inline int fl_item_place(uint16_t itemRoom, uint16_t myRoom, uint32_t myPlace, uint32_t *place)
+{
+    if (itemRoom == myRoom) { *place = myPlace; return 1; }
+    if (fl_maze_room(itemRoom)) return 0;
+    *place = 0;
+    return 1;
+}
+
+/* One leg of a followed item: the stretch of its flight in one room. */
+typedef struct { uint16_t fid; uint16_t room; uint32_t place; uint32_t since; } FlLeg;
+
+/* One tick of an item followed on leg *g; room = its actor's room now. Returns what to send for the leg
+ * as it was (*sent: a copy of it): FLS_POS, FLS_END_LANDED or FLS_END_GONE. An item in another room
+ * than its leg's was moved by a map exit: the leg ends as gone (for the players there it vanished into
+ * the exit) and, when its new place is known (fl_item_place), *g becomes a new leg there (fid newFid,
+ * since now) on which it falls at the arrival point. *more = 1: the item is followed on (*g). */
+static __inline int fl_leg_step(FlLeg *g, FlLeg *sent, int alive, int flying, uint32_t now, uint16_t room,
+                                uint16_t myRoom, uint32_t myPlace, uint16_t newFid, int *more)
+{
+    uint32_t place;
+    int st = fl_sender_step(alive, flying, now - g->since);
+    *sent = *g;
+    *more = st == FLS_POS;
+    if (alive && room != g->room) {
+        st = FLS_END_GONE;
+        *more = fl_item_place(room, myRoom, myPlace, &place);
+        if (*more) { g->fid = newFid; g->room = room; g->place = place; g->since = now; }
+    }
+    return st;
 }
 
 /* ---------------------------------------------------------------- watcher */

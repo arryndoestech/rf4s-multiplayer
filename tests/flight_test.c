@@ -34,6 +34,40 @@ int main(void)
     CHECK(fl_sender_step(0, 0, 3) == FLS_END_GONE);              /* destroyed: used up, water */
     CHECK(fl_sender_step(0, 1, 3) == FLS_END_GONE);
 
+    /* map exits (mapjthrow): where an item of this PC lies, and the legs of its flight */
+    {
+        uint32_t pl = 77;
+        FlLeg g, was;
+        int more;
+        CHECK(fl_maze_room(442) && fl_maze_room(453) && !fl_maze_room(441) && !fl_maze_room(454) && !fl_maze_room(0));
+        CHECK(fl_item_place(12, 12, 0, &pl) && pl == 0);                 /* this PC's room: its place */
+        CHECK(fl_item_place(445, 445, 0x1234500u, &pl) && pl == 0x1234500u);   /* maze, this cell */
+        CHECK(fl_item_place(13, 12, 0, &pl) && pl == 0);                 /* another room outside the maze: place 0 */
+        CHECK(fl_item_place(13, 445, 0x1234500u, &pl) && pl == 0);       /* thrower in the maze, item outside */
+        pl = 9;
+        CHECK(!fl_item_place(446, 12, 0, &pl) && pl == 9);               /* another maze room: unknown */
+
+        g.fid = 4; g.room = 12; g.place = 0; g.since = 100;
+        CHECK(fl_leg_step(&g, &was, 1, 1, 105, 12, 12, 0, 5, &more) == FLS_POS && more && g.fid == 4 && was.fid == 4);
+        /* the thrower left (its own room is 30 now): the item flies on in room 12 */
+        CHECK(fl_leg_step(&g, &was, 1, 1, 106, 12, 30, 0, 5, &more) == FLS_POS && more && g.room == 12);
+        /* an exit moved it to room 13: the leg in 12 ends as gone, a new leg in 13 follows it */
+        CHECK(fl_leg_step(&g, &was, 1, 1, 107, 13, 12, 0, 5, &more) == FLS_END_GONE && more);
+        CHECK(was.fid == 4 && was.room == 12 && g.fid == 5 && g.room == 13 && g.place == 0 && g.since == 107);
+        CHECK(fl_leg_step(&g, &was, 1, 1, 110, 13, 12, 0, 6, &more) == FLS_POS && more && was.room == 13);
+        CHECK(fl_leg_step(&g, &was, 1, 0, 111, 13, 12, 0, 6, &more) == FLS_END_LANDED && !more && was.fid == 5 && was.room == 13);
+        /* the new leg's TTL counts from the move */
+        g.fid = 5; g.room = 13; g.place = 0; g.since = 107;
+        CHECK(fl_leg_step(&g, &was, 1, 1, 107 + FL_TTL, 13, 12, 0, 6, &more) == FLS_POS);
+        CHECK(fl_leg_step(&g, &was, 1, 1, 108 + FL_TTL, 13, 12, 0, 6, &more) == FLS_END_LANDED && !more);
+        /* moved into a maze room: the leg ends, nothing follows */
+        g.fid = 7; g.room = 12; g.place = 0; g.since = 0;
+        CHECK(fl_leg_step(&g, &was, 1, 1, 5, 442, 12, 0, 8, &more) == FLS_END_GONE && !more && g.fid == 7 && was.room == 12);
+        /* destroyed (a maze exit destroys it; used up, water): gone in its leg's room, whatever the room reads */
+        g.fid = 9; g.room = 12; g.place = 0; g.since = 0;
+        CHECK(fl_leg_step(&g, &was, 0, 0, 5, 12, 12, 0, 10, &more) == FLS_END_GONE && !more && was.room == 12);
+    }
+
     /* a flight: positions, velocity, extrapolation */
     memset(&w, 0, sizeof w);
     r = rec(5, 0x0800 | 100, 1000, 2000, -50, 0);
