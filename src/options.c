@@ -14,6 +14,7 @@
 #include "uilayout.h"
 #include "proto.h"
 #include "hpscale.h"
+#include "bossaggro.h"   /* bossaggro: BA_SECS_* */
 
 typedef struct { const char *key, *label; int session, def; } OptDesc;
 
@@ -35,6 +36,8 @@ static const OptDesc s_desc[OPT_COUNT] = {
     { "hp_scale",         "Monsters and bosses get more HP with more players", 1, 0 },
     /* stats (session stats): off by default; the F9 "Session stats" button works either way */
     { "show_session_stats", "Show session stats when a session ends", 0, 0 },
+    /* bossaggro (threat split for bosses): off by default, it changes the game's balance (the interval: s_vdesc) */
+    { "boss_threat",      "Bosses switch their target between the players", 1, 0 },
 };
 
 static volatile LONG s_val[OPT_COUNT];
@@ -180,10 +183,11 @@ typedef struct { const char *key, *label; int def; } OptValDesc;
 static const OptValDesc s_vdesc[OPTV_COUNT] = {
     { "hp_scale_monsters", "Monsters: extra HP per extra player", HPS_PCT_DEF },
     { "hp_scale_bosses",   "Bosses: extra HP per extra player",   HPS_PCT_DEF },
+    { "boss_threat_secs",  "Seconds between target changes",      BA_SECS_DEF },   /* bossaggro */
 };
 static volatile LONG s_vval[OPTV_COUNT];
 
-static int value_clamp(int id, int v) { (void)id; return hps_pct_clamp(v); }
+static int value_clamp(int id, int v) { return id == OPTV_BOSS_THREAT_SECS ? ba_secs_clamp(v) : hps_pct_clamp(v); }
 
 static void load_values(void)
 {

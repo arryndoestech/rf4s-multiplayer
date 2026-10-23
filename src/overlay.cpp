@@ -38,6 +38,7 @@
 extern "C" {
 #include "options.h"
 #include "hpscale.h"   /* hpscale: HPS_PCT_MAX */
+#include "bossaggro.h" /* bossaggro: BA_SECS_MIN / BA_SECS_MAX */
 #include "emotes.h"
 #include "chat.h"
 #include "overlay.h"
@@ -379,6 +380,26 @@ static void draw_character_combo(void)
         ImGui::SetTooltip("Only how you look: your moves, reach and hits stay your own.\nThe other players see it too.");
 }
 
+/* bossaggro: the interval of "Bosses switch their target between the players" (OPT_BOSS_THREAT), under its
+ * checkbox while it is on; the host sets it (applied when the slider is let go), a guest sees it */
+static void draw_boss_threat(int guest)
+{
+    static int edit, editing;
+    if (!options_get(OPT_BOSS_THREAT)) return;
+    if (!editing) edit = options_value(OPTV_BOSS_THREAT_SECS);
+    ImGui::Indent();
+    ImGui::BeginDisabled(guest != 0);
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
+    ImGui::SliderInt(options_value_label(OPTV_BOSS_THREAT_SECS), &edit, BA_SECS_MIN, BA_SECS_MAX, "about %d s", ImGuiSliderFlags_AlwaysClamp);
+    if (ImGui::IsItemActivated()) editing = 1;
+    if (ImGui::IsItemDeactivated()) { options_set_value(OPTV_BOSS_THREAT_SECS, edit); editing = 0; }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("How often a boss may pick a new target among the players and companions in the fight.\n"
+                          "Players who hit it a lot and players close to it are picked more often; a fainted player never.");
+    ImGui::Unindent();
+}
+
 /* "UI" tab: this PC's menu and HUD sizes. A size is applied when the slider is let go (the menu
  * size rebuilds the font), and kept in rf4mp.ini [ui]. */
 /* hpscale: the two factors of "Monsters and bosses get more HP with more players" (OPT_HP_SCALE), under
@@ -389,7 +410,7 @@ static void draw_hp_scale(int guest)
     int i;
     if (!options_get(OPT_HP_SCALE)) return;
     ImGui::Indent();
-    for (i = 0; i < OPTV_COUNT; i++) {
+    for (i = OPTV_HP_MONSTER; i <= OPTV_HP_BOSS; i++) {   /* bossaggro: only the two HP factors here */
         if (editing != i) edit[i] = options_value(i);
         ImGui::BeginDisabled(guest != 0);
         ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10);
@@ -675,6 +696,7 @@ static void draw_panel(void)
         if (ImGui::Checkbox(options_label(i), &v)) options_set(i, v);
         ImGui::EndDisabled();
         if (i == OPT_HP_SCALE) draw_hp_scale(guest);   /* hpscale: its factors */
+        if (i == OPT_BOSS_THREAT) draw_boss_threat(guest);   /* bossaggro: its interval */
     }
     ImGui::EndTabItem();
     }

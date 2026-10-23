@@ -25,6 +25,7 @@
 #include <string.h>
 #include <math.h>
 #include <stdlib.h>
+#include <stdio.h>      /* bossaggro: snprintf (log names) */
 #include "rf4s.h"
 #include "patch.h"
 #include "puppet.h"
@@ -36,6 +37,7 @@
 #include "adaptdelay.h"
 #include "options.h"
 #include "hpscale.h"
+#include "bossaggro.h"   /* bossaggro: the threat split's choice */
 #include "stats.h"
 
 /* pvp.c (export, see DESIGN.md section 7): the pair-handler callback. The callback returns
@@ -2189,6 +2191,218 @@ static void grab_scan(void)
     }
 }
 
+/* ---------------------------------------------------------------- threat split for bosses (bossaggro)
+ * Session option OPT_BOSS_THREAT (options.c; interval OPTV_BOSS_THREAT_SECS), default off. Authority only:
+ * the AI runs only there, a mirror follows its stream (position, animation, HP), so nothing here changes
+ * what is sent and no mirror can disagree. Bosses only: the tracked ids 12..15 (boss_candidate: char
+ * 200..253 with the boss-class flag 0x800).
+ *
+ * How a boss keeps its target in the game (RF4S.exe, read-only): an event boss gets its AIBN task in wild
+ * mode (EventActorMng_Tick +0x1D3921 passes mode 1: ctx +0x28 bit 3; a maze boss takes its spawn
+ * descriptor's mode byte, Actor_SpawnFromSpawnDescriptor +0x1E93BD; a non-wild context is left alone), and a boss's
+ * sight range 0 becomes 0xFFFF (MonsterScript_SpawnTaskAndLoadScript +0x1C6120), so it notices the
+ * closest party actor at any distance. Monster_TickValidateOrAcquireTarget (+0x1CA570) keeps a held
+ * target (ctx +8) until it dies, hides (0x10000000) or faints; it re-picks the closest only every 64 ticks
+ * and only while this PC has more than one party actor (+0x1CA666..+0x1CA6E7: g_playerActor and the two
+ * companion slots), and only when the actor's action state (+0x1CC) is below 2. A hit sets the attacker
+ * as the target only when there is none (Combat_AssignAttackerAndSuspendAi +0x1C6510). The other players'
+ * puppets are no party actors, so on the authority a boss stays on whoever it noticed first.
+ *
+ * With the option on, every ~N seconds (randomised) a tracked boss rolls a new target among the eligible
+ * candidates in its fight: this PC's player and companions (g_playerActor[0..2]) and every remote body
+ * pick_target_hook offers (player and companion puppets, s_pup), weighted by the damage each dealt to the
+ * boss recently and by closeness (bossaggro.h). The new target is written into ctx +8 only at a moment the
+ * game itself re-targets: a held target, no scripted action running (ctx +0x3F block_state 0), not busy
+ * (ctx flags 0x40 / 0x1000 / 0x40000000 clear, Npc_IsBusyOrInaccessible false), action state below 2 and
+ * none of the four attack ticks Monster_TickValidateOrAcquireTarget itself waits for (+0x1CA6F5..+0x1CA739);
+ * no script reset, the movers and turn opcodes read ctx +8 every tick. Until the next roll the choice is
+ * kept against the game's own 64-tick closest re-pick (ba_keep in pick_target_hook). Whenever the game
+ * drops or replaces the target itself (dead, hidden, fainted, a script reset after a stagger) the hold
+ * ends and the game's choice stands until the next roll. Never chosen: a fainted, stunned, hidden, dying
+ * or scene-busy player (puppet_flags PST_* for remote players), a remote player whose presence is not on
+ * this place or says its world is paused (MPF_PAUSED: a menu), a companion a player rides. */
+#define MON_RVA_Actor_TickAttackAnimType1        0x161540  /* attack ticks Monster_TickValidateOrAcquireTarget waits for */
+#define MON_RVA_Actor_TickAttackAnimType2        0x161C10
+#define MON_RVA_Actor_TickAnimAndCustomCallback  0x15D3D0
+#define MON_RVA_Monster_TickValidateOrAcquireTarget 0x1CA570   /* the target rules copied above (ctx +8, +0x3F, actor +0x1CC) */
+#define CTX_BLOCK_STATE  0x3F       /* u8: 1 / 3 while a scripted action runs (the runner skips the target tick) */
+#define CTXF_BUSY_ANY    (0x40u | 0x1000u | 0x40000000u)   /* busy reset pending / VM skipped */
+#define BA_N             (3 + RB_N)  /* candidates: g_playerActor[0..2], then s_pup[1..RB_N] */
+#define BA_BOSSES        (MON_IDS - MON_BOSS_ID0)
+static const struct { uint32_t rva; uint8_t b[10]; const char *name; } s_sigBa[] = {
+    { MON_RVA_Actor_TickAttackAnimType1,        {0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x20}, "Actor_TickAttackAnimType1" },
+    { MON_RVA_Actor_TickAttackAnimType2,        {0x40,0x53,0x48,0x83,0xEC,0x20,0xF7,0x81,0x38,0x02}, "Actor_TickAttackAnimType2" },
+    { MON_RVA_Actor_TickAnimAndCustomCallback,  {0x0F,0xB7,0x91,0xD4,0x00,0x00,0x00,0x4C,0x8B,0xC1}, "Actor_TickAnimAndCustomCallback" },
+    { MON_RVA_Monster_TickValidateOrAcquireTarget, {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10}, "Monster_TickValidateOrAcquireTarget" },
+    { MON_RVA_Actor_TickGrabSlamAndThrow,       {0x48,0x89,0x6C,0x24,0x20,0x56,0x48,0x81,0xEC,0xA0}, "Actor_TickGrabSlamAndThrow" },
+    { MON_RVA_Npc_IsBusyOrInaccessible,         {0x48,0x8B,0x01,0x48,0x8B,0x48,0x38,0x48,0x8D,0x05}, "Npc_IsBusyOrInaccessible" },
+};
+typedef struct {
+    uint8_t *actor;            /* the boss this entry belongs to (an id's new actor starts a fresh entry) */
+    int32_t  lastHp;
+    uint32_t dmg[BA_N];        /* recent damage per candidate slot (decayed once a second) */
+    uint32_t due;              /* s_tick of the next roll (0 = not scheduled) */
+    uint8_t *held;             /* the target the last roll chose (kept until the next roll) */
+} BaBoss;
+static BaBoss   s_ba[BA_BOSSES];
+static int      s_okBa;          /* the functions above verified */
+static uint32_t s_baRng;
+static int      s_baOn = -1;     /* last logged state of the option */
+
+static uint8_t *ba_cand(int k) { return k < 3 ? party(k) : s_pup[k - 2]; }
+
+/* a candidate the boss may be given now (k as ba_cand); companion = not a player */
+static int ba_eligible(int k, uint8_t *a, int *companion)
+{
+    uint8_t *node, *me = party(0);
+    *companion = k == 1 || k == 2 || k - 2 > PUPPET_MAX_PEERS;
+    if (!a || task_dying(a) || actor_gone(a) || !AT(void *, a, A_STATS)) return 0;
+    if (AT(uint32_t, a, A_FLAGS) & 0x10000000) return 0;                 /* hidden: the game's own rule */
+    node = AT(uint8_t *, a, A_NODE);
+    if (node && (AT(uint32_t, node, N_FLAGS) & 1)) return 0;            /* not drawn here */
+    if (k < 3) {
+        if (hp_of(a) <= 0 || ((ActorU16Fn)RF4(MON_RVA_Npc_IsBusyOrInaccessible))(a)) return 0;   /* fainted, knocked about */
+        if (k && me && (AT(uint32_t, me, A_FLAGS) & 0x4000) && AT(uint8_t *, me, A_HELD) == a) return 0;   /* ridden */
+    } else {
+        int f = puppet_flags(rb_peer(k - 2)), p = player_of_slot(rb_peer(k - 2));
+        if (f < 0 || !(f & PST_IN_FIELD) || (f & PST_BUSY)) return 0;
+        /* on this place by its presence, and its world not paused (a menu, a scene: MPF_PAUSED) */
+        if (!s_echo && (!peer_on_room(p) || (s_peers[p].flags & MPF_PAUSED))) return 0;
+        /* the player itself: not while its own PC has it fainted, stunned or hidden (the death tick is one
+         * of Npc_IsBusyOrInaccessible's ticks, PST_STUNNED); its companion puppet only needs the player here */
+        if (!*companion && (f & (PST_STUNNED | PST_HIDDEN))) return 0;
+    }
+    return 1;
+}
+
+/* the boss entry of tracked id, (re)started for its current actor; NULL when id is no live boss here */
+static BaBoss *ba_entry(int id, uint8_t **out)
+{
+    Trk *t = &s_trk[id];
+    BaBoss *b = &s_ba[id - MON_BOSS_ID0];
+    if (!t->actor || t->killSent || !trk_in_slot(id) || actor_gone(t->actor)) { memset(b, 0, sizeof *b); return NULL; }
+    if (b->actor != t->actor) { memset(b, 0, sizeof *b); b->actor = t->actor; b->lastHp = hp_of(t->actor); }
+    *out = t->actor;
+    return b;
+}
+
+/* HP lost since the last look goes to whoever +0x120 (last attacker, Combat_ResolveHit) is. Called before
+ * and after the remote hits are applied (run_queue), so this PC's own hits (in the last tick chain) and the
+ * forwarded ones (owner = the puppet) are told apart. */
+static void ba_sample(void)
+{
+    int id, k;
+    if (!s_okBa || !options_get(OPT_BOSS_THREAT)) return;
+    for (id = MON_BOSS_ID0; id < MON_IDS; id++) {
+        uint8_t *a, *la;
+        BaBoss *b = ba_entry(id, &a);
+        int32_t hp;
+        if (!b) continue;
+        hp = hp_of(a);
+        if (hp < b->lastHp) {
+            la = AT(uint8_t *, a, A_LAST_ATTACKER);
+            for (k = 0; la && k < BA_N; k++)
+                if (ba_cand(k) == la) { b->dmg[k] += (uint32_t)(b->lastHp - hp); break; }
+        }
+        b->lastHp = hp;
+    }
+}
+
+/* a moment the game itself would re-target at (the header comment) */
+static int ba_safe(uint8_t *a, uint8_t *ctx, int id)
+{
+    void *tk = tick_of(a);
+    if (!AT(uint8_t *, ctx, CTX_TARGET) || AT(uint8_t, ctx, CTX_BLOCK_STATE)) return 0;
+    if (AT(uint32_t, ctx, CTX_FLAGS) & CTXF_BUSY_ANY) return 0;
+    if (AT(uint32_t, a, A_ANIM_ORD) >= 2 || s_trk[id].grabbing) return 0;
+    if (tk == RF4(MON_RVA_Actor_TickAttackAnimType1) || tk == RF4(MON_RVA_Actor_TickAttackAnimType2)
+        || tk == RF4(MON_RVA_Actor_TickAnimAndCustomCallback) || tk == RF4(MON_RVA_Actor_TickGrabSlamAndThrow)) return 0;
+    return !((ActorU16Fn)RF4(MON_RVA_Npc_IsBusyOrInaccessible))(a);
+}
+
+static const char *ba_who(int k, char *buf, int n)
+{
+    if (k == 0) snprintf(buf, n, "player %d (here)", me_player());
+    else if (k < 3) snprintf(buf, n, "companion %d (here)", k);
+    else if (k - 2 <= PUPPET_MAX_PEERS) snprintf(buf, n, "player %d", player_of_slot(k - 2));
+    else snprintf(buf, n, "player %d's companion %d", player_of_slot(rb_peer(k - 2)), rb_target(k - 2));
+    return buf;
+}
+
+/* every tick on the authority, after the remote hits */
+static void ba_tick(void)
+{
+    int on = s_okBa && options_get(OPT_BOSS_THREAT), id, k, i;
+    if (on != s_baOn) {
+        if (s_okBa) mp_log("monsters: boss threat split %s (a roll about every %d s)", on ? "on" : "off",
+                           ba_secs_clamp(options_value(OPTV_BOSS_THREAT_SECS)));
+        s_baOn = on;
+        memset(s_ba, 0, sizeof s_ba);
+        if (!s_baRng) s_baRng = GetTickCount() ^ (s_tick * 2654435761u);
+    }
+    if (!on) return;
+    ba_sample();
+    for (id = MON_BOSS_ID0; id < MON_IDS; id++) {
+        uint8_t *a, *ctx, *cur, *cands[BA_N];
+        BaCand c[BA_N];
+        int n = 0, slot[BA_N], secs = options_value(OPTV_BOSS_THREAT_SECS);
+        BaBoss *b = ba_entry(id, &a);
+        if (!b) continue;
+        if (s_tick % BA_TICKS_SEC == 0) for (k = 0; k < BA_N; k++) b->dmg[k] = ba_decay(b->dmg[k]);
+        ctx = AT(uint8_t *, a, A_AI_CTX);
+        if (!ctx || AT(uint8_t *, ctx, CTX_ACTOR) != a || !(AT(uint32_t, ctx, CTX_FLAGS) & CTXF_WILD)) { b->held = NULL; continue; }
+        cur = AT(uint8_t *, ctx, CTX_TARGET);
+        if (b->held && cur != b->held) b->held = NULL;          /* the game dropped or replaced it: its choice stands */
+        if (!b->due) b->due = s_tick + ba_next_delay(secs, ba_rand(&s_baRng));
+        if ((int32_t)(s_tick - b->due) < 0) continue;
+        if (!ba_safe(a, ctx, id)) {
+            if ((int32_t)(s_tick - b->due) > BA_WAIT_MAX) b->due = 0;   /* no window: roll again later */
+            continue;
+        }
+        for (k = 0; k < BA_N; k++) {
+            uint8_t *p = ba_cand(k);
+            int comp;
+            if (!ba_eligible(k, p, &comp)) continue;
+            for (i = 0; i < n && cands[i] != p; i++) {}
+            if (i < n) continue;                                  /* the echo test can show one body twice */
+            cands[n] = p; slot[n] = k;
+            c[n].dist = dist_units(a, p);
+            c[n].dmg = b->dmg[k];
+            c[n].current = (uint8_t)(p == cur);
+            c[n].companion = (uint8_t)comp;
+            n++;
+        }
+        b->due = 0;                                               /* rescheduled from now */
+        if (n < 2) continue;                                      /* nobody to switch to */
+        k = ba_pick(c, n, ba_rand(&s_baRng));
+        if (k < 0) continue;
+        b->held = cands[k];
+        if (cands[k] != cur) {
+            char w[48];
+            AT(uint8_t *, ctx, CTX_TARGET) = cands[k];
+            mp_log("monsters: boss id %d (char %u) now targets %s (%u units, recent damage %u; %d candidates)",
+                   id, s_trk[id].chr, ba_who(slot[k], w, sizeof w), c[k].dist, c[k].dmg, n);
+        }
+    }
+}
+
+/* pick_target_hook: while a roll's choice is still the boss's target, the game's 64-tick closest re-pick
+ * (the held-target call at +0x1CA6E7) keeps it. Returns 1 with *best = the held target. */
+static int ba_keep(uint8_t *ctx, uint8_t *me, void **best)
+{
+    int id = trk_id_of(me), comp, k;
+    BaBoss *b;
+    uint8_t *held;
+    if (!s_okBa || !options_get(OPT_BOSS_THREAT) || id < MON_BOSS_ID0 || id >= MON_IDS) return 0;
+    b = &s_ba[id - MON_BOSS_ID0];
+    held = b->held;
+    if (b->actor != me || !held || AT(uint8_t *, ctx, CTX_TARGET) != held) return 0;
+    for (k = 0; k < BA_N; k++) if (ba_cand(k) == held) break;
+    if (k == BA_N || !ba_eligible(k, held, &comp)) { b->held = NULL; return 0; }   /* gone or no longer fit */
+    *best = held;
+    return 1;
+}
+
 /* Monster_TickValidateOrAcquireTarget's two calls of Monster_PickClosestVisibleTargetFromParty:
  * a tracked wild monster may also pick a puppet, by the same notice law (sight, FOV, moving or
  * within 64 sub-units; docs/42 section 7) */
@@ -2202,6 +2416,7 @@ static void *__fastcall pick_target_hook(uint8_t *ctx)
     if (!s_ok || s_role != ROLE_AUTH || !ctx || !mp_world_ready() || !(AT(uint32_t, ctx, CTX_FLAGS) & CTXF_WILD)) return best;
     me = AT(uint8_t *, ctx, CTX_ACTOR);
     if (!me || trk_id_of(me) < 0) return best;
+    if (ba_keep(ctx, me, (void **)&best)) return best;   /* bossaggro: a roll's choice is kept until the next roll */
     scene = RF4V(uint8_t *, MON_RVA_g_currentScene);
     if (scene && AT(uint8_t, scene, 4) && AT(uint8_t, scene, 4) != 7) return best;   /* as the original */
     stats = AT(uint8_t *, me, A_STATS);
@@ -5290,6 +5505,12 @@ int monsters_install(uint8_t msg_type, int pvp_ok)
                            MON_RVA_Player_DeathTickCallback);
     s_okEmote = !memcmp(RF4(MON_RVA_Actor_ShowEmote), k_sigEmote, sizeof k_sigEmote);
     if (!s_okEmote) mp_log("monsters: Actor_ShowEmote at +%X has unexpected bytes; a fed mirror shows no tame reaction", MON_RVA_Actor_ShowEmote);
+    s_okBa = 1;   /* bossaggro */
+    for (i = 0; i < (int)(sizeof s_sigBa / sizeof s_sigBa[0]); i++)
+        if (memcmp(RF4(s_sigBa[i].rva), s_sigBa[i].b, sizeof s_sigBa[i].b)) {
+            mp_log("monsters: %s at +%X has unexpected bytes; bosses keep their own targets (threat split off)", s_sigBa[i].name, s_sigBa[i].rva);
+            s_okBa = 0;
+        }
     s_okForm = 1;
     for (i = 0; i < (int)(sizeof s_sigForm / sizeof s_sigForm[0]); i++)
         if (memcmp(RF4(s_sigForm[i].rva), s_sigForm[i].b, sizeof s_sigForm[i].b)) {
@@ -5410,7 +5631,9 @@ void monsters_tick(void)
         trk_update();
         grab_scan();
         trk_near_puppets();
+        ba_sample();   /* bossaggro: this PC's own hits of the last tick chain */
         run_queue(s_inHit, &s_inHitHead, &s_inHitN, apply_player_hit, 1);
+        ba_tick();     /* bossaggro: the forwarded hits, then the target rolls */
         run_tames();
         run_items();
         if (mp_map_others() > 0 || s_echo) {
