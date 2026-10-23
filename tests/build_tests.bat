@@ -6,6 +6,8 @@ if not exist ..\build mkdir ..\build
 cl /nologo /W4 sidecar_test.c ..\src\sidecar.c /Fo..\build\ /Fe:..\build\sidecar_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 sharedfiles_test.c ..\src\sharedfiles.c ..\src\xpress.c /I..\src /Fo..\build\ /Fe:..\build\sharedfiles_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 chat_test.c ..\src\chat.c /I..\src /Fo..\build\ /Fe:..\build\chat_test.exe || (echo BUILD FAILED & exit /b 1)
+rem cjkchat: the font atlas logic (fontpick_logic.h)
+cl /nologo /W4 font_test.c /I..\src /Fo..\build\ /Fe:..\build\font_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 proto_test.c /I..\src /Fo..\build\ /Fe:..\build\proto_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 scenefight_test.c /I..\src /Fo..\build\ /Fe:..\build\scenefight_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 bossform_test.c /I..\src /Fo..\build\ /Fe:..\build\bossform_test.exe || (echo BUILD FAILED & exit /b 1)
@@ -39,6 +41,7 @@ set "FAILED="
 ..\build\sidecar_test.exe || set "FAILED=1"
 ..\build\sharedfiles_test.exe || set "FAILED=1"
 ..\build\chat_test.exe || set "FAILED=1"
+..\build\font_test.exe || set "FAILED=1"
 ..\build\proto_test.exe || set "FAILED=1"
 ..\build\scenefight_test.exe || set "FAILED=1"
 ..\build\bossform_test.exe || set "FAILED=1"
