@@ -22,6 +22,8 @@ enum {
     OPT_SHOW_SESSION_STATS, /* this PC: the session stats window pops up when a session ends here (stats.c, overlay.cpp) */
     /* mapreveal: shared map reveal */
     OPT_SHARED_MAP,        /* session: the minimap's explored maps are shared (region minimap_revealed; off: each PC's own; mapreveal.c) */
+    /* bossaggro (threat split for bosses): */
+    OPT_BOSS_THREAT,       /* session: a boss switches its target between the players in the fight (monsters.c, OPTV_BOSS_THREAT_SECS) */
     OPT_COUNT
 };
 
@@ -59,10 +61,13 @@ void options_reset_ui_pos(void);                         /* every piece back to 
  * rf4mp.ini [options], sent with M_OPTIONS (MsgOptionsEx, proto.h), never stored by a guest.
  * OPTV_HP_MONSTER / OPTV_HP_BOSS: percent of the max HP added per player beyond the first (0..300,
  * steps of 10, default 50; hpscale.h), used while OPT_HP_SCALE is on. */
+/* bossaggro: OPTV_BOSS_THREAT_SECS = seconds between a boss's target rolls (3..30, default 10;
+ * bossaggro.h), used while OPT_BOSS_THREAT is on. */
 enum { OPTV_HP_MONSTER, OPTV_HP_BOSS,
        /* noescape: "Disable Escape", one of three values (noescape_logic.h NE_OFF / NE_BOSS / NE_ALWAYS,
         * rf4mp.ini [options] no_escape = 0 / 1 / 2, default 0 Off); every PC enforces it for its own player */
        OPTV_NO_ESCAPE,
+       OPTV_BOSS_THREAT_SECS,   /* bossaggro */
        OPTV_COUNT };
 int  options_value(int id);
 void options_set_value(int id, int v);

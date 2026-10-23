@@ -15,6 +15,7 @@
 #include "proto.h"
 #include "hpscale.h"
 #include "noescape_logic.h"
+#include "bossaggro.h"   /* bossaggro: BA_SECS_* */
 
 typedef struct { const char *key, *label; int session, def; } OptDesc;
 
@@ -38,6 +39,8 @@ static const OptDesc s_desc[OPT_COUNT] = {
     { "show_session_stats", "Show session stats when a session ends", 0, 0 },
     /* mapreveal: on by default: the game keeps one map record per world (the host's save), shared as before */
     { "shared_map",       "Shared map reveal (maps one player explored show for everyone)", 1, 1 },
+    /* bossaggro (threat split for bosses): off by default, it changes the game's balance (the interval: s_vdesc) */
+    { "boss_threat",      "Bosses switch their target between the players", 1, 0 },
 };
 
 static volatile LONG s_val[OPT_COUNT];
@@ -185,10 +188,14 @@ static const OptValDesc s_vdesc[OPTV_COUNT] = {
     { "hp_scale_bosses",   "Bosses: extra HP per extra player",   HPS_PCT_DEF },
     /* noescape: Off / Boss battles / Always (noescape_logic.h); clamped by value_clamp */
     { "no_escape",         "Disable Escape",                      NE_OFF },
+    { "boss_threat_secs",  "Seconds between target changes",      BA_SECS_DEF },   /* bossaggro */
 };
 static volatile LONG s_vval[OPTV_COUNT];
 
-static int value_clamp(int id, int v) { return id == OPTV_NO_ESCAPE ? ne_clamp(v) : hps_pct_clamp(v); }
+static int value_clamp(int id, int v)
+{
+    return id == OPTV_NO_ESCAPE ? ne_clamp(v) : id == OPTV_BOSS_THREAT_SECS ? ba_secs_clamp(v) : hps_pct_clamp(v);
+}
 
 static void load_values(void)
 {
