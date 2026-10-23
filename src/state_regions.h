@@ -428,6 +428,12 @@ static const ss_region_t g_state_regions[] = {
     SSR_DIRECT("effect_bits", 0xE9AC28, 16, SS_BITS, 0, 0),
     /* g_sakuraActiveTouristCount (+0xE9ABF8, 16 B, file +0x20700) */
     SSR_DIRECT("sakura_state", 0xE9ABF8, 16, SS_HOST_WINS, 0, 0),
+    /* Archipelago item state (2026-10-23): +0xE9AC3C..+0xE9AC3F, no reference in RF4S.exe (+0xE9AC38 before it is
+     * g_playerAppearanceCharId, per PC, not shared). The AP client writes the Lucky Charm level (+0xE9AC3C/3D) and the
+     * special-item bits (Carmen's Bait, Aquaticus, Ventis, Fiersome, Pandora: +0xE9AC3E/3F) here on the host, and its
+     * code caves read them (rva_fixups +0xE9AC3C); without this a guest's copies of those caves (apsession.c) always
+     * read "not unlocked". The host's value, as the airship bits in script_dword after it. */
+    SSR_DIRECT("ap_item_bits", 0xE9AC3C, 4, SS_HOST_WINS, 0, 0),
     /* script-owned dword (+0xE9AC40, file +0x20748; ScriptTask_FirstTimeInit) */
     SSR_DIRECT("script_dword", 0xE9AC40, 4, SS_HOST_WINS, 0, 0),
     /* furniture / tile-object registry 64 x 8 B (+0xE95D60, file +0x1E6A6) */
