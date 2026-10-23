@@ -40,6 +40,7 @@
 #include "xpress.h"
 #include "apsession.h"
 #include "apsession_logic.h"
+#include "state_sync.h"   /* ap_regions: the AP-only regions on or off */
 
 void mp_send(int peer, int reliable, const void *msg, int len);   /* mp.c */
 int  mp_code_owned(uint32_t rva, int n);                           /* mp.c: a site the mod patched */
@@ -484,8 +485,28 @@ static void guest_apply(void)
     guest_status();
 }
 
+/* The two regions only an Archipelago game uses (state_regions.h: ap_item_bits, clock_rate) are synced only
+ * while there is an AP session: the host has an ap_session.json, a guest got the host's session. Without one
+ * they stay off, so a normal multiplayer game syncs exactly what it did before the AP fixes (user 2026-10-23:
+ * "they should not interfere with the normal multiplayer"). Re-applied whenever the sync context is new. */
+static void ap_regions(int want)
+{
+    static const char *const names[] = { "ap_item_bits", "clock_rate" };
+    static void *ctx;
+    static int on = -1;
+    void *c = ss_context();
+    int i;
+    if (!c) { ctx = NULL; on = -1; return; }
+    if (c == ctx && on == want) return;
+    for (i = 0; i < 2; i++) ss_set_region_enabled(ss_region_index(names[i]), want);
+    if (on != want) mp_log("Archipelago: the AP-only regions (item bits, clock rate) are %s", want ? "synced" : "off");
+    ctx = c;
+    on = want;
+}
+
 void apsession_tick(int host, int link, int ready)
 {
+    ap_regions(host ? (s_host && s_have) : (s_guest && link && (s_cur || s_pending)));
     if (host && s_host) {
         if (s_polls-- <= 0) { s_polls = AP_POLL_FRAMES; host_poll(); }
         return;
