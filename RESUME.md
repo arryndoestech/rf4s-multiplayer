@@ -2,11 +2,12 @@
 
 Branch `state-sync` (committed, not pushed; see `git log`). All agent branches are merged and
 their worktrees removed. Build clean, all offline tests pass (`tests\build_tests.bat`,
-`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-23-b24b4ab-1219da5d.zip` (installed 2026-10-23). b24b4ab = 9c20c44 +
+`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-23-1b2705e-b8df8815.zip` (installed 2026-10-23). 1b2705e = b24b4ab +
+CJK chat (IME, the game's Noto Sans font, paste; cjkchat), items thrown through a map exit (mapjthrow), monster
+level scaling option (lvlscale, MonState.lvl_added). Open items 55..57. b24b4ab = 9c20c44 +
 others stay visible while waiting in bed (bedwait), shared map reveal option + live minimap redraw (mapreveal),
 Disable Escape Off/Boss battles/Always (noescape), bosses switch targets option (bossaggro), dizzy chicks over other
-players and companions (stunfx). Open items 50..54 in DESIGN §18. Still running when packaged: cjkchat, lvlscale,
-mapjthrow. Open offers: dizzy chicks over monster mirrors; status icons over other players' heads. 9c20c44 = 59f6851 +
+players and companions (stunfx). Open items 50..54 in DESIGN §18. Open offers: dizzy chicks over monster mirrors; status icons over other players' heads. 9c20c44 = 59f6851 +
 solo launcher shows the [fixes] check boxes, F9 Session split into Session / Connection / Options tabs.
 59f6851 = ebdbbd6 +
 AP guards for the client's first ap_session.json build, player list room under the name, monster/boss HP scaling
