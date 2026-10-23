@@ -86,6 +86,8 @@
 #define PUNCH_US        120000000   /* a punch target lives 2 minutes (a guest's connect waits 120 s) */
 #define PUNCH_MAX       8
 #define SENT_MAX        32
+#define STATS_EVERY_US  1000000     /* netsave: a window sample per live peer every second (netc_stats) */
+#define STATS_SAMPLES   (NET_STATS_WINDOW_S + 1)
 
 typedef char check_unrel[NET_MAX_UNREL == DGRAM - HDR ? 1 : -1];
 
@@ -102,6 +104,8 @@ typedef struct QEv { struct QEv *next; NetEvent ev; } QEv;
 typedef struct { uint64_t sentAt; uint16_t len; uint8_t acked, sends; uint8_t pkt[DGRAM]; } SndSlot;
 typedef struct { uint8_t have, flags; uint16_t len; uint32_t total; uint8_t data[FRAG]; } RcvSlot;
 typedef struct { uint64_t due; SOCKADDR_IN to; int len; uint8_t pkt[DGRAM]; } SimPkt;
+/* netsave: the cumulative counters at one moment; netc_stats subtracts the oldest kept one */
+typedef struct { uint64_t at, sent, recv, pings, pongs, frags, resends; } StatSample;
 
 typedef struct {
     int state;
@@ -125,6 +129,12 @@ typedef struct {
     uint32_t asmLen, asmOff;
     NetStats st;
     int link;                          /* NET_LINK_* */
+    /* netsave: link statistics (netc_stats); zeroed by peer_reset with everything above snd */
+    uint64_t upAt, lastData;           /* the link came up; the last REL / UNREL datagram (0 none) */
+    int64_t lastPongRtt, pongRttSum;   /* us */
+    uint32_t pongN;
+    StatSample win[STATS_SAMPLES];     /* ring, one a second */
+    int winHead, winCount;
     SndSlot snd[WIN];
     RcvSlot rcv[WIN];
 } Peer;
@@ -358,7 +368,7 @@ static void peer_reset(Peer *p, const SOCKADDR_IN *a, uint32_t token, uint64_t n
     for (i = 0; i < WIN; i++) p->rcv[i].have = 0;
     p->addr = *a;
     p->token = token;
-    p->lastHeard = p->lastPing = now;
+    p->lastHeard = p->lastPing = p->upAt = now;
     p->srtt = 100000;
     p->rttvar = 50000;
     p->rto = RTO_INIT;
@@ -389,6 +399,7 @@ static void migrate(NetCtx *c, Peer *p, const SOCKADDR_IN *from)
     LOG(c, "net: peer %d now sends from %s (was %s); the link moves there", (int)(p - c->peer),
         is_fake(from) ? "the relay" : addr_str(from, as, sizeof as), is_fake(&p->addr) ? "the relay" : addr_str(&p->addr, bs, sizeof bs));
     p->addr = *from;
+    p->st.moves++;     /* netsave: shown in the F9 panel's link statistics */
     p->link = is_fake(from) ? NET_LINK_RELAYED : p->link == NET_LINK_RELAYED ? NET_LINK_DIRECT : p->link;
     if (!c->host) c->viaRelay = is_fake(from);
     p->lastPing = 0;   /* a ping goes out to the new address at once */
@@ -457,6 +468,7 @@ static void fill_window(NetCtx *c, Peer *p, uint64_t now)
             free(m);
         }
         send_slot(c, p, s, now);
+        p->st.relFrags++;
         p->sndNext++;
     }
 }
@@ -1008,7 +1020,7 @@ static void recv_all(NetCtx *c, uint64_t now)
                 if (h->type == T_ACCEPT) {
                     p->state = P_LIVE;
                     p->link = c->viaRelay ? NET_LINK_RELAYED : c->punchSeen ? NET_LINK_PUNCHED : NET_LINK_DIRECT;
-                    p->lastHeard = p->lastPing = now;
+                    p->lastHeard = p->lastPing = p->upAt = now;
                     c->me = h->arg;
                     c->connResult = NET_OK;
                     push_ev(c, NET_EV_CONNECT, 0, 0, 0, dup_bytes(b + HDR, rl), rl);
@@ -1021,21 +1033,30 @@ static void recv_all(NetCtx *c, uint64_t now)
             }
         }
         id = (int)(p - c->peer);
+        /* netsave: a silence of NET_QUIET_DROP_MS that ended is a survived drop (link statistics) */
+        if (p->state == P_LIVE && now - p->lastHeard >= (uint64_t)NET_QUIET_DROP_MS * 1000) p->st.drops++;
         p->lastHeard = now;
         p->st.pktsRecv++;
         p->st.bytesRecv += n;
         switch (h->type) {
         case T_UNREL:
             if (n > HDR) push_ev(c, NET_EV_MSG, id, 0, 0, dup_bytes(b + HDR, n - HDR), n - HDR);
+            p->lastData = now;
             break;
-        case T_REL:  recv_rel(c, p, b + HDR, n - HDR); break;
+        case T_REL:  recv_rel(c, p, b + HDR, n - HDR); p->lastData = now; break;
         case T_ACK:  on_ack(p, b + HDR, n - HDR, now); break;
         case T_PING: if (n >= HDR + 8) send_pkt(c, p, T_PONG, 0, b + HDR, 8); break;
         case T_PONG:
             if (n >= HDR + 8) {
                 uint64_t t;
                 memcpy(&t, b + HDR, 8);
-                if (t <= now) rtt_sample(p, (int64_t)(now - t));
+                if (t <= now) {
+                    rtt_sample(p, (int64_t)(now - t));
+                    p->lastPongRtt = (int64_t)(now - t);   /* netsave: the ping times shown in the F9 panel */
+                    p->pongRttSum += p->lastPongRtt;
+                    p->pongN++;
+                    p->st.pongsRecv++;
+                }
             }
             break;
         case T_BYE:
@@ -1044,6 +1065,23 @@ static void recv_all(NetCtx *c, uint64_t now)
             break;
         }
     }
+}
+
+/* netsave: a window sample of the cumulative counters once a second (netc_stats). */
+static void stats_sample(Peer *p, uint64_t now)
+{
+    StatSample *s;
+    if (p->winCount && now - p->win[(p->winHead + STATS_SAMPLES - 1) % STATS_SAMPLES].at < STATS_EVERY_US) return;
+    s = &p->win[p->winHead];
+    s->at = now;
+    s->sent = p->st.bytesSent;
+    s->recv = p->st.bytesRecv;
+    s->pings = p->st.pingsSent;
+    s->pongs = p->st.pongsRecv;
+    s->frags = p->st.relFrags;
+    s->resends = p->st.resends;
+    p->winHead = (p->winHead + 1) % STATS_SAMPLES;
+    if (p->winCount < STATS_SAMPLES) p->winCount++;
 }
 
 /* One pass over a peer. Returns 1 while reliable data is queued or in flight. */
@@ -1066,7 +1104,9 @@ static int service(NetCtx *c, Peer *p, int id, uint64_t now)
     if (now - p->lastPing >= PING_US) {
         send_pkt(c, p, T_PING, 0, &now, 8);
         p->lastPing = now;
+        p->st.pingsSent++;
     }
+    stats_sample(p, now);
     while (p->uHead) {
         Msg *m = p->uHead;
         p->uHead = m->next;
@@ -1469,11 +1509,29 @@ int netc_stats(NetCtx *c, int peer, NetStats *out)
     p = &c->peer[peer];
     EnterCriticalSection(&c->cs);
     if ((live = p->state == P_LIVE) != 0) {
+        uint64_t now = now_us();
         *out = p->st;
         out->rttMs = (int)(p->srtt / 1000);
         out->cwnd = (int)p->cwnd;
         out->inFlight = (int)(p->sndNext - p->sndUna);
         out->queuedBytes = p->rQueued;
+        /* netsave: link statistics (DESIGN.md section 4, Link statistics) */
+        out->lastRttMs = p->pongN ? (int)(p->lastPongRtt / 1000) : -1;
+        out->avgRttMs = p->pongN ? (int)(p->pongRttSum / p->pongN / 1000) : -1;
+        out->rttVarMs = (int)(p->rttvar / 1000);
+        out->quietMs = (int)((now - p->lastHeard) / 1000);
+        out->dataQuietMs = p->lastData ? (int)((now - p->lastData) / 1000) : -1;
+        out->upMs = (int)((now - p->upAt) / 1000);
+        if (p->winCount) {   /* the oldest kept sample up to now */
+            const StatSample *s = &p->win[p->winCount < STATS_SAMPLES ? 0 : p->winHead];
+            out->winMs = (int)((now - s->at) / 1000);
+            out->winSent = p->st.bytesSent - s->sent;
+            out->winRecv = p->st.bytesRecv - s->recv;
+            out->winPings = p->st.pingsSent - s->pings;
+            out->winPongs = p->st.pongsRecv - s->pongs;
+            out->winFrags = p->st.relFrags - s->frags;
+            out->winResends = p->st.resends - s->resends;
+        }
     }
     LeaveCriticalSection(&c->cs);
     return live;

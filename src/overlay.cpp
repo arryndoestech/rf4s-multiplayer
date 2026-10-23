@@ -63,6 +63,9 @@ int  mp_scripts_line(char *buf, int n);           /* guest: whose scripts are ru
 int  mp_files_line(char *buf, int n);             /* guest: whose shared files are in use */
 int  apsession_status(char *buf, int n);          /* the Archipelago session's patches (apsession.c) */
 void natpanel_draw(void);                         /* join code, reply code, link kinds (natpanel.cpp) */
+void netstats_draw(void);                         /* netsave: per-peer connection quality (netsave_panel.cpp) */
+void savenag_line_draw(void);                     /* netsave: host: "Last saved: ..." (netsave_panel.cpp) */
+void savenag_draw(void);                          /* netsave: host: the save reminder setting (netsave_panel.cpp) */
 int  mp_reconnect_available(void);                /* 1 guest of a host's world: Reconnect; 2 the boot join failed: Join */
 int  mp_resync_available(void);                   /* guest synced in the world: the Resync button */
 void mp_reconnect_now(void);
@@ -606,6 +609,8 @@ static void draw_panel(void)
     if (mp_files_line(line, sizeof line)) ImGui::TextDisabled("%s", line);
     if (apsession_status(line, sizeof line)) ImGui::TextDisabled("%s", line);
     for (i = 0; i < 4; i++) if (mp_player_row(i, line, sizeof line)) { overlay_note_text(line); ImGui::BulletText("%s", line); }
+    savenag_line_draw();   /* netsave: host: when this world was last saved */
+    netstats_draw();       /* netsave: connection quality per link */
     if (events_busy_text(line, sizeof line)) ImGui::TextDisabled("%s", line);
     if (ImGui::Button("Session stats")) { s_stats = 1; s_statsOnly = 0; }   /* stats.c: the table beside the panel */
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Monsters defeated, items shipped, fish caught... for every player of this session (or the last one).");
@@ -669,6 +674,7 @@ static void draw_panel(void)
             v = options_get(i) != 0;
             if (ImGui::Checkbox(options_label(i), &v)) options_set(i, v);
         }
+        savenag_draw();   /* netsave: host: the save reminder */
         ImGui::EndTabItem();
     }
     if (ImGui::BeginTabItem("Emotes")) {

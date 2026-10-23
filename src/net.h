@@ -35,7 +35,20 @@ typedef struct {
     uint64_t bytesSent, bytesRecv, pktsSent, pktsRecv, resends;
     int rttMs, cwnd, inFlight;     /* inFlight = reliable fragments sent and not yet acked */
     uint64_t queuedBytes;          /* reliable bytes queued and not yet sent */
+    /* netsave: link quality for the F9 panel (DESIGN.md section 4, Link statistics; netstats_logic.h) */
+    uint64_t relFrags;             /* reliable fragments sent the first time (resends: above) */
+    uint64_t pingsSent, pongsRecv; /* round trips asked (a PING every 250 ms) and answered */
+    int lastRttMs, avgRttMs;       /* ping round trips: the last one, the mean of all on this link (-1 none yet) */
+    int rttVarMs;                  /* RFC 6298 RTT variation (jitter) */
+    int quietMs, dataQuietMs;      /* since the last datagram / the last message (REL or UNREL), -1 none yet */
+    int upMs;                      /* since the link came up */
+    uint32_t drops, moves;         /* silences of NET_QUIET_DROP_MS or more that ended; address moves (Short drops) */
+    /* the last NET_STATS_WINDOW_S seconds (fewer just after the link came up): winMs long */
+    int winMs;
+    uint64_t winSent, winRecv, winPings, winPongs, winFrags, winResends;
 } NetStats;
+#define NET_QUIET_DROP_MS  3000    /* a silence this long counts as a drop (mp.c link_watch: LINK_QUIET_MS) */
+#define NET_STATS_WINDOW_S 10
 
 typedef void (*net_log_fn)(const char *fmt, ...);
 /* Host side: decide on a guest's CONNECT. reply has room for NET_MAX_BLOB bytes; *replyLen is 0 on

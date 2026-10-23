@@ -287,6 +287,26 @@ int main(void)
         printf("    rtt host->1 = %d ms\n", netc_rtt_ms(h, 1));
     }
 
+    printf("7b. link statistics (netsave): pings, pongs, round trips, the window\n");
+    {
+        NetStats st;
+        netc_set_sim(h, 20, 50, 0);                      /* 100 ms round trip, ~36 % of round trips lost */
+        netc_set_sim(g[0], 20, 50, 0);
+        Sleep(4000);
+        CHECK(netc_stats(h, 1, &st));
+        printf("    pings %llu pongs %llu (window %d ms: %llu / %llu), rtt last %d avg %d, quiet %d ms, up %d ms\n",
+               (unsigned long long)st.pingsSent, (unsigned long long)st.pongsRecv, st.winMs,
+               (unsigned long long)st.winPings, (unsigned long long)st.winPongs, st.lastRttMs, st.avgRttMs, st.quietMs, st.upMs);
+        CHECK(st.winMs >= 3000 && st.winMs <= (NET_STATS_WINDOW_S + 1) * 1000);
+        CHECK(st.winPings >= 10 && st.winPongs < st.winPings && st.winPongs > 0);
+        CHECK(st.lastRttMs >= 90 && st.avgRttMs > 0);
+        CHECK(st.quietMs >= 0 && st.upMs > 4000 && st.pingsSent >= st.winPings);
+        CHECK(!netc_stats(h, 3, &st) && st.winPings == 0);   /* no such peer: zeroed */
+        netc_set_sim(h, 0, 0, 0);
+        netc_set_sim(g[0], 0, 0, 0);
+        Sleep(300);
+    }
+
     printf("8. frozen game thread keeps the link; silent peer times out\n");
     netc_set_timeout(h, 1000);
     netc_set_timeout(g[0], 1000);

@@ -27,6 +27,7 @@
 #include "sleep.h"
 #include "proto.h"
 #include "options.h"
+#include "savenag.h"   /* netsave: the host's save reminder */
 #include "overlay.h"
 #include "pvp.h"
 #include "locks.h"
@@ -1195,6 +1196,7 @@ static void __fastcall save_init_hook(void *task, uint64_t region)
     charmodel_postsave();
     if (n < 0) return;
     if (cfg.mode == MODE_GUEST) return;   /* a guest that never joined: its own save, no sidecar */
+    if (cfg.mode == MODE_HOST) savenag_saved();   /* netsave: the save reminder counts from today */
     s_curSlotFile = n;
     sidecar_path(path, sizeof path, n);
     for (i = 0; i < KNOWN_MAX; i++)
@@ -2682,6 +2684,7 @@ static void session_frame(void)
     guest_quickjoin_tick();
     GUARDED("world", world_tick());
     if (cfg.mode == MODE_HOST) host_morning();
+    if (cfg.mode == MODE_HOST) GUARDED("savenag", savenag_frame(s_netUp && ready));   /* netsave: save reminder */
     if (ready != wasReady) {
         wasReady = ready;
         if (!ready) {   /* back at the title (or reloading) */
@@ -3755,6 +3758,7 @@ void mp_init(void)
         sessrep_init(s_dir, role);     /* session summaries in rf4mp\logs (sessrep.c, DESIGN.md section 16b) */
         fixes_apply(path);
         options_load(path, cfg.mode == MODE_GUEST);
+        savenag_init(path);   /* netsave: the host's save reminder setting ([options] save_reminder*) */
         hud_init(path, cfg.mode == MODE_GUEST);
         if (cfg.mode == MODE_GUEST) hud_apply_local_name(hud_local_name());
     }
