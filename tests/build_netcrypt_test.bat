@@ -4,6 +4,6 @@ rem Run from Bash as: cmd //c "C:\abs\path\tests\build_netcrypt_test.bat"   (-v 
 cd /d "%~dp0"
 call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 if not exist ..\build\netcrypt_test mkdir ..\build\netcrypt_test
-cl /nologo /W4 /O2 /MT netcrypt_test.c ..\src\net.c ..\src\netcrypt.c /Fo..\build\netcrypt_test\ /Fe:..\build\netcrypt_test.exe /link /NOLOGO ws2_32.lib || (echo BUILD FAILED & exit /b 1)
+cl /nologo /W4 /O2 /MT /DRELAY_NO_MAIN netcrypt_test.c ..\src\net.c ..\src\netcrypt.c ..\relay\rf4mp_relay.c /Fo..\build\netcrypt_test\ /Fe:..\build\netcrypt_test.exe /link /NOLOGO ws2_32.lib || (echo BUILD FAILED & exit /b 1)
 ..\build\netcrypt_test.exe %1 || (echo TESTS FAILED & exit /b 1)
 echo TESTS PASSED

@@ -18,6 +18,9 @@
 #include "../third_party/monocypher/monocypher.h"   /* the known answers call it directly (compiled in netcrypt.c) */
 
 #define PORT 47831
+#define RELAY_PORT 47833
+
+int relay_serve(unsigned short port, volatile long *stop, void (*log)(const char *fmt, ...));   /* relay/rf4mp_relay.c */
 
 static int fails;
 #define CHECK(x) do { if (!(x)) { printf("FAIL line %d: %s\n", __LINE__, #x); fails++; } } while (0)
@@ -568,7 +571,7 @@ static void part_net(void)
         int i, bits = 0, k = 0, o = 0;
         raw[0] = 0x11;
         memcpy(raw + 1, &jc.ip, 4);
-        raw[5] = (uint8_t)(PORT >> 8); raw[6] = (uint8_t)PORT;
+        raw[5] = (uint8_t)(PORT >> 8); raw[6] = (uint8_t)(PORT & 0xFF);
         raw[7] = 1; raw[8] = raw[9] = raw[10] = 0;
         raw[11] = (uint8_t)natp_fnv(raw, 11);
         for (i = 0; i < 12 || bits > 0; ) {                        /* version 1 text, as natproto.h wrote it */
@@ -643,6 +646,52 @@ static void part_net(void)
     rm_files(A); rm_files(B); rm_files(C);
 }
 
+/* the relay forwards sealed datagrams it cannot read; the join code (made from what the relay saw) carries
+ * the host's fingerprint */
+static volatile long s_relayStop;
+static DWORD WINAPI relay_thread(LPVOID unused) { (void)unused; return (DWORD)relay_serve(RELAY_PORT, &s_relayStop, NULL); }
+
+static void part_relay(void)
+{
+    NetCtx *h = netc_create(tlog), *g = netc_create(tlog);
+    char code[NET_JOINCODE_LEN], rhp[32], A[MAX_PATH];
+    uint8_t fp[NC_FP_BYTES];
+    NetEvent ev;
+    JoinCode jc;
+    HANDLE rt = CreateThread(NULL, 0, relay_thread, NULL, 0, NULL);
+    DWORD t0;
+    int r;
+    printf("6. through the relay, joined by a code\n");
+    dir_of(A, "hostA");
+    rm_files(A);
+    netc_set_key_dir(h, A);
+    snprintf(rhp, sizeof rhp, "127.0.0.1:%d", RELAY_PORT);
+    netc_set_nat(h, "", rhp);
+    netc_set_nat(g, "", rhp);
+    netc_set_nat_sim(h, NATSIM_RELAY_ONLY);                       /* nothing direct reaches the host */
+    CHECK(netc_host(h, PORT, test_accept));
+    t0 = GetTickCount();
+    while (!netc_join_code(h, code, sizeof code) && GetTickCount() - t0 < 5000) Sleep(10);
+    printf("    join code %s\n", code);
+    CHECK(host_fp(A, fp) && jc_decode(code, &jc) && jc.ver == 2 && !memcmp(jc.fp, fp, NC_FP_BYTES));
+    t0 = GetTickCount();
+    r = connect_to(g, code, "GOOD r", 15000);
+    printf("    connected after %lu ms\n", (unsigned long)(GetTickCount() - t0));
+    CHECK(r == NET_OK && netc_link(g, 0) == NET_LINK_RELAYED);
+    CHECK(wait_ev(h, &ev, 2000) && ev.type == NET_EV_CONNECT);
+    if (ev.type == NET_EV_CONNECT) net_free(ev.data);
+    CHECK(netc_link(h, 1) == NET_LINK_RELAYED);
+    CHECK(netc_send(g, 0, 1, "via relay", 9) == 1 && wait_msg(h, "via relay", 1, 3000));
+    CHECK(netc_send(h, 1, 1, "and back", 8) == 1 && wait_msg(g, "and back", 1, 3000));
+    netc_stop(g);
+    CHECK(wait_ev(h, &ev, 3000) && ev.type == NET_EV_DISCONNECT && ev.code == NET_BYE_REMOTE);   /* a sealed BYE, relayed */
+    netc_destroy(g);
+    netc_destroy(h);
+    s_relayStop = 1;
+    WaitForSingleObject(rt, 3000);
+    rm_files(A);
+}
+
 int main(int argc, char **argv)
 {
     WSADATA w;
@@ -653,6 +702,7 @@ int main(int argc, char **argv)
     part_codes();
     part_cost();
     part_net();
+    part_relay();
     printf(fails ? "%d CHECKS FAILED\n" : "all checks passed\n", fails);
     return fails ? 1 : 0;
 }

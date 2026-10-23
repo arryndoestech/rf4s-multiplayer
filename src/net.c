@@ -122,7 +122,7 @@
 #define PEND_US         30000000    /* a pending handshake lives 30 s */
 #define HS_PER_S        32          /* host: new handshakes per second (each ~0.3 ms of crypto) */
 #define SIGNED_PER_S    8           /* host: signed answers (SBYE, HSFAIL, old-guest REJECTs) per second */
-#define AUTH_TRIES      16          /* guest: AUTHs (4 s) without an answer -> start again with a new HELLO */
+#define AUTH_TRIES      24          /* guest: AUTHs (6 s) without an answer -> start again with a new HELLO */
 #define PROBE_FIRST_US  500000      /* guest: the first empty proto-1 CONNECT (an old host answers it) */
 #define PROBE_MAX       5
 #define PWF_MAX         32          /* host: addresses with wrong passwords */
@@ -1346,8 +1346,11 @@ static void on_auth(NetCtx *c, const SOCKADDR_IN *from, const uint8_t *b, int n,
     int id, rlen = 0, ok, len;
     if ((p = find_token(c, h->token)) != NULL) {  /* our ACCEPT was lost: the guest resends its AUTH */
         if (nc_open(&p->nk, b, HDR, b + HDR, n - HDR, blob, &ctr) >= 0 && ctr == 0) {
-            if (!same_addr(&p->addr, from)) migrate(c, p, from);
-            send_pkt(c, p, T_ACCEPT, (int)(p - c->peer), p->blob, p->blobLen);
+            /* to where the AUTH came from (the guest may have gone to the relay meanwhile), without moving the
+             * link: an AUTH is the same datagram every time, so anyone who saw it could send it again */
+            put_hdr(pkt, T_ACCEPT, (int)(p - c->peer), h->token);
+            memcpy(pkt + HDR, p->blob, (size_t)p->blobLen);
+            send_sealed(c, from, &p->nk, pkt, HDR + p->blobLen);
         }
         return;
     }
@@ -2243,7 +2246,9 @@ static int make_code(NetCtx *c, int kind, char *buf, int n)
     int ok = 0;
     if (n > 0) buf[0] = 0;
     EnterCriticalSection(&c->cs);
-    if (c->running && c->natOn && (kind == JC_HOST ? c->host : c->joinByCode) && (ep = code_ep(c)) != NULL) {
+    memset(&jc, 0, sizeof jc);
+    if (c->running && c->natOn && (kind == JC_HOST ? c->host && c->id : c->joinByCode) && (ep = code_ep(c)) != NULL) {
+        if (kind == JC_HOST) nc_fingerprint(c->id->pk, jc.fp);   /* netcrypt: a guest takes no other host key */
         jc.kind = kind;
         jc.ip = ep->sin_addr.s_addr;
         jc.port = ntohs(ep->sin_port);
