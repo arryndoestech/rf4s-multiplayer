@@ -416,6 +416,7 @@ static int        s_unknown;              /* entries of the host's session the a
 static char       s_unknownWhat[96];      /* the first of them, for the prompt and the log */
 static ULONGLONG  s_askSince;             /* the prompt is up since (0 = not asking) */
 static int        s_reapply;              /* the answer came: apply again on the game thread */
+static int        s_trustAll;             /* [mp] ap_trust_host / RF4MP_AP_TRUST (launcher, Advanced): no allowlist, no prompt */
 
 /* the session to apply: the host's file plus the item patches of s_bMask, filtered by the allowlist
  * (NULL when out of memory: nothing is applied, never the unfiltered file) */
@@ -429,8 +430,11 @@ static const ApSession *with_builtins(const ApSession *s)
     for (i = 0; i < AP_BUILTINS; i++)
         if (s_bMask & (1u << i))
             s_bAdded += ap_add_patch(s_merged, k_apBuiltins[i].name, k_apBuiltins[i].rva, k_apBuiltins[i].bytes, k_apBuiltins[i].len);
-    s_unknown = ap_filter(s_merged, s_consent > 0, s_unknownWhat, sizeof s_unknownWhat);
-    if (s_unknown && !s_consent && !s_askSince) {
+    s_unknown = ap_filter(s_merged, s_consent > 0 || s_trustAll, s_unknownWhat, sizeof s_unknownWhat);
+    if (s_unknown && s_trustAll) {
+        static int told;
+        if (!told++) mp_log("Archipelago: %d entr%s this mod does not know applied without asking (ap_trust_host is on)", s_unknown, s_unknown == 1 ? "y" : "ies");
+    } else if (s_unknown && !s_consent && !s_askSince) {
         s_askSince = GetTickCount64();
         mp_log("Archipelago: the host's session has %d entr%s this mod does not know (first: %s); not applied unless the player allows it",
                s_unknown, s_unknown == 1 ? "y" : "ies", s_unknownWhat);
@@ -605,6 +609,13 @@ void apsession_init(const char *gameDir, int host, int guest)
 {
     s_host = host; s_guest = guest;
     snprintf(s_path, sizeof s_path, "%s%s", gameDir, AP_PATH_TAIL);
+    if (guest) {   /* the launcher's "Trust the host's Archipelago patches": an empty variable counts as unset (as mp.c cfg_str) */
+        char ini[MAX_PATH], v[8];
+        DWORD n = GetEnvironmentVariableA("RF4MP_AP_TRUST", v, sizeof v);
+        snprintf(ini, sizeof ini, "%s\\rf4mp.ini", gameDir);
+        s_trustAll = n > 0 && n < sizeof v ? atoi(v) != 0 : GetPrivateProfileIntA("mp", "ap_trust_host", 0, ini) != 0;
+        if (s_trustAll) mp_log("Archipelago: ap_trust_host is on: the host's patches are applied without the allowlist");
+    }
     GetModuleFileNameA(NULL, s_exe, sizeof s_exe);
     if (guest) {
         int ok = hook_call(SITE_BundlePatchOpen_Ctor, RVA_MFBundle_Open, (void *)bundle_open_hook);

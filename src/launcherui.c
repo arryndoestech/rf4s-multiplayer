@@ -47,7 +47,7 @@ typedef struct {
     LcSettings saved;           /* as read from the ini when the window opened */
     LcSettings chosen;          /* filled by Start */
     int slotShown;              /* the extra-game choice the name / host fields were last adjusted for */
-    int mode, gender, slot, upnp, ignorever;   /* the owner-drawn controls' state */
+    int mode, gender, slot, upnp, ignorever, aptrust;   /* the owner-drawn controls' state */
     int fixLimit, fixTitle;                    /* rf4mp.ini [fixes] frame_limiter / return_to_title_fix (shown in solo) */
     int advanced, advancedAtOpen;
     HWND wnd, hot;              /* hot: the owner-drawn control under the mouse */
@@ -297,6 +297,7 @@ static void gather(Ui *u, LcSettings *s)
     s->port = lc_parse_port(num);
     s->upnp = u->upnp;
     s->ignorever = u->ignorever;
+    s->aptrust = u->aptrust;
     s->gender = u->gender;
     s->slot = s->mode == LC_JOIN ? u->slot : 1;
 }
@@ -436,6 +437,8 @@ static void layout(Ui *u)
             if (f & (LCF_PORT | LCF_UPNP)) iy += lblH + lblGap + boxH + S(12);
             place(u, IDC_IGNOREVER, ix, iy, iw, boxH, f & LCF_IGNOREVER);
             if (f & LCF_IGNOREVER) iy += boxH + S(12);
+            place(u, IDC_APTRUST, ix, iy, iw, boxH, f & LCF_APTRUST);
+            if (f & LCF_APTRUST) iy += boxH + S(12);
             place(u, IDC_SLOTLBL, ix, iy, iw, lblH, f & LCF_SLOT);
             for (i = 0; i < 3; i++) {
                 int chipW = (iw - 2 * S(6)) / 3;
@@ -447,7 +450,7 @@ static void layout(Ui *u)
         } else y += S(4);
     }
     if (!u->panelOn) {
-        static const int under[] = { IDC_RELAYLBL, IDC_PASSLBL, IDC_PORTLBL, IDC_UPNP, IDC_IGNOREVER, IDC_SLOTLBL, IDC_SLOT1, IDC_SLOT1 + 1, IDC_SLOT1 + 2 };
+        static const int under[] = { IDC_RELAYLBL, IDC_PASSLBL, IDC_PORTLBL, IDC_UPNP, IDC_IGNOREVER, IDC_APTRUST, IDC_SLOTLBL, IDC_SLOT1, IDC_SLOT1 + 1, IDC_SLOT1 + 2 };
         for (i = 0; i < (int)(sizeof under / sizeof *under); i++) ShowWindow(item(u, under[i]), SW_HIDE);
         ShowWindow(item(u, IDC_RELAY), SW_HIDE); ShowWindow(item(u, IDC_PORT), SW_HIDE); ShowWindow(item(u, IDC_PASS), SW_HIDE);
         SetRectEmpty(&u->boxRelay); SetRectEmpty(&u->boxPort); SetRectEmpty(&u->boxPass); SetRectEmpty(&u->panel);
@@ -644,7 +647,7 @@ static void draw_focus(DRAWITEMSTRUCT *di, HDC dc, const RECT *r, int inset)
 
 static int in_panel(int id)
 {
-    return id == IDC_RELAYLBL || id == IDC_PASSLBL || id == IDC_PORTLBL || id == IDC_UPNP || id == IDC_IGNOREVER || id == IDC_SLOTLBL || (id >= IDC_SLOT1 && id < IDC_SLOT1 + 3);
+    return id == IDC_RELAYLBL || id == IDC_PASSLBL || id == IDC_PORTLBL || id == IDC_UPNP || id == IDC_IGNOREVER || id == IDC_APTRUST || id == IDC_SLOTLBL || (id >= IDC_SLOT1 && id < IDC_SLOT1 + 3);
 }
 
 static void draw_item(Ui *u, DRAWITEMSTRUCT *di)
@@ -700,9 +703,10 @@ static void draw_item(Ui *u, DRAWITEMSTRUCT *di)
         draw_text(dc, sel ? u->fBold : u->fBody, sel ? u->c.onAccent : u->c.text, text, &t,
                   DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | accel);
         draw_focus(di, dc, &r, S(3));
-    } else if (id == IDC_UPNP || id == IDC_IGNOREVER || id == IDC_FIXLIMIT || id == IDC_FIXTITLE) {   /* a check box */
+    } else if (id == IDC_UPNP || id == IDC_IGNOREVER || id == IDC_APTRUST || id == IDC_FIXLIMIT || id == IDC_FIXTITLE) {   /* a check box */
         int b = S(18), by = (h - b) / 2;
-        int on = id == IDC_UPNP ? u->upnp : id == IDC_IGNOREVER ? u->ignorever : id == IDC_FIXLIMIT ? u->fixLimit : u->fixTitle;
+        int on = id == IDC_UPNP ? u->upnp : id == IDC_IGNOREVER ? u->ignorever : id == IDC_APTRUST ? u->aptrust
+               : id == IDC_FIXLIMIT ? u->fixLimit : u->fixTitle;
         RECT box;
         SetRect(&box, S(2), by, S(2) + b, by + b);
         round_rect(dc, &box, on ? u->c.accent : u->c.field, on ? u->c.accent : hot ? u->c.borderHot : u->c.border, 1, S(4));
@@ -849,6 +853,7 @@ static void create_children(Ui *u)
     edit(u, IDC_PORT, 5, L"47774", ES_NUMBER);
     owner_button(u, L"Open the port on the router (&UPnP)", IDC_UPNP, WS_GROUP | WS_TABSTOP);
     owner_button(u, L"Allow a different mod &version (may cause problems)", IDC_IGNOREVER, WS_GROUP | WS_TABSTOP);
+    owner_button(u, L"Trust the host's Archipelago patches (skips the safety check)", IDC_APTRUST, WS_GROUP | WS_TABSTOP);
     label(u, L"&Extra game on this PC", IDC_SLOTLBL);
     owner_button(u, L"No (this PC's player)", IDC_SLOT1, WS_GROUP);
     owner_button(u, L"Guest 2", IDC_SLOT1 + 1, 0);
@@ -871,6 +876,7 @@ static void create_children(Ui *u)
     u->slot = s->slot;
     u->upnp = s->upnp;
     u->ignorever = s->ignorever;
+    u->aptrust = s->aptrust;
     u->fixLimit = GetPrivateProfileIntW(L"fixes", L"frame_limiter", 1, u->ini) != 0;        /* fixes.c's defaults */
     u->fixTitle = GetPrivateProfileIntW(L"fixes", L"return_to_title_fix", 1, u->ini) != 0;
     u->slotShown = s->slot;
@@ -1023,11 +1029,12 @@ static void command(Ui *u, int id, int code)
         if (code == EN_CHANGE && (id == IDC_PORT || id == IDC_RELAY || id == IDC_PASS)) InvalidateRect(item(u, IDC_ADVANCED), NULL, FALSE);
         return;
     }
-    if (code != BN_CLICKED && !(code == BN_DOUBLECLICKED && (id == IDC_UPNP || id == IDC_IGNOREVER || id == IDC_FIXLIMIT
+    if (code != BN_CLICKED && !(code == BN_DOUBLECLICKED && (id == IDC_UPNP || id == IDC_IGNOREVER || id == IDC_APTRUST || id == IDC_FIXLIMIT
                                                           || id == IDC_FIXTITLE || id == IDC_ADVANCED))) return;
     switch (id) {
     case IDC_UPNP:     u->upnp = !u->upnp; InvalidateRect(item(u, IDC_UPNP), NULL, FALSE); break;
     case IDC_IGNOREVER: u->ignorever = !u->ignorever; InvalidateRect(item(u, IDC_IGNOREVER), NULL, FALSE); InvalidateRect(item(u, IDC_ADVANCED), NULL, FALSE); break;
+    case IDC_APTRUST:  u->aptrust = !u->aptrust; InvalidateRect(item(u, IDC_APTRUST), NULL, FALSE); InvalidateRect(item(u, IDC_ADVANCED), NULL, FALSE); break;
     case IDC_FIXLIMIT: u->fixLimit = !u->fixLimit; InvalidateRect(item(u, IDC_FIXLIMIT), NULL, FALSE); break;
     case IDC_FIXTITLE: u->fixTitle = !u->fixTitle; InvalidateRect(item(u, IDC_FIXTITLE), NULL, FALSE); break;
     case IDC_ADVANCED: u->advanced = !u->advanced; layout(u); break;

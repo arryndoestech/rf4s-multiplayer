@@ -237,6 +237,7 @@ static unsigned field_of(const wchar_t *key)
     if (lc_ieq(key, L"upnp")) return LCF_UPNP;
     if (lc_ieq(key, L"guest_slot")) return 0;   /* only cleared now: a second guest game picks its number itself */
     if (lc_ieq(key, L"ignore_version")) return LCF_IGNOREVER;
+    if (lc_ieq(key, L"ap_trust_host")) return LCF_APTRUST;
     if (lc_ieq(key, L"password")) return LCF_PASSWORD;
     return 0x8000;   /* a key no field stands for */
 }
@@ -262,7 +263,7 @@ static void test_fields(void)
     CHECK(lc_fields(LC_SOLO, 0) == 0 && lc_fields(LC_SOLO, 1) == 0);
     /* host: the name; port, UPnP and relay only under an open Advanced; never the join fields */
     CHECK(lc_fields(LC_HOST, 0) == (LCF_NAME | LCF_ADVANCED));
-    CHECK(lc_fields(LC_HOST, 1) == (LCF_NAME | LCF_ADVANCED | LCF_PORT | LCF_UPNP | LCF_RELAY | LCF_IGNOREVER | LCF_PASSWORD));
+    CHECK(lc_fields(LC_HOST, 1) == (LCF_NAME | LCF_ADVANCED | LCF_PORT | LCF_UPNP | LCF_RELAY | LCF_IGNOREVER | LCF_PASSWORD | LCF_APTRUST));
     CHECK(!(lc_fields(LC_HOST, 1) & (LCF_HOST | LCF_GENDER | LCF_SLOT)));
     /* join: address, name, character; relay, port and the extra game under Advanced; never UPnP */
     CHECK(lc_fields(LC_JOIN, 0) == (LCF_HOST | LCF_NAME | LCF_GENDER | LCF_ADVANCED));

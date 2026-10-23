@@ -35,6 +35,7 @@ typedef struct {
     int port;                   /* host and join, 1..65535 */
     int upnp;                   /* host */
     int ignorever;              /* host and join: let a different mod build connect (ignore_version) */
+    int aptrust;                /* join: apply the host's Archipelago patches without the allowlist (ap_trust_host) */
     int slot;                   /* join: 1 = this PC's player, 2 / 3 = an extra guest game on this PC */
     wchar_t password[LC_PASS_CH]; /* host and join: the session password (joinapprove; empty = none) */
 } LcSettings;
@@ -126,6 +127,7 @@ static __inline void lc_load(LcSettings *s, LcGetFn get, void *ctx)
     if (!s->port) s->port = LC_DEFAULT_PORT;
     get(ctx, L"upnp", L"1", v, 256);     lc_trim(v); s->upnp = _wtoi(v) != 0;
     get(ctx, L"ignore_version", L"0", v, 256); lc_trim(v); s->ignorever = _wtoi(v) != 0;
+    get(ctx, L"ap_trust_host", L"0", v, 256); lc_trim(v); s->aptrust = _wtoi(v) != 0;
     get(ctx, L"guest_slot", L"1", v, 256); s->slot = _wtoi(v);
     if (s->slot != 2 && s->slot != 3) s->slot = 1;
     get(ctx, L"password", L"", v, 256);  lc_copy(s->password, LC_PASS_CH, v);   /* as typed: not trimmed */
@@ -186,7 +188,7 @@ static __inline void lc_clear_env(LcPlan *p)
 {
     static const wchar_t *const envKeys[] = { L"RF4MP_MODE", L"RF4MP_HOST", L"RF4MP_RELAY", L"RF4MP_NAME", L"RF4MP_GENDER",
                                               L"RF4MP_PORT", L"RF4MP_UPNP", L"RF4MP_GUEST_SLOT", L"RF4MP_IGNORE_VERSION",
-                                              L"RF4MP_PASSWORD" };
+                                              L"RF4MP_PASSWORD", L"RF4MP_AP_TRUST" };
     int i;
     for (i = 0; i < (int)(sizeof envKeys / sizeof *envKeys); i++) lc_op(p->env, &p->nEnv, envKeys[i], NULL, 1);
 }
@@ -207,6 +209,7 @@ static __inline void lc_plan(const LcSettings *s, LcPlan *p)
         lc_op(p->env, &p->nEnv, L"RF4MP_GENDER", s->gender == LC_LEST ? L"lest" : s->gender == LC_FREY ? L"frey" : L"none", 0);
         if (s->relay[0]) lc_op(p->env, &p->nEnv, L"RF4MP_RELAY", s->relay, 0);
         if (s->password[0]) lc_op(p->env, &p->nEnv, L"RF4MP_PASSWORD", s->password, 0);   /* else the shared ini's */
+        lc_op(p->env, &p->nEnv, L"RF4MP_AP_TRUST", s->aptrust ? L"1" : L"0", 0);
         return;
     }
     lc_op(p->ini, &p->nIni, L"mode", s->mode == LC_HOST ? L"host" : s->mode == LC_JOIN ? L"guest" : L"off", 0);
@@ -222,6 +225,7 @@ static __inline void lc_plan(const LcSettings *s, LcPlan *p)
         return;
     }
     lc_op(p->ini, &p->nIni, L"host", s->host, 0);
+    lc_op(p->ini, &p->nIni, L"ap_trust_host", s->aptrust ? L"1" : L"0", 0);
     if (s->gender == LC_GENDER_SAVED) lc_op(p->ini, &p->nIni, L"gender", NULL, 1);   /* charmodel.c deletes it too */
     else lc_op(p->ini, &p->nIni, L"gender", s->gender == LC_FREY ? L"frey" : L"lest", 0);
     lc_op(p->ini, &p->nIni, L"guest_slot", NULL, 1);
@@ -244,6 +248,7 @@ static __inline void lc_plan_env_only(const LcSettings *s, LcPlan *p)
     if (s->password[0]) lc_op(p->env, &p->nEnv, L"RF4MP_PASSWORD", s->password, 0);
     if (s->mode == LC_HOST) { lc_op(p->env, &p->nEnv, L"RF4MP_UPNP", s->upnp ? L"1" : L"0", 0); return; }
     lc_op(p->env, &p->nEnv, L"RF4MP_HOST", s->host[0] ? s->host : L"127.0.0.1", 0);
+    lc_op(p->env, &p->nEnv, L"RF4MP_AP_TRUST", s->aptrust ? L"1" : L"0", 0);
     lc_op(p->env, &p->nEnv, L"RF4MP_GENDER", s->gender == LC_LEST ? L"lest" : s->gender == LC_FREY ? L"frey" : L"none", 0);
     lc_num(num, s->slot);
     lc_op(p->env, &p->nEnv, L"RF4MP_GUEST_SLOT", num, 0);
@@ -263,7 +268,8 @@ enum {
     LCF_SLOT     = 0x80,   /* under Advanced: extra game on this PC (no longer shown) */
     LCF_IGNOREVER = 0x100, /* under Advanced: let a different mod build connect */
     LCF_PASSWORD = 0x200,  /* under Advanced: the session password (joinapprove), masked */
-    LCF_UNDER_ADVANCED = LCF_RELAY | LCF_PORT | LCF_UPNP | LCF_SLOT | LCF_IGNOREVER | LCF_PASSWORD
+    LCF_APTRUST  = 0x400,  /* under Advanced, join: trust the host's Archipelago patches (no allowlist) */
+    LCF_UNDER_ADVANCED = LCF_RELAY | LCF_PORT | LCF_UPNP | LCF_SLOT | LCF_IGNOREVER | LCF_PASSWORD | LCF_APTRUST
 };
 
 /* Every field a mode uses, Advanced expanded or not: solo uses none (it writes only mode=off), a host
@@ -273,7 +279,7 @@ static __inline unsigned lc_fields_used(int mode)
 {
     if (mode == LC_HOST) return LCF_NAME | LCF_ADVANCED | LCF_RELAY | LCF_PORT | LCF_UPNP | LCF_IGNOREVER | LCF_PASSWORD;
     /* no "extra game on this PC" row: a second guest game on this PC takes the next guest number by itself (mp.c claim_guest_slot) */
-    if (mode == LC_JOIN) return LCF_HOST | LCF_NAME | LCF_GENDER | LCF_ADVANCED | LCF_RELAY | LCF_PORT | LCF_IGNOREVER | LCF_PASSWORD;
+    if (mode == LC_JOIN) return LCF_HOST | LCF_NAME | LCF_GENDER | LCF_ADVANCED | LCF_RELAY | LCF_PORT | LCF_IGNOREVER | LCF_PASSWORD | LCF_APTRUST;
     return 0;
 }
 
@@ -318,6 +324,7 @@ static __inline void lc_advanced_summary(const LcSettings *s, wchar_t *out, int 
     if (s->mode == LC_HOST) lc_cat(out, n, s->upnp ? L", UPnP on" : L", UPnP off");
     if (s->relay[0]) { lc_cat(out, n, L", relay "); lc_cat(out, n, s->relay); }
     if (s->ignorever) lc_cat(out, n, L", any mod version");
+    if (s->mode == LC_JOIN && s->aptrust) lc_cat(out, n, L", trusts the host's AP patches");
     if (s->password[0]) lc_cat(out, n, L", password set");
     if (s->mode == LC_JOIN && s->slot > 1) lc_cat(out, n, s->slot == 2 ? L", guest 2 game" : L", guest 3 game");
 }
