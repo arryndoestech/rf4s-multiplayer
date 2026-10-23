@@ -29,6 +29,7 @@ cl /nologo /W4 pvp_crate_test.c /I..\src /Fo..\build\ /Fe:..\build\pvp_crate_tes
 cl /nologo /W4 apsession_test.c /I..\src /Fo..\build\ /Fe:..\build\apsession_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 sessrep_test.c /I..\src /Fo..\build\ /Fe:..\build\sessrep_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 hpscale_test.c /I..\src /Fo..\build\ /Fe:..\build\hpscale_test.exe || (echo BUILD FAILED & exit /b 1)
+cl /nologo /W4 netsave_test.c /I..\src /Fo..\build\ /Fe:..\build\netsave_test.exe || (echo BUILD FAILED & exit /b 1)
 echo BUILT
 set "FAILED="
 ..\build\sidecar_test.exe || set "FAILED=1"
@@ -57,5 +58,6 @@ set "FAILED="
 ..\build\apsession_test.exe || set "FAILED=1"
 ..\build\sessrep_test.exe || set "FAILED=1"
 ..\build\hpscale_test.exe || set "FAILED=1"
+..\build\netsave_test.exe || set "FAILED=1"
 if defined FAILED (echo TESTS FAILED & exit /b 1)
 echo TESTS PASSED
