@@ -641,6 +641,73 @@ static int ap_abs_unmarked(const uint8_t *b, int n, const ApFixup *fix, int nfix
     return 0;
 }
 
+/* apaudit 2026-10-23: the AP client's Inject.apply (rune4 game_patches.py) writes "rva_fixup" as one object
+ * that a loop over the cave's fixups overwrites, so a cave with two absolute addresses lists only the last:
+ * Fiersome Sun (+0x185C26) reads +0xE9AC3C at code bytes 12 and 43 and the file names byte 43 only, and
+ * ap_abs_unmarked then skipped the whole cave. The client builds the code with its own image base, so a listed
+ * fixup's 8 bytes in "code" hold the host's address: the host's base is that value less the fixup's rva (64 KB
+ * aligned, as every image base; all listed fixups must agree). Another 8-byte address of the forms
+ * ap_abs_unmarked looks for that falls inside the host's image [base, base + image_size) is a reference into
+ * RF4S.exe of the same kind, and becomes a fixup with its rva. Nothing else is inferred (an address outside the
+ * image, or a cave without any listed fixup, stays unmarked and the cave is skipped as before).
+ * fix has room for max entries; returns how many were added. */
+static uint64_t ap_rd64(const uint8_t *b) { uint64_t v = 0; int k; for (k = 7; k >= 0; k--) v = v << 8 | b[k]; return v; }
+static int ap_infer_fixups(const uint8_t *b, int n, ApFixup *fix, int *nfix, int max, uint32_t image_size)
+{
+    uint64_t hb = 0, v;
+    int i, k, added = 0;
+    for (k = 0; k < *nfix; k++) {
+        if (fix[k].at + 8 > (uint32_t)n) return 0;
+        v = ap_rd64(b + fix[k].at);
+        if (v < fix[k].rva) return 0;
+        v -= fix[k].rva;
+        if ((v & 0xFFFF) || v < 0x10000 || v > 0x00007FFFFFFFFFFFull) return 0;   /* not a host address */
+        if (hb && hb != v) return 0;                                              /* they disagree */
+        hb = v;
+    }
+    if (!hb) return 0;
+    for (i = 0; i + 10 <= n; i++) {
+        int op = (b[i] == 0x48 || b[i] == 0x49) && b[i + 1] >= 0xB8 && b[i + 1] <= 0xBF;
+        int mo = b[i] == 0x48 && (b[i + 1] == 0xA1 || b[i + 1] == 0xA3);
+        uint32_t at = (uint32_t)(i + 2);
+        if (!op && !mo) continue;
+        for (k = 0; k < *nfix; k++) if (at < fix[k].at + 8 && fix[k].at < at + 8) break;   /* a listed (or found) one */
+        if (k < *nfix) continue;
+        v = ap_rd64(b + at);
+        if (v < hb || v - hb >= image_size) continue;
+        if (*nfix >= max) break;
+        fix[*nfix].at = at;
+        fix[*nfix].rva = (uint32_t)(v - hb);
+        (*nfix)++;
+        added++;
+    }
+    return added;
+}
+
+/* apaudit 2026-10-23: a patch the caller adds to a parsed session (apsession.c: the AP client's item patches,
+ * which its build applies with Patch.apply and never writes into the file). Left out when it overlaps any entry
+ * of the file (the file's own wins) or does not fit. has_orig 0: checked against RF4S.exe's own bytes.
+ * 1 = added. */
+static int ap_add_patch(ApSession *s, const char *name, uint32_t rva, const uint8_t *bytes, int len)
+{
+    int i;
+    ApPatch *p;
+    if (len <= 0 || len > AP_MAX_PATCH || s->npatch >= AP_MAX_PATCHES || s->blob_len + (uint32_t)len > AP_BLOB_MAX) return 0;
+    for (i = 0; i < s->npatch; i++)
+        if (rva < s->patch[i].rva + s->patch[i].len && s->patch[i].rva < rva + (uint32_t)len) return 0;
+    for (i = 0; i < s->ninject; i++)
+        if (rva < s->inject[i].rva + (uint32_t)ap_site_len(s->inject[i].reg, s->inject[i].pad) && s->inject[i].rva < rva + (uint32_t)len) return 0;
+    p = &s->patch[s->npatch++];
+    memset(p, 0, sizeof *p);
+    snprintf(p->name, sizeof p->name, "%s", name);
+    p->rva = rva;
+    p->len = (uint16_t)len;
+    p->bytes = s->blob_len;
+    memcpy(s->blob + s->blob_len, bytes, (size_t)len);
+    s->blob_len += (uint32_t)len;
+    return 1;
+}
+
 static void ap_apply_patch(ApState *st, const ApSession *s, const ApPatch *p, const ApEnv *env, ApResult *res)
 {
     uint8_t cur[AP_MAX_PATCH], exp[AP_MAX_PATCH];
@@ -695,16 +762,20 @@ static void ap_apply_patch(ApState *st, const ApSession *s, const ApPatch *p, co
 static void ap_apply_inject(ApState *st, const ApSession *s, const ApInject *j, const ApEnv *env, ApResult *res)
 {
     uint8_t cur[16 + AP_MAX_PAD], exp[16 + AP_MAX_PAD], site[16 + AP_MAX_PAD], *cave;
-    int len = ap_site_len(j->reg, j->pad), i, at;
+    int len = ap_site_len(j->reg, j->pad), i, at, nfx = j->nfix, inferred;
+    ApFixup fx[AP_MAX_FIXUPS];
     ApRec *r;
-    if (ap_abs_unmarked(s->blob + j->code, j->code_len, j->fix, j->nfix, &at)) {
+    memcpy(fx, j->fix, sizeof fx[0] * (size_t)j->nfix);   /* the file's fixups and those found in the code (apaudit) */
+    inferred = ap_infer_fixups(s->blob + j->code, j->code_len, fx, &nfx, AP_MAX_FIXUPS, env->image_size);
+    if (ap_abs_unmarked(s->blob + j->code, j->code_len, fx, nfx, &at)) {
         ap_logf(env, "Archipelago: inject %s: its code holds an address (byte %d) not listed in rva_fixups; skipped", j->name, at);
         res->skipped++;
         return;
     }
+    if (inferred) ap_logf(env, "Archipelago: inject %s: %d more address%s of RF4S.exe in its code than rva_fixups lists; made this game's too", j->name, inferred, inferred == 1 ? "" : "es");
     if (!ap_in_image(env, j->rva, (uint32_t)len)) { ap_logf(env, "Archipelago: inject %s at +%X is outside the game image; skipped", j->name, j->rva); res->skipped++; return; }
-    for (i = 0; i < j->nfix; i++)
-        if (j->fix[i].rva >= env->image_size) { ap_logf(env, "Archipelago: inject %s: a fixup points outside the game image; skipped", j->name); res->skipped++; return; }
+    for (i = 0; i < nfx; i++)
+        if (fx[i].rva >= env->image_size) { ap_logf(env, "Archipelago: inject %s: a fixup points outside the game image; skipped", j->name); res->skipped++; return; }
     if (env->owned && env->owned(env->ctx, j->rva, len)) {
         ap_logf(env, "Archipelago: inject %s at +%X overlaps a site this mod patched; skipped", j->name, j->rva);
         res->skipped++;
@@ -727,9 +798,9 @@ static void ap_apply_inject(ApState *st, const ApSession *s, const ApInject *j, 
         return;
     }
     memcpy(cave, s->blob + j->code, j->code_len);
-    for (i = 0; i < j->nfix; i++) {   /* this PC's own addresses */
-        uint64_t a = env->base + j->fix[i].rva;
-        memcpy(cave + j->fix[i].at, &a, 8);
+    for (i = 0; i < nfx; i++) {   /* this PC's own addresses */
+        uint64_t a = env->base + fx[i].rva;
+        memcpy(cave + fx[i].at, &a, 8);
     }
     if (env->flush) env->flush(env->ctx, cave, j->code_len);
     ap_build_site(j->reg, j->pad, (uint64_t)(uintptr_t)cave, site);
