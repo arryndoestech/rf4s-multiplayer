@@ -4,6 +4,8 @@
  * run this on any machine both players can reach (a VPS, or a PC with the port forwarded), and set
  * `relay=<that machine>:<port>` in [mp] of rf4mp.ini on the host and the guests. Nothing is hosted
  * by the mod's authors; whoever runs it sees only the game's datagrams (sizes, timing, addresses).
+ * Since netcrypt (DESIGN.md section 4, Encryption) those are encrypted and authenticated end to end:
+ * the relay holds no key, cannot read them and cannot change or inject any without it being dropped.
  *
  *   rf4mp_relay [port]          default port 47775 (UDP); prints one line per host / guest / expiry
  *

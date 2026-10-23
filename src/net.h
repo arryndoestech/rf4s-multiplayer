@@ -10,12 +10,22 @@
 #define NET_DEFAULT_PORT       47774
 #define NET_MAX_PEERS          4            /* peer ids 0..3 */
 #define NET_MAX_BLOB           256          /* connect / accept / reject blobs */
-#define NET_MAX_UNREL          1188         /* largest unreliable message */
+#define NET_MAX_UNREL          1188         /* largest unreliable message (a datagram of 1,224 bytes, sealed) */
 #define NET_MAX_MSG            (64 << 20)   /* largest reliable message */
 #define NET_DEFAULT_TIMEOUT_MS 30000
 
-/* net_connect results */
-enum { NET_OK = 1, NET_REJECTED = 0, NET_FULL = -1, NET_TIMEOUT = -2, NET_ERROR = -3 };
+/* net_connect results. NET_SECURITY (netcrypt): the handshake stopped; netc_security says why. */
+enum { NET_OK = 1, NET_REJECTED = 0, NET_FULL = -1, NET_TIMEOUT = -2, NET_ERROR = -3, NET_SECURITY = -4 };
+/* netc_security codes */
+enum { NET_SEC_NONE, NET_SEC_OLD_CODE,      /* a join code of a build before netcrypt (no host identity in it) */
+       NET_SEC_CODE_MISMATCH,               /* the host's identity key does not match the join code's fingerprint */
+       NET_SEC_KEY_CHANGED,                 /* not the identity key known_hosts has for that address (netc_trust_key) */
+       NET_SEC_PW_NEEDED,                   /* the host has a session password and this PC none */
+       NET_SEC_PW_WRONG, NET_SEC_PW_LOCKED, /* the host's signed answer: wrong password / too many tries */
+       NET_SEC_PW_UNPROVEN,                 /* a password here, none on a host never joined before by address */
+       NET_SEC_OLD_HOST,                    /* the host runs a build before netcrypt */
+       NET_SEC_BAD };                       /* the host's key exchange was not valid */
+#define NET_PEER_LEGACY (-2)   /* accept callback: a CONNECT of a build before netcrypt; refuse (the reply is sent) */
 /* event types; disconnect reasons (NetEvent.code) */
 enum { NET_EV_NONE, NET_EV_MSG, NET_EV_CONNECT, NET_EV_DISCONNECT };
 enum { NET_BYE_TIMEOUT, NET_BYE_REMOTE, NET_BYE_REPLACED, NET_BYE_LOCAL };
@@ -105,7 +115,7 @@ void    netc_set_sim(NetCtx *c, int dropPct, int delayMs, int jitterMs);
 enum { NET_LINK_DIRECT, NET_LINK_PUNCHED, NET_LINK_RELAYED };
 enum { NATSIM_FILTER = 1,       /* tests: drop datagrams from addresses this socket has not sent to (a router) */
        NATSIM_RELAY_ONLY = 2 }; /* tests: drop every datagram that is not from the relay or the STUN server */
-#define NET_JOINCODE_LEN 24     /* "XXXXX-XXXXX-XXXXX-XXXXX" + NUL */
+#define NET_JOINCODE_LEN 42     /* a host's code "XXXXXX-XXXXXX-XXXXXX-XXXXXX-XXXXXX-XXXXXX" + NUL (natproto.h JC_TEXTLEN) */
 #define NET_DEFAULT_STUN "stun.l.google.com:19302"   /* [mp] stun= default; empty turns STUN off */
 void netc_set_nat(NetCtx *c, const char *stun, const char *relay);
 int  netc_is_join_code(const char *s);
@@ -120,6 +130,20 @@ int  netc_punch(NetCtx *c, const char *replyCode, char *msg, int n);
 int  netc_nat_line(NetCtx *c, char *buf, int n);
 int  netc_link(NetCtx *c, int peer);                     /* NET_LINK_* of a connected peer, -1 */
 void netc_set_nat_sim(NetCtx *c, int flags);             /* NATSIM_* (tests) */
+
+/* ---- encryption and host identity (netcrypt; DESIGN.md section 4, Encryption). Every link is encrypted
+ * and the host authenticated; these only say where the keys live and what the player decided.
+ * key dir: rf4mp\ (host_key.bin: the host's identity key, made on the first netc_host; known_hosts: the host
+ * key per address this PC joined by address). NULL / "" = an identity for this run only, no known_hosts. */
+void netc_set_key_dir(NetCtx *c, const char *dir);
+/* The session password (UTF-8 bytes, len 0 = none), mixed into the handshake's keys on both sides. */
+void netc_set_password(NetCtx *c, const void *pw, int len);
+/* After NET_SECURITY: NET_SEC_*, a short reason (< 64 characters) and a longer text for a message box. */
+int  netc_security(NetCtx *c, char *why, int n, char *detail, int dn);
+/* After NET_SEC_KEY_CHANGED: the next netc_connect to that address takes the new key (and remembers it). */
+int  netc_trust_key(NetCtx *c);
+/* "This host's identity: XXXX-XXXX-XXXX-XXXX" (host), the connected host's and how it was checked (guest). */
+int  netc_identity_line(NetCtx *c, char *buf, int n);
 
 /* ---- process-wide context, what the mod uses */
 void net_init(net_log_fn log);
@@ -148,3 +172,8 @@ int  net_peer_addr(int peer, char *buf, int n);
 int  net_timeout_ms(void);
 void net_set_sim(int dropPct, int delayMs, int jitterMs);   /* tests (the bots) */
 void net_set_nat_sim(int flags);                            /* tests (the bots): NATSIM_* */
+void net_set_key_dir(const char *dir);
+void net_set_password(const void *pw, int len);
+int  net_security(char *why, int n, char *detail, int dn);
+int  net_trust_key(void);
+int  net_identity_line(char *buf, int n);

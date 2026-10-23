@@ -30,9 +30,16 @@ extern "C" void natpanel_draw(void)
     int me = net_my_id(), i, n = 0;
     if (me < 0) return;
     if (me > 0) {
-        snprintf(line, sizeof line, "Link to the host: %s", link_name(net_link(0), 0));
+        snprintf(line, sizeof line, "Link to the host: %s, encrypted", link_name(net_link(0), 0));
         ImGui::TextDisabled("%s", line);
+        if (net_identity_line(line, sizeof line)) ImGui::TextDisabled("%s", line);   /* netcrypt: how the host was checked */
         return;
+    }
+    if (net_identity_line(line, sizeof line)) {   /* netcrypt: what a guest checks after a key-change warning */
+        ImGui::Text("%s", line);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Guests that join by address remember it. If one is warned that your identity changed,\n"
+                              "it can check it against this. It is kept in rf4mp\\host_key.bin: never share that file.");
     }
     if (net_join_code(code, sizeof code)) {
         ImGui::Text("Join code: %s", code);

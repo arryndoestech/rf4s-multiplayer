@@ -7,7 +7,7 @@
 #include "companions.h"
 #include "npcs.h"
 
-#define PROTO 20      /* 20: JoinReply.auth / .nonce, M_JOINAUTH / M_JOINSTATE (joinauth.h, join approval) */
+#define PROTO 21      /* 21: netcrypt (net.c transport proto 2: encrypted, the host authenticated); 20: JoinReply.auth / .nonce, M_JOINAUTH / M_JOINSTATE (joinauth.h, join approval) */
 #define M_NPC 40      /* both, see npcs.h (NpcMsgHdr.kind NK_*) */
 enum { M_SAVES = 1, M_PLAYER, M_LOADED, M_DELTA, M_FULL, M_PAYLOAD, M_TEXT, M_OPTIONS, M_PVP_HIT, M_PVP_RESULT, M_NAME, M_VITALS, M_MONSTER, M_COMPANIONS, M_PLACE };
 #define M_SAVED     23     /* g->h, reliable, type byte only: the guest used its save menu (its character was just sent) */
