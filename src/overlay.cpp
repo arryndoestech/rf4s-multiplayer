@@ -596,21 +596,15 @@ static void draw_panel(void)
     ImGui::SetNextWindowBgAlpha(0.92f);
     if (!ImGui::Begin("Multiplayer (F9)", NULL, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) { ImGui::End(); return; }
     if (!ImGui::BeginTabBar("tabs")) { ImGui::End(); return; }
-    if (ImGui::BeginTabItem("Session")) {
+    /* The session is split over three tabs (2026-10-23, the user found one tab too crowded): Session (who plays,
+     * this player's character, stats, what went wrong, resync), Connection (how to join, the links, the files a
+     * guest got), Options (what the host decides). */
     guest = mp_status(line, sizeof line);
+    if (ImGui::BeginTabItem("Session")) {
     overlay_note_text(line);
     ImGui::TextUnformatted(line);
-    if (mp_join_line(line, sizeof line)) ImGui::TextUnformatted(line);
-    if (mp_forward_line(line, sizeof line)) ImGui::TextDisabled("%s", line);
-    if (mp_hint_line(line, sizeof line)) { ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30); ImGui::TextDisabled("%s", line); ImGui::PopTextWrapPos(); }
-    natpanel_draw();
-    if (mp_quickjoin_line(line, sizeof line)) { overlay_note_text(line); ImGui::TextUnformatted(line); }
-    if (mp_scripts_line(line, sizeof line)) ImGui::TextDisabled("%s", line);
-    if (mp_files_line(line, sizeof line)) ImGui::TextDisabled("%s", line);
-    if (apsession_status(line, sizeof line)) ImGui::TextDisabled("%s", line);
     for (i = 0; i < 4; i++) if (mp_player_row(i, line, sizeof line)) { overlay_note_text(line); ImGui::BulletText("%s", line); }
     savenag_line_draw();   /* netsave: host: when this world was last saved */
-    netstats_draw();       /* netsave: connection quality per link */
     if (events_busy_text(line, sizeof line)) ImGui::TextDisabled("%s", line);
     if (ImGui::Button("Session stats")) { s_stats = 1; s_statsOnly = 0; }   /* stats.c: the table beside the panel */
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Monsters defeated, items shipped, fish caught... for every player of this session (or the last one).");
@@ -654,8 +648,25 @@ static void draw_panel(void)
     ImGui::Spacing();
     draw_gender_combo(guest);   /* Lest or Frey: a guest's own (charmodel.c) */
     draw_character_combo();   /* the others see it, so it is with the session */
-    ImGui::Separator();
-    ImGui::TextDisabled(guest ? "Session (set by the host)" : "Session (sent to every player)");
+    ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem("Connection")) {   /* joining, the links, what a guest got from the host */
+    mp_status(line, sizeof line);
+    overlay_note_text(line);
+    ImGui::TextUnformatted(line);
+    if (mp_join_line(line, sizeof line)) ImGui::TextUnformatted(line);
+    if (mp_forward_line(line, sizeof line)) ImGui::TextDisabled("%s", line);
+    if (mp_hint_line(line, sizeof line)) { ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30); ImGui::TextDisabled("%s", line); ImGui::PopTextWrapPos(); }
+    natpanel_draw();
+    if (mp_quickjoin_line(line, sizeof line)) { overlay_note_text(line); ImGui::TextUnformatted(line); }
+    if (mp_scripts_line(line, sizeof line)) ImGui::TextDisabled("%s", line);
+    if (mp_files_line(line, sizeof line)) ImGui::TextDisabled("%s", line);
+    if (apsession_status(line, sizeof line)) ImGui::TextDisabled("%s", line);
+    netstats_draw();       /* netsave: connection quality per link */
+    ImGui::EndTabItem();
+    }
+    if (ImGui::BeginTabItem("Options")) {   /* the session options: the host's, sent to every player */
+    ImGui::TextDisabled(guest ? "Set by the host" : "Sent to every player");
     for (i = 0; i < OPT_COUNT; i++) {
         bool v;
         if (!options_is_session(i) || options_hidden(i)) continue;

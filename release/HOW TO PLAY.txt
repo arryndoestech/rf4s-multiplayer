@@ -61,7 +61,8 @@ HOST (the player whose save is the world)
 1. Start rf4mp.exe, choose "Host a game", press Start.
 2. Load your save (or start a New Game and save it once at the diary on
    day 1 - a guest can only join a world that has been saved once).
-3. Press F9 in game. The panel shows your "Join address". Give it to the guest.
+3. Press F9 in game, Connection tab: it shows your "Join address". Give it to
+   the guest.
    - If it says the router did not open the port, forward UDP port 47774 to the
      PC shown there in your router's settings.
    - If the port cannot be opened at all, give the guest the "Join code" from
@@ -152,14 +153,18 @@ through. Then one of you, or a friend with a server, runs rf4mp_relay.exe
 open there. Both players put <that machine's address>:47775 into the window's
 Relay field (or relay= in rf4mp.ini); the guest joins with the host's join
 code as above and the game goes through the relay by itself when nothing else
-works (no reply code needed). The F9 panel shows each link: direct, UPnP,
+works (no reply code needed). F9 > Connection shows each link: direct, UPnP,
 punched or relayed.
 
 
 IN GAME
 -------
-F9          options panel: shared gold / materials / shipping bin, friendly fire,
-            "My character" (play as any villager or monster), player list
+F9          the panel. Session: the players, your character ("My character":
+            play as any villager or monster), session stats, Resync and
+            Reconnect. Connection: join address and join code, link quality.
+            Options (the host's): shared gold / materials / shipping bin,
+            friendly fire, monster HP scaling... This PC: your own settings
+            (player list, chat, save reminder...).
 Shift+F10   leave the session
 Ctrl+F12    make a bug report (see REPORTING A BUG)
 - The night passes when everyone is in bed (option in F9).
