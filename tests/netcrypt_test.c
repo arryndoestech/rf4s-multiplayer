@@ -465,7 +465,7 @@ static void part_net(void)
     net_free(ev.data);
     CHECK(wait_ev(g, &ev, 1000) && ev.type == NET_EV_CONNECT && ev.len >= 7 && !memcmp(ev.data, "WELCOME", 7));
     net_free(ev.data);
-    CHECK(netc_identity_line(g, line, sizeof line) && strstr(line, "first join"));
+    CHECK(netc_identity_line(g, line, sizeof line) && strstr(line, "new to this PC"));
     {
         char p[MAX_PATH], t[400] = "";
         FILE *f;

@@ -2445,7 +2445,7 @@ int netc_identity_line(NetCtx *c, char *buf, int n)
     } else if (c->running && !c->host && c->peer[0].state == P_LIVE) {
         fp_of(c->hostPk, fps);
         snprintf(buf, n, "The host's identity: %s (%s)", fps, c->hostKeyVia == 1 ? "checked by the join code"
-                 : c->hostKeyVia == 2 ? "the one known for this address" : "first join to this address: remembered");
+                 : c->hostKeyVia == 2 ? "the one known for this address" : "new to this PC: remembered for this address");
         ok = 1;
     }
     LeaveCriticalSection(&c->cs);

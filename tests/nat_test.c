@@ -146,13 +146,14 @@ static void test_codes(void)
     uint16_t port, chan;
     int i, type, bad = 0;
     printf("1. join codes, STUN and relay formats\n");
+    memset(&a, 0, sizeof a);   /* netcrypt: a host code also carries the host key's fingerprint (zero here) */
     a.kind = JC_HOST;
     a.ip = inet_addr("203.0.113.77");
     a.port = 47774;
     a.session = 0xDEADBEEF;
     jc_encode(&a, t);
     printf("    code %s\n", t);
-    CHECK(strlen(t) == 23 && t[5] == '-' && t[11] == '-' && t[17] == '-');
+    CHECK(strlen(t) == 41 && t[6] == '-' && t[13] == '-' && t[34] == '-');   /* netcrypt: version 2, six groups of six */
     CHECK(jc_decode(t, &b) && b.kind == JC_HOST && b.ip == a.ip && b.port == a.port && b.session == a.session);
     CHECK(netc_is_join_code(t));
     for (i = 0; t[i]; i++) u[i] = (char)(t[i] >= 'A' && t[i] <= 'Z' ? t[i] + 32 : t[i]);
@@ -161,7 +162,7 @@ static void test_codes(void)
     strcpy(u, t);
     for (i = 0; u[i]; i++) if (u[i] == '0') u[i] = 'O';
     CHECK(jc_decode(u, &b) && b.ip == a.ip);                  /* O read as 0 */
-    for (i = 0; i < 23; i++) {                                /* every single-character typo is caught */
+    for (i = 0; i < 41; i++) {                                /* every single-character typo is caught */
         int k;
         if (t[i] == '-') continue;
         for (k = 0; k < 32; k++) {
@@ -172,7 +173,7 @@ static void test_codes(void)
             if (jc_decode(u, &b)) bad++;
         }
     }
-    printf("    single-character typos accepted: %d of %d\n", bad, 19 * 31 + 31);
+    printf("    single-character typos accepted: %d of %d\n", bad, 36 * 31);
     CHECK(bad < 8);                                           /* 8-bit check byte: about 1 in 256 */
     CHECK(!jc_decode("12345-12345", &b));
     CHECK(!jc_decode("127.0.0.1", &b) && !netc_is_join_code("localhost"));
