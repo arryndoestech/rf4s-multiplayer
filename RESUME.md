@@ -2,7 +2,9 @@
 
 Branch `state-sync` (committed, not pushed; see `git log`). All agent branches are merged and
 their worktrees removed. Build clean, all offline tests pass (`tests\build_tests.bat`,
-`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-23-59f6851-76fe7c05.zip` (installed 2026-10-23). 59f6851 = ebdbbd6 +
+`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-23-9c20c44-e8c5d990.zip` (installed 2026-10-23). 9c20c44 = 59f6851 +
+solo launcher shows the [fixes] check boxes, F9 Session split into Session / Connection / Options tabs.
+59f6851 = ebdbbd6 +
 AP guards for the client's first ap_session.json build, player list room under the name, monster/boss HP scaling
 (hpscale, off by default), reward boxes for everyone (rewardchest), controller for F9 + emote wheel (pad), session
 stats (M_STATS 65, popup off by default), clock-in-menus test (no change), recipe-book test (already shared), link
