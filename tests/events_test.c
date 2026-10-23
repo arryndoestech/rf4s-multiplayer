@@ -319,6 +319,9 @@ static void test_sleep_rule(void)
     CHECK(sleep_hold_kind(1, 0, 1, 0) == SLEEP_WAIT_CANCEL, "sleep: a cinematic sleep keeps its cancel");
     CHECK(sleep_hold_kind(0, 0, 0, 0) == SLEEP_RUN && sleep_hold_kind(1, 0, 0, 1) == SLEEP_RUN, "sleep: alone: at once");
     CHECK(sleep_hold_kind(1, 1, 1, 1) == SLEEP_RUN, "sleep: a sequence already started runs on");
+    CHECK(sleep_scene_hides_others(1, 0), "bedwait: a scene here hides the other players");
+    CHECK(!sleep_scene_hides_others(1, 1), "bedwait: waiting in a bed for the others does not hide them");
+    CHECK(!sleep_scene_hides_others(0, 0) && !sleep_scene_hides_others(0, 1), "bedwait: no scene: nothing hidden");
     /* daybugs: the bed flags go down once the bed is left (a lone night left PF_IN_BED up: the host's next bed
      * counted that player as in bed and did not wait for anyone) */
     CHECK(!sleep_bed_idle(1, 0, 1000), "sleep: waiting in bed keeps the flag");

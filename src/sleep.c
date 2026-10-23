@@ -165,6 +165,14 @@ int sleep_waiting(void)
     return s_installed && (s_waiting || s_after.vm) && mp_tick() - s_lastCall <= 5;
 }
 
+/* puppet.c (bedwait): this PC's player waits in a bed it chose (cancellable: bank 1120's beds, the inn) for the
+ * others, op 204 held before its sequence started (nothing faded, no cinematic), and the op is still being called.
+ * A scene's own sleep (s_strict) and a scene held for the morning do not count: those are cutscenes. */
+int sleep_bed_waiting(void)
+{
+    return s_installed && s_waiting && !s_strict && mp_tick() - s_lastCall <= 5;
+}
+
 /* Per frame: the scene was aborted under us (the handler stopped being called). */
 void sleep_tick(void)
 {

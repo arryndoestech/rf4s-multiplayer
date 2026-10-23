@@ -4,6 +4,7 @@
 void sleep_install(void);
 void sleep_tick(void);
 int  sleep_waiting(void);   /* chat.c: in bed waiting for the others / a scene held for the host's morning */
+int  sleep_bed_waiting(void);   /* puppet.c: in a bed the player chose (cancellable), waiting for the others */
 
 /* What op 204 SleepInBed waits for before the night (sleep.c bed_op_hook; pure, tests/events_test.c).
  * arg: the op's argument (0 = the night at once: story and town-event scenes, and one branch of the beds;
@@ -16,6 +17,18 @@ static __inline int sleep_hold_kind(int arg, int started, int others, int bed)
 {
     if (started || !others) return SLEEP_RUN;
     return (arg || bed) ? SLEEP_WAIT_CANCEL : SLEEP_WAIT;
+}
+
+/* bedwait: does a scene of this PC's own (localScene: mp_local_scene(0) / g_currentScene) hide the other players
+ * here (puppet.c: their bodies and minimap markers) and mark this player busy for them (PST_BUSY)? Not while this
+ * player only waits in a bed it chose for the others (bedWait: sleep_bed_waiting; op 204 held before its sequence,
+ * no fade, no cinematic yet): the bed scene (bank 1120 type 2, VM state 4) counted as a cutscene, so every other
+ * player vanished from the waiting player's screen (user report 2026-10-23). The night's own fade and cinematic
+ * start once everyone is in bed (the wait is over then) and hide them as before; a scene's own sleep (SLEEP_WAIT,
+ * no cancel: story / town-event scenes, screen already black) keeps hiding them. */
+static __inline int sleep_scene_hides_others(int localScene, int bedWait)
+{
+    return localScene && !bedWait;
 }
 
 /* daybugs: this PC's bed flags (PF_IN_BED, a guest's PF_NIGHT, the host's PF_BED_GO) go down once no bed op has run

@@ -23,6 +23,7 @@
 #include "charmodel.h"
 #include "pvp.h"
 #include "fault.h"
+#include "sleep.h"
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs (move to rf4s.h) */
 #define PUP_RVA_g_playerActor            0xE15078  /* Actor_t*[3] */
@@ -312,6 +313,9 @@ static int world_ok(void)
 }
 /* ... and no fade (map exits, sleep, events): bodies exist only in a settled field. */
 static int field_ok(void) { return world_ok() && !(gsf() & GSF_FADE); }
+/* A scene of this PC's own (not a plain talk) hides the other players here, except while this player waits in a
+ * bed it chose for the others (bedwait, sleep.h sleep_scene_hides_others: the bed scene counted as a cutscene) */
+static int own_scene(void) { return sleep_scene_hides_others(mp_local_scene(0), sleep_bed_waiting()); }
 
 /* ---------------------------------------------------------------- body bookkeeping */
 
@@ -1090,7 +1094,7 @@ static void mm_tick(void)
     room = me ? AT(uint16_t, me, A_ROOM) : 0xFFFF;
     hideAll = !me || !pis || !recs || !field_ok() || (AT(uint32_t, pis, SP_FLAGS) & 1)
            || (AT(uint32_t, work, MM_W_FLAGS) & 0x400) || (uint16_t)(room - 442) <= 11   /* maze floors: grid map */
-           || mp_local_scene(0);
+           || own_scene();
     L = ((const float *)RF4(PUP_RVA_g_minimapLerpTable))[AT(uint8_t, work, MM_W_LERP)];
     for (i = 1; i <= PUPPET_MAX_PEERS; i++) {
         Peer *p = &s_peer[i];
@@ -1383,7 +1387,8 @@ int puppet_capture(PuppetState *o)
     __except (mp_fault_filter(GetExceptionInformation(), "puppet", "the hold pose", "off for this session")) { s_hpMode = PUPPET_HOLD_OFF; s_hpClip = 0; }
     o->map = room_id();
     if (field_ok()) o->flags |= PST_IN_FIELD;
-    if (RF4V(void *, PUP_RVA_g_currentScene) || mp_local_scene(0)) o->flags |= PST_BUSY;   /* scenecast: any scene but a plain talk (VM-only story scenes too) */
+    /* scenecast: any scene but a plain talk (VM-only story scenes too); bedwait: not a bed waiting for the others */
+    if (sleep_scene_hides_others(RF4V(void *, PUP_RVA_g_currentScene) || mp_local_scene(0), sleep_bed_waiting())) o->flags |= PST_BUSY;
     if (AT(uint32_t, a, A_CONTROL_FLAGS) & CF_LEST) o->flags |= PST_LEST;
     node = AT(uint8_t *, a, A_NODE);
     model = AT(uint8_t *, a, A_MODEL);
@@ -1626,7 +1631,7 @@ void puppet_tick(void)
             if (m && c.mount_char && (uint16_t)AT(uint32_t, m, 0x08) != c.mount_char) m = NULL;
             if (m) seat(b, m); else unseat(b);
             /* a cutscene here (not a plain talk): the other players are not in it */
-            p->hide = (c.flags & PST_HIDDEN) || ((c.flags & PST_RIDING) && !b->mount) || mp_local_scene(0);
+            p->hide = (c.flags & PST_HIDDEN) || ((c.flags & PST_RIDING) && !b->mount) || own_scene();
         }
     }
     {   /* a fault in the marker code turns the markers off, never the puppets */
