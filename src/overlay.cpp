@@ -1321,7 +1321,7 @@ static void draw_panel(void)
         ImGui::TextDisabled("Shown over your character; the other players see it. Ctrl+1..9: ! ? heart note sweat anger blush bulb ...");
         for (i = 0; i < n; i++) {
             if (i % 5) ImGui::SameLine();
-            if (ImGui::Button(emotes_name(i), ImVec2(ImGui::GetFontSize() * 6, 0))) emotes_play(emotes_icon(i));
+            if (pad_emote_button(emotes_icon(i), emotes_name(i), ImGui::GetFontSize() * 6)) emotes_play(emotes_icon(i));   /* emoteicons: the picture */
         }
         ImGui::EndTabItem();
     }

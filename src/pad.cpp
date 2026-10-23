@@ -24,14 +24,18 @@
  * sees the controller let go); after one closes, each button still down until it is let go (so a button
  * held across the close is no press); a combo button while the combo may still form (pad_logic.h; a tap
  * is then given to the game as one read down, one up). Combos: rf4mp.ini [ui] pad_menu = back+start,
- * pad_emotes = l3+r3; "off" switches one off. */
+ * pad_emotes = l3+r3; "off" switches one off. The wheel and the panel's Emotes tab show the game's own
+ * emote pictures (below, "emote pictures"). */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
 #include "imgui.h"
+#include "fontpick_logic.h"     /* fp_manifest_find: where a file lies in its .mbundle */
+#include "emoteicon_logic.h"    /* emoteicons: .texture frames, BC7 */
 
 extern "C" {
 #include "pad.h"
@@ -43,6 +47,7 @@ void  mp_log(const char *fmt, ...);
 void *mp_hook_import(const char *dll, const char *func, void *dest);
 int   mp_world_ready(void);
 }
+static void ei_start(void);   /* emoteicons, below */
 
 #define PAD_SLOTS      4      /* controller handles kept */
 #define PAD_STALE      30     /* frames without a read: that controller is gone (the game drops a removed one) */
@@ -154,6 +159,7 @@ extern "C" void pad_install(void)
         return;
     }
     mp_log("pad: controller combos: menu %s, emote wheel %s", s_menuCombo ? s_menuLabel : "off", s_emoteCombo ? s_emoteLabel : "off");
+    ei_start();   /* emoteicons: the emote pictures, read and decoded off the game thread */
 }
 
 static int game_in_front(void)
@@ -303,7 +309,296 @@ extern "C" void pad_imgui_feed(int panelOpen)
     }
 }
 
-/* The emote wheel: the nine Ctrl+1..9 emotes around the middle of the screen, slot 0 at the top */
+/* ------------------------------------------------------------------ emote pictures
+ * emoteicons (2026-10-23): the wheel and the F9 panel's Emotes tab show each emote as a still picture of
+ * the game's own balloon icon. Where they come from: ShowActorEmote (+0xA52E0) fires action 143,
+ * ActionConstructor_EmotionIcon (+0xC6920), whose switch on the icon sets the action's archive id (+4;
+ * g_fileArchivePathTable +0x57AD30, 256-byte UTF-16 rows) to an rom:/effect/tex/emo_*.bntx sheet; in RF4S
+ * that is the flat file emo_*.texture (BC7) in bundleMain.mbundle. One frame per icon (the first, or the
+ * one that shows the whole icon: the lit bulb, all three dots, the big Z), never animated. A worker thread
+ * reads them once (a loose Bundle\<folder>\<file> first, as the game's own loose-file index, else where
+ * Bundle\Manifest.plist says; read only), decodes them (emoteicon_logic.h: BC7 on the CPU) into one RGBA
+ * atlas, and the first frame drawn after that uploads it as one GL texture (GL 1.1 calls through the
+ * game's opengl32, no extension). Anything missing: that emote keeps its text label (logged once). */
+#define EI_CELL   160    /* atlas cell: a frame up to EI_FRAME_MAX square in the middle, room around it */
+#define EI_FRAME_MAX 128
+#define EI_COLS   4
+
+static const struct { int icon; const char *file; int frame; int arc; } s_pics[] = {
+    /* icon (op 211), file, frame, archive id (+0xC6920's switch) */
+    { 6, "emo_exclamation.texture", 0, 2134 }, { 7, "emo_question.texture", 0, 2143 },
+    { 1, "emo_heart.texture", 0, 2138 },       { 27, "emo_heart.texture", 0, 2138 },
+    { 4, "emo_glad00.texture", 0, 2136 },      { 5, "emo_glad01.texture", 0, 2137 },
+    { 9, "emo_sweat00.texture", 0, 2182 },     { 10, "emo_anger00.texture", 0, 2129 },
+    { 11, "emo_shy.texture", 0, 2144 },        { 14, "emo_light.texture", 1, 2141 },
+    { 15, "emo_silent_a.texture", 2, 2172 },   { 13, "emo_state_sleep05.texture", 0, 2178 },
+    { 24, "emo_sleep.texture", 4, 2173 },      { 3, "emo_bad.texture", 0, 2131 },
+    { 23, "emo_bad.texture", 0, 2131 },        { 2, "emo_bone.texture", 0, 2132 },
+    { 12, "emo_kabu.texture", 0, 2140 },       { 25, "emo_treasure.texture", 0, 2184 },
+};
+#define N_PICS ((int)(sizeof s_pics / sizeof s_pics[0]))
+/* icon 8 (!?) is the ! sheet plus a second action 143 with the ? sheet (the case 8 chain): drawn as both */
+
+enum { EI_IDLE, EI_LOADING, EI_DECODED, EI_READY, EI_FAILED };
+static volatile LONG s_eiState;
+static uint8_t *s_eiPixels;                    /* the atlas until it is uploaded */
+static int      s_eiW, s_eiH, s_eiCount, s_eiTries;
+static struct { float u0, v0, u1, v1; int ok; } s_eiUv[N_PICS];
+static char     s_eiWhy[256];                  /* the worker's summary, logged by the GL thread */
+static unsigned s_eiTex;
+
+static uint8_t *ei_read(const wchar_t *path, uint64_t off, uint32_t size, uint32_t *n)
+{
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    LARGE_INTEGER sz, at;
+    uint8_t *d = NULL;
+    DWORD got = 0;
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    if (!size && GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart <= (16 << 20)) size = (uint32_t)sz.QuadPart;
+    at.QuadPart = (LONGLONG)off;
+    if (size && SetFilePointerEx(h, at, NULL, FILE_BEGIN) && (d = (uint8_t *)malloc(size)) != NULL
+        && (!ReadFile(h, d, size, &got, NULL) || got != size)) { free(d); d = NULL; }
+    CloseHandle(h);
+    if (d) *n = size;
+    return d;
+}
+
+/* one game file: Bundle\<folder>\<file> (the folder that sorts first), else its bytes in the .mbundle */
+static uint8_t *ei_game_file(const wchar_t *bundleDir, const char *file, uint8_t **man, uint32_t *manN, uint32_t *n)
+{
+    wchar_t path[MAX_PATH], wf[64], best[MAX_PATH] = L"", bestDir[MAX_PATH] = L"";
+    WIN32_FIND_DATAW fd;
+    HANDLE h;
+    char bundle[96];
+    uint64_t off = 0, size = 0;
+    if (!MultiByteToWideChar(CP_UTF8, 0, file, -1, wf, 64)) return NULL;
+    swprintf_s(path, MAX_PATH, L"%s\\*", bundleDir);
+    if ((h = FindFirstFileW(path, &fd)) != INVALID_HANDLE_VALUE) {
+        do {
+            wchar_t p[MAX_PATH];
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.') continue;
+            swprintf_s(p, MAX_PATH, L"%s\\%s\\%s", bundleDir, fd.cFileName, wf);
+            if (GetFileAttributesW(p) == INVALID_FILE_ATTRIBUTES) continue;
+            if (!best[0] || wcscmp(fd.cFileName, bestDir) < 0) { wcscpy_s(best, MAX_PATH, p); wcscpy_s(bestDir, MAX_PATH, fd.cFileName); }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    if (best[0]) return ei_read(best, 0, 0, n);
+    if (!*man) {
+        swprintf_s(path, MAX_PATH, L"%s\\Manifest.plist", bundleDir);
+        *man = ei_read(path, 0, 0, manN);
+        if (!*man) return NULL;
+    }
+    if (fp_manifest_find(*man, *manN, file, bundle, sizeof bundle, &off, &size) && size > 0x30 && size <= (4u << 20)) {
+        wchar_t wb[96];
+        if (!MultiByteToWideChar(CP_UTF8, 0, bundle, -1, wb, 96)) return NULL;
+        swprintf_s(path, MAX_PATH, L"%s\\%s", bundleDir, wb);
+        return ei_read(path, off, (uint32_t)size, n);
+    }
+    return NULL;
+}
+
+static DWORD WINAPI ei_thread(LPVOID)
+{
+    wchar_t dir[MAX_PATH], *slash;
+    uint8_t *man = NULL, *frame = NULL;
+    uint32_t manN = 0;
+    int i, j, cells = 0, cellOf[N_PICS], rows, got = 0;
+    char missing[160] = "";
+    DWORD t0 = GetTickCount();
+    DWORD k = GetModuleFileNameW(NULL, dir, MAX_PATH);
+    if (!k || k >= MAX_PATH || !(slash = wcsrchr(dir, L'\\'))) { strcpy_s(s_eiWhy, sizeof s_eiWhy, "no game folder"); InterlockedExchange(&s_eiState, EI_FAILED); return 0; }
+    wcscpy_s(slash, MAX_PATH - (slash - dir), L"\\Bundle");
+    for (i = 0; i < N_PICS; i++) {   /* one cell per file and frame */
+        cellOf[i] = -1;
+        for (j = 0; j < i; j++) if (!strcmp(s_pics[j].file, s_pics[i].file) && s_pics[j].frame == s_pics[i].frame) cellOf[i] = cellOf[j];
+        if (cellOf[i] < 0) cellOf[i] = cells++;
+    }
+    rows = (cells + EI_COLS - 1) / EI_COLS;
+    s_eiW = EI_COLS * EI_CELL;
+    s_eiH = rows * EI_CELL;
+    s_eiPixels = (uint8_t *)calloc((size_t)s_eiW * s_eiH, 4);
+    frame = (uint8_t *)malloc((size_t)EI_FRAME_MAX * EI_FRAME_MAX * 4);
+    for (i = 0; s_eiPixels && frame && i < N_PICS; i++) {
+        uint8_t *d;
+        uint32_t n = 0;
+        EiFrame f;
+        float x0, y0, side;
+        int c = cellOf[i], cx = (c % EI_COLS) * EI_CELL, cy = (c / EI_COLS) * EI_CELL, ox, oy, y, fw, fh;
+        for (j = 0; j < i; j++) if (cellOf[j] == c) break;
+        if (j < i) { s_eiUv[i] = s_eiUv[j]; got += s_eiUv[i].ok; continue; }   /* the same frame again */
+        d = ei_game_file(dir, s_pics[i].file, &man, &manN, &n);
+        if (!d || !ei_frame(d, n, s_pics[i].frame, &f) || f.w > EI_FRAME_MAX || f.h > EI_FRAME_MAX) {
+            if (strlen(missing) + strlen(s_pics[i].file) + 2 < sizeof missing) { strcat_s(missing, sizeof missing, " "); strcat_s(missing, sizeof missing, s_pics[i].file); }
+            free(d);
+            continue;
+        }
+        __try {
+            ei_decode_upright(d, &f, frame);   /* upright: f.h wide, f.w tall */
+        } __except (EXCEPTION_EXECUTE_HANDLER) { free(d); continue; }
+        free(d);
+        fw = (int)f.h;
+        fh = (int)f.w;
+        if (!ei_content_square(frame, fw, fh, &x0, &y0, &side)) continue;
+        ei_bleed(frame, fw, fh, 2);
+        ox = (EI_CELL - fw) / 2;   /* the frame in the middle of its cell */
+        oy = (EI_CELL - fh) / 2;
+        for (y = 0; y < fh; y++) memcpy(s_eiPixels + 4 * ((size_t)(cy + oy + y) * s_eiW + cx + ox), frame + 4 * (size_t)y * fw, 4 * (size_t)fw);
+        x0 += (float)ox;
+        y0 += (float)oy;
+        if (side > EI_CELL - 2.0f) side = EI_CELL - 2.0f;   /* the square stays inside its cell */
+        if (x0 < 1.0f) x0 = 1.0f;
+        if (y0 < 1.0f) y0 = 1.0f;
+        if (x0 + side > EI_CELL - 1.0f) x0 = EI_CELL - 1.0f - side;
+        if (y0 + side > EI_CELL - 1.0f) y0 = EI_CELL - 1.0f - side;
+        s_eiUv[i].u0 = (cx + x0) / s_eiW;
+        s_eiUv[i].v0 = (cy + y0) / s_eiH;
+        s_eiUv[i].u1 = (cx + x0 + side) / s_eiW;
+        s_eiUv[i].v1 = (cy + y0 + side) / s_eiH;
+        s_eiUv[i].ok = 1;
+        got++;
+    }
+    free(frame);
+    free(man);
+    s_eiCount = got;
+    sprintf_s(s_eiWhy, sizeof s_eiWhy, "%d of %d emote pictures in %lu ms%s%s", got, N_PICS, GetTickCount() - t0,
+              missing[0] ? "; not loaded (text label instead):" : "", missing);
+    InterlockedExchange(&s_eiState, got && s_eiPixels ? EI_DECODED : EI_FAILED);
+    return 0;
+}
+
+static void ei_start(void)
+{
+    HANDLE t;
+    if (InterlockedCompareExchange(&s_eiState, EI_LOADING, EI_IDLE) != EI_IDLE) return;
+    t = CreateThread(NULL, 0, ei_thread, NULL, 0, NULL);
+    if (!t) { strcpy_s(s_eiWhy, sizeof s_eiWhy, "no worker thread"); InterlockedExchange(&s_eiState, EI_FAILED); return; }
+    SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL);
+    CloseHandle(t);
+}
+
+/* GL thread (the swap hook's ImGui frame): uploads the atlas once it is decoded; 1 = pictures can be drawn */
+static int ei_ready(void)
+{
+    typedef void (WINAPI *GenFn)(int, unsigned *);
+    typedef void (WINAPI *BindFn)(unsigned, unsigned);
+    typedef void (WINAPI *ParamFn)(unsigned, unsigned, int);
+    typedef void (WINAPI *ImageFn)(unsigned, int, int, int, int, int, unsigned, unsigned, const void *);
+    typedef void (WINAPI *GetIntFn)(unsigned, int *);
+    typedef void (WINAPI *StoreFn)(unsigned, int);
+    typedef unsigned (WINAPI *ErrFn)(void);
+    typedef void (WINAPI *DelFn)(int, const unsigned *);
+    static const unsigned store[4] = { 0x0CF5, 0x0CF2, 0x0CF3, 0x0CF4 };   /* UNPACK_ALIGNMENT, _ROW_LENGTH, _SKIP_ROWS, _SKIP_PIXELS */
+    HMODULE gl;
+    GenFn gen; BindFn bind; ParamFn param; ImageFn image; GetIntFn getInt; StoreFn pstore; ErrFn err; DelFn del;
+    int old = 0, pbo = 0, saved[4], i;
+    LONG st = s_eiState;
+    if (st == EI_READY) return 1;
+    if (st == EI_IDLE) ei_start();
+    if (st != EI_DECODED) {
+        if (st == EI_FAILED && s_eiWhy[0]) { mp_log("emote pictures: %s", s_eiWhy); s_eiWhy[0] = 0; }
+        return 0;
+    }
+    gl = GetModuleHandleA("opengl32.dll");   /* the game's; this DLL does not link it */
+    gen = gl ? (GenFn)GetProcAddress(gl, "glGenTextures") : NULL;
+    bind = gl ? (BindFn)GetProcAddress(gl, "glBindTexture") : NULL;
+    param = gl ? (ParamFn)GetProcAddress(gl, "glTexParameteri") : NULL;
+    image = gl ? (ImageFn)GetProcAddress(gl, "glTexImage2D") : NULL;
+    getInt = gl ? (GetIntFn)GetProcAddress(gl, "glGetIntegerv") : NULL;
+    pstore = gl ? (StoreFn)GetProcAddress(gl, "glPixelStorei") : NULL;
+    err = gl ? (ErrFn)GetProcAddress(gl, "glGetError") : NULL;
+    del = gl ? (DelFn)GetProcAddress(gl, "glDeleteTextures") : NULL;
+    if (!gen || !bind || !param || !image || !getInt || !pstore || !err || !del) {
+        mp_log("emote pictures: opengl32 functions not found; text labels");
+        InterlockedExchange(&s_eiState, EI_FAILED);
+        return 0;
+    }
+    getInt(0x88EF, &pbo);   /* GL_PIXEL_UNPACK_BUFFER_BINDING: the pixels would be read from that buffer */
+    if (pbo) {
+        if (++s_eiTries > 600) { mp_log("emote pictures: a pixel unpack buffer stays bound; text labels"); InterlockedExchange(&s_eiState, EI_FAILED); }
+        return 0;
+    }
+    for (i = 0; i < 16 && err(); i++) {}   /* earlier errors are not ours */
+    getInt(0x8069, &old);   /* GL_TEXTURE_BINDING_2D */
+    for (i = 0; i < 4; i++) { getInt(store[i], &saved[i]); pstore(store[i], i ? 0 : 4); }
+    gen(1, &s_eiTex);
+    bind(0x0DE1, s_eiTex);
+    param(0x0DE1, 0x2801, 0x2601);   /* MIN_FILTER LINEAR (no mipmaps) */
+    param(0x0DE1, 0x2800, 0x2601);   /* MAG_FILTER LINEAR */
+    param(0x0DE1, 0x2802, 0x812F);   /* WRAP_S CLAMP_TO_EDGE */
+    param(0x0DE1, 0x2803, 0x812F);
+    image(0x0DE1, 0, 0x8058, s_eiW, s_eiH, 0, 0x1908, 0x1401, s_eiPixels);   /* RGBA8 <- RGBA, UNSIGNED_BYTE */
+    i = (int)err();
+    bind(0x0DE1, (unsigned)old);
+    for (int k = 0; k < 4; k++) pstore(store[k], saved[k]);
+    free(s_eiPixels);
+    s_eiPixels = NULL;
+    if (i || !s_eiTex) {
+        mp_log("emote pictures: texture upload failed (GL error 0x%X); text labels", i);
+        if (s_eiTex) del(1, &s_eiTex);
+        s_eiTex = 0;
+        InterlockedExchange(&s_eiState, EI_FAILED);
+        return 0;
+    }
+    mp_log("emote pictures: %s; atlas %dx%d", s_eiWhy, s_eiW, s_eiH);
+    InterlockedExchange(&s_eiState, EI_READY);
+    return 1;
+}
+
+static int ei_index(int icon)
+{
+    for (int i = 0; i < N_PICS; i++) if (s_pics[i].icon == icon) return s_eiUv[i].ok ? i : -1;
+    return -1;
+}
+
+static int ei_has(int icon)
+{
+    if (!ei_ready()) return 0;
+    return icon == 8 ? ei_index(6) >= 0 && ei_index(7) >= 0 : ei_index(icon) >= 0;
+}
+
+/* the icon's picture, a square of `side` centred on c; 0 = none (draw text instead) */
+static int ei_draw(ImDrawList *dl, int icon, ImVec2 c, float side)
+{
+    int k;
+    if (!ei_has(icon)) return 0;
+    if (icon == 8) {   /* !? : the two side by side */
+        ei_draw(dl, 6, ImVec2(c.x - side * 0.22f, c.y), side * 0.75f);
+        return ei_draw(dl, 7, ImVec2(c.x + side * 0.22f, c.y), side * 0.75f);
+    }
+    k = ei_index(icon);
+    dl->AddImage((ImTextureID)(uintptr_t)s_eiTex, ImVec2(c.x - side * 0.5f, c.y - side * 0.5f), ImVec2(c.x + side * 0.5f, c.y + side * 0.5f),
+                 ImVec2(s_eiUv[k].u0, s_eiUv[k].v0), ImVec2(s_eiUv[k].u1, s_eiUv[k].v1));
+    return 1;
+}
+
+/* the F9 panel's Emotes tab: a button w wide with the picture over its name; the plain text button
+ * when there is no picture */
+extern "C" int pad_emote_button(int icon, const char *label, float w)
+{
+    float fs = ImGui::GetFontSize(), img = fs * 1.9f;
+    ImVec2 a, b, ts;
+    ImDrawList *dl;
+    bool hit;
+    if (!ei_has(icon)) return ImGui::Button(label, ImVec2(w, 0));
+    ImGui::PushID(label);
+    hit = ImGui::Button("##emote", ImVec2(w, img + fs + ImGui::GetStyle().FramePadding.y * 2));
+    ImGui::PopID();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", label);
+    a = ImGui::GetItemRectMin();
+    b = ImGui::GetItemRectMax();
+    dl = ImGui::GetWindowDrawList();
+    ei_draw(dl, icon, ImVec2((a.x + b.x) * 0.5f, a.y + ImGui::GetStyle().FramePadding.y + img * 0.5f), img);
+    ts = ImGui::CalcTextSize(label);
+    dl->PushClipRect(a, b, true);
+    dl->AddText(ImVec2((a.x + b.x - ts.x) * 0.5f > a.x + 2 ? (a.x + b.x - ts.x) * 0.5f : a.x + 2, b.y - ImGui::GetStyle().FramePadding.y - fs),
+                ImGui::GetColorU32(ImGuiCol_Text), label);
+    dl->PopClipRect();
+    return hit;
+}
+
+/* The emote wheel: the nine Ctrl+1..9 emotes around the middle of the screen, slot 0 at the top; each
+ * one's picture (still), the picked one on a gold disc with its name in the middle; text without pictures */
 extern "C" void pad_draw(void)
 {
     ImGuiIO &io = ImGui::GetIO();
@@ -322,7 +617,13 @@ extern "C" void pad_draw(void)
         ImVec2 ts = ImGui::CalcTextSize(name);
         int sel = i == s_wheelSel;
         dl->AddCircleFilled(p, fs * 1.55f, sel ? IM_COL32(240, 190, 60, 235) : IM_COL32(60, 60, 75, 220), 32);
-        dl->AddText(ImVec2(p.x - ts.x * 0.5f, p.y - ts.y * 0.5f), sel ? IM_COL32(20, 20, 20, 255) : IM_COL32(255, 255, 255, 255), name);
+        if (!ei_draw(dl, emotes_quick_icon(i), p, fs * 2.4f))
+            dl->AddText(ImVec2(p.x - ts.x * 0.5f, p.y - ts.y * 0.5f), sel ? IM_COL32(20, 20, 20, 255) : IM_COL32(255, 255, 255, 255), name);
+    }
+    if (s_wheelSel >= 0 && ei_has(emotes_quick_icon(s_wheelSel))) {   /* the picked one's name in the middle */
+        const char *name = emotes_icon_name(emotes_quick_icon(s_wheelSel));
+        ImVec2 ts = ImGui::CalcTextSize(name);
+        dl->AddText(ImVec2(cx - ts.x * 0.5f, cy + fs * 0.6f), IM_COL32(255, 255, 255, 235), name);
     }
     if (s_wheelSel >= 0) {
         float a = 6.2831853f * (float)s_wheelSel / (float)n;
