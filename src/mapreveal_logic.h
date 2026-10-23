@@ -5,9 +5,11 @@
  * 1440 bytes, saved at slot file +0x18904 by rf3BackupSaveDataBuild +0x7DFCA, read back by
  * rf3BackupLoadDataApply +0x7FB7A, zeroed by Game_NewGame_InitWorldData +0x88D3F):
  *   bit m (0..871)      map m was entered (Minimap_BuildForMap +0x13B3F0 sets it at +0x13B505)
- *   bit 872 + s         every map of minimap sheet s was entered (set by Minimap_BuildForMap at +0x13BFFB
- *                       when it builds sheet s and finds no unvisited map of it; read at +0x13C568 by
- *                       Minimap_BindRegionForMap: the sheet is drawn whole, without fog)
+ *   bit 872 + s         sheet s needs no fog: set by Minimap_BuildForMap at +0x13BF10 when it builds sheet s
+ *                       and finds no unvisited map of it, and at +0x13BFFB when the map entered has no
+ *                       rectangle (a town or an interior); tested at +0x13BEC8 and by
+ *                       Minimap_BindRegionForMap (+0x13C480, base at +0x13C568): the sheet is drawn whole
+ * Map bits are set at +0x13B505 on every map build unless minimap work +80 has 0x200.
  * bit n = dword n >> 5, bit n & 31 (= byte n >> 3, bit n & 7 on little-endian). The sheet of map m is
  * record m +0 of the minimap position table (rf3MapMiniPos, 52-byte records, minimap work +56); +12/+16
  * are the room's rectangle x/y and +20/+24 its width/height on the sheet (0 = a map without fog, a town
