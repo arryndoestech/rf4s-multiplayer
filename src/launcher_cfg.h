@@ -4,7 +4,7 @@
  *
  * The window edits the same rf4mp.ini [mp] keys a player would edit by hand, with the meaning mp.c,
  * hud.cpp and charmodel.c give them: mode (off / host / guest), host, relay, name, gender, port, upnp,
- * guest_slot. A start as this PC's player writes the keys of the chosen mode into the ini ("Remember")
+ * guest_slot, password (joinapprove: the session password, joinauth.c). A start as this PC's player writes the keys of the chosen mode into the ini ("Remember")
  * and clears inherited RF4MP_<KEY> variables of those keys, so the game reads exactly the ini (and a
  * later Shift+F10 re-join at the title reads the host from it again, as mp.c rejoin_start does). An
  * extra guest game on the same PC (guest_slot 2 or 3, what "Start guest 2/3 (same PC).bat" did) never
@@ -23,6 +23,7 @@ enum { LC_GENDER_SAVED = -1, LC_LEST = 0, LC_FREY = 1 };
 #define LC_HOST_CH      128     /* mp.c cfg.host */
 #define LC_RELAY_CH     128     /* mp.c load_config relay[] */
 #define LC_NAME_CH      24      /* hud.h HUD_NAME_BYTES: the HUD keeps 23 UTF-8 bytes */
+#define LC_PASS_CH      64      /* joinapprove: [mp] password (joinauth.c keeps up to 128 UTF-8 bytes of it) */
 #define LC_PLACEHOLDER  L"ENTER-HOST-ADDRESS-HERE"   /* the default rf4mp.ini's host= (src\rf4mp_default.ini) */
 
 typedef struct {
@@ -35,6 +36,7 @@ typedef struct {
     int upnp;                   /* host */
     int ignorever;              /* host and join: let a different mod build connect (ignore_version) */
     int slot;                   /* join: 1 = this PC's player, 2 / 3 = an extra guest game on this PC */
+    wchar_t password[LC_PASS_CH]; /* host and join: the session password (joinapprove; empty = none) */
 } LcSettings;
 
 /* Reads one [mp] value (launcherui.c: GetPrivateProfileStringW; the test: a table). */
@@ -126,6 +128,7 @@ static __inline void lc_load(LcSettings *s, LcGetFn get, void *ctx)
     get(ctx, L"ignore_version", L"0", v, 256); lc_trim(v); s->ignorever = _wtoi(v) != 0;
     get(ctx, L"guest_slot", L"1", v, 256); s->slot = _wtoi(v);
     if (s->slot != 2 && s->slot != 3) s->slot = 1;
+    get(ctx, L"password", L"", v, 256);  lc_copy(s->password, LC_PASS_CH, v);   /* as typed: not trimmed */
 }
 
 /* What Start would do wrong, or NULL when the settings can start. */
@@ -182,7 +185,8 @@ static __inline void lc_num(wchar_t *out, int v)
 static __inline void lc_clear_env(LcPlan *p)
 {
     static const wchar_t *const envKeys[] = { L"RF4MP_MODE", L"RF4MP_HOST", L"RF4MP_RELAY", L"RF4MP_NAME", L"RF4MP_GENDER",
-                                              L"RF4MP_PORT", L"RF4MP_UPNP", L"RF4MP_GUEST_SLOT", L"RF4MP_IGNORE_VERSION" };
+                                              L"RF4MP_PORT", L"RF4MP_UPNP", L"RF4MP_GUEST_SLOT", L"RF4MP_IGNORE_VERSION",
+                                              L"RF4MP_PASSWORD" };
     int i;
     for (i = 0; i < (int)(sizeof envKeys / sizeof *envKeys); i++) lc_op(p->env, &p->nEnv, envKeys[i], NULL, 1);
 }
@@ -202,6 +206,7 @@ static __inline void lc_plan(const LcSettings *s, LcPlan *p)
         lc_op(p->env, &p->nEnv, L"RF4MP_PORT", num, 0);
         lc_op(p->env, &p->nEnv, L"RF4MP_GENDER", s->gender == LC_LEST ? L"lest" : s->gender == LC_FREY ? L"frey" : L"none", 0);
         if (s->relay[0]) lc_op(p->env, &p->nEnv, L"RF4MP_RELAY", s->relay, 0);
+        if (s->password[0]) lc_op(p->env, &p->nEnv, L"RF4MP_PASSWORD", s->password, 0);   /* else the shared ini's */
         return;
     }
     lc_op(p->ini, &p->nIni, L"mode", s->mode == LC_HOST ? L"host" : s->mode == LC_JOIN ? L"guest" : L"off", 0);
@@ -211,6 +216,7 @@ static __inline void lc_plan(const LcSettings *s, LcPlan *p)
     lc_op(p->ini, &p->nIni, L"port", num, 0);
     lc_op(p->ini, &p->nIni, L"relay", s->relay, 0);
     lc_op(p->ini, &p->nIni, L"ignore_version", s->ignorever ? L"1" : L"0", 0);
+    lc_op(p->ini, &p->nIni, L"password", s->password, 0);   /* joinapprove: empty = no session password */
     if (s->mode == LC_HOST) {
         lc_op(p->ini, &p->nIni, L"upnp", s->upnp ? L"1" : L"0", 0);
         return;
@@ -235,6 +241,7 @@ static __inline void lc_plan_env_only(const LcSettings *s, LcPlan *p)
     lc_op(p->env, &p->nEnv, L"RF4MP_PORT", num, 0);
     if (s->relay[0]) lc_op(p->env, &p->nEnv, L"RF4MP_RELAY", s->relay, 0);
     lc_op(p->env, &p->nEnv, L"RF4MP_IGNORE_VERSION", s->ignorever ? L"1" : L"0", 0);
+    if (s->password[0]) lc_op(p->env, &p->nEnv, L"RF4MP_PASSWORD", s->password, 0);
     if (s->mode == LC_HOST) { lc_op(p->env, &p->nEnv, L"RF4MP_UPNP", s->upnp ? L"1" : L"0", 0); return; }
     lc_op(p->env, &p->nEnv, L"RF4MP_HOST", s->host[0] ? s->host : L"127.0.0.1", 0);
     lc_op(p->env, &p->nEnv, L"RF4MP_GENDER", s->gender == LC_LEST ? L"lest" : s->gender == LC_FREY ? L"frey" : L"none", 0);
@@ -255,7 +262,8 @@ enum {
     LCF_UPNP     = 0x40,   /* under Advanced */
     LCF_SLOT     = 0x80,   /* under Advanced: extra game on this PC (no longer shown) */
     LCF_IGNOREVER = 0x100, /* under Advanced: let a different mod build connect */
-    LCF_UNDER_ADVANCED = LCF_RELAY | LCF_PORT | LCF_UPNP | LCF_SLOT | LCF_IGNOREVER
+    LCF_PASSWORD = 0x200,  /* under Advanced: the session password (joinapprove), masked */
+    LCF_UNDER_ADVANCED = LCF_RELAY | LCF_PORT | LCF_UPNP | LCF_SLOT | LCF_IGNOREVER | LCF_PASSWORD
 };
 
 /* Every field a mode uses, Advanced expanded or not: solo uses none (it writes only mode=off), a host
@@ -263,9 +271,9 @@ enum {
  * choice. These are exactly the keys lc_plan writes or clears for the mode (tests/launcher_test.c). */
 static __inline unsigned lc_fields_used(int mode)
 {
-    if (mode == LC_HOST) return LCF_NAME | LCF_ADVANCED | LCF_RELAY | LCF_PORT | LCF_UPNP | LCF_IGNOREVER;
+    if (mode == LC_HOST) return LCF_NAME | LCF_ADVANCED | LCF_RELAY | LCF_PORT | LCF_UPNP | LCF_IGNOREVER | LCF_PASSWORD;
     /* no "extra game on this PC" row: a second guest game on this PC takes the next guest number by itself (mp.c claim_guest_slot) */
-    if (mode == LC_JOIN) return LCF_HOST | LCF_NAME | LCF_GENDER | LCF_ADVANCED | LCF_RELAY | LCF_PORT | LCF_IGNOREVER;
+    if (mode == LC_JOIN) return LCF_HOST | LCF_NAME | LCF_GENDER | LCF_ADVANCED | LCF_RELAY | LCF_PORT | LCF_IGNOREVER | LCF_PASSWORD;
     return 0;
 }
 
@@ -310,6 +318,7 @@ static __inline void lc_advanced_summary(const LcSettings *s, wchar_t *out, int 
     if (s->mode == LC_HOST) lc_cat(out, n, s->upnp ? L", UPnP on" : L", UPnP off");
     if (s->relay[0]) { lc_cat(out, n, L", relay "); lc_cat(out, n, s->relay); }
     if (s->ignorever) lc_cat(out, n, L", any mod version");
+    if (s->password[0]) lc_cat(out, n, L", password set");
     if (s->mode == LC_JOIN && s->slot > 1) lc_cat(out, n, s->slot == 2 ? L", guest 2 game" : L", guest 3 game");
 }
 

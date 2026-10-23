@@ -60,6 +60,7 @@
 #include "state_regions.h"
 #include "proto.h"
 #include "world.h"
+#include "joinauth.h"   /* joinapprove: M_JOINAUTH (no password, no ticket: a host with a password refuses the bot) */
 #include "chat.h"
 #include "emotes.h"
 
@@ -398,6 +399,12 @@ int main(int argc, char **argv)
     s_me = me = r.you;
     logf_("joined as player %d (host build %.16s, id %016llX; mine %016llX; guest id %016llX)", me + 1, r.label,
           (unsigned long long)r.build, (unsigned long long)b.build, (unsigned long long)b.guestId);
+    {   /* joinapprove: every guest answers the host's nonce at once; the host's prompt then decides (ask_join) */
+        MsgJoinAuth ja;
+        memset(&ja, 0, sizeof ja);
+        ja.type = M_JOINAUTH;
+        net_send(0, 1, &ja, sizeof ja);
+    }
     send_name();
     ml.type = M_LOADED; ml.slotFile = (int16_t)slot;
     start = GetTickCount();

@@ -64,6 +64,7 @@ void chests_on_message(int from, const uint8_t *msg, int len);
 #include "stats.h"
 #include "mapreveal.h"   /* mapreveal: shared map reveal */
 #include "noescape.h"
+#include "joinauth.h"   /* joinapprove: the host's approval and the session password */
 
 uint8_t *g_base;
 
@@ -769,6 +770,7 @@ static GuestPayload *known_payload(uint64_t id, int create)
 
 static void send_to(int peer, int reliable, const void *msg, int len)
 {
+    if (cfg.mode == MODE_HOST && joinauth_host_pending(peer)) return;   /* joinapprove: nothing of the world before the host lets it in */
     if (s_netUp) net_send(peer, reliable, msg, len);
 }
 
@@ -817,7 +819,12 @@ static int accept_guest(int peer, const void *blob, int len, void *reply, int *r
     memset(r, 0, sizeof *r);
     r->proto = PROTO;
     *replyLen = sizeof *r;
-    if (len < (int)sizeof *b || b->proto != PROTO) { strcpy(r->why, "different mod version"); return 0; }
+    if (len < (int)sizeof *b || b->proto != PROTO) {   /* joinapprove: say which side must update (an older guest shows why) */
+        uint32_t gp = len >= 4 ? b->proto : 0;
+        strcpy(r->why, gp && gp < PROTO ? "different mod version: yours is older - update the mod"
+                       : gp > PROTO ? "different mod version: yours is newer - the host must update" : "different mod version");
+        return 0;
+    }
     if (b->exeStamp != s_exeStamp || b->exeSize != s_exeSize) { strcpy(r->why, "different game version"); return 0; }
     r->build = version_id(); memcpy(r->label, version_label(), sizeof r->label);
     if (!version_check(b->build, b->label, b->flags & JF_IGNORE_VERSION, r->why, sizeof r->why, &mm)) {
@@ -832,11 +839,15 @@ static int accept_guest(int peer, const void *blob, int len, void *reply, int *r
          * old player leaves cleanly instead of standing as a ghost until its 30 s timeout. A different
          * address only: net.c already replaces a reconnect from the same one. With every slot taken
          * net.c asks with peer -1 first: the dropped link's slot is then this guest's (with 3 guests a
-         * restarted one was refused as "full" until its old link timed out). */
+         * restarted one was refused as "full" until its old link timed out).
+         * joinapprove: only a link that is quiet already (no datagram for NET_QUIET_DROP_MS; a live game
+         * pings every 250 ms). The guest id comes in clear, so anyone who learned it could otherwise drop
+         * that player's live link; a live one is replaced only by a connection that proves the host's
+         * rejoin ticket for that id (joinauth.c decide), and an unproven one is refused. */
         static uint64_t s_linkId[MAX_PEERS];   /* network thread only: the guest id of each accepted link */
         int j;
         for (j = 1; j < MAX_PEERS; j++)
-            if (j != peer && s_linkId[j] == b->guestId && net_drop(j, NET_BYE_REPLACED)) {
+            if (j != peer && s_linkId[j] == b->guestId && net_quiet_ms(j) >= NET_QUIET_DROP_MS && net_drop(j, NET_BYE_REPLACED)) {
                 if (peer > 0) mp_log("player %d connected again as player %d; the old link was dropped", j + 1, peer + 1);
                 else mp_log("player %d connected again (session full); the old link was dropped", j + 1);
             }
@@ -845,10 +856,18 @@ static int accept_guest(int peer, const void *blob, int len, void *reply, int *r
     if (peer <= 0 || peer >= MAX_PEERS) { strcpy(r->why, "the session is full"); return 0; }
     r->accepted = 1;
     r->you = (uint8_t)peer;
+    joinauth_host_fill_reply(peer, &r->auth, r->nonce);   /* joinapprove: the password check's nonce, JR_* */
     return 1;   /* the guest id is taken from the CONNECT event's blob on the game thread */
 }
 
 void mp_defer_event(const NetEvent *ev);
+
+/* joinapprove: a host of an older protocol refuses with "different mod version" only; say it is the host's */
+static void older_host_why(JoinReply *r, int res)
+{
+    if (res == NET_REJECTED && r->proto && r->proto < PROTO)
+        snprintf(r->why, sizeof r->why, "different mod version: the host's is older - the host must update");
+}
 
 /* Guest, after the first MageEngine_GetStoragePath: connect, then receive the host's save folder and
  * the files it shares (sharedfiles.c). */
@@ -877,6 +896,8 @@ static int guest_join(const char *folder)
         joinwin_open(line);
     }
     res = net_connect(cfg.host, (uint16_t)cfg.port, &b, sizeof b, 120000, &r, &rl);
+    if (res == NET_OK) joinauth_guest_connected(&r, rl, cfg.guest_id);   /* joinapprove: the password answer */
+    older_host_why(&r, res);
     if (res != NET_OK) {
         r.why[63] = 0;
         mp_log(res == NET_REJECTED ? "the host refused: %s" : res == NET_FULL ? "the session is full%s"
@@ -911,12 +932,27 @@ static int guest_join(const char *folder)
             uint8_t t = ev.type == NET_EV_MSG && ev.len > 0 ? ev.data[0] : 0;
             /* 5 minutes from the last message of the join itself (the host's vitals and other unreliable
              * traffic keep coming and must not keep a stuck join alive) */
-            if (t == M_OPTIONS || t == M_SHARELIST || t == M_SHAREFILE || t == M_SAVES) start = GetTickCount();
+            if (t == M_OPTIONS || t == M_SHARELIST || t == M_SHAREFILE || t == M_SAVES || t == M_JOINSTATE) start = GetTickCount();
             if (ev.type == NET_EV_DISCONNECT) {
                 net_free(ev.data);
                 mp_log("the host left while sending its saves");
                 strcpy(s_joinFailed, "the host left during the download");
                 return 0;
+            }
+            if (t == M_JOINSTATE) {   /* joinapprove: the host is asked to let this player in, or refused it */
+                char why[64];
+                int st = joinauth_guest_state(ev.data, ev.len, why, sizeof why);
+                net_free(ev.data);
+                if (st == JS_WAITING) joinwin_set("Connected - waiting for the host to accept you ...");
+                else if (st == JS_ADMITTED) joinwin_set("Accepted - receiving the host's saves ...");
+                else if (st == JS_DENIED) {
+                    joinwin_close();
+                    snprintf(s_joinFailed, sizeof s_joinFailed, "%s", why);
+                    s_lateRefused = 1;   /* no automatic tries: they would be refused again or ask the host again */
+                    version_show_refusal(why);
+                    return 0;
+                }
+                continue;
             }
             if (t == M_OPTIONS && ev.len >= (int)sizeof(MsgOptions)) {
                 options_apply_session_msg(ev.data, ev.len);   /* sent ahead of the saves (hpscale: bits + values) */
@@ -1554,6 +1590,8 @@ static DWORD WINAPI rejoin_thread(LPVOID arg)
     (void)arg;
     memset(&s_rejoinReply, 0, sizeof s_rejoinReply);
     s_rejoinRes = net_connect(cfg.host, (uint16_t)cfg.port, &s_rejoinBlob, sizeof s_rejoinBlob, 30000, &s_rejoinReply, &rl);
+    if (s_rejoinRes == NET_OK) joinauth_guest_connected(&s_rejoinReply, rl, s_rejoinBlob.guestId);   /* joinapprove */
+    older_host_why(&s_rejoinReply, s_rejoinRes);
     InterlockedExchange(&s_rejoinState, 2);
     return 0;
 }
@@ -2495,6 +2533,64 @@ static void guest_leave_world_tick(void)
     mp_log("back to the title: the host left");
 }
 
+/* Host: a guest is a player from here (joinapprove: once its password and the host's approval passed,
+ * joinauth.c): the world goes to it (DESIGN.md section 3 "Join", step 3). */
+static void host_admit(int i, const uint8_t *blob, int len)
+{
+    int n;
+    uint8_t *pack;
+    memset(&s_peer[i], 0, sizeof s_peer[i]);
+    if (len >= (int)sizeof(JoinBlob)) s_peer[i].guestId = ((const JoinBlob *)blob)->guestId;
+    s_peer[i].connected = 1;
+    s_peer[i].slotFile = -1;
+    ss_peer_join(i - 1);
+    mp_log("player %d joined (id %016llX)", i + 1, (unsigned long long)s_peer[i].guestId);
+    hud_toastf("Player %d joined", i + 1);
+    if (len >= (int)sizeof(JoinBlob) && ((const JoinBlob *)blob)->build != version_id()) {   /* let through by an override */
+        const JoinBlob *jb = (const JoinBlob *)blob;
+        char w[160], who[32];
+        snprintf(who, sizeof who, "%.24s", jb->name[0] ? jb->name : "the guest");
+        version_warning(w, sizeof w, version_id(), version_label(), who, jb->build, jb->label);
+        mp_log("player %d: %s", i + 1, w);
+        hud_toast(w);
+    }
+    {
+        uint8_t mo[sizeof(MsgOptionsEx)];   /* hpscale: bits + values */
+        int mon = options_session_msg(mo, sizeof mo);
+        send_to(i, 1, mo, mon);
+    }
+    s_savesReqAt[i] = 0; s_savesReqLogged[i] = 0;   /* secnet: a new link starts its own request limits */
+    scriptsync_host_peer_joined(i);
+    sharedfiles_host_list(i);   /* before the saves: the guest waits for both */
+    apsession_host_peer_joined(i);   /* before the saves too: the guest's patch-bundle mount waits on it */
+    if ((pack = pack_host_saves(&n)) != NULL) { send_to(i, 1, pack, n); free(pack); }
+    {   /* where the host is (quick join), after the folder */
+        MsgHostState hs;
+        host_state_build(&hs);
+        send_to(i, 1, &hs, sizeof hs);
+    }
+}
+
+/* joinapprove: what a guest sent while it waited to be let in (joinauth.c keeps the reliable ones) */
+static void host_replay(int peer, uint8_t *msg, int len)
+{
+    s_msgReliable = 1;
+    handle_msg(peer, msg, len);
+}
+
+/* Guest joining from the title: the host's M_JOINSTATE (joinauth.c) */
+static void guest_join_state(const uint8_t *msg, int len)
+{
+    char why[64];
+    int st = joinauth_guest_state(msg, len, why, sizeof why);
+    if (st == JS_WAITING) hud_toast("Connected - waiting for the host to accept you ...");
+    else if (st == JS_ADMITTED) hud_toast("The host let you in");
+    else if (st == JS_DENIED) {
+        s_lateRefused = 1;   /* no automatic tries: they would be refused again or ask the host again */
+        rejoin_refuse(why);
+    }
+}
+
 static void pump_network(void)
 {
     NetEvent ev;
@@ -2503,38 +2599,9 @@ static void pump_network(void)
         int i = ev.peer;
         if (i < 0 || i >= MAX_PEERS) { net_free(ev.data); continue; }
         if (ev.type == NET_EV_CONNECT && cfg.mode == MODE_HOST) {
-            int n;
-            uint8_t *pack;
-            memset(&s_peer[i], 0, sizeof s_peer[i]);
-            if (ev.len >= (int)sizeof(JoinBlob)) s_peer[i].guestId = ((JoinBlob *)ev.data)->guestId;
-            s_peer[i].connected = 1;
-            s_peer[i].slotFile = -1;
-            ss_peer_join(i - 1);
-            mp_log("player %d joined (id %016llX)", i + 1, (unsigned long long)s_peer[i].guestId);
-            hud_toastf("Player %d joined", i + 1);
-            if (ev.len >= (int)sizeof(JoinBlob) && ((JoinBlob *)ev.data)->build != version_id()) {   /* let through by an override */
-                const JoinBlob *jb = (const JoinBlob *)ev.data;
-                char w[160], who[32];
-                snprintf(who, sizeof who, "%.24s", jb->name[0] ? jb->name : "the guest");
-                version_warning(w, sizeof w, version_id(), version_label(), who, jb->build, jb->label);
-                mp_log("player %d: %s", i + 1, w);
-                hud_toast(w);
-            }
-            {
-                uint8_t mo[sizeof(MsgOptionsEx)];   /* hpscale: bits + values */
-                int mon = options_session_msg(mo, sizeof mo);
-                send_to(i, 1, mo, mon);
-            }
-            s_savesReqAt[i] = 0; s_savesReqLogged[i] = 0;   /* secnet: a new link starts its own request limits */
-            scriptsync_host_peer_joined(i);
-            sharedfiles_host_list(i);   /* before the saves: the guest waits for both */
-            apsession_host_peer_joined(i);   /* before the saves too: the guest's patch-bundle mount waits on it */
-            if ((pack = pack_host_saves(&n)) != NULL) { send_to(i, 1, pack, n); free(pack); }
-            {   /* where the host is (quick join), after the folder */
-                MsgHostState hs;
-                host_state_build(&hs);
-                send_to(i, 1, &hs, sizeof hs);
-            }
+            if (joinauth_host_connect(i, ev.data, ev.len)) host_admit(i, ev.data, ev.len);   /* joinapprove: else it waits (joinauth_tick admits) */
+        } else if (ev.type == NET_EV_DISCONNECT && cfg.mode == MODE_HOST && joinauth_host_disconnect(i)) {
+            ;   /* joinapprove: it was never let in, so no player leaves */
         } else if (ev.type == NET_EV_DISCONNECT) {
             s_peer[i].connected = 0;
             s_peer[i].synced = 0;
@@ -2567,6 +2634,11 @@ static void pump_network(void)
                 if (s_worldLoaded) { s_toTitle = 1; mp_log("the host left; back to the title (the world was the host's)"); }
                 else mp_log("the host left");
                 hud_toast("The host left the session"); }
+        } else if (ev.type == NET_EV_MSG && cfg.mode == MODE_GUEST && i == 0 && ev.len > 0 && ev.data[0] == M_JOINSTATE) {
+            guest_join_state(ev.data, ev.len);   /* joinapprove: waiting for the host's answer, or refused */
+            if (!s_netUp) { net_free(ev.data); break; }
+        } else if (ev.type == NET_EV_MSG && cfg.mode == MODE_HOST && joinauth_host_gate(i, ev.data, ev.len, ev.reliable)) {
+            ;   /* joinapprove: the password answer, or a guest not let in yet (its messages wait in joinauth.c) */
         } else if (ev.type == NET_EV_MSG) {
             s_msgReliable = ev.reliable;
             handle_msg(i, ev.data, ev.len);
@@ -2717,6 +2789,7 @@ static void session_frame(void)
     if (cfg.mode == MODE_OFF) return;   /* a join from the title was given up: this PC plays its own saves (late_frame) */
     pump_network();
     if (cfg.mode == MODE_OFF) return;
+    if (cfg.mode == MODE_HOST) GUARDED("join approval", joinauth_tick());   /* joinapprove: answers, timeouts */
     link_watch();
     guest_leave_world_tick();
     GUARDED("scene weather", scene_weather_tick());
@@ -3821,6 +3894,13 @@ void mp_init(void)
         char ini[MAX_PATH];
         snprintf(ini, sizeof ini, "%s\\rf4mp.ini", s_dir);
         desync_init(ini, cfg.mode == MODE_GUEST);
+        joinauth_init(ini, cfg.mode == MODE_HOST, host_admit, host_replay);   /* joinapprove: [mp] password, ask_join */
+        if (cfg.mode == MODE_GUEST) {   /* the host's rejoin ticket for this guest game (its own folder) */
+            snprintf(ini, sizeof ini, "%s\\rf4mp", s_dir); CreateDirectoryA(ini, NULL);
+            snprintf(ini, sizeof ini, "%s\\rf4mp\\%s", s_dir, s_guestSub); CreateDirectoryA(ini, NULL);
+            snprintf(ini, sizeof ini, "%s\\rf4mp\\%s\\join_ticket.bin", s_dir, s_guestSub);
+            joinauth_guest_ticket_file(ini);
+        }
     }
     if (cfg.mode == MODE_GUEST && cfg.guest_slot > 1) mp_log("guest number %d on this PC (own identity, rf4mp\\%s, its own log)", cfg.guest_slot, s_guestSub);
     mp_log("rf4mp loaded: mode %s, exe %08X/%u", cfg.mode == MODE_HOST ? "host" : cfg.mode == MODE_GUEST ? "guest" : "local",

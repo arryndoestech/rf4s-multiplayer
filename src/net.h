@@ -89,6 +89,9 @@ int     netc_timeout_ms(NetCtx *c);
 /* ms since the last datagram from a live peer (pings come every 250 ms: over ~2 s the link is quiet), -1 if
  * not connected. A quiet link stays up until the timeout; it moves with its token (net.c "Short drops"). */
 int     netc_quiet_ms(NetCtx *c, int peer);
+/* joinapprove: a live peer's address "a.b.c.d:port" (a relayed one's: the relay channel's 240.0.x.y:1).
+ * Returns 1 direct or punched, 2 relayed, 0 not connected (buf ""). */
+int     netc_peer_addr(NetCtx *c, int peer, char *buf, int n);
 int     netc_test_rebind(NetCtx *c);                     /* tests: a new socket and port, as a NAT rebinding */
 void    netc_stop(NetCtx *c);                            /* says BYE, closes; queued events dropped */
 /* Test hook on outgoing datagrams: drop percent, fixed delay, random extra delay (reorders). */
@@ -141,6 +144,7 @@ int  net_punch(const char *replyCode, char *msg, int n);
 int  net_nat_line(char *buf, int n);
 int  net_link(int peer);
 int  net_quiet_ms(int peer);
+int  net_peer_addr(int peer, char *buf, int n);
 int  net_timeout_ms(void);
 void net_set_sim(int dropPct, int delayMs, int jitterMs);   /* tests (the bots) */
 void net_set_nat_sim(int flags);                            /* tests (the bots): NATSIM_* */

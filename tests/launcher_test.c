@@ -237,6 +237,7 @@ static unsigned field_of(const wchar_t *key)
     if (lc_ieq(key, L"upnp")) return LCF_UPNP;
     if (lc_ieq(key, L"guest_slot")) return 0;   /* only cleared now: a second guest game picks its number itself */
     if (lc_ieq(key, L"ignore_version")) return LCF_IGNOREVER;
+    if (lc_ieq(key, L"password")) return LCF_PASSWORD;
     return 0x8000;   /* a key no field stands for */
 }
 
@@ -261,11 +262,11 @@ static void test_fields(void)
     CHECK(lc_fields(LC_SOLO, 0) == 0 && lc_fields(LC_SOLO, 1) == 0);
     /* host: the name; port, UPnP and relay only under an open Advanced; never the join fields */
     CHECK(lc_fields(LC_HOST, 0) == (LCF_NAME | LCF_ADVANCED));
-    CHECK(lc_fields(LC_HOST, 1) == (LCF_NAME | LCF_ADVANCED | LCF_PORT | LCF_UPNP | LCF_RELAY | LCF_IGNOREVER));
+    CHECK(lc_fields(LC_HOST, 1) == (LCF_NAME | LCF_ADVANCED | LCF_PORT | LCF_UPNP | LCF_RELAY | LCF_IGNOREVER | LCF_PASSWORD));
     CHECK(!(lc_fields(LC_HOST, 1) & (LCF_HOST | LCF_GENDER | LCF_SLOT)));
     /* join: address, name, character; relay, port and the extra game under Advanced; never UPnP */
     CHECK(lc_fields(LC_JOIN, 0) == (LCF_HOST | LCF_NAME | LCF_GENDER | LCF_ADVANCED));
-    CHECK(lc_fields(LC_JOIN, 1) == (LCF_HOST | LCF_NAME | LCF_GENDER | LCF_ADVANCED | LCF_RELAY | LCF_PORT | LCF_IGNOREVER));
+    CHECK(lc_fields(LC_JOIN, 1) == (LCF_HOST | LCF_NAME | LCF_GENDER | LCF_ADVANCED | LCF_RELAY | LCF_PORT | LCF_IGNOREVER | LCF_PASSWORD));
     CHECK(!(lc_fields(LC_JOIN, 1) & LCF_UPNP));
     /* a collapsed Advanced hides exactly the fields under it */
     CHECK((lc_fields(LC_HOST, 1) & ~lc_fields(LC_HOST, 0)) == (lc_fields_used(LC_HOST) & LCF_UNDER_ADVANCED));
@@ -301,6 +302,12 @@ static void test_fields(void)
     s.port = 0; lc_advanced_summary(&s, sum, 200); CHECK(!wcscmp(sum, L"port not valid, guest 3 game"));
     s = base(LC_HOST); wcscpy(s.relay, L"a-rather-long-relay-name.example.org:47775");
     lc_advanced_summary(&s, sum, 16); CHECK(wcslen(sum) == 15);   /* cut to the buffer */
+    /* joinapprove: the session password, as typed, in the ini or (extra game) a variable */
+    s = base(LC_JOIN); wcscpy(s.host, L"h"); wcscpy(s.password, L" pw ");
+    lc_advanced_summary(&s, sum, 200); CHECK(!wcscmp(sum, L"port 47774, password set"));
+    lc_plan(&s, &p); CHECK(ini_is(&p, L"password", L" pw ") && env_is(&p, L"RF4MP_PASSWORD", NULL));
+    s.slot = 2; lc_plan(&s, &p); CHECK(p.nIni == 0 && env_is(&p, L"RF4MP_PASSWORD", L" pw "));
+    s = base(LC_HOST); lc_plan(&s, &p); CHECK(ini_is(&p, L"password", L""));
 }
 
 static void test_real_ini(void)
