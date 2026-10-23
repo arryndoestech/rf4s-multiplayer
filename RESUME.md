@@ -2,7 +2,13 @@
 
 Branch `state-sync` (committed, not pushed; see `git log`). All agent branches are merged and
 their worktrees removed. Build clean, all offline tests pass (`tests\build_tests.bat`,
-`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-23-5c238d0-00200f2f.zip` (installed 2026-10-23). 5c238d0 = e2d754b +
+`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-23-eec337c-32f01266.zip` (installed 2026-10-23). eec337c = 5c238d0 +
+SECURITY: encryption + host identity (netcrypt, Monocypher 4.0.2, transport protocol 2, session PROTO 21, 36-char
+join codes with an 80-bit host key fingerprint, known_hosts TOFU), join approval + session password (joinauth,
+rejoin tickets), AP allowlist + consent prompt (src/ap_allowlist.h from tests/data/make_ap_allowlist.py; launcher
+opt-out ap_trust_host), hardening of net/session/files (secnet), gameplay handlers (secgame, netguard.h), host relay
+budget + snapshot rate (secrelay), fuzz harnesses (tests/build_fuzz.bat), fontpick overflow fix. DESIGN §21. Open:
+crash dumps may capture key pages; script VM not reviewed for native-code ops. 5c238d0 = e2d754b +
 the AP-only regions (ap_item_bits, clock_rate) synced only while an AP session is active. e2d754b = 1b2705e +
 AP item-state bytes shared (ap_item_bits), AP audit (item patches applied on guests from synced bits, inferred
 fixups for caves, clock_rate region for /ts), emote pictures in the wheel and F9 (emoteicons). AP decisions open:
