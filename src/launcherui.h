@@ -24,6 +24,9 @@
 #define IDC_SLOT1      1035   /* extra-game chips: this PC's player, guest 2, guest 3 (1035..1037) */
 #define IDC_ADVANCED   1039
 #define IDC_HINT       1040
+#define IDC_FIXLBL     1041   /* solo: the game fixes of rf4mp.ini [fixes] (fixes.c), applied in every mode */
+#define IDC_FIXLIMIT   1042
+#define IDC_FIXTITLE   1043
 #define IDC_LOGS       1050
 #define IDC_REPORT     1051
 #define IDC_HELPTXT    1052

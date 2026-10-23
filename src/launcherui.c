@@ -48,6 +48,7 @@ typedef struct {
     LcSettings chosen;          /* filled by Start */
     int slotShown;              /* the extra-game choice the name / host fields were last adjusted for */
     int mode, gender, slot, upnp, ignorever;   /* the owner-drawn controls' state */
+    int fixLimit, fixTitle;                    /* rf4mp.ini [fixes] frame_limiter / return_to_title_fix (shown in solo) */
     int advanced, advancedAtOpen;
     HWND wnd, hot;              /* hot: the owner-drawn control under the mouse */
     int dpi, dark, hc, iconFont, placed, result, done;
@@ -231,7 +232,7 @@ static BOOL CALLBACK set_child_font(HWND c, LPARAM lp)
     int id = GetDlgCtrlID(c);
     HFONT f = id == IDC_HINT ? u->fSmall
             : id == IDC_MODELBL || id == IDC_HOSTLBL || id == IDC_NAMELBL || id == IDC_GENDERLBL || id == IDC_RELAYLBL
-              || id == IDC_PORTLBL || id == IDC_SLOTLBL ? u->fLabel : u->fBody;
+              || id == IDC_PORTLBL || id == IDC_SLOTLBL || id == IDC_FIXLBL ? u->fLabel : u->fBody;
     SendMessageW(c, WM_SETFONT, (WPARAM)f, FALSE);
     return TRUE;
 }
@@ -404,6 +405,15 @@ static void layout(Ui *u)
         place(u, IDC_GENDER0 + i, x + i * (chipW + S(6)), y + lblH + lblGap, chipW, boxH, f & LCF_GENDER);
     }
     if (f & (LCF_NAME | LCF_GENDER)) y += lblH + lblGap + boxH + rowGap;
+
+    /* solo: the game fixes the mod applies (fixes.c; rf4mp.ini [fixes], used in every mode) */
+    {
+        int solo = u->mode == LC_SOLO;
+        place(u, IDC_FIXLBL, pad, y, cw, lblH, solo);
+        place(u, IDC_FIXLIMIT, pad, y + lblH + lblGap, cw, boxH, solo);
+        place(u, IDC_FIXTITLE, pad, y + lblH + lblGap + boxH + S(4), cw, boxH, solo);
+        if (solo) y += lblH + lblGap + 2 * boxH + S(4) + rowGap;
+    }
 
     /* Advanced: the expander, and its panel when open */
     place(u, IDC_ADVANCED, pad, y, cw, S(28), f & LCF_ADVANCED);
@@ -686,8 +696,9 @@ static void draw_item(Ui *u, DRAWITEMSTRUCT *di)
         draw_text(dc, sel ? u->fBold : u->fBody, sel ? u->c.onAccent : u->c.text, text, &t,
                   DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | accel);
         draw_focus(di, dc, &r, S(3));
-    } else if (id == IDC_UPNP || id == IDC_IGNOREVER) {   /* a check box */
-        int b = S(18), by = (h - b) / 2, on = id == IDC_UPNP ? u->upnp : u->ignorever;
+    } else if (id == IDC_UPNP || id == IDC_IGNOREVER || id == IDC_FIXLIMIT || id == IDC_FIXTITLE) {   /* a check box */
+        int b = S(18), by = (h - b) / 2;
+        int on = id == IDC_UPNP ? u->upnp : id == IDC_IGNOREVER ? u->ignorever : id == IDC_FIXLIMIT ? u->fixLimit : u->fixTitle;
         RECT box;
         SetRect(&box, S(2), by, S(2) + b, by + b);
         round_rect(dc, &box, on ? u->c.accent : u->c.field, on ? u->c.accent : hot ? u->c.borderHot : u->c.border, 1, S(4));
@@ -822,6 +833,9 @@ static void create_children(Ui *u)
     label(u, L"&Character", IDC_GENDERLBL);
     owner_button(u, L"Lest", IDC_GENDER0, WS_GROUP);
     owner_button(u, L"Frey", IDC_GENDER0 + 1, 0);
+    label(u, L"Game fixes (used in every mode)", IDC_FIXLBL);
+    owner_button(u, L"Lighter frame limiter (much lower CPU use)", IDC_FIXLIMIT, WS_GROUP | WS_TABSTOP);
+    owner_button(u, L"Fix the crash on Return to Title in the save menu", IDC_FIXTITLE, WS_GROUP | WS_TABSTOP);
     owner_button(u, L"&Advanced", IDC_ADVANCED, WS_GROUP | WS_TABSTOP);
     label(u, L"&Relay (optional)", IDC_RELAYLBL);
     edit(u, IDC_RELAY, LC_RELAY_CH - 1, L"name:47775 (only if you use a relay)", 0);
@@ -850,6 +864,8 @@ static void create_children(Ui *u)
     u->slot = s->slot;
     u->upnp = s->upnp;
     u->ignorever = s->ignorever;
+    u->fixLimit = GetPrivateProfileIntW(L"fixes", L"frame_limiter", 1, u->ini) != 0;        /* fixes.c's defaults */
+    u->fixTitle = GetPrivateProfileIntW(L"fixes", L"return_to_title_fix", 1, u->ini) != 0;
     u->slotShown = s->slot;
     refresh_group(u);
     set_hint(u);
@@ -1000,10 +1016,13 @@ static void command(Ui *u, int id, int code)
         if (code == EN_CHANGE && (id == IDC_PORT || id == IDC_RELAY)) InvalidateRect(item(u, IDC_ADVANCED), NULL, FALSE);
         return;
     }
-    if (code != BN_CLICKED && !(code == BN_DOUBLECLICKED && (id == IDC_UPNP || id == IDC_IGNOREVER || id == IDC_ADVANCED))) return;
+    if (code != BN_CLICKED && !(code == BN_DOUBLECLICKED && (id == IDC_UPNP || id == IDC_IGNOREVER || id == IDC_FIXLIMIT
+                                                          || id == IDC_FIXTITLE || id == IDC_ADVANCED))) return;
     switch (id) {
     case IDC_UPNP:     u->upnp = !u->upnp; InvalidateRect(item(u, IDC_UPNP), NULL, FALSE); break;
     case IDC_IGNOREVER: u->ignorever = !u->ignorever; InvalidateRect(item(u, IDC_IGNOREVER), NULL, FALSE); InvalidateRect(item(u, IDC_ADVANCED), NULL, FALSE); break;
+    case IDC_FIXLIMIT: u->fixLimit = !u->fixLimit; InvalidateRect(item(u, IDC_FIXLIMIT), NULL, FALSE); break;
+    case IDC_FIXTITLE: u->fixTitle = !u->fixTitle; InvalidateRect(item(u, IDC_FIXTITLE), NULL, FALSE); break;
     case IDC_ADVANCED: u->advanced = !u->advanced; layout(u); break;
     case IDC_PASTE:    paste(u); break;
     case IDC_LOGS:     open_logs(u); break;
@@ -1205,5 +1224,9 @@ int launcherui_run(const wchar_t *gameDir, const wchar_t *exeDir, const char *la
         lc_plan_env_only(&u.chosen, &plan);
         lc_apply(&plan, u.ini, &err);
     }
+    /* the game fixes, as the solo checkboxes left them (fixes.c reads them in every mode) */
+    WritePrivateProfileStringW(L"fixes", L"frame_limiter", u.fixLimit ? L"1" : L"0", u.ini);
+    WritePrivateProfileStringW(L"fixes", L"return_to_title_fix", u.fixTitle ? L"1" : L"0", u.ini);
+    WritePrivateProfileStringW(NULL, NULL, NULL, u.ini);   /* flushed before the game reads the file */
     return 1;
 }
