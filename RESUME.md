@@ -2,7 +2,11 @@
 
 Branch `state-sync` (committed, not pushed; see `git log`). All agent branches are merged and
 their worktrees removed. Build clean, all offline tests pass (`tests\build_tests.bat`,
-`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-22-ebdbbd6-3ea55618.zip` (installed 2026-10-22). ebdbbd6 = fcad5c4 +
+`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-23-59f6851-76fe7c05.zip` (installed 2026-10-23). 59f6851 = ebdbbd6 +
+AP guards for the client's first ap_session.json build, player list room under the name, monster/boss HP scaling
+(hpscale, off by default), reward boxes for everyone (rewardchest), controller for F9 + emote wheel (pad), session
+stats (M_STATS 65, popup off by default), clock-in-menus test (no change), recipe-book test (already shared), link
+statistics + save reminder in F9 (netsave). Open items 43..49 in DESIGN §18. ebdbbd6 = fcad5c4 +
 thrown crates hit players with friendly fire (cratehit), weapon-hit crates hop and break everywhere (cratebreak),
 rf4mp.exe --suspended / --install-direct-start (Archipelago), ap_session.json sync to guests (apsession, M_APSESSION 37),
 session summaries + clock lines in the logs + tools/sessionlog.py (sessrep). Test checklist page:
