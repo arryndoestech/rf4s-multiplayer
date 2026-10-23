@@ -408,18 +408,54 @@ static int builtin_mask(unsigned *mask)
     return ok;
 }
 
-/* the session to apply: the host's file plus the item patches of s_bMask (NULL when out of memory: the file alone) */
+/* Consent (security, 2026-10-23): what the allowlist does not know (ap_filter) is applied only after the
+ * player answers Allow in the prompt; no answer within AP_ASK_MS, or Deny, keeps it out for this session. */
+#define AP_ASK_MS 60000
+static int        s_consent;              /* 0 not answered, 1 Allow (this session), -1 Deny */
+static int        s_unknown;              /* entries of the host's session the allowlist does not know */
+static char       s_unknownWhat[96];      /* the first of them, for the prompt and the log */
+static ULONGLONG  s_askSince;             /* the prompt is up since (0 = not asking) */
+static int        s_reapply;              /* the answer came: apply again on the game thread */
+
+/* the session to apply: the host's file plus the item patches of s_bMask, filtered by the allowlist
+ * (NULL when out of memory: nothing is applied, never the unfiltered file) */
 static const ApSession *with_builtins(const ApSession *s)
 {
     int i;
     s_bAdded = 0;
-    if (!s || !s_bMask) return s;
-    if (!s_merged && !(s_merged = (ApSession *)malloc(sizeof *s_merged))) return s;
+    if (!s) return s;
+    if (!s_merged && !(s_merged = (ApSession *)malloc(sizeof *s_merged))) return NULL;
     memcpy(s_merged, s, sizeof *s_merged);
     for (i = 0; i < AP_BUILTINS; i++)
         if (s_bMask & (1u << i))
             s_bAdded += ap_add_patch(s_merged, k_apBuiltins[i].name, k_apBuiltins[i].rva, k_apBuiltins[i].bytes, k_apBuiltins[i].len);
+    s_unknown = ap_filter(s_merged, s_consent > 0, s_unknownWhat, sizeof s_unknownWhat);
+    if (s_unknown && !s_consent && !s_askSince) {
+        s_askSince = GetTickCount64();
+        mp_log("Archipelago: the host's session has %d entr%s this mod does not know (first: %s); not applied unless the player allows it",
+               s_unknown, s_unknown == 1 ? "y" : "ies", s_unknownWhat);
+    }
     return s_merged;
+}
+
+int apsession_prompt(int *count, char *what, int n, int *secsLeft)
+{
+    ULONGLONG now = GetTickCount64();
+    if (!s_askSince || s_consent) return 0;
+    if (count) *count = s_unknown;
+    if (what && n > 0) snprintf(what, n, "%s", s_unknownWhat);
+    if (secsLeft) *secsLeft = now - s_askSince >= AP_ASK_MS ? 0 : (int)((AP_ASK_MS - (now - s_askSince) + 999) / 1000);
+    return 1;
+}
+
+void apsession_prompt_answer(int allow)
+{
+    if (!s_askSince || s_consent) return;
+    s_consent = allow ? 1 : -1;
+    s_askSince = 0;
+    s_reapply = 1;
+    mp_log("Archipelago: the player %s the host's %d unknown entr%s for this session", allow ? "ALLOWED" : "denied",
+           s_unknown, s_unknown == 1 ? "y" : "ies");
 }
 
 static void guest_status(void)
@@ -427,7 +463,10 @@ static void guest_status(void)
     int np = 0, nc = 0;
     ap_counts(&s_state, &np, &nc);
     if (!s_cur) { set_status(s_guestWhy[0] ? "Archipelago: the host's session was not used (%s)" : NULL, s_guestWhy); return; }
-    if (s_last.skipped) set_status("Archipelago: %d patches, %d caves from the host (revision %u, %d by synced items); %d skipped (see the log)", np, nc, s_cur->revision, s_bAdded, s_last.skipped);
+    if (s_unknown && s_consent <= 0)
+        set_status("Archipelago: %d patches, %d caves from the host (revision %u); %d unknown entr%s %s", np, nc, s_cur->revision,
+                   s_unknown, s_unknown == 1 ? "y" : "ies", s_consent < 0 ? "denied" : "waiting for your answer");
+    else if (s_last.skipped) set_status("Archipelago: %d patches, %d caves from the host (revision %u, %d by synced items); %d skipped (see the log)", np, nc, s_cur->revision, s_bAdded, s_last.skipped);
     else set_status("Archipelago: %d patches, %d caves from the host (revision %u, %d by synced items)", np, nc, s_cur->revision, s_bAdded);
 }
 
@@ -460,6 +499,7 @@ static void guest_restore_all(const char *why)
     s_pendingNone = 0;
     s_guestWhy[0] = 0;
     s_bMask = 0; s_bAdded = 0;
+    s_consent = 0; s_unknown = 0; s_askSince = 0; s_reapply = 0; s_unknownWhat[0] = 0;   /* the next session asks again */
     guest_status();
 }
 
@@ -515,7 +555,19 @@ void apsession_tick(int host, int link, int ready)
     if (!link) { guest_restore_all("the session ended"); return; }
     if (!ready) return;
     if (s_pendingNone) { s_pendingNone = 0; guest_restore_all("the host's session ended"); return; }
+    if (s_askSince && !s_consent && GetTickCount64() - s_askSince >= AP_ASK_MS) apsession_prompt_answer(0);   /* no answer: Deny */
     if (s_pending) guest_apply();
+    else if (s_reapply && s_cur) {   /* the player answered the prompt: apply with that answer */
+        ApEnv env;
+        int np, nc;
+        s_reapply = 0;
+        make_env(&env);
+        ap_sync(&s_state, with_builtins(s_cur), &env, &s_last);
+        ap_counts(&s_state, &np, &nc);
+        mp_log("Archipelago: after the answer: %d new, %d restored, %d skipped; now %d patches and %d caves",
+               s_last.applied, s_last.restored, s_last.skipped, np, nc);
+        guest_status();
+    }
     else if (s_cur && s_bPoll-- <= 0) { s_bPoll = AP_POLL_FRAMES; builtin_poll(); }
 }
 

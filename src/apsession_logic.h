@@ -821,6 +821,93 @@ static void ap_apply_inject(ApState *st, const ApSession *s, const ApInject *j, 
 /* Make this PC's game match session s (NULL = no session): entries of the old state that s no longer
  * has are taken out first, then what s has and this PC has not applied yet goes in. An entry that is
  * still wanted unchanged stays as it is (its cave too). */
+/* ------------------------------------------------------------------ the allowlist (security, 2026-10-23)
+ * A host's session is code that runs in the guest's game, so a malicious host could use it to run anything
+ * (DESIGN.md section 21). A guest applies, without asking, only what an honest Archipelago client can write:
+ * ap_allowlist.h, generated from the apworld's own byte builders over every value of its options
+ * (tests/data/make_ap_allowlist.py): a patch at a known site with exactly one of its known byte strings; a
+ * cave at a known site with the known reg / pad and code whose 8-byte address slots are all the AP item state
+ * (+0xE9AC3C); the guest writes its own address there and no host address is used. The chest shuffle is data:
+ * 1520 bytes at +0x9EFA60 whose every item word names a real item (id < 0x454), never code. Anything else
+ * ("unknown") is applied only when allowUnknown is set (the player said Allow for this session). */
+#include "ap_allowlist.h"
+
+static int ap_chest_ok(const ApSession *s, const ApPatch *p)
+{
+    uint32_t i;
+    const uint8_t *b = s->blob + p->bytes;
+    if (p->rva != AP_ALLOW_CHEST_RVA || p->len != AP_ALLOW_CHEST_LEN) return 0;
+    for (i = 0; i + 1 < AP_ALLOW_CHEST_LEN; i += 2)
+        if ((uint32_t)((b[i] | b[i + 1] << 8) & 0x7FF) >= 0x454u) return 0;
+    return 1;
+}
+
+static int ap_patch_known(const ApSession *s, const ApPatch *p)
+{
+    size_t i;
+    if (p->host_only) return 1;   /* never applied on a guest (ap_apply_patch) */
+    if (p->rva < AP_RVA_STORAGEPATH_END && AP_RVA_STORAGEPATH < p->rva + p->len) return 1;   /* the save folder: always refused on a guest */
+    if (ap_chest_ok(s, p)) return 1;
+    for (i = 0; i < sizeof k_apAllowPatches / sizeof k_apAllowPatches[0]; i++) {
+        const ApAllowPatch *a = &k_apAllowPatches[i];
+        if (a->rva == p->rva && a->len == p->len && !memcmp(a->bytes, s->blob + p->bytes, p->len)) return 1;
+    }
+    return 0;
+}
+
+/* a known cave: its fixups become the template's slots (the AP item state); the host's address bytes in them are cleared */
+static int ap_inject_known(ApSession *s, ApInject *j)
+{
+    size_t i;
+    int k, at, ok;
+    uint8_t *c = s->blob + j->code;
+    for (i = 0; i < sizeof k_apAllowCaves / sizeof k_apAllowCaves[0]; i++) {
+        const ApAllowCave *a = &k_apAllowCaves[i];
+        if (a->rva != j->rva || a->reg != j->reg || a->pad != j->pad || a->len != j->code_len) continue;
+        for (ok = 1, at = 0; ok && at < (int)a->len; at++) {
+            int inSlot = 0;
+            for (k = 0; k < a->nslot; k++) if (at >= a->slot[k] && at < a->slot[k] + 8) inSlot = 1;
+            if (!inSlot && c[at] != a->code[at]) ok = 0;
+        }
+        if (!ok) continue;
+        j->nfix = a->nslot;
+        for (k = 0; k < a->nslot; k++) {
+            j->fix[k].at = a->slot[k];
+            j->fix[k].rva = AP_ALLOW_DATA_RVA;
+            memset(c + a->slot[k], 0, 8);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/* Keep in s what the allowlist knows (and, with allowUnknown, the rest too); returns how many entries were
+ * unknown. s is the caller's copy (its known caves' fixups are rewritten). */
+static int ap_filter(ApSession *s, int allowUnknown, char *firstUnknown, int firstN)
+{
+    int i, n = 0, unknown = 0;
+    if (firstN > 0) firstUnknown[0] = 0;
+    for (i = 0; i < s->npatch; i++) {
+        int known = ap_patch_known(s, &s->patch[i]);
+        if (!known) {
+            if (!unknown && firstN > 0) snprintf(firstUnknown, firstN, "patch %s at +%X", s->patch[i].name, s->patch[i].rva);
+            unknown++;
+        }
+        if (known || allowUnknown) s->patch[n++] = s->patch[i];
+    }
+    s->npatch = n;
+    for (n = 0, i = 0; i < s->ninject; i++) {
+        int known = ap_inject_known(s, &s->inject[i]);
+        if (!known) {
+            if (!unknown && firstN > 0) snprintf(firstUnknown, firstN, "cave %s at +%X", s->inject[i].name, s->inject[i].rva);
+            unknown++;
+        }
+        if (known || allowUnknown) s->inject[n++] = s->inject[i];
+    }
+    s->ninject = n;
+    return unknown;
+}
+
 static void ap_sync(ApState *st, const ApSession *s, const ApEnv *env, ApResult *res)
 {
     int i, k;

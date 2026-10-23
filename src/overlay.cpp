@@ -69,6 +69,8 @@ int  mp_quickjoin_line(char *buf, int n);         /* guest at the title: what St
 int  mp_scripts_line(char *buf, int n);           /* guest: whose scripts are running */
 int  mp_files_line(char *buf, int n);             /* guest: whose shared files are in use */
 int  apsession_status(char *buf, int n);          /* the Archipelago session's patches (apsession.c) */
+int  apsession_prompt(int *count, char *what, int n, int *secsLeft);   /* apguard: unknown code waits for an answer */
+void apsession_prompt_answer(int allow);
 void natpanel_draw(void);                         /* join code, reply code, link kinds (natpanel.cpp) */
 void netstats_draw(void);                         /* netsave: per-peer connection quality (netsave_panel.cpp) */
 void savenag_line_draw(void);                     /* netsave: host: "Last saved: ..." (netsave_panel.cpp) */
@@ -1386,6 +1388,39 @@ static void draw_join_prompt(int panel)
     ImGui::End();
 }
 
+/* apguard: the host's Archipelago session holds code this mod does not know (apsession.c). Shown like the
+ * join prompt, F9 open or not; answered only with the panel open. Deny is the default and comes by itself
+ * after 60 s: a host could use such code to run anything on this PC. */
+static void draw_ap_prompt(int panel)
+{
+    static int s_focusedAp;
+    ImGuiIO &io = ImGui::GetIO();
+    int count = 0, secs = 0;
+    char what[96];
+    ImGuiWindowFlags fl = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings;
+    if (!apsession_prompt(&count, what, sizeof what, &secs)) { s_focusedAp = 0; return; }
+    if (!panel) fl |= ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing;
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.22f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+    ImGui::SetNextWindowBgAlpha(0.96f);
+    if (panel && !s_focusedAp) { ImGui::SetNextWindowFocus(); s_focusedAp = 1; }
+    if (!panel) s_focusedAp = 0;
+    if (!ImGui::Begin("Archipelago: unknown code##apguard", NULL, fl)) { ImGui::End(); return; }
+    ImGui::PushTextWrapPos(ImGui::GetFontSize() * 30);
+    ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.25f, 1.0f), "The host's Archipelago session wants to change %d part%s of the game's code that this mod does not know.",
+                       count, count == 1 ? "" : "s");
+    ImGui::TextUnformatted("This can be used to run malware on your PC. Allow it only if you trust this host and its Archipelago version.");
+    ImGui::TextDisabled("First one: %s", what);
+    ImGui::PopTextWrapPos();
+    if (panel) {
+        if (ImGui::Button("Deny")) apsession_prompt_answer(0);
+        ImGui::SameLine();
+        if (ImGui::Button("Allow for this session")) apsession_prompt_answer(1);
+        ImGui::TextDisabled("Denied by itself in %d s. The known Archipelago patches work either way.", secs);
+    } else
+        ImGui::TextDisabled("Press F9 to answer (denied by itself in %d s).", secs);
+    ImGui::End();
+}
+
 static void swap_hook(void *window)
 {
     /* the panel, or the HUD (name tags, player list, toasts; hud.cpp). hud_wants_frame() is a few
@@ -1411,7 +1446,7 @@ static void swap_hook(void *window)
     input = s_open || s_chat;   /* ImGui is fed the window's messages (overlay_wndproc) */
     fresh = input && !s_hadInput;
     s_hadInput = input;
-    if ((panel || chat || (!s_failed && (hud_wants_frame() || pad_wants_frame() || joinauth_prompt(NULL)))) && init_once()) {
+    if ((panel || chat || (!s_failed && (hud_wants_frame() || pad_wants_frame() || joinauth_prompt(NULL) || apsession_prompt(NULL, NULL, 0, NULL)))) && init_once()) {
         if (fresh) {
             /* fed again after a pause: a key released while nothing was fed (Shift let go after Enter,
              * a key held across the panel's close) would stay down in ImGui, and messages queued but
@@ -1437,6 +1472,7 @@ static void swap_hook(void *window)
         if (panel && !s_statsOnly) draw_panel();
         if (panel && s_stats) draw_stats_window();
         draw_join_prompt(panel && !s_statsOnly);   /* joinapprove: a guest waits for the host's answer */
+        draw_ap_prompt(panel && !s_statsOnly);     /* apguard: unknown Archipelago code waits for this player's answer */
         pad_draw();                              /* the controller's emote wheel (pad.cpp) */
 
         ImGui::Render();

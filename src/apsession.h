@@ -22,3 +22,7 @@ void apsession_host_peer_left(int peer);
 void apsession_guest_msg(const uint8_t *msg, int len);       /* guest: M_APSESSION (also inside the boot join) */
 void apsession_shutdown(void);                               /* the game is closing: restore everything */
 int  apsession_status(char *buf, int n);                     /* F9 panel line; 0 = nothing to say */
+/* guest: the host's session holds code this mod does not know (apsession_logic.h ap_filter): 1 = the
+ * player must answer (count, the first unknown entry, seconds until it counts as Deny) */
+int  apsession_prompt(int *count, char *what, int n, int *secsLeft);
+void apsession_prompt_answer(int allow);                     /* 1 Allow for this session, 0 Deny */
