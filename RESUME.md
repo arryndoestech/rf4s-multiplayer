@@ -87,7 +87,8 @@ Install: copy `rf4mp.exe` + `rf4mpdriver.dll` from the zip into `Documents\rf4s\
   last N host saves and guest records with a restore button; continue the last hosted slot from the launcher; option
   presets in F9; an away (AFK) status the clock and "all must sleep" ignore; voting on Prince Point orders; lending a
   villager companion to another player for the day ("pokemon?"). Asked about: monster level scaling per player count
-  (#19) and team entries for festival contests (#25) - answered, no decision yet. Items 40..50 of that list unanswered.
+  (#19) and team entries for festival contests (#25) - answered, no decision yet. Also keep in mind: rebindable mod
+  keys (F9, chat, emotes, bug report); session recording of positions and events for offline replay, debug builds only.
 
 ## Held back on purpose
 - Session/network: NAT punch-through or relay, 3+ player test, dedicated server (§19), rejoining
