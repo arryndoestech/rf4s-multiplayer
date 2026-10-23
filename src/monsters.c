@@ -2001,7 +2001,7 @@ static void capture_and_send(int reliable)
         o->gen = t->gen;
         o->char_id = t->chr;
         o->level = stats ? AT(uint16_t, stats, S_LEVEL) : 1;
-        o->lvl_added = lvs_sent(a);   /* lvlscale: the levels of that added here (0 = none) */
+        o->lvl_added = lvs_sent(a);   /* lvlscale: the levels this PC's level scaling added (0 = none) */
         if (is_boss_id(i)) o->flags |= MSF_BOSS;
         else if (i >= MON_GATE_ID0) o->flags |= MSF_GATE;
         else if (gm) { int g = gate_id_of_member(gm, a); o->gate = (uint8_t)(g >= 0 ? g - MON_GATE_ID0 + 1 : 0); }
