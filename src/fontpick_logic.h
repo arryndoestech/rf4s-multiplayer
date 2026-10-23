@@ -285,7 +285,7 @@ static __inline size_t fp_pl_get(const FpPlist *p, size_t pos, const char *key)
 {
     uint64_t c, i;
     size_t b;
-    if (fp_pl_head(p, pos, &c, &b) != 13 || b + 8 * c > p->n) return 0;
+    if (fp_pl_head(p, pos, &c, &b) != 13 || b > p->n || c > (p->n - b) / 8) return 0;   /* no wrap with a huge count (fuzz 2026-10-23) */
     for (i = 0; i < c; i++)
         if (fp_pl_streq(p, fp_pl_obj(p, fp_be32(p->d + b + 4 * i)), key)) return fp_pl_obj(p, fp_be32(p->d + b + 4 * (c + i)));
     return 0;
@@ -306,7 +306,7 @@ static __inline int fp_manifest_find(const uint8_t *d, size_t n, const char *fil
     root = top + 8 < n ? (size_t)(top + 8) : 0;
     arr = fp_pl_get(&p, root, "bundles");
     if (fp_pl_head(&p, arr, &c, &b) == 10) {   /* [ {bundleName, files} ] */
-        if (b + c * p.rsz > n) return 0;
+        if (b > n || c > (n - b) / p.rsz) return 0;   /* no wrap with a huge count */
         for (i = 0; i < c; i++) {
             size_t e = fp_pl_obj(&p, fp_beN(d + b + i * p.rsz, p.rsz)), name, ent, nb;
             uint64_t nc;
@@ -319,7 +319,7 @@ static __inline int fp_manifest_find(const uint8_t *d, size_t n, const char *fil
         }
         return 0;
     }
-    if (fp_pl_head(&p, root, &c, &b) == 13 && b + 8 * c <= n) {   /* the old { bundleName: files } */
+    if (fp_pl_head(&p, root, &c, &b) == 13 && b <= n && c <= (n - b) / 8) {   /* the old { bundleName: files } */
         for (i = 0; i < c; i++) {
             size_t k = fp_pl_obj(&p, fp_be32(d + b + 4 * i)), ent, nb;
             uint64_t nc;
