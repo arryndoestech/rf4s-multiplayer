@@ -13,6 +13,7 @@
 #include "options.h"
 #include "state_sync.h"
 #include "stats.h"
+#include "netguard.h"
 
 /* ------------------------------------------------------------------ RF4S.exe addresses */
 
@@ -632,7 +633,11 @@ int locks_on_message(int peer, const uint8_t *msg, int len)
     case M_DEPOSIT:
         if (mp_is_host() && peer > 0 && len >= (int)sizeof(MsgDeposit)) {
             const MsgDeposit *m = (const MsgDeposit *)msg;
-            if (m->container >= LK_FRIDGE && m->container <= LK_SHOPBOX && item_count(m->item))
+            /* secgame: the slot goes into Inventory_AddItemToPage (+0x46640) on the host: never an id the
+             * item tables have no row for (DESIGN.md section 21.2) */
+            if (!ng_item_slot_ok(m->item))
+                NG_LOG_LIMITED("locks: player %d's deposit holds item id %u (not an item); refused", peer + 1, *(const uint16_t *)m->item & 0x7FF);
+            else if (m->container >= LK_FRIDGE && m->container <= LK_SHOPBOX && item_count(m->item))
                 host_deposit(m->container, peer, m->item);
         }
         return 1;
@@ -640,6 +645,7 @@ int locks_on_message(int peer, const uint8_t *msg, int len)
         if (!mp_is_host() && len >= (int)sizeof(MsgDeposit)) {
             uint8_t slot[28];
             memcpy(slot, ((const MsgDeposit *)msg)->item, sizeof slot);
+            if (!ng_item_slot_ok(slot)) { NG_LOG_LIMITED("locks: a returned deposit holds item id %u (not an item); dropped", *(uint16_t *)slot & 0x7FF); return 1; }
             if (msg[1] & DEPOSIT_BUSY) toast("Someone else is using this.");
             if ((msg[1] & 0x7F) == LK_SHIPPING) stats_on_ship_item(slot, -1);   /* stats.c: not shipped after all */
             mp_log("locks: box %d %s; %d item(s) back to the bag", msg[1] & 0x7F, (msg[1] & DEPOSIT_BUSY) ? "is open on another player's screen" : "was full",

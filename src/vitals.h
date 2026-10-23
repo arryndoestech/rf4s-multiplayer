@@ -73,6 +73,7 @@ static __inline int vx_read(const uint8_t *msg, int len, int base, VitalsExt *x)
     memcpy(x, msg + base, (size_t)n);
     x->ailments &= VX_AILMENTS;
     x->food_item &= 0x7FF;
+    if (x->food_item >= 0x454) x->food_item = 0;   /* secgame: no item has that id (Item_GetItemIdCount +0x48CA0 = 1108); hud.cpp looks its name up */
     if (!x->food_item) x->food_left = 0;
     return 1;
 }

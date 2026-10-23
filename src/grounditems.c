@@ -48,6 +48,7 @@
 #include "furn_logic.h"    /* furn_task_actor: the furniture walk (tests/furn_test.c) */
 #include "flight_logic.h"
 #include "fault.h"
+#include "netguard.h"   /* secgame: checks on received values (DESIGN.md section 21.2) */
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs */
 #define GI_RVA_ItemDrop_SpawnInWorld     0xE9840   /* (u16 *record, x, y, char exact) -> item task; exact: no jitter, no RNG */
@@ -1809,6 +1810,7 @@ static uint8_t *spawn_copy(const MsgGround *m, int32_t dx)
     uint64_t rng;
     uint16_t id = *(const uint16_t *)m->item & 0x7FF;
     if (!id || *(const uint16_t *)m->item < 0x800) return NULL;   /* no item or count 0 */
+    if (id >= NG_ITEM_IDS) return NULL;   /* secgame: the item tables (and the 160-byte discovered bitset below) end there */
     memset(rec, 0, sizeof rec);
     memcpy(rec, m->item, sizeof m->item);
     disc = (uint32_t *)RF4(GI_RVA_g_itemDiscoveredBitset) + (id >> 5);
@@ -2068,6 +2070,10 @@ int grounditems_on_message(int peer, const uint8_t *msg, int len)
             break;
         case GI_SPAWN:
             if (m->owner != peer) break;
+            if (!ng_item_slot_ok(m->item)) {   /* secgame: never shared on to the others (DESIGN.md section 21.2) */
+                NG_LOG_LIMITED("ground items: player %d shared item id %u (not an item); refused", peer + 1, *(const uint16_t *)m->item & 0x7FF);
+                break;
+            }
             switch (host_spawn(peer, m)) {
             case 0:    /* not shared: the owner keeps it as a plain item */
                 msg_init(&r, GI_DESPAWN, id);

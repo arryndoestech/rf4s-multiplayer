@@ -62,6 +62,7 @@
 #include "charmodel.h"
 #include "spellfx.h"
 #include "pvp.h"
+#include "netguard.h"   /* secgame: checks on received values (DESIGN.md section 21.2) */
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs */
 #define CMP_RVA_g_playerActor            0xE15078  /* Actor_t*[3]: 0 player, 1..2 companions (index 2 = g_companion2Actor) */
@@ -612,6 +613,7 @@ static void apply_appearance(Act *e, uint8_t *a, const CompState *s)
 {
     if (s->scale) AT(int32_t, a, A_SCALE) = AT(int32_t, a, A_SCALE + 4) = AT(int32_t, a, A_SCALE + 8) = s->scale;
     if (!s->model_res || s->model_res >= 0x8000 || s->model_res == AT(uint32_t, a, A_MODEL_RES)) return;
+    if (!charmodel_is_model_file(s->model_res)) return;   /* secgame, as puppet.c: a texture row would crash Resource_AttachToTask */
     if (s->model_base) AT(uint16_t, a, A_MODEL_BASE) = s->model_base;
     if (s->anim_base) AT(uint16_t, a, A_ANIM_BASE) = s->anim_base;
     AT(uint16_t, a, A_OUTFIT) = s->outfit;
@@ -641,7 +643,7 @@ static void apply_anim(Act *e, uint8_t *a, const CompState *s, float t)
     else AT(uint32_t, model, N_FLAGS) &= ~M_FLAG_LOOP;
     if (rate == 0.0f) rate = 1.0f / 1024;   /* the sync's anim tick adds the rate, so pre-subtract it */
     AT(float, model, M_RATE) = rate;
-    AT(float, model, M_TIME) = t - rate;
+    AT(float, model, M_TIME) = ng_clip_time(t) - rate;   /* secgame: never a received NaN */
 }
 
 static const int s_taskOff[3] = { STATS_TASK_PRIMARY, STATS_TASK_SECONDARY, STATS_TASK_TERTIARY };
@@ -659,6 +661,8 @@ static void apply_equipment(Act *e, uint8_t *a, const CompState *s)
     int k;
     if (!stats || !slot || e->chr >= 48) return;
     want[0] = s->weapon & 0x7FFF; want[1] = s->shield; want[2] = s->accessory & 0x7FFF;
+    /* secgame: Actor_EquipStartingItemByNpcParam (+0xD4630) reads g_itemDatabase->metadata[id & 0x7FFF] unchecked */
+    for (k = 0; k < 3; k++) if ((want[k] & 0x7FFF) >= NG_ITEM_IDS) want[k] = 0;
     if (!e->eqValid || memcmp(want, e->eqId, sizeof want)) {
         for (k = 0; k < 3; k++) {
             uint8_t *t = AT(uint8_t *, stats, s_taskOff[k]);

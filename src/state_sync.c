@@ -361,6 +361,7 @@ ss_ctx *ssx_create(int is_host, uint8_t *image_base, const ss_region_t *table, i
         if (r->rule > SS_MAX_LEX) return NULL;
         if (r->ign_pat && !r->ign_period) return NULL;
         if (!fields_valid(r)) return NULL;
+        if ((r->flags & SSF_ITEMS) && (r->size % SS_ITEM_BYTES || (r->flags & SSF_CSTR))) return NULL;
     }
     c = (ss_ctx *)calloc(1, sizeof *c);
     if (!c) return NULL;
@@ -820,6 +821,63 @@ static void apply_run(ss_ctx *c, int peer, int i, uint32_t off, uint32_t n,
     if (lo < hi) put_live(c, i, lo, hi - lo);
 }
 
+/* ---- content checks (SSF_ITEMS / SSF_CSTR, DESIGN.md section 21.2)
+ * A peer's run is applied as before; then each record it touched that now holds an item id the game has no
+ * row for (its tables are indexed by the id unchecked: Item_GetNameString +0x38830, the metadata lookups),
+ * or a string left without a terminator, gets its old bytes back, in this PC's copy and in memory. The
+ * snapshot keeps what the peer sent, so the old value goes back out as this PC's change and repairs the
+ * sender's copy. Honest play never makes such a value: nothing changes for it. */
+static int content_checked(const ss_region_t *r) { return (r->flags & (SSF_ITEMS | SSF_CSTR)) != 0; }
+
+/* before the run [off, off+n): a copy of the records it touches (the whole string); NULL = not checked.
+ * *fail: checked, but no memory for the copy (the run is not applied) */
+static uint8_t *content_begin(ss_ctx *c, int i, uint32_t off, uint32_t n, uint32_t *a, uint32_t *b, int *fail)
+{
+    const ss_region_t *r = &c->tab[i];
+    ss_rstate *s = &c->rs[i];
+    uint8_t *old;
+    *fail = 0;
+    if (!content_checked(r)) return NULL;
+    if (s->stamp != c->stamp) gather(c, i);
+    if (r->flags & SSF_CSTR) { *a = 0; *b = s->lsize; }
+    else {
+        *a = off - off % SS_ITEM_BYTES;
+        *b = off + n + (SS_ITEM_BYTES - (off + n) % SS_ITEM_BYTES) % SS_ITEM_BYTES;
+        if (*b > s->lsize) *b = s->lsize;
+    }
+    if (!(old = (uint8_t *)malloc(*b - *a))) { *fail = 1; return NULL; }
+    memcpy(old, s->live + *a, *b - *a);
+    return old;
+}
+
+/* after the run: refused records (the string) back to their old bytes; frees old */
+static void content_end(ss_ctx *c, int i, uint8_t *old, uint32_t a, uint32_t b)
+{
+    const ss_region_t *r = &c->tab[i];
+    ss_rstate *s = &c->rs[i];
+    uint32_t k, lo = 0xFFFFFFFF, hi = 0;
+    if (!old) return;
+    if (r->flags & SSF_CSTR) {
+        if (!memchr(s->live, 0, s->lsize) && memcmp(s->live, old, s->lsize)) {
+            memcpy(s->live, old, s->lsize);
+            lo = 0; hi = s->lsize;
+            c->st.refused++;
+        }
+    } else {
+        for (k = a; k + SS_ITEM_BYTES <= b; k += SS_ITEM_BYTES) {
+            const uint8_t *p = s->live + k;
+            uint16_t w = (uint16_t)(p[0] | (p[1] << 8));
+            if (!(w >> 11) || (w & 0x7FF) < SS_ITEM_IDS || !memcmp(p, old + (k - a), SS_ITEM_BYTES)) continue;
+            memcpy(s->live + k, old + (k - a), SS_ITEM_BYTES);
+            if (k < lo) lo = k;
+            hi = k + SS_ITEM_BYTES;
+            c->st.refused++;
+        }
+    }
+    free(old);
+    if (lo < hi) put_live(c, i, lo, hi - lo);   /* the run already wrote its bytes: the old ones over them */
+}
+
 /* Guest: one run of a repair (kind 2, ssx_repair_for_peer): the host's values, except where this PC has a
  * change of its own it has not sent yet (live != snapshot): such a unit keeps it by the region's rule, and
  * the next collect sends it against the repaired baseline. A host-only region takes the host's value. */
@@ -913,8 +971,14 @@ static int apply_msg(ss_ctx *c, int peer, const uint8_t *msg, int len)
             if (kind != 0 || c->tab[reg].rule == SS_HOST_WINS) memcpy(ps->snap[peer] + off, msg + pos, n);
             ps->ver[peer]++;
         } else if (!c->rs[reg].disabled && !c->rs[reg].paused) {
-            if (kind == 2) apply_repair_run(c, (int)reg, off, n, msg + pos);
-            else apply_run(c, peer, (int)reg, off, n, msg + pos, kind == 1, crossing);
+            uint32_t ca = 0, cb = 0;
+            int cfail;
+            uint8_t *cold = content_begin(c, (int)reg, off, n, &ca, &cb, &cfail);
+            if (!cfail) {
+                if (kind == 2) apply_repair_run(c, (int)reg, off, n, msg + pos);
+                else apply_run(c, peer, (int)reg, off, n, msg + pos, kind == 1, crossing);
+                content_end(c, (int)reg, cold, ca, cb);
+            }
         }
         pos += (int)((kind == 0 && c->tab[reg].rule == SS_BITS) ? 2 * n : n);
     }

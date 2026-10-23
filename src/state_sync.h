@@ -81,6 +81,13 @@ typedef struct ss_field {
 #define SSF_CLAMP0    0x04  /* SS_SUM: never below 0 in memory. A sum taken below 0 (two PCs spending
                                    at once) stays exact on the wire; every PC's memory shows 0 and keeps
                                    the deficit, which this PC's next additions pay first (ss_region_deficit) */
+/* content checks on what a peer sends (DESIGN.md section 21.2): a run that would leave a refused value is
+ * not taken for that record; the old bytes stay (and go back out as this PC's value) */
+#define SSF_ITEMS     0x08  /* logical bytes = 28-byte Save_Item_t records (size a multiple of 28): a record
+                                   holding something (count bits 11..15) needs an item id < SS_ITEM_IDS */
+#define SSF_CSTR      0x10  /* a C string field: a value without a 0 byte in it is refused */
+#define SS_ITEM_BYTES 28
+#define SS_ITEM_IDS   0x454 /* Item_GetItemIdCount (RF4S.exe+0x48CA0) = 1108 */
 
 /* A region: logical bytes = ptr_count blocks x count elements x size bytes.
  *   deref 0: block = image + base_rva
@@ -130,6 +137,7 @@ typedef struct ss_stats {
     uint32_t kept;        /* guest: local changes (units / bits / fields) kept over a full snapshot */
     uint32_t deferred;    /* host: guest messages held for later (ssx_defer_from_peer) */
     uint32_t deferred_lost;  /* host: held messages dropped (a rejoin, a reset, the cap) */
+    uint32_t refused;     /* records / strings of SSF_ITEMS / SSF_CSTR regions refused (an invalid item id, no terminator) */
 } ss_stats;
 
 typedef struct ss_ctx ss_ctx;

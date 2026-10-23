@@ -32,9 +32,9 @@
  * ItemDatabase_AllocateAndInit +0x3FBE0), then 48-byte slots at header+24; the slot's first
  * 28 bytes are the Save_Item_t, +28 slot flags (container tag), +32 page back-pointer
  * (heap, never synced). Save_DeserializeInventory copies exactly the 28 bytes at
- * header + 24 + 48*k. */
+ * header + 24 + 48*k. SSF_ITEMS: a received slot holding an id >= 0x454 is refused (state_sync.c). */
 #define SSR_ITEMPAGE(nm, page_off, slots) \
-    SSR_PTR2(nm, 0xE6EED0, page_off, 1, 0, 24, 28, slots, 48, SS_HOST_WINS, 0, 0)
+    SSR_PTR2(nm, 0xE6EED0, page_off, 1, 0, 24, 28, slots, 48, SS_HOST_WINS, 0, SSF_ITEMS)
 
 /* villager record field: *(g_gameGlobalsSlotTable.entries[0] (+0xE9C490) + 8*char_id) ->
  * NpcFriendshipEntry_t (272 B), char_id 1..23 (pointer array starts at table +8). */
@@ -392,7 +392,7 @@ static const ss_region_t g_state_regions[] = {
      * copy in actor stats+416 until it despawns. */
     SSR_DIRECT("npc_bonus", 0xE729B0, 2700, SS_HOST_WINS, 0, SSF_CUSTOM),
     /* NPC equipment (27 x 9 Save_Item_t, gifts of gear), persisted in place at file +0x1EC04 */
-    SSR_DIRECT("npc_equipment", 0xE914FC, 6804, SS_HOST_WINS, 0, 0),
+    SSR_DIRECT("npc_equipment", 0xE914FC, 6804, SS_HOST_WINS, 0, SSF_ITEMS),
     /* card bits for children 24..26 are written here directly; 1..23 mirror npc_cards on save */
     SSR_DIRECT("card_bits", 0xE94218, 108, SS_BITS, 0, 0),
     /* daily guest/traveller roster + child records (char 24..47): g_currentEventParticipantNpcList
@@ -403,7 +403,7 @@ static const ss_region_t g_state_regions[] = {
     SSR_DIRECT("gossip_topic", 0xE9B308, 6, SS_HOST_WINS, 0, SSF_HOST_ONLY),
     /* family name string (19 B at +0xE3CBB7, file +0x1E656): read by Npc_GetDisplayName,
      * Text_PostProcessControlCodes, written by ScriptVMOp_CommitMarriageToSpouseAndFireAchievements */
-    SSR_DIRECT("family_name", 0xE3CBB7, 19, SS_HOST_WINS, 0, 0),
+    SSR_DIRECT("family_name", 0xE3CBB7, 19, SS_HOST_WINS, 0, SSF_CSTR),
 
     /* ---- requests / orders / town ---- */
     /* g_npcDailyRequestArray (+0xE9AC50) 0x534 B: 24 request slots, reward popup record, throw
