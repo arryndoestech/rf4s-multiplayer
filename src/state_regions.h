@@ -496,6 +496,16 @@ static const ss_region_t g_state_regions[] = {
     /* ---- task hearts (2026-10-21): villager record +16..+19 (talk line cursor +16, +17, +18), per byte
      * as before; split from "npc_friendship", whose friendship points are now one host-wins unit ---- */
     SSR_VILLAGER("npc_talk_line", 16, 4, SS_HOST_WINS),
+    /* ---- apaudit 2026-10-23: the clock's rate, calendar work +0x30 (u32, Q12 seconds added per tick by
+     * Calendar_FastForwardForSleep +0x19BCF0: "data_0 += work+0x30"). Game_BootMainWorld sets it to 0x1000 at
+     * +0x82F02; Calendar_SetAbsoluteDateTimeAndAdvance (+0x19C25F), the script calendar ops (+0x20C726, +0x20C93D,
+     * +0x20CB32, +0x20CCD8, +0x21D329), Player_SleepInBed (+0x1EF8A9), the respawn rewind (+0x88702) and the new
+     * game (+0x88B0F) zero it only inside their own call and put it back (every user of g_calendarTask /
+     * g_calendarTaskAlias checked). The Archipelago client's /ts command writes it on the host (time_pointer + 0x30,
+     * through g_calendarTaskAlias +0xE12868, the same task). Not shared, a guest kept 1x: a faster host pulled the
+     * guests' minutes along (region clock, later time wins) but a slower one was pulled up to 1x by its guests.
+     * The host's rate is the world's; 0x1000 on both PCs (no AP session) changes nothing. ---- */
+    SSR_PTR2("clock_rate", 0xE96008, 0xB0, 1, 0, 0x30, 4, 1, 0, SS_HOST_WINS, 4, SSF_HOST_ONLY),
 };
 
 #define STATE_REGION_COUNT ((int)(sizeof g_state_regions / sizeof g_state_regions[0]))

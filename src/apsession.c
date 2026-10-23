@@ -355,13 +355,95 @@ void apsession_guest_msg(const uint8_t *msg, int len)
            s->npatch, s->ninject, s->bp1_moved ? ", bundlePatch1 moved" : "");
 }
 
+/* ------------------------------------------------------------------ guest: the AP item patches (apaudit 2026-10-23)
+ *
+ * The AP client (rune4 game_patches.py item_patches) switches five code patches on when its player has the item,
+ * with Patch.apply, which (unlike PatchSet.apply) never writes them into ap_session.json: a guest never got them.
+ * Which items the world has is synced already: the client records them in GameFlags +0x254 bits 0..2 (King's Order,
+ * Iris's Song, Pia's Secret Spring; region game_flags) and +0xE9AC3F bit 0 (Pandora's Mandate; region ap_item_bits).
+ * So while the guest plays a host's session, it applies the same bytes itself for the items its synced copy of
+ * those bits has, as the client does on the host (client_methods.py on_save_load / process_items), and takes a patch
+ * out again when its bit clears. They go through ap_sync like the file's entries (checked against RF4S.exe's own
+ * bytes, never over a site the mod patched; a file entry at the same site wins: ap_add_patch). The sites (IDB):
+ *   King's Order   +0x21CE92 Script_VMOp_QueryAndCacheNpcAdmireResponse: jz +0x21CF53 (0F 84 BB 00 00 00) -> jmp:
+ *                  a villager joins the party whatever its friendship (the asking player's own scene)
+ *   Iris's Song    +0xED0A3 Effect_ApplyByKindAndSpawn: mov esi, [r14+0x88] (the spell's RP cost) -> mov esi, 1
+ *   Pia's Spring   +0xAEB1A MonsterFarm_DecrementHpForSlot: mov [rbx], r8d (44 89 03) -> nop: no HP loss from work
+ *                  (only MonsterFarm_DailyTick calls it, which a guest skips; kept for an identical game)
+ *   Pandora FP     +0x1E4118 MonsterFarm_HandlePetInteractionAndRollStatBump: movzx eax, word [rdi+0x18] -> mov ax, 0x100
+ *   Pandora tame   +0x971EF MonsterTame_RollAttemptWithItem: and ecx, 0x7F (imm 7F) -> 0x1F (the authority's roll)
+ * Not taken: +0x158960 (SaveMenu_BuildSlotRow, the client's menu_slot_row_patches: which save-header text a slot
+ * row shows), cosmetic and only in the save menu, which a guest in the host's world does not save from. */
+#define RVA_g_gameFlagsBuffer   0xE9E4B0   /* -> {u32, u32, u8 *bits}; bits = block + 16 (region game_flags) */
+#define RVA_ApItemBits          0xE9AC3C   /* region ap_item_bits: +3 bit 0 = Pandora's Mandate */
+enum { APB_FLAGS, APB_ITEMBITS };
+typedef struct { const char *name; uint32_t rva; uint8_t len, bytes[7], src; uint16_t off; uint8_t bit; } ApBuiltin;
+static const ApBuiltin k_apBuiltins[] = {
+    { "King's Order (synced item)",        0x21CE92, 6, { 0xE9, 0xBC, 0x00, 0x00, 0x00, 0x90 },       APB_FLAGS,    0x254, 0 },
+    { "Iris's Song (synced item)",         0xED0A3,  7, { 0xBE, 0x01, 0x00, 0x00, 0x00, 0x90, 0x90 }, APB_FLAGS,    0x254, 1 },
+    { "Pia's Secret Spring (synced item)", 0xAEB1A,  3, { 0x90, 0x90, 0x90 },                         APB_FLAGS,    0x254, 2 },
+    { "Pandora's Mandate FP (synced item)", 0x1E4118, 4, { 0x66, 0xB8, 0x00, 0x01 },                  APB_ITEMBITS, 3,     0 },
+    { "Pandora's Mandate tame (synced item)", 0x971EF, 1, { 0x1F },                                   APB_ITEMBITS, 3,     0 },
+};
+#define AP_BUILTINS ((int)(sizeof k_apBuiltins / sizeof k_apBuiltins[0]))
+static ApSession *s_merged;               /* s_cur plus the item patches wanted now */
+static unsigned   s_bMask;                /* the item patches in s_merged (bit per k_apBuiltins row) */
+static int        s_bPoll, s_bAdded;
+
+/* the wanted item patches from this game's synced bits; 0 = not readable now (no world: keep the last) */
+static int builtin_mask(unsigned *mask)
+{
+    int i, ok = 1;
+    *mask = 0;
+    __try {
+        const uint8_t *block = *(const uint8_t **)(g_base + RVA_g_gameFlagsBuffer);
+        if (!block) return 0;
+        for (i = 0; i < AP_BUILTINS; i++) {
+            const ApBuiltin *b = &k_apBuiltins[i];
+            uint8_t v = b->src == APB_FLAGS ? block[16 + b->off] : g_base[RVA_ApItemBits + b->off];
+            if (v >> b->bit & 1) *mask |= 1u << i;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { ok = 0; }
+    return ok;
+}
+
+/* the session to apply: the host's file plus the item patches of s_bMask (NULL when out of memory: the file alone) */
+static const ApSession *with_builtins(const ApSession *s)
+{
+    int i;
+    s_bAdded = 0;
+    if (!s || !s_bMask) return s;
+    if (!s_merged && !(s_merged = (ApSession *)malloc(sizeof *s_merged))) return s;
+    memcpy(s_merged, s, sizeof *s_merged);
+    for (i = 0; i < AP_BUILTINS; i++)
+        if (s_bMask & (1u << i))
+            s_bAdded += ap_add_patch(s_merged, k_apBuiltins[i].name, k_apBuiltins[i].rva, k_apBuiltins[i].bytes, k_apBuiltins[i].len);
+    return s_merged;
+}
+
 static void guest_status(void)
 {
     int np = 0, nc = 0;
     ap_counts(&s_state, &np, &nc);
     if (!s_cur) { set_status(s_guestWhy[0] ? "Archipelago: the host's session was not used (%s)" : NULL, s_guestWhy); return; }
-    if (s_last.skipped) set_status("Archipelago: %d patches, %d caves from the host (revision %u); %d skipped (see the log)", np, nc, s_cur->revision, s_last.skipped);
-    else set_status("Archipelago: %d patches, %d caves from the host (revision %u)", np, nc, s_cur->revision);
+    if (s_last.skipped) set_status("Archipelago: %d patches, %d caves from the host (revision %u, %d by synced items); %d skipped (see the log)", np, nc, s_cur->revision, s_bAdded, s_last.skipped);
+    else set_status("Archipelago: %d patches, %d caves from the host (revision %u, %d by synced items)", np, nc, s_cur->revision, s_bAdded);
+}
+
+/* the synced item bits changed: apply / take out the item patches (every AP_POLL_FRAMES while a session is applied) */
+static void builtin_poll(void)
+{
+    ApEnv env;
+    unsigned m;
+    int np, nc;
+    if (!builtin_mask(&m) || m == s_bMask) return;
+    s_bMask = m;
+    make_env(&env);
+    ap_sync(&s_state, with_builtins(s_cur), &env, &s_last);
+    ap_counts(&s_state, &np, &nc);
+    mp_log("Archipelago: the synced item bits are now 0x%X: %d new, %d restored, %d skipped; now %d patches and %d caves",
+           m, s_last.applied, s_last.restored, s_last.skipped, np, nc);
+    guest_status();
 }
 
 static void guest_restore_all(const char *why)
@@ -376,6 +458,7 @@ static void guest_restore_all(const char *why)
     free(s_pending); s_pending = NULL;
     s_pendingNone = 0;
     s_guestWhy[0] = 0;
+    s_bMask = 0; s_bAdded = 0;
     guest_status();
 }
 
@@ -384,7 +467,8 @@ static void guest_apply(void)
     ApEnv env;
     int np, nc;
     make_env(&env);
-    ap_sync(&s_state, s_pending, &env, &s_last);
+    { unsigned m; if (builtin_mask(&m)) s_bMask = m; }   /* the item patches its synced bits want now (apaudit) */
+    ap_sync(&s_state, with_builtins(s_pending), &env, &s_last);
     free(s_cur);
     s_cur = s_pending;
     s_pending = NULL;
@@ -411,6 +495,7 @@ void apsession_tick(int host, int link, int ready)
     if (!ready) return;
     if (s_pendingNone) { s_pendingNone = 0; guest_restore_all("the host's session ended"); return; }
     if (s_pending) guest_apply();
+    else if (s_cur && s_bPoll-- <= 0) { s_bPoll = AP_POLL_FRAMES; builtin_poll(); }
 }
 
 void apsession_shutdown(void)
