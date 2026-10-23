@@ -35,6 +35,8 @@ cl /nologo /W4 lvlscale_test.c /I..\src /Fo..\build\ /Fe:..\build\lvlscale_test.
 cl /nologo /W4 bossaggro_test.c /I..\src /Fo..\build\ /Fe:..\build\bossaggro_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 rewardbox_test.c /I..\src /Fo..\build\ /Fe:..\build\rewardbox_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 pad_test.c /I..\src /Fo..\build\ /Fe:..\build\pad_test.exe || (echo BUILD FAILED & exit /b 1)
+rem emoteicons: the emote pictures (emoteicon_logic.h: .texture frames, BC7)
+cl /nologo /W4 emoteicon_test.c /I..\src /Fo..\build\ /Fe:..\build\emoteicon_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 clock_test.c /I..\src /Fo..\build\ /Fe:..\build\clock_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 stats_test.c /I..\src /Fo..\build\ /Fe:..\build\stats_test.exe || (echo BUILD FAILED & exit /b 1)
 cl /nologo /W4 netsave_test.c /I..\src /Fo..\build\ /Fe:..\build\netsave_test.exe || (echo BUILD FAILED & exit /b 1)
@@ -76,6 +78,7 @@ set "FAILED="
 ..\build\bossaggro_test.exe || set "FAILED=1"
 ..\build\rewardbox_test.exe || set "FAILED=1"
 ..\build\pad_test.exe || set "FAILED=1"
+..\build\emoteicon_test.exe || set "FAILED=1"
 ..\build\clock_test.exe || set "FAILED=1"
 ..\build\stats_test.exe || set "FAILED=1"
 ..\build\netsave_test.exe || set "FAILED=1"

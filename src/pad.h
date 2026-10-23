@@ -6,4 +6,5 @@ int  pad_connected(void);                  /* the game read a controller in the 
 int  pad_wants_frame(void);                /* the emote wheel is up: overlay.cpp starts an ImGui frame */
 void pad_imgui_feed(int panelOpen);        /* overlay.cpp, between the backends' NewFrame and ImGui::NewFrame */
 void pad_draw(void);                       /* overlay.cpp: the emote wheel (foreground draw list) */
+int  pad_emote_button(int icon, const char *label, float w);   /* overlay.cpp Emotes tab: picture + name (emoteicons) */
 void pad_panel_hint(void);                 /* overlay.cpp: the panel's controller line (only with a controller) */
