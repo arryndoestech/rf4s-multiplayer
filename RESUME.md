@@ -83,6 +83,11 @@ Install: copy `rf4mp.exe` + `rf4mpdriver.dll` from the zip into `Documents\rf4s\
   PvP arena mode; co-op challenge runs with best times; player titles from the stats; gifting another player; festival
   scoreboards for every player; chat colours and quick-chat phrases; follow mode (auto-walk behind a player); a replay
   of the last minute in bug reports; a mod update check against the host's build.
+- From the third list (user 2026-10-23, keep in mind): morning autosave of the host into a backup slot; keeping the
+  last N host saves and guest records with a restore button; continue the last hosted slot from the launcher; option
+  presets in F9; an away (AFK) status the clock and "all must sleep" ignore; voting on Prince Point orders; lending a
+  villager companion to another player for the day ("pokemon?"). Asked about: monster level scaling per player count
+  (#19) and team entries for festival contests (#25) - answered, no decision yet. Items 40..50 of that list unanswered.
 
 ## Held back on purpose
 - Session/network: NAT punch-through or relay, 3+ player test, dedicated server (§19), rejoining
