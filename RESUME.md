@@ -2,7 +2,8 @@
 
 Branch `state-sync` (committed, not pushed; see `git log`). All agent branches are merged and
 their worktrees removed. Build clean, all offline tests pass (`tests\build_tests.bat`,
-`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-23-e2d754b-3f0cd62e.zip` (installed 2026-10-23). e2d754b = 1b2705e +
+`tests\build_state_sync_test.bat`, `tests\build_net_test.bat`, bots build). Release zip: `Documents\rf4mp-2026-10-23-5c238d0-00200f2f.zip` (installed 2026-10-23). 5c238d0 = e2d754b +
+the AP-only regions (ap_item_bits, clock_rate) synced only while an AP session is active. e2d754b = 1b2705e +
 AP item-state bytes shared (ap_item_bits), AP audit (item patches applied on guests from synced bits, inferred
 fixups for caves, clock_rate region for /ts), emote pictures in the wheel and F9 (emoteicons). AP decisions open:
 crafting level ups for everyone, traps host-only, DeathLink for any player, spell items to shared storage - all need
