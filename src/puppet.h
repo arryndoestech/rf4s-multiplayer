@@ -17,6 +17,9 @@
 #define PST_BUSY       0x10   /* sender runs a scene/event (g_currentScene != NULL) */
 #define PST_STUNNED    0x40   /* Npc_IsBusyOrInaccessible(sender): stunned / knocked about, glove-grabbable (pvp.c) */
 #define PST_RIDING     0x20   /* actor +0x10 bit 0x4000: sender rides a monster (seated on its companion puppet, else hidden) */
+#define PST_DIZZY      0x80   /* stunfx: the sender's task tick is the dizzy tick (+0xA9F60): the puppet gets the yellow
+                                 chicks (puppet_dizzy_show). Was always 0 before 2026-10-23 (same version 5: older
+                                 receivers ignore it, older senders never set it) */
 
 /* PuppetState.equip_hide: the sender's held-item model is hidden this tick (MCModel +8 bit 0), so the
  * puppet's matching model is forced hidden too (Invisible Stone, or any game rule that hides it) */
@@ -111,6 +114,15 @@ void puppet_lift_tick(void);
  * from the destroy of any actor whose post-tick used puppet_sync_node. */
 void puppet_sync_node(void *actor, int shadow);
 void puppet_shadow_forget(void *actor);
+
+/* Dizzy chicks (stunfx, DESIGN.md section 7 "Dizzy"). puppet_actor_dizzy: the actor's task tick is the game's dizzy
+ * tick (+0xA9F60, IDB Actor_TickFallingDeathAnim): what a sender streams. puppet_dizzy_show: every tick for an actor
+ * this PC shows from a stream (a player's body, a companion puppet): flag = the sender says dizzy, shown = drawn
+ * here; the game's two chicks (action 24) circle it while both hold and fade out after. puppet_dizzy_forget: call
+ * from that actor's destroy. */
+int  puppet_actor_dizzy(void *actor);
+void puppet_dizzy_show(void *actor, int flag, int shown);
+void puppet_dizzy_forget(void *actor);
 
 /* mode=local test helper: capture this PC's player, delay it `delay` ticks (0..60) and feed it to
  * peer 1 with x shifted by dx_q12. Call once per tick before puppet_tick(). */

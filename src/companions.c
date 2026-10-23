@@ -511,6 +511,7 @@ static void __fastcall comp_destroy(void *actor, void *arg)
     DestroyFn orig = (e && e->origDestroy) ? e->origDestroy : (DestroyFn)RF4(CMP_RVA_Actor_DestroyAndFreeResources);
     puppet_mount_gone(actor);   /* a rider's node must not read this actor's signal slot after this */
     puppet_shadow_forget(actor);
+    puppet_dizzy_forget(actor);   /* stunfx: its chicks die with its task */
     if (e) {
         int i;
         Peer *p = (e->peer >= 1 && e->peer <= PUPPET_MAX_PEERS) ? &s_peer[e->peer] : NULL;
@@ -1849,6 +1850,7 @@ static void capture_one(CompState *o, uint8_t *a, int slot, int isMount)
     if (isMount) o->flags |= CSF_MOUNT;
     if (o->char_id < 48) o->flags |= CSF_VILLAGER;
     if (stats && AT(int32_t, stats, 0) <= 0) o->flags |= CSF_KO;
+    if (puppet_actor_dizzy(a)) o->flags |= CSF_DIZZY;   /* stunfx: dizzy (puppet.c, DESIGN.md section 7 "Dizzy") */
     if (stats && AT(int32_t, stats, 0) > 0) {   /* v3: HP for the HUD bar, 1..255 while alive */
         int32_t hp = AT(int32_t, stats, 0), mx = AT(int32_t, stats, 8);
         int64_t q = mx > 0 ? (int64_t)hp * 255 / mx : 255;
@@ -2020,6 +2022,7 @@ void companions_tick(void)
             apply_anim(e, a, &c, animTime);
             apply_equipment(e, a, &c);
             e->hide = (c.flags & CSF_HIDDEN) || scene;
+            puppet_dizzy_show(a, (c.flags & CSF_DIZZY) != 0, !e->hide);   /* stunfx: the dizzy chicks */
             apply_emote(e, a, &c, srcU);
             apply_sfx(e, a, &c, srcU);
             apply_fx(e, a, &c, srcU);

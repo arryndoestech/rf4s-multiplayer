@@ -24,6 +24,7 @@
 #include "pvp.h"
 #include "fault.h"
 #include "sleep.h"
+#include "stunfx_logic.h"
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs (move to rf4s.h) */
 #define PUP_RVA_g_playerActor            0xE15078  /* Actor_t*[3] */
@@ -555,6 +556,7 @@ static void __fastcall puppet_destroy(void *actor, void *arg)
     int i;
     if (b) { drop_item(b); unseat(b); }
     puppet_shadow_forget(actor);   /* a frozen list would draw from the freed actor */
+    puppet_dizzy_forget(actor);    /* stunfx: its chicks die with its task */
     pvp_actor_gone(actor);         /* its ch7 volume out of the hit pool; this player let go if it carried it */
     memcpy(pa, party(), sizeof pa);
     memcpy(pi, partyInner(), sizeof pi);
@@ -1161,6 +1163,144 @@ static void mm_tick(void)
     }
 }
 
+/* ---------------------------------------------------------------- dizzy chicks (stunfx, DESIGN.md section 7 "Dizzy")
+ * The game's dizzy state: a hit whose stun value (attack +334) fills the target's stats +168 meter past 100
+ * sets actor +0xB4 bit 0x100 (Combat_GetStatusProcMask +0x961B0); the hurt tick (Actor_TickDamageHurtStunDecay
+ * +0xA70D0) or the knockdown tick (Actor_TickKnockdownRecover +0xA7BF0) then calls the dizzy begin (+0xA9DF0,
+ * misnamed Actor_BeginFallIntoPitDeath in the IDB): state +0x1CC = 6 with clip anim base + 5, timer +578 =
+ * 240, task tick = the dizzy tick (+0xA9F60, misnamed Actor_TickFallingDeathAnim: counts the timer down, 2
+ * more per frame while the player mashes, then the actor's +0x48 callback), Sfx_PlayAtWorldPos(SE_PIYORI
+ * 0x1002251) and Action_TriggerAttacker(actor task, 24, {x, y, depth}) twice, the second with payload +88 =
+ * 0x8000: ActionConstructor_OrbitAroundParentVFX (+0xBF9E0, slot 24 of g_actionConstructorTable +0x4C74E0)
+ * makes the yellow chick sprite (archive 2220, piyo) and installs ActionTask_TickOrbitAroundParent (+0xBFAB0),
+ * which circles the parent (the action task's parent task's actor) while that actor's task tick is the dizzy
+ * tick (the compare at +0xBFB54), then fades the chick by 4 alpha per frame and ends it
+ * (ActionTask_TickPausedNoInputContext +0xB6C50).
+ * All of it runs on the dizzy actor's own PC only. The clip reaches the other PCs in the stream, the chicks
+ * did not: a puppet's tick is never the dizzy tick. Now the sender streams the dizzy tick as a flag
+ * (PST_DIZZY, companions.c CSF_DIZZY) and the receiver fires the same action twice on the puppet's task when
+ * it comes on (and the sound when the flag itself came on), and gives each chick dz_star_tick: the game's
+ * orbit tick, with the parent's task tick set to the dizzy tick for the call while the sender is still
+ * dizzy and the puppet shown (stunfx_logic.h). When it ends, or the puppet hides, the orbit tick sees the
+ * puppet's own tick and the chick fades and ends as the game's do; the chicks are children of the puppet's
+ * task and die with it (despawn, another room, the player left). */
+#define PUP_RVA_Actor_TickDizzy                  0xA9F60   /* IDB: Actor_TickFallingDeathAnim (compared, swapped in for the orbit call) */
+#define PUP_RVA_Action_TriggerAttacker           0xB55B0   /* (parent task, action id, payload[112]) -> action Task_t* or NULL */
+#define PUP_RVA_ActionConstructor_Orbit          0xBF9E0   /* ActionConstructor_OrbitAroundParentVFX: slot 24 */
+#define PUP_RVA_ActionTask_TickOrbitAroundParent 0xBFAB0   /* (action work) */
+#define PUP_RVA_g_actionConstructorTable         0x4C74E0  /* fn*[]; entry 24 = the orbit constructor */
+#define PUP_RVA_Sfx_PlayAtWorldPos               0xA4770   /* (id, x_q12, y_q12, volume) */
+#define ACT_DIZZY_CHICK      24
+#define SFX_PIYORI           0x1002251u   /* SE_PIYORI, what the dizzy begin plays at the actor */
+#define DZ_PAYLOAD_ANGLE     88           /* payload u16: the chick's start angle (ActionConstructor_OrbitAroundParentVFX -> work +168) */
+#define AW_TASK              0x40         /* action work +64: its Task_t */
+#define TASK_PARENT          0x58         /* Task_t: parent task */
+#define DZ_LOG_MAX           12
+
+static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; } s_dzSig[] = {
+    { PUP_RVA_Actor_TickDizzy,                  16, {0x40,0x53,0x48,0x83,0xEC,0x20,0x8B,0x91,0x58,0x01,0x00,0x00,0x48,0x8B,0xD9,0xE8}, "the dizzy tick (Actor_TickFallingDeathAnim)" },
+    { PUP_RVA_Action_TriggerAttacker,           16, {0x48,0x89,0x6C,0x24,0x10,0x48,0x89,0x74,0x24,0x20,0x57,0x48,0x83,0xEC,0x20,0xF6}, "Action_TriggerAttacker" },
+    { PUP_RVA_ActionConstructor_Orbit,          16, {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x74,0x24,0x10,0x57,0x48,0x83,0xEC,0x20,0x83}, "ActionConstructor_OrbitAroundParentVFX" },
+    { PUP_RVA_ActionTask_TickOrbitAroundParent, 16, {0x40,0x53,0x48,0x8B,0x41,0x40,0x48,0x8D,0x1D,0x93,0x5E,0x41,0x00,0x4C,0x8B,0xD1}, "ActionTask_TickOrbitAroundParent" },
+    /* mov rax, [r11] (the parent actor's task); lea rcx, dizzy tick; cmp [rax+38h], rcx; jz */
+    { PUP_RVA_ActionTask_TickOrbitAroundParent + 0xA4, 15, {0x49,0x8B,0x03,0x48,0x8D,0x0D,0x02,0xA4,0xFE,0xFF,0x48,0x39,0x48,0x38,0x74}, "ActionTask_TickOrbitAroundParent (dizzy tick compare)" },
+    { PUP_RVA_Sfx_PlayAtWorldPos,               10, {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x6C,0x24,0x18}, "Sfx_PlayAtWorldPos" },
+};
+static int     s_dzOk;       /* s_dzSig matched and slot 24 is the orbit constructor */
+static int     s_dzFault;    /* a fault in the chick code: off for this session */
+static int     s_dzLogs;
+static DzTable s_dz;
+
+typedef void *(__fastcall *TriggerFn)(void *parentTask, uint32_t id, void *payload);
+typedef void  (__fastcall *SfxFn)(uint32_t id, int32_t x, int32_t y, float vol);
+
+static void dz_install(void)
+{
+    int i;
+    s_dzOk = 0;
+    s_dzFault = 0;
+    memset(&s_dz, 0, sizeof s_dz);
+    for (i = 0; i < (int)(sizeof s_dzSig / sizeof s_dzSig[0]); i++)
+        if (memcmp(RF4(s_dzSig[i].rva), s_dzSig[i].b, s_dzSig[i].n)) {
+            mp_log("puppet: %s at +%X has unexpected bytes; no dizzy chicks", s_dzSig[i].name, s_dzSig[i].rva);
+            return;
+        }
+    if (((void **)RF4(PUP_RVA_g_actionConstructorTable))[ACT_DIZZY_CHICK] != RF4(PUP_RVA_ActionConstructor_Orbit)) {
+        mp_log("puppet: action %d is not the orbit constructor; no dizzy chicks", ACT_DIZZY_CHICK);
+        return;
+    }
+    s_dzOk = 1;
+}
+
+int puppet_actor_dizzy(void *actor)
+{
+    uint8_t *t;
+    if (!s_dzOk || !actor || !(t = AT(uint8_t *, actor, A_TASK))) return 0;
+    return AT(void *, t, P_TASK_TICK) == RF4(PUP_RVA_Actor_TickDizzy);
+}
+
+/* a chick's tick: the game's orbit tick, which keeps the chick circling only while its parent's task tick is
+ * the dizzy tick; for the call that tick is the dizzy tick while the stream says so (dz_keep), and the
+ * parent's own tick otherwise (the chick fades and ends) */
+static void __fastcall dz_star_tick(void *work)
+{
+    uint8_t *w = (uint8_t *)work, *t = AT(uint8_t *, w, AW_TASK), *par = t ? AT(uint8_t *, t, TASK_PARENT) : NULL;
+    uint8_t *a = par ? AT(uint8_t *, par, TASK_WORK) : NULL, *at = a ? AT(uint8_t *, a, A_TASK) : NULL;
+    int keep = !s_dzFault && at == par && at && dz_keep(&s_dz, w, a, s_tick);
+    void *saved = keep ? AT(void *, at, P_TASK_TICK) : NULL;
+    __try {
+        if (keep) AT(void *, at, P_TASK_TICK) = RF4(PUP_RVA_Actor_TickDizzy);
+        ((ActorFn)RF4(PUP_RVA_ActionTask_TickOrbitAroundParent))(work);
+        if (keep) AT(void *, at, P_TASK_TICK) = saved;
+    } __except (mp_fault_filter(GetExceptionInformation(), "puppet", "the dizzy chicks", "off for this session")) {
+        if (keep) AT(void *, at, P_TASK_TICK) = saved;
+        s_dzFault = 1;
+        if (t) AT(uint32_t, t, P_TASK_FLAGS) |= 0x100;   /* end this chick */
+    }
+    if (!t || AT(void *, t, P_TASK_TICK) != (void *)dz_star_tick) dz_drop_star(&s_dz, w);   /* it moved on to its end */
+}
+
+/* the dizzy begin's two Action_TriggerAttacker calls (+0xA9F02 / +0xA9F1E), on the shown actor's task */
+static void dz_spawn(uint8_t *a, uint8_t gen, int sound)
+{
+    uint8_t payload[112], *task = AT(uint8_t *, a, A_TASK);
+    int k, n = 0;
+    if (!task) return;
+    for (k = 0; k < 2; k++) {
+        uint8_t *t, *w;
+        memset(payload, 0, sizeof payload);
+        AT(int32_t, payload, 0) = AT(int32_t, a, A_X);
+        AT(int32_t, payload, 4) = AT(int32_t, a, A_Y);
+        AT(int32_t, payload, 8) = AT(int32_t, a, A_DEPTH);
+        AT(uint16_t, payload, DZ_PAYLOAD_ANGLE) = k ? 0x8000 : 0;
+        t = (uint8_t *)((TriggerFn)RF4(PUP_RVA_Action_TriggerAttacker))(task, ACT_DIZZY_CHICK, payload);
+        if (!t || !(w = AT(uint8_t *, t, TASK_WORK))) continue;
+        /* not the orbit tick (it ended in its constructor) or no room to track it: left to the game (it fades) */
+        if (AT(void *, t, P_TASK_TICK) == RF4(PUP_RVA_ActionTask_TickOrbitAroundParent) && dz_add_star(&s_dz, w, a, gen)) {
+            AT(void *, t, P_TASK_TICK) = (void *)dz_star_tick;
+            n++;
+        }
+    }
+    if (sound) ((SfxFn)RF4(PUP_RVA_Sfx_PlayAtWorldPos))(SFX_PIYORI, AT(int32_t, a, A_X), AT(int32_t, a, A_Y), 1.0f);
+    if (s_dzLogs < DZ_LOG_MAX) { s_dzLogs++; mp_log("puppet: dizzy chicks over actor %p (char %u): %d of 2 circling%s", (void *)a, AT(uint32_t, a, 0x08), n, sound ? ", sound" : ""); }
+}
+
+void puppet_dizzy_show(void *actor, int flag, int shown)
+{
+    uint8_t gen = 0;
+    int r;
+    if (!s_ok || !s_dzOk || s_dzFault || !actor) return;
+    __try {
+        r = dz_set(&s_dz, actor, flag, shown, s_tick, &gen);
+        if (r & DZ_SPAWN) dz_spawn((uint8_t *)actor, gen, (r & DZ_SOUND) != 0);
+    } __except (mp_fault_filter(GetExceptionInformation(), "puppet", "the dizzy chicks", "off for this session")) { s_dzFault = 1; }
+}
+
+void puppet_dizzy_forget(void *actor)
+{
+    if (actor) dz_forget(&s_dz, actor);
+}
+
 /* ---------------------------------------------------------------- API */
 
 int puppet_install(void)
@@ -1191,6 +1331,7 @@ int puppet_install(void)
         }
     s_busyOk = !memcmp(RF4(PUP_RVA_Npc_IsBusyOrInaccessible), s_busySig, sizeof s_busySig);
     if (!s_busyOk) mp_log("puppet: Npc_IsBusyOrInaccessible at +%X has unexpected bytes; stunned state not sent", PUP_RVA_Npc_IsBusyOrInaccessible);
+    dz_install();   /* stunfx: the dizzy chicks (a mismatch only leaves them off) */
     mm_forget();
     s_ok = 1;
     mp_log("puppet: installed (state %u bytes)", (unsigned)sizeof(PuppetState));
@@ -1425,6 +1566,7 @@ int puppet_capture(PuppetState *o)
     o->outfit = AT(uint16_t, a, A_OUTFIT);
     o->scale = (uint16_t)AT(int32_t, a, A_SCALE_X);
     if (s_busyOk && ((char (__fastcall *)(void *))RF4(PUP_RVA_Npc_IsBusyOrInaccessible))(a)) o->flags |= PST_STUNNED;
+    if (puppet_actor_dizzy(a)) o->flags |= PST_DIZZY;   /* stunfx: the dizzy tick (+0xA9F60) runs: the others draw the chicks */
     {   /* carried by another player's puppet here (a glove grab): who, so the others draw it in those hands */
         uint8_t *cr = AT(uint8_t *, a, A_CARRIER), *t = AT(uint8_t *, a, A_TASK);
         int k = cr ? puppet_player_of(cr) : 0, me = mp_player_index();
@@ -1632,6 +1774,7 @@ void puppet_tick(void)
             if (m) seat(b, m); else unseat(b);
             /* a cutscene here (not a plain talk): the other players are not in it */
             p->hide = (c.flags & PST_HIDDEN) || ((c.flags & PST_RIDING) && !b->mount) || own_scene();
+            puppet_dizzy_show(a, (c.flags & PST_DIZZY) != 0, !p->hide);   /* stunfx: the dizzy chicks */
         }
     }
     {   /* a fault in the marker code turns the markers off, never the puppets */

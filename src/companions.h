@@ -54,6 +54,8 @@
 #define CSF_MOUNT       0x04    /* the sender rides this actor (rider +0x10 bit 0x4000, rider +0x108 == it) */
 #define CSF_VILLAGER    0x08    /* char id < 48 */
 #define CSF_KO          0x10    /* stats +0 (HP) <= 0: knocked out (the pose itself is the streamed clip) */
+#define CSF_DIZZY       0x20    /* stunfx: the actor's task tick is the dizzy tick (+0xA9F60): the yellow chicks over the
+                                   puppet (puppet_dizzy_show). Always 0 before 2026-10-23 (same COMP_VER: ignored by older builds) */
 
 /* CompState.emote: the actor's speech-bubble icon (+320, written by Actor_ShowEmote +0xA52E0) */
 #define CEMO_ICON(e)    ((e) & 0x1F)    /* 0 = none / cleared, 1..28 */
