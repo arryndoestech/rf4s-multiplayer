@@ -62,6 +62,7 @@ void chests_on_message(int from, const uint8_t *msg, int len);
 #include "sessrep.h"
 #include "pad.h"
 #include "stats.h"
+#include "mapreveal.h"   /* mapreveal: shared map reveal */
 
 uint8_t *g_base;
 
@@ -1853,6 +1854,11 @@ static void apply_options(void)
         resync |= bin && wasBin == 0;
         wasBin = bin;
     }
+    {   /* mapreveal: the minimap's explored maps (region minimap_revealed); back on = the host's full + the union */
+        static int wasMap = -1;
+        int map = options_get(OPT_SHARED_MAP);
+        if (map != wasMap) { mapreveal_set_shared(map, wasMap); resync |= map && wasMap == 0; wasMap = map; }
+    }
     if (show != wasShow && !show) for (i = 1; i <= PUPPET_MAX_PEERS; i++) { puppet_forget_peer(i); companions_forget_peer(i); }
     wasGold = gold; wasMat = mat; wasShow = show;
     pvp_set_enabled(options_get(OPT_FRIENDLY_FIRE));
@@ -2128,6 +2134,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             s_loneResync = 0;
             s_applyingFull = 0;
             world_on_full_applied();
+            mapreveal_on_full_applied();     /* mapreveal: this player's maps explored while unshared join the host's */
             grounditems_on_full_applied();   /* its ground follows the host's list (DESIGN.md section 5, Ground items) */
             desync_on_full_applied();        /* a desync check once it has settled (syncguard) */
             ship_pending_bin();
@@ -2683,6 +2690,7 @@ static void session_frame(void)
     host_state_tick(0);
     guest_quickjoin_tick();
     GUARDED("world", world_tick());
+    GUARDED("mapreveal", mapreveal_tick());   /* mapreveal: rooms the others explore, drawn on this minimap */
     if (cfg.mode == MODE_HOST) host_morning();
     if (cfg.mode == MODE_HOST) GUARDED("savenag", savenag_frame(s_netUp && ready));   /* netsave: save reminder */
     if (ready != wasReady) {
@@ -2691,7 +2699,7 @@ static void session_frame(void)
             upload_last_self();
             puppet_world_unloading(); monsters_world_unloading(); companions_world_unloading(); npcs_world_unloading();
             locks_reset(); events_reset(); grounditems_reset();
-            ss_reset(); world_reset();
+            ss_reset(); world_reset(); mapreveal_reset();
             night_reset();
             /* host: the guests' characters belong to the world just left (saved with it or lost with
              * it); kept, the next world's send_full handed them out as "newer than your sidecar" */
@@ -2701,7 +2709,7 @@ static void session_frame(void)
         } else {
             s_arrivedAt = s_tick;
             s_haveLastSelf = 0;   /* a copy of the last world's never goes into this one */
-            ss_reset(); world_reset();
+            ss_reset(); world_reset(); mapreveal_reset();
         }
         if (cfg.mode == MODE_GUEST) {
             MsgLoaded m = { M_LOADED, (int16_t)(ready ? s_curSlotFile : -1) };
@@ -3813,6 +3821,7 @@ void mp_init(void)
         || !hook_call(RVA_ShipSite_Sleep, RVA_ShippingBin_ProcessOvernight, (void *)shipping_sleep_hook))
         mp_log("shipping hooks failed; a guest's PC would add shipping income again");
     world_install();
+    mapreveal_install();   /* mapreveal: after ss_init (it looks up its region) */
     if (cfg.mode == MODE_GUEST && !quickjoin_install()) mp_log("quick join unavailable: Story Mode opens its submenu as usual");
     if (cfg.mode == MODE_GUEST) {   /* the host's rf3.mc, text and em.bin at boot */
         char gd[MAX_PATH];

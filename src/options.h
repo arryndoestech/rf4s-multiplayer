@@ -20,6 +20,8 @@ enum {
     OPT_HP_SCALE,          /* session: shared field monsters and bosses get more HP per extra player (monsters.c, OPTV_HP_*) */
     /* stats (session stats): */
     OPT_SHOW_SESSION_STATS, /* this PC: the session stats window pops up when a session ends here (stats.c, overlay.cpp) */
+    /* mapreveal: shared map reveal */
+    OPT_SHARED_MAP,        /* session: the minimap's explored maps are shared (region minimap_revealed; off: each PC's own; mapreveal.c) */
     OPT_COUNT
 };
 
