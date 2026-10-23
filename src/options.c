@@ -14,6 +14,7 @@
 #include "uilayout.h"
 #include "proto.h"
 #include "hpscale.h"
+#include "noescape_logic.h"
 
 typedef struct { const char *key, *label; int session, def; } OptDesc;
 
@@ -182,10 +183,12 @@ typedef struct { const char *key, *label; int def; } OptValDesc;
 static const OptValDesc s_vdesc[OPTV_COUNT] = {
     { "hp_scale_monsters", "Monsters: extra HP per extra player", HPS_PCT_DEF },
     { "hp_scale_bosses",   "Bosses: extra HP per extra player",   HPS_PCT_DEF },
+    /* noescape: Off / Boss battles / Always (noescape_logic.h); clamped by value_clamp */
+    { "no_escape",         "Disable Escape",                      NE_OFF },
 };
 static volatile LONG s_vval[OPTV_COUNT];
 
-static int value_clamp(int id, int v) { (void)id; return hps_pct_clamp(v); }
+static int value_clamp(int id, int v) { return id == OPTV_NO_ESCAPE ? ne_clamp(v) : hps_pct_clamp(v); }
 
 static void load_values(void)
 {

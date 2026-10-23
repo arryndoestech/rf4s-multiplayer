@@ -36,6 +36,7 @@ cl /nologo /W4 stats_test.c /I..\src /Fo..\build\ /Fe:..\build\stats_test.exe ||
 cl /nologo /W4 netsave_test.c /I..\src /Fo..\build\ /Fe:..\build\netsave_test.exe || (echo BUILD FAILED & exit /b 1)
 if not exist ..\build\mrt mkdir ..\build\mrt
 cl /nologo /W4 /WX mapreveal_test.c ..\src\state_sync.c /I..\src /Fo..\build\mrt\ /Fe:..\build\mapreveal_test.exe || (echo BUILD FAILED & exit /b 1)
+cl /nologo /W4 noescape_test.c /I..\src /Fo..\build\ /Fe:..\build\noescape_test.exe || (echo BUILD FAILED & exit /b 1)
 echo BUILT
 set "FAILED="
 ..\build\sidecar_test.exe || set "FAILED=1"
@@ -70,5 +71,6 @@ set "FAILED="
 ..\build\stats_test.exe || set "FAILED=1"
 ..\build\netsave_test.exe || set "FAILED=1"
 ..\build\mapreveal_test.exe || set "FAILED=1"
+..\build\noescape_test.exe || set "FAILED=1"
 if defined FAILED (echo TESTS FAILED & exit /b 1)
 echo TESTS PASSED

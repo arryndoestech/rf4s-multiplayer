@@ -398,6 +398,10 @@ void monsters_on_place(int from_player, const uint8_t *msg, int len);
  * visit, 0 = no, -1 = not known yet (just arrived while other players are on this map). A boss
  * room's intro scene runs without its cutscene part when this is > 0. */
 int  monsters_boss_fight_state(void);
+/* noescape: a boss fight runs in this PC's room right now, whoever runs it: 1 = one of this PC's own live
+ * bosses (HP > 0), a live boss mirror, a streamed boss still waiting for its mirror, or another player on
+ * this room streaming a live boss (MPF_BOSS); 0 = none or not known (monster sync off) */
+int  monsters_boss_active(void);
 
 /* npcs.c: this PC's role on its current place, which is also its villager role: 0 = off (arriving,
  * fading, no world, echo test), 1 = authority, 2 = mirror; *stream_from = the player index a mirror
