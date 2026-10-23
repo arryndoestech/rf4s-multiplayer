@@ -65,6 +65,8 @@ void chests_on_message(int from, const uint8_t *msg, int len);
 #include "mapreveal.h"   /* mapreveal: shared map reveal */
 #include "noescape.h"
 #include "joinauth.h"   /* joinapprove: the host's approval and the session password */
+#include "netguard.h"   /* secgame: NG_LOG_LIMITED */
+#include "relaybudget.h"   /* secrelay: what one guest may make the host handle and pass on */
 
 uint8_t *g_base;
 
@@ -723,6 +725,41 @@ typedef struct {
 } Peer;
 
 static Peer     s_peer[MAX_PEERS];
+
+/* secrelay: a log line or toast another player can trigger with every message it sends (DESIGN.md
+ * section 21.3). Per call site and player: the first PEER_LOG_BURST go out, then one per PEER_LOG_GAP ms;
+ * the next line that goes out says how many were left out. (netguard.h's NG_LOG_LIMITED is one per call
+ * site: a flooding guest would hide an honest guest's line there, and a second honest line within 5 s.) */
+#define PEER_LOG_BURST 5
+#define PEER_LOG_GAP   2000
+typedef struct { DWORD at[MAX_PEERS]; uint8_t tok[MAX_PEERS], init[MAX_PEERS]; uint32_t skipped[MAX_PEERS]; } PeerLogGate;
+static int peer_log_ok(PeerLogGate *g, int peer, uint32_t *skipped)
+{
+    DWORD now = GetTickCount();
+    if (peer < 0 || peer >= MAX_PEERS) peer = 0;
+    if (!g->init[peer]) { g->init[peer] = 1; g->tok[peer] = PEER_LOG_BURST; g->at[peer] = now; }
+    if (g->tok[peer] >= PEER_LOG_BURST) g->at[peer] = now;
+    else while (g->tok[peer] < PEER_LOG_BURST && now - g->at[peer] >= PEER_LOG_GAP) { g->tok[peer]++; g->at[peer] += PEER_LOG_GAP; }
+    if (!g->tok[peer]) { g->skipped[peer]++; return 0; }
+    g->tok[peer]--;
+    *skipped = g->skipped[peer];
+    g->skipped[peer] = 0;
+    return 1;
+}
+#define PEER_LOG(peer, ...) do { static PeerLogGate plg_; uint32_t pls_; if (peer_log_ok(&plg_, (peer), &pls_)) { \
+    if (pls_) mp_log("(%u similar line(s) about player %d not logged)", pls_, (peer) + 1); mp_log(__VA_ARGS__); } } while (0)
+#define PEER_TOAST(peer, ...) do { static PeerLogGate ptg_; uint32_t pts_; if (peer_log_ok(&ptg_, (peer), &pts_)) hud_toastf(__VA_ARGS__); } while (0)
+
+/* secrelay: the full snapshots a guest's M_LOADED makes the host build and send (up to ~140 KB for a
+ * 4-byte message): FULL_BURST at once, then one every FULL_EVERY_MS; a later one waits (the guest stays
+ * unsynced and host_check_sync tries again every frame). Honest fulls asked for by the guest: the join,
+ * each load, a resync (F9, a world out of step, a link back after 10 s, a lone night's end, desync.c at
+ * most every 5 min): seconds apart at the least (a load screen each). The host's own fulls (mornings,
+ * the shared-amount switch) do not count. A new link starts full. */
+#define FULL_BURST    4
+#define FULL_EVERY_MS 5000
+static RbBucket s_fullBudget[MAX_PEERS];
+static uint8_t  s_fullWaiting[MAX_PEERS];   /* logged that this guest's full waits */
 static int      s_me;                  /* my peer index: 0 host, 1..3 guest */
 static uint32_t s_exeStamp, s_exeSize;
 static int      s_netUp;
@@ -1403,10 +1440,17 @@ static void host_check_sync(int peer)
     if (p->slotFile != s_curSlotFile) {
         static const char txt[] = "\x07" "The host is playing another save file.";
         send_to(peer, 1, txt, sizeof txt);
-        mp_log("player %d loaded slot file %d, the host plays %d: not synced", peer + 1, p->slotFile, s_curSlotFile);
+        PEER_LOG(peer, "player %d loaded slot file %d, the host plays %d: not synced", peer + 1, p->slotFile, s_curSlotFile);   /* secrelay: one per M_LOADED */
         p->slotFile = -1;   /* until it loads again */
         return;
     }
+    if (!rb_take1(&s_fullBudget[peer], GetTickCount(), 1000000u / FULL_EVERY_MS, FULL_BURST)) {   /* secrelay */
+        if (!s_fullWaiting[peer]) mp_log("player %d asks for the whole world again too often; its snapshot waits (%d at once, then one every %d s)",
+                                         peer + 1, FULL_BURST, FULL_EVERY_MS / 1000);
+        s_fullWaiting[peer] = 1;
+        return;
+    }
+    s_fullWaiting[peer] = 0;
     send_full(peer);
 }
 
@@ -2130,7 +2174,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             grounditems_player_left(peer, 0);   /* a resync too: the guest pauses its sharing and enters again (DESIGN section 5) */
             ss_peer_leave(peer - 1);
             ss_peer_join(peer - 1);
-            mp_log("player %d %s", peer + 1, resync ? "asks for the world again" : s_peer[peer].slotFile < 0 ? "is at the title" : "loaded a save");
+            PEER_LOG(peer, "player %d %s", peer + 1, resync ? "asks for the world again" : s_peer[peer].slotFile < 0 ? "is at the title" : "loaded a save");   /* secrelay: rate-limited */
             host_check_sync(peer);
         }
         break;
@@ -2140,9 +2184,9 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             if (m->p.version != GUEST_PAYLOAD_VERSION) break;   /* M_PAYLOAD: the current version only */
             if (cfg.mode == MODE_HOST) {
                 GuestPayload *k;
-                if (!s_peer[peer].synced) { mp_log("player %d sent its character while not in this world; ignored", peer + 1); break; }
+                if (!s_peer[peer].synced) { PEER_LOG(peer, "player %d sent its character while not in this world; ignored", peer + 1); break; }
                 if ((k = known_payload(s_peer[peer].guestId, 1)) != NULL) *k = m->p;
-                else mp_log("player %d: no room for its character; not saved", peer + 1);
+                else PEER_LOG(peer, "player %d: no room for its character; not saved", peer + 1);
             } else if (m->guestId == cfg.guest_id) {
                 s_hostPayload = m->p;
                 s_haveHostPayload = 1;
@@ -2162,7 +2206,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
                     k = s_held;
                     if (!(s_held = k->next)) s_heldTail = &s_held;
                     free(k->msg); free(k);
-                    mp_log("night: more than %d snapshots held; the oldest dropped", HELD_MAX);
+                    NG_LOG_LIMITED("night: more than %d snapshots held; the oldest dropped", HELD_MAX);   /* secrelay: from the host, rate-limited */
                 }
                 if (h && c) { memcpy(c, msg, len); h->msg = c; h->len = len; h->next = NULL; *s_heldTail = h; s_heldTail = &h->next; }
                 else { free(h); free(c); }
@@ -2209,12 +2253,12 @@ static void handle_msg(int peer, uint8_t *msg, int len)
              * morning's rebaseline, so it is in the morning (dropped, gold spent then was free and a scene's
              * flags were lost) */
             if (cfg.mode == MODE_HOST && s_peer[peer].synced && ss_defer_from_peer(peer - 1, msg + 1, len - 1) < 0)
-                mp_log("player %d: a world update during the night could not be kept", peer + 1);
+                PEER_LOG(peer, "player %d: a world update during the night could not be kept", peer + 1);   /* secrelay: rate-limited */
             break;
         }
         if (cfg.mode == MODE_HOST) {
             if (s_peer[peer].synced && world_ready() && ss_apply_from_peer(peer - 1, msg + 1, len - 1) < 0)
-                mp_log("player %d sent a malformed world update", peer + 1);
+                PEER_LOG(peer, "player %d sent a malformed world update", peer + 1);   /* secrelay: rate-limited */
         } else if (s_guestSynced && world_ready()) {
             ss_apply(msg + 1, len - 1, 1);
         }
@@ -2381,7 +2425,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             int from = cfg.mode == MODE_HOST ? peer : m->from, i;
             if (from < 0 || from >= MAX_PEERS || from == s_me) break;
             m->name[sizeof m->name - 1] = 0;
-            if (strcmp(hud_player_name(from), m->name)) hud_toastf("%s is Player %d", m->name, from + 1);
+            if (strcmp(hud_player_name(from), m->name)) PEER_TOAST(from, "%s is Player %d", m->name, from + 1);   /* secrelay: a name changed in every message would flood toasts */
             hud_set_player(from, puppet_slot(from), m->name);
             if (cfg.mode == MODE_HOST) { m->from = (uint8_t)peer; for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].connected) send_to(i, 1, m, (int)sizeof *m); }   /* secnet: its own size */
         }
@@ -2406,23 +2450,23 @@ static void handle_msg(int peer, uint8_t *msg, int len)
         if (cfg.mode == MODE_GUEST && len >= (int)sizeof(MsgOptions)) {
             options_apply_session_msg(msg, len);   /* hpscale: bits + values */
             apply_options();   /* before any snapshot that follows */
-            mp_log("host options received (%08X)", ((MsgOptions *)msg)->bits);
+            PEER_LOG(peer, "host options received (%08X)", ((MsgOptions *)msg)->bits);   /* secrelay: rate-limited */
         }
         break;
     case M_SAVED:
         if (cfg.mode == MODE_HOST && peer > 0) {
             const char *nm = hud_player_name(peer);
-            mp_log("player %d used its save menu; its character is written at the host's next save", peer + 1);
-            if (nm[0]) hud_toastf("%s saved - save the game to keep their progress", nm);
-            else hud_toastf("Player %d saved - save the game to keep their progress", peer + 1);
+            PEER_LOG(peer, "player %d used its save menu; its character is written at the host's next save", peer + 1);   /* secrelay: rate-limited */
+            if (nm[0]) PEER_TOAST(peer, "%s saved - save the game to keep their progress", nm);
+            else PEER_TOAST(peer, "Player %d saved - save the game to keep their progress", peer + 1);
         }
         break;
     case M_HOSTSTATE:
         if (cfg.mode == MODE_GUEST && len >= (int)sizeof(MsgHostState)) {
             s_hostState = *(MsgHostState *)msg;
             s_haveHostState = 1;
-            mp_log("host state: %s, slot file %d; my copy is %s", s_hostState.in_world ? "in the world" : "not in a world",
-                   s_hostState.slot_file, guest_copy_current() ? "current" : "missing or older");
+            PEER_LOG(peer, "host state: %s, slot file %d; my copy is %s", s_hostState.in_world ? "in the world" : "not in a world",
+                     s_hostState.slot_file, guest_copy_current() ? "current" : "missing or older");   /* secrelay: rate-limited */
         }
         break;
     case M_APSESSION:  /* the host's Archipelago session (apsession.c); applied once the join's checks pass */
@@ -2463,14 +2507,14 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             free(s_pendingPack);
             s_pendingPack = c;
             s_pendingPackLen = len;
-            mp_log("quick join: the host's save folder arrived (%d bytes)%s", len, s_worldLoaded ? "; kept until the title"
-                   : !guest_plays_host_world() ? "; kept until the save folder is switched" : "");
+            PEER_LOG(peer, "quick join: the host's save folder arrived (%d bytes)%s", len, s_worldLoaded ? "; kept until the title"
+                     : !guest_plays_host_world() ? "; kept until the save folder is switched" : "");   /* secrelay: rate-limited */
             if (s_rejoinCheck && peer == 0) rejoin_on_message(msg, len);   /* a join from the title waits for it */
             guest_apply_pack();
         }
         break;
     case M_TEXT:
-        mp_log("host: %.*s", len - 1 < 200 ? len - 1 : 200, (const char *)msg + 1);   /* secnet: a line, not megabytes into the log */
+        PEER_LOG(peer, "%s: %.*s", peer == 0 ? "host" : "a guest", len - 1 < 200 ? len - 1 : 200, (const char *)msg + 1);   /* secnet: a line, not megabytes into the log; secrelay: nor a line per message */
         if (cfg.mode == MODE_GUEST) s_guestSynced = 0;
         break;
     case M_PEERLEFT:   /* another guest left: forget it here as the host did */
@@ -2533,6 +2577,130 @@ static void guest_leave_world_tick(void)
     mp_log("back to the title: the host left");
 }
 
+/* ------------------------------------------------------------------ relay budget (secrelay)
+ *
+ * Host: what one guest's messages may make it handle and pass on to the other guests, per second
+ * (relaybudget.h; DESIGN.md section 21.3). Checked as each message comes out of the queue, before
+ * handle_msg and every module it calls (several relay too: barnsync.c, grounditems.c, world.c, npcs.c).
+ * Over the budget an unreliable message is dropped (logged at most every 5 s); a reliable one, and
+ * every reliable one after it while any wait, goes into this guest's backlog in order and is handled
+ * by relay_drain as the budget refills. A backlog that has not emptied for RB_BACKLOG_MS, or holds
+ * more than RB_BACKLOG_BYTES / RB_BACKLOG_MSGS, drops the guest's link. Honest play stays far below
+ * it (relaybudget.h has the count), so nothing waits then and nothing changes. */
+typedef struct RelayItem { struct RelayItem *next; uint8_t *data; int len; } RelayItem;
+typedef struct {
+    RbPeer     b;
+    RelayItem *head, *tail;
+    int        n;
+    uint64_t   bytes;
+    DWORD      since;                  /* when the backlog last became non-empty */
+    uint32_t   dropped, droppedBytes;  /* unreliable messages over the budget since the last line */
+    DWORD      dropLogAt;
+    int        kicked;                 /* its link was dropped for its backlog: ignored until its DISCONNECT */
+} RelayPeer;
+static RelayPeer s_relay[MAX_PEERS];
+
+static int relay_class(uint8_t type)
+{
+    switch (type) {
+    /* session messages, not relayed, each with its own limit or its own cost check: M_LOADED (the full
+     * snapshot budget), M_SAVESREQ (SAVESREQ_MS), M_SHAREREQ / M_FILEREQ (sharedfiles.c / scriptsync.c),
+     * M_SYNCCHK (desync.c, 500 ms), and the two large ones an honest guest sends in bursts: M_DELTA (its
+     * world changes; the host applies them, it never relays the bytes) and M_PAYLOAD (its character) */
+    case M_LOADED: case M_SAVESREQ: case M_SHAREREQ: case M_FILEREQ: case M_SYNCCHK: case M_DELTA: case M_PAYLOAD:
+        return RB_EXEMPT;
+    case M_CHAT: case M_EMOTE: case M_NAME: case M_SAVED:   /* typed or clicked by a person */
+        return RB_HUMAN;
+    }
+    return RB_GAME;
+}
+
+static void relay_reset(int i)
+{
+    RelayItem *it, *nx;
+    for (it = s_relay[i].head; it; it = nx) { nx = it->next; net_free(it->data); free(it); }
+    memset(&s_relay[i], 0, sizeof s_relay[i]);
+}
+
+static void relay_kick(int i, const char *why, DWORD now)
+{
+    mp_log("player %d: %s (%d reliable messages, %llu bytes waiting for %lu ms; budget %d messages / %u KB a second); "
+           "its link is dropped", i + 1, why, s_relay[i].n, (unsigned long long)s_relay[i].bytes,
+           (unsigned long)(now - s_relay[i].since), RB_REL_MSGS, RB_REL_BYTES >> 10);
+    hud_toastf("Player %d sent more than the host can pass on - disconnected", i + 1);
+    relay_reset(i);
+    s_relay[i].kicked = 1;
+    net_drop(i, NET_BYE_REMOTE);   /* its DISCONNECT follows as for any leave */
+}
+
+static void relay_check(int i, DWORD now)
+{
+    RelayPeer *q = &s_relay[i];
+    if (!q->head) return;
+    if (q->bytes > RB_BACKLOG_BYTES || q->n > RB_BACKLOG_MSGS) relay_kick(i, "too many messages over its budget", now);
+    else if (now - q->since > RB_BACKLOG_MS) relay_kick(i, "over its message budget for too long", now);
+}
+
+/* 1 = the event was taken (dropped, or queued: ev->data then belongs to the backlog and is NULL) */
+static int relay_gate(int i, NetEvent *ev)
+{
+    RelayPeer *q = &s_relay[i];
+    DWORD now = GetTickCount();
+    RelayItem *it;
+    int cls;
+    if (q->kicked) return 1;
+    if (ev->len < 1) return 0;   /* handle_msg refuses it */
+    cls = relay_class(ev->data[0]);
+    if (!ev->reliable) {
+        if (rb_admit(&q->b, now, cls, 0, (uint32_t)ev->len)) return 0;
+        q->dropped++; q->droppedBytes += (uint32_t)ev->len;
+        if (!q->dropLogAt || now - q->dropLogAt >= 5000) {
+            mp_log("player %d: over its message budget (%d unreliable messages / %u KB a second): %u message(s), %u bytes dropped",
+                   i + 1, RB_UNREL_MSGS, RB_UNREL_BYTES >> 10, q->dropped, q->droppedBytes);
+            q->dropLogAt = now ? now : 1; q->dropped = q->droppedBytes = 0;
+        }
+        return 1;
+    }
+    if (!q->head && rb_admit(&q->b, now, cls, 1, (uint32_t)ev->len)) return 0;
+    if ((it = (RelayItem *)malloc(sizeof *it)) == NULL) return 0;   /* no memory: handled now, as before */
+    it->data = ev->data; it->len = ev->len; it->next = NULL;
+    ev->data = NULL;
+    if (q->head) q->tail->next = it;
+    else {
+        q->head = it; q->since = now;
+        PEER_LOG(i, "player %d: over its message budget (%d reliable messages / %u KB a second); its messages wait",
+                 i + 1, RB_REL_MSGS, RB_REL_BYTES >> 10);
+    }
+    q->tail = it;
+    q->n++; q->bytes += (uint64_t)it->len;
+    relay_check(i, now);
+    return 1;
+}
+
+/* every pump_network, before new events: the waiting messages the budget lets through, in order */
+static void relay_drain(void)
+{
+    int i;
+    for (i = 1; i < MAX_PEERS; i++) {
+        RelayPeer *q = &s_relay[i];
+        DWORD now = GetTickCount();
+        while (q->head && !q->kicked && rb_admit(&q->b, now, relay_class(q->head->data[0]), 1, (uint32_t)q->head->len)) {
+            RelayItem *it = q->head;
+            if (!(q->head = it->next)) q->tail = NULL;
+            q->n--; q->bytes -= (uint64_t)it->len;
+            s_msgReliable = 1;
+            handle_msg(i, it->data, it->len);
+            net_free(it->data);
+            free(it);
+        }
+        if (q->head) relay_check(i, now);
+        else if (q->since) {
+            PEER_LOG(i, "player %d: its waiting messages are through after %lu ms", i + 1, (unsigned long)(now - q->since));
+            q->since = 0;
+        }
+    }
+}
+
 /* Host: a guest is a player from here (joinapprove: once its password and the host's approval passed,
  * joinauth.c): the world goes to it (DESIGN.md section 3 "Join", step 3). */
 static void host_admit(int i, const uint8_t *blob, int len)
@@ -2560,6 +2728,7 @@ static void host_admit(int i, const uint8_t *blob, int len)
         send_to(i, 1, mo, mon);
     }
     s_savesReqAt[i] = 0; s_savesReqLogged[i] = 0;   /* secnet: a new link starts its own request limits */
+    relay_reset(i); memset(&s_fullBudget[i], 0, sizeof s_fullBudget[i]); s_fullWaiting[i] = 0;   /* secrelay: and budgets */
     scriptsync_host_peer_joined(i);
     sharedfiles_host_list(i);   /* before the saves: the guest waits for both */
     apsession_host_peer_joined(i);   /* before the saves too: the guest's patch-bundle mount waits on it */
@@ -2595,9 +2764,11 @@ static void pump_network(void)
 {
     NetEvent ev;
     if (!s_netUp) return;
+    if (cfg.mode == MODE_HOST) relay_drain();   /* secrelay: what waited for the budget, first */
     while (next_event(&ev)) {
         int i = ev.peer;
         if (i < 0 || i >= MAX_PEERS) { net_free(ev.data); continue; }
+        if (ev.type == NET_EV_DISCONNECT && cfg.mode == MODE_HOST) relay_reset(i);   /* secrelay: its backlog goes with it */
         if (ev.type == NET_EV_CONNECT && cfg.mode == MODE_HOST) {
             if (joinauth_host_connect(i, ev.data, ev.len)) host_admit(i, ev.data, ev.len);   /* joinapprove: else it waits (joinauth_tick admits) */
         } else if (ev.type == NET_EV_DISCONNECT && cfg.mode == MODE_HOST && joinauth_host_disconnect(i)) {
@@ -2639,6 +2810,8 @@ static void pump_network(void)
             if (!s_netUp) { net_free(ev.data); break; }
         } else if (ev.type == NET_EV_MSG && cfg.mode == MODE_HOST && joinauth_host_gate(i, ev.data, ev.len, ev.reliable)) {
             ;   /* joinapprove: the password answer, or a guest not let in yet (its messages wait in joinauth.c) */
+        } else if (ev.type == NET_EV_MSG && cfg.mode == MODE_HOST && i > 0 && relay_gate(i, &ev)) {
+            ;   /* secrelay: over its budget: an unreliable message dropped, a reliable one waits (relay_drain) */
         } else if (ev.type == NET_EV_MSG) {
             s_msgReliable = ev.reliable;
             handle_msg(i, ev.data, ev.len);
