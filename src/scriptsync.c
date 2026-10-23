@@ -186,6 +186,39 @@ static uint8_t *game_read(int id, const char *loc, uint32_t *size)
 
 /* ------------------------------------------------------------------ host */
 
+/* secnet (DESIGN.md section 21): every M_FILEREQ makes the host read (and maybe pack and send) a file of
+ * up to 64 MB on the game thread. An honest guest asks three times at boot and three times per join from
+ * the title; a guest asking without end would stall the host's game. A budget per link: REQ_BURST
+ * answers, one more every REQ_REFILL_MS; past it the answer is FILE_KEEP (the guest keeps its own copy). */
+#define REQ_BURST     9
+#define REQ_REFILL_MS 5000
+static struct { int tokens; DWORD at; int logged; } s_reqBudget[NET_MAX_PEERS];
+
+void scriptsync_host_peer_joined(int peer)
+{
+    if (peer < 0 || peer >= NET_MAX_PEERS) return;
+    s_reqBudget[peer].tokens = REQ_BURST;
+    s_reqBudget[peer].at = GetTickCount();
+    s_reqBudget[peer].logged = 0;
+}
+
+static int request_allowed(int peer)
+{
+    DWORD now = GetTickCount();
+    int add;
+    if (peer < 0 || peer >= NET_MAX_PEERS) return 0;
+    if (!s_reqBudget[peer].at) scriptsync_host_peer_joined(peer);
+    add = (int)((now - s_reqBudget[peer].at) / REQ_REFILL_MS);
+    if (add > 0) {
+        s_reqBudget[peer].tokens = s_reqBudget[peer].tokens + add > REQ_BURST ? REQ_BURST : s_reqBudget[peer].tokens + add;
+        s_reqBudget[peer].at += (DWORD)add * REQ_REFILL_MS;
+    }
+    if (s_reqBudget[peer].tokens > 0) { s_reqBudget[peer].tokens--; s_reqBudget[peer].logged = 0; return 1; }
+    if (!s_reqBudget[peer].logged) mp_log("scripts: player %d asks for files too often; answered with \"keep yours\"", peer + 1);
+    s_reqBudget[peer].logged = 1;
+    return 0;
+}
+
 void scriptsync_host_request(int peer, const uint8_t *msg, int len)
 {
     const MsgFileReq *q = (const MsgFileReq *)msg;
@@ -199,14 +232,17 @@ void scriptsync_host_request(int peer, const uint8_t *msg, int len)
     if (!is_loc3(loc)) strcpy(loc, "eng");
     if (!toc_name(q->id, name, sizeof name)) strcpy(name, "?");
     localize(name, loc);
-    data = game_read(q->id, loc, &size);
-    if (!data) {
-        MsgFile k;
-        memset(&k, 0, sizeof k);
-        k.type = M_FILE; k.id = q->id; k.kind = FILE_KEEP;
-        mp_send(peer, 1, &k, sizeof k);
-        mp_log("scripts: could not read %s for player %d; it keeps its own", name, peer + 1);
-        return;
+    {
+        int allowed = request_allowed(peer);
+        data = allowed ? game_read(q->id, loc, &size) : NULL;
+        if (!data) {
+            MsgFile k;
+            memset(&k, 0, sizeof k);
+            k.type = M_FILE; k.id = q->id; k.kind = FILE_KEEP;
+            mp_send(peer, 1, &k, sizeof k);
+            if (allowed) mp_log("scripts: could not read %s for player %d; it keeps its own", name, peer + 1);
+            return;
+        }
     }
     {
         uint64_t h = fnv64(data, size);
@@ -325,8 +361,8 @@ static void *exchange(int id, void *mine)
                 result = install(id, cached, csize);
                 note(id, csize, 1, q.cached);
                 mp_log("scripts: %s - the host's (cached copy, %u bytes)", name, csize);
-            } else if (r->kind == FILE_DATA && r->packed <= (uint32_t)(ev.len - (int)sizeof *r) && r->size <= (64u << 20)
-                       && (r->comp || r->size == r->packed)) {   /* raw data: the hash below reads size bytes of the message */
+            } else if (r->kind == FILE_DATA && r->packed <= (uint32_t)(ev.len - (int)sizeof *r) && r->size && r->size <= (64u << 20)
+                       && (r->comp || r->size == r->packed)) {   /* secnet: never an empty file (em.bin's size would come from the disk, past the buffer) */   /* raw data: the hash below reads size bytes of the message */
                 uint8_t *raw = r->comp ? xpress_unpack((const uint8_t *)(r + 1), r->packed, r->size) : NULL;
                 const uint8_t *p = r->comp ? raw : (const uint8_t *)(r + 1);
                 if (p && fnv64(p, r->size) == r->hash) {
@@ -466,8 +502,8 @@ int scriptsync_rejoin_answer(const uint8_t *msg, int len, char *what, int n)
         mp_log("scripts: %s - the host's is our cached copy (%u bytes); staged", name, csize);
         return 2;
     }
-    if (r->kind == FILE_DATA && r->packed <= (uint32_t)(len - (int)sizeof *r) && r->size <= (64u << 20)
-        && (r->comp || r->size == r->packed)) {
+    if (r->kind == FILE_DATA && r->packed <= (uint32_t)(len - (int)sizeof *r) && r->size && r->size <= (64u << 20)
+        && (r->comp || r->size == r->packed)) {   /* secnet: never an empty file */
         uint8_t *raw = r->comp ? xpress_unpack((const uint8_t *)(r + 1), r->packed, r->size) : NULL;
         const uint8_t *p = r->comp ? raw : (const uint8_t *)(r + 1);
         uint8_t *copy = p && fnv64(p, r->size) == r->hash ? (uint8_t *)malloc(r->size ? r->size : 1) : NULL;

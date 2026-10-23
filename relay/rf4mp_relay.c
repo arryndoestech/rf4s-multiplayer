@@ -52,9 +52,20 @@ static long now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 #define MAX_GUESTS 1024
 #define EXPIRE_S   60
 #define MAX_DGRAM  1400
+/* secnet (DESIGN.md section 21): an open relay must not be filled or kept busy by one address. A real
+ * host registers one session and sends R_HOST every 15 s (every 0.5 s while unanswered); a joining
+ * guest sends R_JOIN every 0.5 s until answered; a session has at most 3 guests (plus their new
+ * ports after a router rebinds, until the old entries expire). */
+#define HOSTS_PER_IP     8      /* sessions one IPv4 address may register */
+#define GUESTS_PER_IP    16     /* guest entries of one IPv4 address */
+#define GUESTS_PER_SESS  16     /* guest entries of one session */
+#define CTRL_PER_S       20     /* R_HOST / R_JOIN per source address and second; more are dropped */
+#define RATE_SLOTS       1024
 
 typedef struct { int used; uint32_t session; struct sockaddr_in a; long last; } HostEnt;
 typedef struct { int used; uint32_t session; uint16_t chan; struct sockaddr_in a; long last; } GuestEnt;
+
+typedef struct { uint32_t ip; long sec; int n; } RateEnt;
 
 typedef struct {
     sock_t s;
@@ -62,6 +73,9 @@ typedef struct {
     GuestEnt guest[MAX_GUESTS];
     uint16_t nextChan;
     void (*log)(const char *fmt, ...);
+    RateEnt rate[RATE_SLOTS];   /* secnet: control messages per source address (hashed; a collision shares a slot) */
+    uint32_t salt;
+    long limitLogged;           /* the second a limit was last logged (one line per second at most) */
 } Relay;
 
 static void rlog_default(const char *fmt, ...)
@@ -129,6 +143,40 @@ static uint16_t new_chan(Relay *r)
     return 0;
 }
 
+/* secnet: 1 = this control message from ip is within CTRL_PER_S */
+static int ctrl_ok(Relay *r, uint32_t ip, long now)
+{
+    RateEnt *e = &r->rate[((ip ^ r->salt) * 2654435761u) >> 22];   /* top 10 bits: RATE_SLOTS = 1024 */
+    if (e->ip != ip || e->sec != now) { e->ip = ip; e->sec = now; e->n = 0; }
+    return ++e->n <= CTRL_PER_S;
+}
+
+static void limit_log(Relay *r, long now, const char *what, const struct sockaddr_in *from)
+{
+    char as[32];
+    if (r->limitLogged == now) return;
+    r->limitLogged = now;
+    r->log("%s: %s refused", astr(from, as, sizeof as), what);
+}
+
+static int hosts_of_ip(Relay *r, uint32_t ip)
+{
+    int i, n = 0;
+    for (i = 0; i < MAX_HOSTS; i++) n += r->host[i].used && r->host[i].a.sin_addr.s_addr == ip;
+    return n;
+}
+
+static void guests_of(Relay *r, uint32_t ip, uint32_t session, int *byIp, int *bySession)
+{
+    int i;
+    *byIp = *bySession = 0;
+    for (i = 0; i < MAX_GUESTS; i++) {
+        if (!r->guest[i].used) continue;
+        *byIp += r->guest[i].a.sin_addr.s_addr == ip;
+        *bySession += r->guest[i].session == session;
+    }
+}
+
 static void expire(Relay *r, long now)
 {
     char as[32];
@@ -155,6 +203,10 @@ static void on_packet(Relay *r, const struct sockaddr_in *from, const uint8_t *b
     HostEnt *h;
     GuestEnt *g;
     if (!rly_get(b, n, &type, &chan, &session) || !session) return;
+    if ((type == R_HOST || type == R_JOIN) && !ctrl_ok(r, from->sin_addr.s_addr, now)) {
+        limit_log(r, now, "too many control messages", from);   /* dropped: no answer, nothing reflected */
+        return;
+    }
     switch (type) {
     case R_HOST:
         h = find_host(r, session);
@@ -165,6 +217,11 @@ static void on_packet(Relay *r, const struct sockaddr_in *from, const uint8_t *b
         if (!h) {
             for (i = 0; i < MAX_HOSTS && r->host[i].used; i++) ;
             if (i == MAX_HOSTS) { reply(r, from, R_ERR, RE_FULL, session, NULL, 0); return; }
+            if (hosts_of_ip(r, from->sin_addr.s_addr) >= HOSTS_PER_IP) {   /* secnet: one address cannot fill the table */
+                limit_log(r, now, "too many sessions from one address", from);
+                reply(r, from, R_ERR, RE_FULL, session, NULL, 0);
+                return;
+            }
             h = &r->host[i];
             h->used = 1;
             h->session = session;
@@ -179,6 +236,13 @@ static void on_packet(Relay *r, const struct sockaddr_in *from, const uint8_t *b
         if (!(h = find_host(r, session))) { reply(r, from, R_ERR, RE_NOHOST, session, NULL, 0); return; }
         if ((g = find_guest_addr(r, from)) != NULL && g->session != session) g->used = 0;   /* joins another session now */
         if (!g || !g->used) {
+            int byIp, bySess;
+            guests_of(r, from->sin_addr.s_addr, session, &byIp, &bySess);
+            if (byIp >= GUESTS_PER_IP || bySess >= GUESTS_PER_SESS) {   /* secnet: one address / session cannot fill the table */
+                limit_log(r, now, byIp >= GUESTS_PER_IP ? "too many guests from one address" : "too many guests in one session", from);
+                reply(r, from, R_ERR, RE_FULL, session, NULL, 0);
+                return;
+            }
             for (i = 0; i < MAX_GUESTS && r->guest[i].used; i++) ;
             if (i == MAX_GUESTS || !(chan = new_chan(r))) { reply(r, from, R_ERR, RE_FULL, session, NULL, 0); return; }
             g = &r->guest[i];
@@ -192,6 +256,8 @@ static void on_packet(Relay *r, const struct sockaddr_in *from, const uint8_t *b
         ep_put(ep, h->a.sin_addr.s_addr, ntohs(h->a.sin_port));
         ep_put(ep + 6, from->sin_addr.s_addr, ntohs(from->sin_port));
         reply(r, from, R_JOINOK, g->chan, session, ep, 12);
+        /* the host punches to the guest's endpoint (net.c add_punch); R_JOIN is resent until R_JOINOK
+         * arrives, the host's punch entry is the same one each time */
         reply(r, &h->a, R_PEER, g->chan, session, ep + 6, 6);
         return;
     case R_DATA:
@@ -227,6 +293,8 @@ int relay_serve(unsigned short port, volatile long *stop, void (*log)(const char
 #endif
     if (!r) return 1;
     r->log = log ? log : rlog_default;
+    r->salt = (uint32_t)now_s() * 2654435761u ^ (uint32_t)(uintptr_t)r;   /* secnet: rate slots not predictable from outside */
+    r->limitLogged = -1;
     r->s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;

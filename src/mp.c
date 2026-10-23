@@ -1232,6 +1232,7 @@ static int      s_nightDoneLocal;
 static int      s_guestSynced;         /* guest: playing the host's world with its snapshot applied */
 /* guest: messages held back while the local night runs */
 static struct Held { struct Held *next; int len; uint8_t *msg; } *s_held, **s_heldTail = &s_held;
+#define HELD_MAX 4   /* secnet: M_FULLs held over a guest's own night (one arrives per morning) */
 
 static int world_ready(void) { return s_worldLoaded && s_arrived; }
 static int ss_ready(void *ctx) { (void)ctx; return world_ready(); }
@@ -2037,6 +2038,10 @@ static void bed_notice(int from, uint8_t was, uint8_t now)
     else hud_toastf("%s got up again", who);
 }
 
+#define SAVESREQ_MS 10000
+static DWORD s_savesReqAt[MAX_PEERS];      /* host: the last M_SAVESREQ answered per guest (secnet); 0 on connect */
+static int   s_savesReqLogged[MAX_PEERS];
+
 static void handle_msg(int peer, uint8_t *msg, int len)
 {
     if (len < 1 || peer < 0 || peer >= MAX_PEERS) return;
@@ -2112,7 +2117,17 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             if (s_inNight && !s_nightDoneLocal) {   /* our own night first, then the host's result */
                 struct Held *h = (struct Held *)malloc(sizeof *h);
                 uint8_t *c = (uint8_t *)malloc(len);
+                int held = 0;
+                struct Held *k;
+                for (k = s_held; k; k = k->next) held++;
+                if (held >= HELD_MAX && s_held) {   /* secnet: a host sending fulls all night cannot grow this without end */
+                    k = s_held;
+                    if (!(s_held = k->next)) s_heldTail = &s_held;
+                    free(k->msg); free(k);
+                    mp_log("night: more than %d snapshots held; the oldest dropped", HELD_MAX);
+                }
                 if (h && c) { memcpy(c, msg, len); h->msg = c; h->len = len; h->next = NULL; *s_heldTail = h; s_heldTail = &h->next; }
+                else { free(h); free(c); }
                 return;
             }
             if (!world_ready()) break;
@@ -2173,7 +2188,10 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             if (from >= MAX_PEERS || from == s_me) break;   /* the slot indexes puppet and pvp tables */
             if (cfg.mode == MODE_HOST && !s_peer[peer].synced) break;   /* a hit from outside this world */
             if (to != s_me) {   /* host: pass it on */
-                if (cfg.mode == MODE_HOST && to < MAX_PEERS && to != peer && s_peer[to].synced) { msg[1] = from; send_to(to, 1, msg, len); }
+                if (cfg.mode == MODE_HOST && to < MAX_PEERS && to != peer && s_peer[to].synced) {   /* secnet: relayed at its own size */
+                    msg[1] = from;
+                    send_to(to, 1, msg, msg[0] == M_PVP_HIT ? (int)sizeof(MsgPvpHit) : (int)sizeof(MsgPvpResult));
+                }
                 break;
             }
             if (msg[0] == M_PVP_HIT) pvp_apply_incoming(&((MsgPvpHit *)msg)->h, puppet_slot(from));
@@ -2222,7 +2240,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
                 if (cfg.mode == MODE_HOST && to < MAX_PEERS && to != peer) {
                     int i;
                     msg[1] = from;
-                    for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 1, msg, len);
+                    for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 1, msg, (int)sizeof(MsgPartyHeal));   /* secnet: its own size */
                 }
                 if (to < MAX_PEERS) companions_heal_visual(puppet_slot(from), puppet_slot(to), &((MsgPartyHeal *)msg)->h);
                 break;
@@ -2236,7 +2254,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             if (from < 0 || from >= MAX_PEERS || from == s_me) break;
             if (cfg.mode == MODE_HOST) {
                 msg[1] = (uint8_t)peer;
-                for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 1, msg, len);
+                for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 1, msg, (int)sizeof(MsgPvpNumbers));   /* secnet: its own size */
             }
             pvp_show_numbers(puppet_slot(from), &((MsgPvpNumbers *)msg)->n);
         }
@@ -2247,7 +2265,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             if (from < 0 || from >= MAX_PEERS || from == s_me) break;
             if (cfg.mode == MODE_HOST) {
                 msg[1] = (uint8_t)peer;
-                for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 1, msg, len);
+                for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 1, msg, 3);   /* secnet: the 3 bytes an emote is */
             }
             emotes_on_message(puppet_slot(from), msg[2]);
         }
@@ -2270,7 +2288,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             if (from < 0 || from >= MAX_PEERS || from == s_me) break;
             if (cfg.mode == MODE_HOST) {
                 msg[1] = (uint8_t)peer;
-                for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 1, msg, len);
+                for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 1, msg, 3 + msg[2]);   /* secnet: the line, not what trails it */
             }
             if (msg[2] && msg[3] == (uint8_t)FL_WIRE_MARK) fault_on_remote(from, (const char *)msg + 3, msg[2]);
             else chat_on_message(from, (const char *)msg + 3, msg[2]);
@@ -2295,6 +2313,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
         if (len >= (int)sizeof(NpcMsgHdr)) {
             int from = cfg.mode == MODE_HOST ? peer : msg[2], i;
             uint16_t room = *(uint16_t *)(msg + 4);
+            if (from >= MAX_PEERS) break;   /* secnet: a guest reads the sender from the message; it indexes npcs.c's tables */
             if (cfg.mode == MODE_HOST) {
                 msg[2] = (uint8_t)peer;
                 if (!s_peer[peer].synced) break;
@@ -2326,7 +2345,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             m->name[sizeof m->name - 1] = 0;
             if (strcmp(hud_player_name(from), m->name)) hud_toastf("%s is Player %d", m->name, from + 1);
             hud_set_player(from, puppet_slot(from), m->name);
-            if (cfg.mode == MODE_HOST) { m->from = (uint8_t)peer; for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].connected) send_to(i, 1, m, len); }
+            if (cfg.mode == MODE_HOST) { m->from = (uint8_t)peer; for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].connected) send_to(i, 1, m, (int)sizeof *m); }   /* secnet: its own size */
         }
         break;
     case M_VITALS:
@@ -2381,7 +2400,17 @@ static void handle_msg(int peer, uint8_t *msg, int len)
         if (cfg.mode == MODE_HOST && peer > 0) {
             int n;
             MsgHostState hs;
-            uint8_t *pack = pack_host_saves(&n);
+            uint8_t *pack;
+            /* secnet: one byte in, the whole save folder out: at most one every SAVESREQ_MS per guest (a
+             * guest asks at most every 30 s, mp_quickjoin_fetch; its connect sends the folder anyway) */
+            if (s_savesReqAt[peer] && GetTickCount() - s_savesReqAt[peer] < SAVESREQ_MS) {
+                if (!s_savesReqLogged[peer]) mp_log("player %d asks for the save folder again too soon; ignored", peer + 1);
+                s_savesReqLogged[peer] = 1;
+                break;
+            }
+            s_savesReqAt[peer] = GetTickCount();
+            s_savesReqLogged[peer] = 0;
+            pack = pack_host_saves(&n);
             if (pack) { send_to(peer, 1, pack, n); free(pack); }
             host_state_build(&hs);   /* and the matching state after it */
             send_to(peer, 1, &hs, sizeof hs);
@@ -2403,7 +2432,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
         }
         break;
     case M_TEXT:
-        mp_log("host: %.*s", len - 1, (const char *)msg + 1);
+        mp_log("host: %.*s", len - 1 < 200 ? len - 1 : 200, (const char *)msg + 1);   /* secnet: a line, not megabytes into the log */
         if (cfg.mode == MODE_GUEST) s_guestSynced = 0;
         break;
     case M_PEERLEFT:   /* another guest left: forget it here as the host did */
@@ -2423,6 +2452,11 @@ static void handle_msg(int peer, uint8_t *msg, int len)
 #define DEFER_MAX 256
 static NetEvent s_deferred[DEFER_MAX];
 static int      s_deferredN;
+static uint64_t share_backlog(int peer)   /* sharedfiles.c (secnet): reliable bytes queued for that peer */
+{
+    NetStats st;
+    return net_stats(peer, &st) ? st.queuedBytes : 0;
+}
 void mp_defer_event(const NetEvent *ev)
 {
     /* unreliable messages (vitals, positions) are stale by then, and over a 3-minute script wait they
@@ -2491,6 +2525,8 @@ static void pump_network(void)
                 int mon = options_session_msg(mo, sizeof mo);
                 send_to(i, 1, mo, mon);
             }
+            s_savesReqAt[i] = 0; s_savesReqLogged[i] = 0;   /* secnet: a new link starts its own request limits */
+            scriptsync_host_peer_joined(i);
             sharedfiles_host_list(i);   /* before the saves: the guest waits for both */
             apsession_host_peer_joined(i);   /* before the saves too: the guest's patch-bundle mount waits on it */
             if ((pack = pack_host_saves(&n)) != NULL) { send_to(i, 1, pack, n); free(pack); }
@@ -3800,6 +3836,7 @@ void mp_init(void)
     if (!storage_install()) mp_log("the guest may load its own saves (save folder hooks incomplete)");
     sharedfiles_set_guest_subdir(s_guestSub);
     sharedfiles_init(s_dir, cfg.share_folders, cfg.mode == MODE_GUEST);
+    sharedfiles_set_backlog(share_backlog);   /* secnet: the host's file sends wait for the link */
     if (cfg.mode == MODE_GUEST) sharedfiles_install();
     apsession_init(s_dir, cfg.mode == MODE_HOST, cfg.mode == MODE_GUEST);
     {

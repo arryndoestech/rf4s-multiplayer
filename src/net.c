@@ -88,6 +88,10 @@
 #define SENT_MAX        32
 #define STATS_EVERY_US  1000000     /* netsave: a window sample per live peer every second (netc_stats) */
 #define STATS_SAMPLES   (NET_STATS_WINDOW_S + 1)
+/* secnet (DESIGN.md section 21): limits on what a peer's datagrams can make this side hold */
+#define RECV_PASS_MAX   2048        /* datagrams per thread pass: a flood cannot keep the lock held */
+#define ASM_FIRST       (64 << 10)  /* a reassembly buffer starts this big and doubles as data arrives */
+#define QUEUE_MAX_BYTES (3ull * NET_MAX_MSG)   /* received bytes waiting for netc_poll (the game thread stalled) */
 
 typedef char check_unrel[NET_MAX_UNREL == DGRAM - HDR ? 1 : -1];
 
@@ -126,7 +130,8 @@ typedef struct {
     uint32_t rcvNext;
     int ackDue;
     uint8_t *asmBuf;                   /* reliable message being reassembled */
-    uint32_t asmLen, asmOff;
+    uint32_t asmLen, asmOff, asmCap;   /* asmCap: allocated so far (grows with the data, secnet) */
+    int qOver;                         /* secnet: a message did not fit QUEUE_MAX_BYTES: the link is dropped */
     NetStats st;
     int link;                          /* NET_LINK_* */
     /* netsave: link statistics (netc_stats); zeroed by peer_reset with everything above snd */
@@ -151,6 +156,8 @@ struct NetCtx {
     uint32_t timeoutMs;
     Peer peer[NET_MAX_PEERS];
     QEv *qHead, *qTail;
+    uint64_t qBytes;                   /* secnet: message bytes queued for netc_poll (QUEUE_MAX_BYTES) */
+    int qFullLogged;
     int connResult, connReplyLen;
     uint8_t connReply[NET_MAX_BLOB];
     uint32_t rng;
@@ -341,8 +348,28 @@ static void push_ev(NetCtx *c, int type, int peer, int code, int reliable, uint8
     q->ev.reliable = reliable;
     q->ev.data = data;
     q->ev.len = len;
+    if (data && len > 0) c->qBytes += (uint64_t)len;
     if (c->qTail) c->qTail->next = q; else c->qHead = q;
     c->qTail = q;
+}
+
+/* secnet: room for len more received bytes? The game thread takes every event each frame; the queue
+ * only grows while it stands still (loading, a window drag), and a peer flooding meanwhile must not
+ * make it hold more than QUEUE_MAX_BYTES. Logged once until the queue drains below half. */
+static int queue_room(NetCtx *c, uint32_t len)
+{
+    if (c->qBytes + len <= QUEUE_MAX_BYTES) {
+        if (c->qBytes < QUEUE_MAX_BYTES / 2) c->qFullLogged = 0;
+        return 1;
+    }
+    if (!c->qFullLogged) LOG(c, "net: %llu bytes wait for the game; incoming data dropped", (unsigned long long)c->qBytes);
+    c->qFullLogged = 1;
+    return 0;
+}
+
+static void ev_taken(NetCtx *c, const QEv *q)   /* under the lock: a queued event left the queue */
+{
+    if (q->ev.data && q->ev.len > 0) c->qBytes -= c->qBytes >= (uint64_t)q->ev.len ? (uint64_t)q->ev.len : c->qBytes;
 }
 
 static void free_msgs(Msg **head, Msg **tail)
@@ -546,7 +573,10 @@ static void deliver(NetCtx *c, Peer *p, const RcvSlot *r)
             LOG(c, "net: peer %d sent a bad message length %u", (int)(p - c->peer), r->total);
             return;
         }
-        if (!(p->asmBuf = (uint8_t *)malloc(r->total))) {
+        /* secnet: not the whole claimed length at once (one datagram could make this side allocate
+         * 64 MB); the buffer doubles as the fragments arrive */
+        p->asmCap = r->total < ASM_FIRST ? r->total : ASM_FIRST;
+        if (!(p->asmBuf = (uint8_t *)malloc(p->asmCap))) {
             LOG(c, "net: out of memory for a %u byte message", r->total);
             return;
         }
@@ -554,11 +584,28 @@ static void deliver(NetCtx *c, Peer *p, const RcvSlot *r)
         p->asmOff = 0;
     }
     if (!p->asmBuf || r->total != p->asmLen || p->asmOff + r->len > p->asmLen) return;
+    if (p->asmOff + r->len > p->asmCap) {
+        uint32_t cap = p->asmCap;
+        uint8_t *nb;
+        while (cap < p->asmOff + r->len) cap = cap > p->asmLen / 2 ? p->asmLen : cap * 2;
+        if (!(nb = (uint8_t *)realloc(p->asmBuf, cap))) {
+            LOG(c, "net: out of memory for a %u byte message", p->asmLen);
+            free(p->asmBuf);
+            p->asmBuf = NULL;
+            return;
+        }
+        p->asmBuf = nb;
+        p->asmCap = cap;
+    }
     memcpy(p->asmBuf + p->asmOff, r->data, r->len);
     p->asmOff += r->len;
     if (r->flags & F_LAST) {
-        if (p->asmOff == p->asmLen) push_ev(c, NET_EV_MSG, (int)(p - c->peer), 0, 1, p->asmBuf, (int)p->asmLen);
-        else free(p->asmBuf);
+        if (p->asmOff == p->asmLen && queue_room(c, p->asmLen)) push_ev(c, NET_EV_MSG, (int)(p - c->peer), 0, 1, p->asmBuf, (int)p->asmLen);
+        else {
+            /* a reliable message cannot be skipped (the stream would go on without it): the link goes */
+            if (p->asmOff == p->asmLen) p->qOver = 1;
+            free(p->asmBuf);
+        }
         p->asmBuf = NULL;
     }
 }
@@ -960,6 +1007,11 @@ static void on_connect(NetCtx *c, const SOCKADDR_IN *from, uint32_t token, const
     if (rlen < 0 || rlen > NET_MAX_BLOB) rlen = 0;
     if (!ok) {
         LOG(c, "net: %s refused", addr_str(from, as, sizeof as));
+        /* secnet: about as many bytes back as came in (at most 8 more), so a short CONNECT from a forged
+         * address cannot make this host send a bigger datagram to a third party (reflection). The mod's
+         * reply (a full JoinBlob came in) only loses the end of its reason text, which the guest cuts at
+         * 63 characters anyway. */
+        if (rlen > len && rlen > 8) rlen = len > 8 ? len : 8;
         send_to(c, from, token, T_REJECT, 2, reply, rlen);
         return;
     }
@@ -975,14 +1027,17 @@ static void on_connect(NetCtx *c, const SOCKADDR_IN *from, uint32_t token, const
         p->link == NET_LINK_PUNCHED ? " (punched)" : "");
 }
 
-static void recv_all(NetCtx *c, uint64_t now)
+/* Returns 1 when it stopped at RECV_PASS_MAX with datagrams possibly left (the thread comes back at once). */
+static int recv_all(NetCtx *c, uint64_t now)
 {
     uint8_t b[2048];
     const Hdr *h = (const Hdr *)b;
+    int pass = 0;
     for (;;) {
         SOCKADDR_IN from;
         int fl = sizeof from, n, id;
         Peer *p;
+        if (++pass > RECV_PASS_MAX) return 1;   /* secnet: a flood must not hold the lock the game thread needs */
         n = recvfrom(c->sock, (char *)b, sizeof b, 0, (SOCKADDR *)&from, &fl);
         if (n == SOCKET_ERROR) {
             int e = WSAGetLastError();
@@ -990,7 +1045,9 @@ static void recv_all(NetCtx *c, uint64_t now)
             break;
         }
         if (from.sin_family != AF_INET || nat_intercept(c, &from, b, &n, now)) continue;
-        if (n < HDR || h->magic != MAGIC || h->proto != PROTO) continue;
+        /* secnet: nothing this transport sends is longer than DGRAM (a longer one would let an UNREL
+         * message exceed NET_MAX_UNREL, which receivers size their buffers by) */
+        if (n < HDR || n > DGRAM || h->magic != MAGIC || h->proto != PROTO) continue;
         if (h->type == T_PUNCH) {                 /* only opens routers; a guest notes the host's */
             if (!c->host && c->peer[0].state == P_CONNECTING && h->token == c->session && same_addr(&from, &c->peer[0].addr)) {
                 if (!c->punchSeen) LOG(c, "net: the host's punch packets arrive");
@@ -1015,6 +1072,11 @@ static void recv_all(NetCtx *c, uint64_t now)
             if (p->state == P_CONNECTING) {
                 int rl = n - HDR > NET_MAX_BLOB ? NET_MAX_BLOB : n - HDR;
                 if (h->type != T_ACCEPT && h->type != T_REJECT) continue;
+                /* secnet: the peer id is netc_my_id's answer and sizes every per-player table above */
+                if (h->type == T_ACCEPT && (h->arg < 1 || h->arg >= NET_MAX_PEERS)) {
+                    LOG(c, "net: the host's ACCEPT named peer id %u; ignored", h->arg);
+                    continue;
+                }
                 memcpy(c->connReply, b + HDR, rl);
                 c->connReplyLen = rl;
                 if (h->type == T_ACCEPT) {
@@ -1040,10 +1102,19 @@ static void recv_all(NetCtx *c, uint64_t now)
         p->st.bytesRecv += n;
         switch (h->type) {
         case T_UNREL:
-            if (n > HDR) push_ev(c, NET_EV_MSG, id, 0, 0, dup_bytes(b + HDR, n - HDR), n - HDR);
+            if (n > HDR && queue_room(c, (uint32_t)(n - HDR))) push_ev(c, NET_EV_MSG, id, 0, 0, dup_bytes(b + HDR, n - HDR), n - HDR);
             p->lastData = now;
             break;
-        case T_REL:  recv_rel(c, p, b + HDR, n - HDR); p->lastData = now; break;
+        case T_REL:
+            recv_rel(c, p, b + HDR, n - HDR);
+            p->lastData = now;
+            if (p->qOver) {   /* secnet: queue_room refused a reliable message */
+                LOG(c, "net: peer %d sent more than this side holds (%llu bytes wait for the game); link dropped", id,
+                    (unsigned long long)c->qBytes);
+                send_pkt(c, p, T_BYE, NET_BYE_TIMEOUT, NULL, 0);
+                drop_peer(c, p, NET_BYE_TIMEOUT);
+            }
+            break;
         case T_ACK:  on_ack(p, b + HDR, n - HDR, now); break;
         case T_PING: if (n >= HDR + 8) send_pkt(c, p, T_PONG, 0, b + HDR, 8); break;
         case T_PONG:
@@ -1065,6 +1136,7 @@ static void recv_all(NetCtx *c, uint64_t now)
             break;
         }
     }
+    return 0;
 }
 
 /* netsave: a window sample of the cumulative counters once a second (netc_stats). */
@@ -1147,7 +1219,7 @@ static DWORD WINAPI net_thread(LPVOID arg)
         WSAResetEvent(c->sockEv);                 /* recvfrom re-arms FD_READ for anything newer */
         EnterCriticalSection(&c->cs);
         now = now_us();
-        recv_all(c, now);
+        busy = recv_all(c, now);
         nat_service(c, now);
         for (i = 0; i < NET_MAX_PEERS; i++) busy |= service(c, &c->peer[i], i, now);
         if (c->simCount) { sim_flush(c, now); busy = 1; }
@@ -1253,6 +1325,8 @@ void netc_stop(NetCtx *c)
         free(q);
     }
     c->qTail = NULL;
+    c->qBytes = 0;
+    c->qFullLogged = 0;
     if (c->sim) sim_reset(c);
     c->running = 0;
     c->host = 0;
@@ -1401,6 +1475,7 @@ int netc_poll(NetCtx *c, NetEvent *ev)
     QEv *q;
     EnterCriticalSection(&c->cs);
     if ((q = c->qHead) != NULL && !(c->qHead = q->next)) c->qTail = NULL;
+    if (q) ev_taken(c, q);
     LeaveCriticalSection(&c->cs);
     if (!q) { memset(ev, 0, sizeof *ev); return 0; }
     *ev = q->ev;
@@ -1420,6 +1495,7 @@ int netc_recv(NetCtx *c, int *peer, void *buf, int cap)
         return NET_RECV_TOOBIG;
     }
     if (q && !(c->qHead = q->next)) c->qTail = NULL;
+    if (q) ev_taken(c, q);
     LeaveCriticalSection(&c->cs);
     if (!q) return 0;
     if (peer) *peer = q->ev.peer;

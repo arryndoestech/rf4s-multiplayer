@@ -13,6 +13,21 @@ static int is_save_file(const char *name)
     return !_strnicmp(name, "rf4_", 4) && n > 8 && !_stricmp(name + n - 4, ".sav");
 }
 
+/* secnet (DESIGN.md section 21): a name from the network names a file in the guest's save folder only:
+ * rf4_*.sav (is_save_file) made of letters, digits, the punctuation a Windows copy adds (" - Copy (2)")
+ * and bytes from 0x80 (ANSI names). No separator, drive or stream ':', wildcard, quote or control
+ * character; "rf4_" in front rules out device names such as CON or NUL. */
+static int safe_save_name(const char *name)
+{
+    const unsigned char *c;
+    if (!is_save_file(name)) return 0;
+    for (c = (const unsigned char *)name; *c; c++)
+        if (!(*c >= 0x80 || (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9')
+              || strchr(" _-.()[]{}+,~!#$%&'@^=;`", *c)))
+            return 0;
+    return 1;
+}
+
 static uint64_t ft64(FILETIME ft) { return (uint64_t)ft.dwHighDateTime << 32 | ft.dwLowDateTime; }
 
 uint8_t *savepack_build(const char *folder, uint8_t type, int *outLen, savepack_log_fn log)
@@ -83,7 +98,7 @@ int savepack_write(const char *folder, const uint8_t *buf, int len, savepack_log
 {
     uint32_t count, i, off;
     char path[MAX_PATH];
-    if (len < 5) return -1;
+    if (len < 5 || len > SAVEPACK_MAX) return -1;   /* secnet: savepack_build never makes a bigger one */
     memcpy(&count, buf + 1, 4);
     off = 5 + count * SAVEPACK_ENTRY;
     if (count > 200 || off > (uint32_t)len) return -1;
@@ -93,7 +108,10 @@ int savepack_write(const char *folder, const uint8_t *buf, int len, savepack_log
         uint32_t size;
         memcpy(name, ent, SAVEPACK_NAME); name[SAVEPACK_NAME - 1] = 0;
         memcpy(&size, ent + SAVEPACK_NAME, 4);
-        if (size > (uint32_t)len || off + size > (uint32_t)len || strpbrk(name, "\\/:") || !is_save_file(name)) return -1;
+        if (size > (uint32_t)len || off + size > (uint32_t)len || !safe_save_name(name)) {
+            if (log) log("the host's save folder holds a bad entry (%.47s, %u bytes); not written", name, size);
+            return -1;
+        }
         off += size;
     }
     delete_old_saves(folder);

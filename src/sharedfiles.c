@@ -69,6 +69,12 @@ static int s_sendHead, s_sendN;
 #define SHARE_PEERS 4
 static char *s_peerPath[SHARE_PEERS][SHARE_MAX];
 static int   s_peerN[SHARE_PEERS];
+/* secnet: the files of its list a guest asked for (each is sent once per list: an M_SHAREREQ naming
+ * them again, or naming one many times, cannot make the host read and send them again and again) */
+static uint8_t s_peerAsked[SHARE_PEERS][SHARE_MAX];
+#define SEND_BACKLOG (16u << 20)   /* host: the next file waits while this much is queued for that guest */
+static uint64_t (*s_backlog)(int peer);   /* mp.c: bytes queued for a peer (net_stats); NULL = no pacing */
+void sharedfiles_set_backlog(uint64_t (*fn)(int peer)) { s_backlog = fn; }
 /* host: file hashes by path, size and last write (each connect lists every file; unchanged ones are
  * not read again) */
 static struct { char *path; uint32_t size; uint64_t mtime, hash; } s_hcache[SHARE_MAX];
@@ -81,6 +87,32 @@ static uint64_t fnv64(const uint8_t *p, size_t n)
     uint64_t h = 0xCBF29CE484222325ull;
     while (n--) { h ^= *p++; h *= 0x100000001B3ull; }
     return h;
+}
+
+/* secnet (DESIGN.md section 21): a name from the host's M_SHARELIST becomes <cache>\<name> on this PC.
+ * Allowed: letters, digits, bytes from 0x80 (ANSI names) and plain punctuation; never a separator,
+ * a drive or stream ':', a wildcard, a quote, a control character, a name starting with '.' (the
+ * host's walk skips those too, and "." / ".." are folders) or ending in '.' or ' ' (Windows drops
+ * those, so the file would get another name), nor a device name (CON, NUL, COM1.txt, ...). */
+#define SHARE_TOTAL_MAX (2048ull << 20)   /* bytes of the host's list a guest downloads and uses at most */
+static int safe_share_name(const char *name)
+{
+    static const char *const dev[] = { "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$" };
+    const unsigned char *c;
+    char base[16];
+    size_t n = strlen(name), b, i;
+    if (!n || n >= SHARE_NAME || name[0] == '.' || name[n - 1] == '.' || name[n - 1] == ' ') return 0;
+    for (c = (const unsigned char *)name; *c; c++)
+        if (!(*c >= 0x80 || (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9')
+              || strchr(" _-.()[]{}+,~!#$%&'@^=;`", *c)))
+            return 0;
+    for (b = 0; name[b] && name[b] != '.' && b < sizeof base - 1; b++) base[b] = name[b];
+    while (b > 0 && base[b - 1] == ' ') b--;   /* "NUL .txt" is NUL too */
+    base[b] = 0;
+    for (i = 0; i < sizeof dev / sizeof dev[0]; i++) if (!_stricmp(base, dev[i])) return 0;
+    if (b == 4 && (!_strnicmp(base, "COM", 3) || !_strnicmp(base, "LPT", 3))
+        && ((base[3] >= '0' && base[3] <= '9') || (unsigned char)base[3] >= 0x80)) return 0;   /* COM1, LPT9, COM + a superscript digit */
+    return 1;
 }
 
 static uint8_t *read_all(const char *path, uint32_t *size)
@@ -204,6 +236,7 @@ void sharedfiles_host_list(int peer)
         for (i = 0; i < s_peerN[peer]; i++) { free(s_peerPath[peer][i]); s_peerPath[peer][i] = NULL; }
         for (i = 0; i < s_n; i++) s_peerPath[peer][i] = s_path[i] ? _strdup(s_path[i]) : NULL;
         s_peerN[peer] = s_n;
+        memset(s_peerAsked[peer], 0, sizeof s_peerAsked[peer]);
     }
     mp_send(peer, 1, m, len);
     free(m);
@@ -215,9 +248,13 @@ void sharedfiles_host_request(int peer, const uint8_t *msg, int len)
 {
     const MsgShareReq *q = (const MsgShareReq *)msg;
     const uint16_t *idx = (const uint16_t *)(q + 1);
-    int i;
+    int i, dups = 0;
     if (len < (int)sizeof *q || len < (int)sizeof *q + 2 * q->count) return;
     for (i = 0; i < q->count; i++) {
+        if (peer >= 0 && peer < SHARE_PEERS && idx[i] < SHARE_MAX) {   /* secnet: once per list */
+            if (s_peerAsked[peer][idx[i]]) { dups++; continue; }
+            s_peerAsked[peer][idx[i]] = 1;
+        }
         if (s_sendN >= SENDQ_MAX) {   /* no room: tell it now, so it does not wait out the join for these */
             MsgShareFile g;
             memset(&g, 0, sizeof g);
@@ -229,6 +266,7 @@ void sharedfiles_host_request(int peer, const uint8_t *msg, int len)
         s_sendQ[(s_sendHead + s_sendN) % SENDQ_MAX].index = idx[i];
         s_sendN++;
     }
+    if (dups) mp_log("shared files: player %d asked again for %d file(s) of its list; not sent twice", peer + 1, dups);
 }
 
 void sharedfiles_peer_left(int peer)
@@ -243,6 +281,7 @@ void sharedfiles_peer_left(int peer)
     if (peer >= 0 && peer < SHARE_PEERS) {
         for (i = 0; i < s_peerN[peer]; i++) { free(s_peerPath[peer][i]); s_peerPath[peer][i] = NULL; }
         s_peerN[peer] = 0;
+        memset(s_peerAsked[peer], 0, sizeof s_peerAsked[peer]);
     }
 }
 
@@ -286,6 +325,9 @@ static void send_one(int peer, int k)
 void sharedfiles_host_tick(void)
 {
     if (!s_sendN) return;
+    /* secnet: one file per frame, but not faster than the link takes them (up to 60 MB each were queued
+     * in memory every frame while the network sent the first) */
+    if (s_backlog && s_backlog(s_sendQ[s_sendHead].peer) > SEND_BACKLOG) return;
     send_one(s_sendQ[s_sendHead].peer, s_sendQ[s_sendHead].index);
     s_sendHead = (s_sendHead + 1) % SENDQ_MAX;
     s_sendN--;
@@ -317,6 +359,7 @@ void sharedfiles_guest_list(const uint8_t *msg, int len)
     uint16_t *idx;
     char base[MAX_PATH];
     int i, cached = 0;
+    uint64_t total = 0;
     if (!s_cache[0] || len < (int)sizeof *m || m->count > SHARE_MAX || len < (int)sizeof *m + m->count * (int)sizeof *e) return;
     clear_list();
     s_listed = 1;
@@ -333,7 +376,15 @@ void sharedfiles_guest_list(const uint8_t *msg, int len)
         uint8_t *data;
         s_ent[i] = e[i];
         s_ent[i].name[SHARE_NAME - 1] = 0;
-        if (!s_ent[i].name[0] || strpbrk(s_ent[i].name, "\\/:")) continue;   /* a bare name, nothing else */
+        if (!safe_share_name(s_ent[i].name)) {   /* a bare name, nothing else (secnet) */
+            mp_log("shared files: the host lists a file name this PC does not write (%.63s); skipped", s_ent[i].name);
+            continue;
+        }
+        if (total + s_ent[i].size > SHARE_TOTAL_MAX) {   /* secnet: a host cannot fill this PC's disk */
+            mp_log("shared files: the host lists more than %u MB; %.63s and the rest are not downloaded", (unsigned)(SHARE_TOTAL_MAX >> 20), s_ent[i].name);
+            continue;
+        }
+        total += s_ent[i].size;
         snprintf(path, sizeof path, "%s\\%s", s_cache, s_ent[i].name);
         s_path[i] = _strdup(path);
         if ((data = read_all(path, &size)) != NULL) {

@@ -4,4 +4,5 @@
 #include <stdint.h>
 
 uint8_t *xpress_pack(const uint8_t *src, uint32_t n, uint32_t *packed);
+#define XPRESS_UNPACK_MAX (64u << 20)   /* the largest n xpress_unpack allocates (secnet) */
 uint8_t *xpress_unpack(const uint8_t *src, uint32_t packed, uint32_t n);

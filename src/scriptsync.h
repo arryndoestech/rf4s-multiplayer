@@ -17,6 +17,7 @@ typedef struct { uint8_t type; uint16_t id; uint8_t kind, comp; uint32_t size, p
 
 int  scriptsync_install(const char *guestDir);              /* guest: hooks the startup loads */
 void scriptsync_host_request(int peer, const uint8_t *msg, int len);   /* host: answer an M_FILEREQ */
+void scriptsync_host_peer_joined(int peer);                /* host: a new link starts a fresh request budget */
 int  scriptsync_status(char *buf, int n);                   /* guest: which files are the host's (F9 panel) */
 /* guest, joining from the title (mp.c rejoin, again or after a failed boot join): ask whether the
  * scripts loaded at boot are the host's; answer: 1 the same (or the host could not read its own),

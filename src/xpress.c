@@ -34,7 +34,11 @@ uint8_t *xpress_unpack(const uint8_t *src, uint32_t packed, uint32_t n)
     RtlWsFn ws = (RtlWsFn)GetProcAddress(nt, "RtlGetCompressionWorkSpaceSize");
     RtlDecompFn dec = (RtlDecompFn)GetProcAddress(nt, "RtlDecompressBufferEx");
     ULONG wsz = 0, fwsz = 0, out = 0;
-    uint8_t *dst = (uint8_t *)malloc(n ? n : 1), *work;
+    uint8_t *dst, *work;
+    /* secnet (DESIGN.md section 21): n comes from the network; the callers check it against their own
+     * limits (60 MB / 64 MB / 1 MB), this is the last line: never an allocation past XPRESS_UNPACK_MAX */
+    if (n > XPRESS_UNPACK_MAX || !src) return NULL;
+    dst = (uint8_t *)malloc(n ? n : 1);
     if (!dst || !ws || !dec || ws(XPRESS_HUFF, &wsz, &fwsz)) { free(dst); return NULL; }
     work = (uint8_t *)malloc(wsz ? wsz : 1);
     if (!work || dec(XPRESS_HUFF, dst, n, (PUCHAR)src, packed, &out, work) || out != n) { free(dst); dst = NULL; }
