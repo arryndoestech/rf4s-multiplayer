@@ -35,6 +35,8 @@ static const OptDesc s_desc[OPT_COUNT] = {
     { "hp_scale",         "Monsters and bosses get more HP with more players", 1, 0 },
     /* stats (session stats): off by default; the F9 "Session stats" button works either way */
     { "show_session_stats", "Show session stats when a session ends", 0, 0 },
+    /* mapreveal: on by default: the game keeps one map record per world (the host's save), shared as before */
+    { "shared_map",       "Shared map reveal (maps one player explored show for everyone)", 1, 1 },
 };
 
 static volatile LONG s_val[OPT_COUNT];
