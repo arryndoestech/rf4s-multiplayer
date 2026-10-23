@@ -16,6 +16,7 @@
 #include "hpscale.h"
 #include "noescape_logic.h"
 #include "bossaggro.h"   /* bossaggro: BA_SECS_* */
+#include "lvlscale.h"   /* lvlscale: LVS_PCT_* */
 
 typedef struct { const char *key, *label; int session, def; } OptDesc;
 
@@ -41,6 +42,8 @@ static const OptDesc s_desc[OPT_COUNT] = {
     { "shared_map",       "Shared map reveal (maps one player explored show for everyone)", 1, 1 },
     /* bossaggro (threat split for bosses): off by default, it changes the game's balance (the interval: s_vdesc) */
     { "boss_threat",      "Bosses switch their target between the players", 1, 0 },
+    /* lvlscale: monster / boss level scaling with the player count, off by default (the factors: s_vdesc) */
+    { "lvl_scale",        "Monsters and bosses gain levels with more players", 1, 0 },
 };
 
 static volatile LONG s_val[OPT_COUNT];
@@ -189,11 +192,14 @@ static const OptValDesc s_vdesc[OPTV_COUNT] = {
     /* noescape: Off / Boss battles / Always (noescape_logic.h); clamped by value_clamp */
     { "no_escape",         "Disable Escape",                      NE_OFF },
     { "boss_threat_secs",  "Seconds between target changes",      BA_SECS_DEF },   /* bossaggro */
+    { "lvl_scale_monsters", "Monsters: extra levels per extra player", LVS_PCT_DEF },   /* lvlscale */
+    { "lvl_scale_bosses",   "Bosses: extra levels per extra player",   LVS_PCT_DEF },   /* lvlscale */
 };
 static volatile LONG s_vval[OPTV_COUNT];
 
 static int value_clamp(int id, int v)
 {
+    if (id == OPTV_LVL_MONSTER || id == OPTV_LVL_BOSS) return lvs_pct_clamp(v);   /* lvlscale */
     return id == OPTV_NO_ESCAPE ? ne_clamp(v) : id == OPTV_BOSS_THREAT_SECS ? ba_secs_clamp(v) : hps_pct_clamp(v);
 }
 

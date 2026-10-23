@@ -171,7 +171,9 @@ typedef struct {
     uint16_t status;     /* stats +172 status_flags, low 16 bits (informational) */
     uint8_t  ailments;   /* v5: actor +0xB4 & 0x7F, the status conditions: 0x01 poison, 0x02 seal, 0x04 paralysis,
                             0x08 sleep, 0x10 fatigue, 0x20 cold, 0x40 faint (the mirror shows 0x3F: the icon) */
-    uint8_t  reserved;
+    uint8_t  lvl_added;  /* lvlscale: levels the authority's level scaling added (lvlscale.h; 0 = none: older
+                            builds sent 0 here, "reserved"). The mirror splits its raise by it (natural, then the added
+                            part, recorded for a tame), a bound copy gets it on top of its own level */
 } MonState;              /* 48 bytes */
 
 typedef struct {         /* an AttackInfo, both directions: player -> monster (MK_HIT), monster -> player (MK_ATTACK) */

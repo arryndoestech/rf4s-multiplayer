@@ -24,6 +24,8 @@ enum {
     OPT_SHARED_MAP,        /* session: the minimap's explored maps are shared (region minimap_revealed; off: each PC's own; mapreveal.c) */
     /* bossaggro (threat split for bosses): */
     OPT_BOSS_THREAT,       /* session: a boss switches its target between the players in the fight (monsters.c, OPTV_BOSS_THREAT_SECS) */
+    /* lvlscale: monster / boss level scaling with the player count */
+    OPT_LVL_SCALE,         /* session: shared field monsters and bosses gain levels per extra player (monsters.c, OPTV_LVL_*) */
     OPT_COUNT
 };
 
@@ -68,6 +70,9 @@ enum { OPTV_HP_MONSTER, OPTV_HP_BOSS,
         * rf4mp.ini [options] no_escape = 0 / 1 / 2, default 0 Off); every PC enforces it for its own player */
        OPTV_NO_ESCAPE,
        OPTV_BOSS_THREAT_SECS,   /* bossaggro */
+       /* lvlscale: percent of the level added per player beyond the first (0..50, steps of 5, default 10;
+        * lvlscale.h), used while OPT_LVL_SCALE is on */
+       OPTV_LVL_MONSTER, OPTV_LVL_BOSS,
        OPTV_COUNT };
 int  options_value(int id);
 void options_set_value(int id, int v);
