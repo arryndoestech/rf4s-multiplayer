@@ -4,7 +4,7 @@
  * "key: value" text (sessrep_logic.h sr_format) with the build, the role, the players seen (join / leave
  * times, drops, the longest silence), the faults and startup disables (the fault book), the desync checks
  * and the regions that differed, resyncs, scenes that ran on one PC only, scene / lock / lift timeouts, the
- * Archipelago session line. A session runs from the moment the network is up (hosting, or connected to the
+ * Archipelago session line, the session stats (stat.* lines, stats.c). A session runs from the moment the network is up (hosting, or connected to the
  * host) or from the first failed join, until the network goes down (Shift+F10, F9 Reconnect, the host left,
  * the link timed out) or the game closes. The file is written when the session starts, every 10 minutes
  * (overwritten), when it ends, and right before a Ctrl+F12 bug report is zipped. The newest 20 are kept.

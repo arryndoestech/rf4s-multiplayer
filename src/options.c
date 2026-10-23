@@ -33,6 +33,8 @@ static const OptDesc s_desc[OPT_COUNT] = {
     { "throw_items",      "Thrown items reach other players (food, medicine)", 1, 1 },
     /* hpscale: monster / boss HP scaling with the player count (the factors: s_vdesc below) */
     { "hp_scale",         "Monsters and bosses get more HP with more players", 1, 0 },
+    /* stats (session stats): off by default; the F9 "Session stats" button works either way */
+    { "show_session_stats", "Show session stats when a session ends", 0, 0 },
 };
 
 static volatile LONG s_val[OPT_COUNT];

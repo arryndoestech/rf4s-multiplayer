@@ -91,6 +91,7 @@ typedef struct {
     int      nbook;
     char     book[16][SR_LINE]; /* the fault book (F9 panel's lines), "[off] " marks one that is off now */
     int      book_off, book_startup;
+    char     stats[2048];       /* the session stats' stat.* lines (stats.c, CRLF), "" none */
 } SrFacts;
 
 static __inline void sr_copy(char *d, int n, const char *s)
@@ -350,6 +351,7 @@ static __inline int sr_format(const SrSession *s, const SrFacts *f, char *buf, i
     sr_put(&o, "archipelago: %s\r\n", f->archipelago[0] ? f->archipelago : "none");
     sr_put(&o, "fault_book: %d (off now %d, startup %d; since the game started)\r\n", f->nbook, f->book_off, f->book_startup);
     for (i = 0; i < f->nbook && i < 16; i++) sr_put(&o, "fault_book.%d: %s\r\n", i + 1, f->book[i]);
+    if (f->stats[0]) sr_put(&o, "%s", f->stats);   /* stat.players, stat.<counter>: N=value per player (stats_logic.h) */
     sr_put(&o, "end\r\n");
     return o.len;
 }

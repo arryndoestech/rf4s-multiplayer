@@ -12,6 +12,7 @@
 #include "hud.h"
 #include "options.h"
 #include "state_sync.h"
+#include "stats.h"
 
 /* ------------------------------------------------------------------ RF4S.exe addresses */
 
@@ -555,6 +556,10 @@ static void host_deposit(int c, int from, const uint8_t *item)
 static char __fastcall deposit_hook(uint8_t *slot, void *page)
 {
     int c;
+    /* stats.c: this player shipped it, unless the host refuses it right here (a guest holds the bin) */
+    if (slot && item_count(slot) && container_of(page) == LK_SHIPPING
+        && !(mp_is_host() && others() && !(private_mask() & LK_BIT(LK_SHIPPING)) && s_owner[LK_SHIPPING] > 0))
+        stats_on_ship_item(slot, 1);
     if (!slot || (!others() && !resyncing()) || (c = container_of(page)) < LK_FRIDGE || !item_count(slot) || (private_mask() & LK_BIT(c)))
         return s_origAdd(slot, page);
     if (mp_is_host()) {
@@ -636,6 +641,7 @@ int locks_on_message(int peer, const uint8_t *msg, int len)
             uint8_t slot[28];
             memcpy(slot, ((const MsgDeposit *)msg)->item, sizeof slot);
             if (msg[1] & DEPOSIT_BUSY) toast("Someone else is using this.");
+            if ((msg[1] & 0x7F) == LK_SHIPPING) stats_on_ship_item(slot, -1);   /* stats.c: not shipped after all */
             mp_log("locks: box %d %s; %d item(s) back to the bag", msg[1] & 0x7F, (msg[1] & DEPOSIT_BUSY) ? "is open on another player's screen" : "was full",
                    item_count(slot));
             into_own_bag(slot, (msg[1] & DEPOSIT_BUSY) ? "box in use" : "box full");

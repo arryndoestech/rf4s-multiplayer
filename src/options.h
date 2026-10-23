@@ -18,6 +18,8 @@ enum {
     OPT_THROW_ITEMS,       /* session: items thrown at another player reach it (food, medicine...), friendly fire or not (pvp.c) */
     /* hpscale: monster / boss HP scaling with the player count */
     OPT_HP_SCALE,          /* session: shared field monsters and bosses get more HP per extra player (monsters.c, OPTV_HP_*) */
+    /* stats (session stats): */
+    OPT_SHOW_SESSION_STATS, /* this PC: the session stats window pops up when a session ends here (stats.c, overlay.cpp) */
     OPT_COUNT
 };
 

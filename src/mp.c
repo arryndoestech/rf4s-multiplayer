@@ -60,6 +60,7 @@ void chests_on_message(int from, const uint8_t *msg, int len);
 #include "crashdump.h"
 #include "sessrep.h"
 #include "pad.h"
+#include "stats.h"
 
 uint8_t *g_base;
 
@@ -1903,6 +1904,13 @@ void mp_chat_send(const char *text, int len)
     if (cfg.mode == MODE_GUEST) { if (s_guestSynced) send_to(0, 1, m, 3 + len); return; }
     for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_to(i, 1, m, 3 + len);
 }
+/* stats.c: this player's session stats to everyone else (like mp_emote_send) */
+void mp_stats_send(const void *msg, int len)
+{
+    int i;
+    if (cfg.mode == MODE_GUEST) { if (s_guestSynced) send_to(0, 1, msg, len); return; }
+    if (cfg.mode == MODE_HOST) for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_to(i, 1, msg, len);
+}
 int mp_chat_active(void) { return cfg.mode == MODE_LOCAL || (cfg.mode != MODE_OFF && s_netUp && mp_others_present()); }
 int mp_chat_usable(void) { return cfg.mode != MODE_OFF; }   /* T opens the box, also alone (mode=off: never) */
 
@@ -2232,6 +2240,18 @@ static void handle_msg(int peer, uint8_t *msg, int len)
                 for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 1, msg, len);
             }
             emotes_on_message(puppet_slot(from), msg[2]);
+        }
+        break;
+    case M_STATS:   /* stats.c: another player's session stats (relayed like M_EMOTE) */
+        if (len >= 5) {
+            int from = cfg.mode == MODE_HOST ? peer : msg[1], i;
+            if (from < 0 || from >= MAX_PEERS || from == s_me) break;
+            if (cfg.mode == MODE_HOST) {
+                if (!s_peer[peer].synced) break;
+                msg[1] = (uint8_t)peer;
+                for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 1, msg, len);
+            }
+            stats_on_message(from, msg, len);
         }
         break;
     case M_CHAT:
@@ -3637,6 +3657,7 @@ static void __fastcall tick_hook(void *block)
     static int firstFrame = 1;
     s_origInputTick(block);
     if (block) return;   /* explicit-block calls are not the frame poll */
+    stats_frame(s_netUp);     /* session stats (stats.c): before the summary, which writes its stat.* lines */
     sessrep_frame(s_netUp);   /* the session summary (sessrep.c): every mode, also a late join's title */
     GUARDED("apsession", apsession_tick(cfg.mode == MODE_HOST, s_netUp && (cfg.mode == MODE_HOST || s_peer[0].connected), !s_rejoinCheck));
     if (cfg.mode == MODE_OFF) { if (s_lateJoin) late_frame(); return; }
@@ -3809,6 +3830,7 @@ void mp_init(void)
     if (!grounditems_install()) install_failed("ground items", "shared ground items disabled");
     chests_install();
     requests_install();
+    stats_install();   /* session stats (stats.c): its own game hooks */
     charmodel_install();
     sleep_install();
     s_installCapture = 0;
