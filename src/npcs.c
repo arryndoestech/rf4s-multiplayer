@@ -51,6 +51,7 @@
 #include "adaptdelay.h"
 #include "castrules.h"
 #include "fault.h"
+#include "netguard.h"   /* secgame: item ids, clip times */
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs */
 #define NPC_RVA_g_playerActor            0xE15078  /* Actor_t*[3] */
@@ -674,7 +675,8 @@ static void held_sync(Hook *h, uint8_t *a, uint16_t want)
     uint8_t disc[160];
     uint64_t rng;
     int slot;
-    if (want > 0x7FF) want = 0;                        /* an item id is 11 bits (Item_SpawnVisualTask: rec[0] & 0x7FF) */
+    if (want >= NG_ITEM_IDS) want = 0;                 /* an item id is 11 bits (Item_SpawnVisualTask: rec[0] & 0x7FF), and
+                                                          secgame: below 0x454, the item tables' size */
     if (e && !is_item(e) && !task_killed(e)) return;   /* carrying something else (not an item): leave it */
     if (held_id(a) == want || s_tick - h->heldAt < HELD_GAP) return;
     h->heldAt = s_tick;
@@ -744,7 +746,7 @@ static void apply_follow(Hook *h, uint8_t *a)
     /* the clip time is written while samples bracket the play clock, and once per new sample; between
      * samples of an idle villager (only changes are sent) the clip runs on by itself */
     if (bracketed || stampA != h->appliedStamp) {
-        AT(float, model, M_TIME) = animTime - rate;   /* the post-tick's advance lands on animTime */
+        AT(float, model, M_TIME) = ng_clip_time(animTime) - rate;   /* the post-tick's advance lands on animTime (secgame: never a NaN) */
         h->appliedStamp = stampA;
     }
 }

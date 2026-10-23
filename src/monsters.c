@@ -40,6 +40,7 @@
 #include "lvlscale.h"   /* lvlscale: the level scaling arithmetic */
 #include "bossaggro.h"   /* bossaggro: the threat split's choice */
 #include "stats.h"
+#include "netguard.h"   /* secgame: item ids, clip times, rate-limited logs of received messages */
 
 /* pvp.c (export, see DESIGN.md section 7): the pair-handler callback. The callback returns
  * 0 = not mine (pvp.c calls the original handler), 1 = handled and counted (return 0 to the game:
@@ -3937,7 +3938,7 @@ static void mir_apply(Mir *m, double play)
     rate = c.rate_q8 / 256.0f;
     if (rate == 0.0f) rate = 1.0f / 1024;
     AT(float, model, M_RATE) = rate;
-    AT(float, model, M_TIME) = animTime - rate;
+    AT(float, model, M_TIME) = ng_clip_time(animTime) - rate;   /* secgame: never a received NaN */
 }
 
 /* mirror PC, bosses (v3): bind streamed bosses to own bosses that spawned late, defeat own bosses
@@ -4549,6 +4550,11 @@ static int apply_tame(const InTame *e)
         ((PetFn)RF4(MON_RVA_MonsterFarm_HandlePet))(a);
         return 1;
     }
+    if (!ng_item_id_ok(t->item)) {   /* secgame: MonsterTame_Roll reads the item's tables by the id */
+        NG_LOG_LIMITED("monsters: player %d fed id %d item %u (not an item id); refused", e->from, t->id, t->item);
+        if (t->kind == MT_ITEM) send_tame_result(e->from, t, -1);
+        return 1;
+    }
     {
         uint8_t fake[28];
         int16_t roll;
@@ -4587,6 +4593,11 @@ static int apply_item(const InItem *e)
     r.kind = MT_ITEM;
     r.item = (uint16_t)(AT(uint16_t, t->rec, 0) & 0x7FF);
     if (!k || !k->actor || k->killSent || k->gone || k->gen != t->gen || s_role != ROLE_AUTH) {
+        if (tameable) send_tame_result(e->from, &r, -1);
+        return 1;
+    }
+    if (!ng_item_id_ok(r.item)) {   /* secgame: Item_UseOnActor (+0xB4150) indexes the item tables by it */
+        NG_LOG_LIMITED("monsters: player %d's item %u on id %d is not an item id; refused", e->from, r.item, t->id);
         if (tameable) send_tame_result(e->from, &r, -1);
         return 1;
     }
@@ -5076,7 +5087,7 @@ static void handle(int from, const uint8_t *msg, int len, int echoSide)
             if (s_role == ROLE_MIRROR && from == s_streamFrom) { s_roleSince = s_tick - SUCCESSION_GRACE; s_lastRx = s_tick - SUCCESSION_GRACE; }
             /* v9: our MK_WANT was granted: adopt now (role_tick), not after an election among everyone */
             if (s_role == ROLE_MIRROR && from == s_streamFrom && (hf->flags & MHOF_ASKED)) { s_askAdopt = 1; s_askEpoch = hf->epoch; }
-            mp_log("monsters: player %d handed room %u over (epoch %08X%s)", from, h->room, hf->epoch,
+            NG_LOG_LIMITED("monsters: player %d handed room %u over (epoch %08X%s)", from, h->room, hf->epoch,
                    (hf->flags & MHOF_ASKED) ? ", on this PC's request" : "");
         }
         break;
@@ -5108,7 +5119,7 @@ static void handle(int from, const uint8_t *msg, int len, int echoSide)
             const MonTameResult *r = (const MonTameResult *)(msg + sizeof *h);
             if (r->roll >= 0) tame_reaction_show(r);   /* the heart the authority's monster shows */
             if (r->roll > 180 && s_tameOkN < 4) s_tameOk[s_tameOkN++] = *r;
-            else mp_log("monsters: tame of id %d %s (roll %d)", r->id, r->roll < 0 ? "not possible" : "refused", r->roll);
+            else NG_LOG_LIMITED("monsters: tame of id %d %s (roll %d)", r->id, r->roll < 0 ? "not possible" : "refused", r->roll);
         }
         break;
     }

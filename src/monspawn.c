@@ -69,6 +69,7 @@
 #include "puppet.h"
 #include "fault.h"
 #include "charmodel.h"
+#include "netguard.h"   /* secgame: checks on received values (DESIGN.md section 21.2) */
 
 #define AT(T, p, off) (*(T *)((uint8_t *)(p) + (off)))
 
@@ -757,7 +758,7 @@ static void ea_apply(EaCopy *c, int localScene, int32_t dx)
         /* the time while samples bracket the play clock, and once per new sample; between keepalives of an
          * idle actor the clip runs on by itself */
         if (br || stampA != c->appliedStamp) {
-            AT(float, node, N_TIME) = s.anim_time - rate;  /* the post-tick's advance lands on anim_time */
+            AT(float, node, N_TIME) = ng_clip_time(s.anim_time) - rate;  /* the post-tick's advance lands on anim_time */
             c->appliedStamp = stampA;
         }
     }

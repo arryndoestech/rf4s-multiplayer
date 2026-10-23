@@ -72,6 +72,7 @@
 #include "hud.h"
 #include "lift_logic.h"
 #include "rewardbox_logic.h"
+#include "netguard.h"   /* secgame: checks on received values (DESIGN.md section 21.2) */
 
 int mp_world_ready(void);
 int mp_player_index(void);
@@ -374,6 +375,9 @@ static void spawn_copy(const MazeChest *c)
     struct { void *parent; void *zero; uint16_t chr; uint8_t one, pad; uint16_t x, y; } d;
     uint8_t *a, *t;
     int i, f = -1;
+    /* secgame: the authority's list names maze chests only (maze_chest: char 141 / 142); any other char id
+     * would go to Actor_SpawnFromSpawnDescriptor as it came (DESIGN.md section 21.2) */
+    if (c->chr != 141 && c->chr != 142) { NG_LOG_LIMITED("chests: player %d's maze chest list names char %u; not spawned", s_listFrom + 1, c->chr); return; }
     for (i = 0; i < MAZE_MAX; i++) if (!s_copy[i].actor) { f = i; break; }
     if (f < 0) return;
     memset(&d, 0, sizeof d);

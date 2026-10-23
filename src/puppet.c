@@ -25,6 +25,7 @@
 #include "fault.h"
 #include "sleep.h"
 #include "stunfx_logic.h"
+#include "netguard.h"   /* secgame: checks on received values (DESIGN.md section 21.2) */
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs (move to rf4s.h) */
 #define PUP_RVA_g_playerActor            0xE15078  /* Actor_t*[3] */
@@ -693,7 +694,7 @@ static void apply_anim(Peer *p, Body *b, uint8_t *a, const PuppetState *s, float
      * so pre-subtract it: the drawn pose is exactly time t. A zero rate skips sampling entirely. */
     if (rate == 0.0f) rate = 1.0f / 1024;
     AT(float, model, M_RATE) = rate;
-    AT(float, model, M_TIME) = t - rate;
+    AT(float, model, M_TIME) = ng_clip_time(t) - rate;   /* secgame: never a received NaN */
 }
 
 /* ---------------------------------------------------------------- held models + carried item */
@@ -718,6 +719,8 @@ static void apply_equipment(Body *b, uint8_t *a, const PuppetState *s)
     int k;
     if (!stats || !slot) return;
     want[0] = s->weapon & 0x7FFF; want[1] = s->shield; want[2] = s->accessory & 0x7FFF;
+    /* secgame: Actor_EquipStartingItemByNpcParam reads g_itemDatabase->metadata[id & 0x7FFF] unchecked */
+    for (k = 0; k < 3; k++) if ((want[k] & 0x7FFF) >= NG_ITEM_IDS) want[k] = 0;
     if (!b->eqValid || memcmp(want, b->eqId, sizeof want)) {
         /* what the default case of Actor_EquipStartingItemByNpcParam does: kill all three models */
         for (k = 0; k < 3; k++) {
@@ -761,6 +764,7 @@ static void apply_carried(Body *b, uint8_t *a, uint16_t word)
     uint8_t rec[32], *task, *it, *node, *ptask = AT(uint8_t *, a, A_TASK);
     uint32_t *disc, discSave = 0;
     uint16_t id = word & 0x7FF;
+    if (id >= NG_ITEM_IDS) id = 0;   /* secgame: no row in the item tables (nor in the discovered bitset below); shows nothing, as before */
     if (!id) word = 0;
     if (word == b->itemWord && (word == 0 || b->item)) return;
     if (b->item && id == (b->itemWord & 0x7FF)) {   /* only the quantity changed (a unit used): the record */

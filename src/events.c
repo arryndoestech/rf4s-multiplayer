@@ -9,6 +9,7 @@
 #include "patch.h"
 #include "rf4s.h"
 #include "events.h"
+#include "netguard.h"
 
 /* monsters.c (v4): is another player's boss fight running on this PC's place? (1 / 2 yes, 3 the authority here already won it and stayed, 0 no, -1 unknown yet) */
 int monsters_boss_fight_state(void);
@@ -598,7 +599,17 @@ static int host_acquire(int player, uint32_t key, uint32_t id, int oneshot, int 
         *holder = i < 4 ? i : -1;
         return 0;
     }
-    if ((i = tok_find(key, 1)) < 0) { mp_log("events: token table full; %08X granted untracked", key); return 1; }
+    /* secgame: a guest holds at most what one PC can track (MAX_HELD): one sending made-up keys would fill
+     * the table, and every later scene of everyone would run untracked (DESIGN.md section 21.2) */
+    if (player > 0 && tok_find(key, 0) < 0) {
+        int k, held = 0;
+        for (k = 0; k < MAX_TOK; k++) if (s_tok[k].used && s_tok[k].owner == player) held++;
+        if (held >= MAX_HELD) {
+            NG_LOG_LIMITED("events: player %d already holds %d tokens; %08X refused", player + 1, held, key);
+            return 0;
+        }
+    }
+    if ((i = tok_find(key, 1)) < 0) { NG_LOG_LIMITED("events: token table full; %08X granted untracked", key); return 1; }
     if (s_tok[i].owner >= 0 && s_tok[i].owner != player) { *holder = s_tok[i].owner; return 0; }
     if (s_tok[i].owner < 0) {
         if (s_tok[i].relBy >= 0 && s_tok[i].relBy != player && !elapsed(s_tok[i].relAt, RECENT_RELEASE))

@@ -22,6 +22,7 @@
 #include "companions.h"
 #include "grounditems.h"
 #include "pvp_crate.h"
+#include "netguard.h"   /* secgame: checks on received values (DESIGN.md section 21.2) */
 
 /* puppet.c accessors (declared in puppet.h; repeated here so pvp.c does not depend on its other contents) */
 extern void *puppet_actor(int peer);          /* live body of peer 1..3, NULL if none or despawning */
@@ -507,10 +508,10 @@ void pvp_show_numbers(int slot, const PvpNumbers *nb)
     uint8_t *p = (uint8_t *)puppet_actor(slot);
     int i;
     if (!s_ok || !nb || !p || task_dying(p) || !field_ok()) {
-        mp_log("pvp: %d number(s) for slot %d not shown (%s)", nb ? nb->count : 0, slot, !p ? "no puppet" : "not now");
+        NG_LOG_LIMITED("pvp: %d number(s) for slot %d not shown (%s)", nb ? nb->count : 0, slot, !p ? "no puppet" : "not now");
         return;
     }
-    mp_log("pvp: %d number(s) shown over slot %d (first %d, kind %u)", nb->count, slot, nb->count ? nb->n[0].value : 0, nb->count ? nb->n[0].kind : 0);
+    NG_LOG_LIMITED("pvp: %d number(s) shown over slot %d (first %d, kind %u)", nb->count, slot, nb->count ? nb->n[0].value : 0, nb->count ? nb->n[0].kind : 0);
     for (i = 0; i < nb->count && i < PVP_NUM_MAX; i++) {
         const PvpNumber *n = &nb->n[i];
         /* DamageNumber_Spawn draws |value| as up to 8 digits (and negates a negative one): keep it in range */
@@ -530,7 +531,7 @@ static int item_incoming(const InHit *e, uint8_t *me, uint8_t *p)
     uint16_t id = (uint16_t)((h->item[0] | (h->item[1] << 8)) & 0x7FF);
     if (!id || id >= ITEM_IDS) {   /* Item_UseOnActor indexes the item tables by it: never a garbled id */
         push_result(e->attacker, PVPR_DROPPED, 0, h->serial);
-        mp_log("pvp: player %d threw item %u at me: not an item id; ignored", e->attacker, id);
+        NG_LOG_LIMITED("pvp: player %d threw item %u at me: not an item id; ignored", e->attacker, id);
         return 1;
     }
     if (!is_busy(me)) {

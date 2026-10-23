@@ -24,6 +24,7 @@
 #define DS_STREAK_LOUD   3
 #define DS_SKIP_LOUD     20             /* reports in a row a region could not be compared before that is logged */
 #define DS_LOG_RANGES    12
+#define DS_REPORT_MIN_MS 500            /* host: a guest's reports closer than this are dropped (secgame) */
 #define DS_CLEAN_LOG     10             /* every Nth clean check is logged (the first one always) */
 
 typedef struct { uint32_t ver; uint32_t nch; uint8_t ok; uint32_t *h; } ds_cache;
@@ -32,7 +33,8 @@ typedef struct {
     uint32_t lastRepair, lastResync;
     int haveRepair, haveResync, active;
     uint32_t lastReport;
-    uint32_t *lastAt;                   /* per region: last repair */
+    uint32_t floodLogAt;                /* secgame: last "reports too fast" line */
+    uint32_t *lastAt;                  /* per region: last repair */
     uint8_t *streak, *loud;
     uint16_t *skipRun;
     uint8_t *skipLogged;
@@ -416,6 +418,15 @@ static void host_report(ds_ctx *d, int pl, const uint8_t *msg, int len, uint32_t
     memcpy(&gx, msg + sizeof h, sizeof gx);
     if (h.wire != DS_WIRE || !player_alloc(d, pl)) return;
     q = &d->pl[pl];
+    /* secgame: a guest checks every 5 s at the most (desync_init); each report makes the host hash its regions
+     * and answer with up to DS_BYTES_MAX bytes and a toast, so a flood of them is not answered (DESIGN.md 21.2) */
+    if (q->active && now - q->lastReport < DS_REPORT_MIN_MS) {
+        if (!q->floodLogAt || now - q->floodLogAt >= 10000) {
+            q->floodLogAt = now ? now : 1;
+            dlog(d, "desync: player %d sends checks faster than one per %u ms; the extra ones are not answered", pl + 1, DS_REPORT_MIN_MS);
+        }
+        return;
+    }
     q->active = 1;
     q->lastReport = now;
     d->st.reports++;

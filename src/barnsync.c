@@ -56,6 +56,7 @@
 #include "barnsync.h"
 #include "world.h"
 #include "wobj_logic.h"
+#include "netguard.h"   /* secgame: checks on received values (DESIGN.md section 21.2) */
 
 void grounditems_share_item(void *itemActor);   /* grounditems.c: share an item this PC just dropped, once it rests */
 
@@ -382,7 +383,7 @@ static void apply_follow(Hook *h, uint8_t *a)
     rate = s.rate_q8 / 256.0f;
     if (rate == 0.0f) rate = 1.0f / 1024;
     AT(float, model, M_RATE) = rate;
-    AT(float, model, M_TIME) = animTime - rate;   /* the post-tick's advance lands on animTime */
+    AT(float, model, M_TIME) = ng_clip_time(animTime) - rate;   /* the post-tick's advance lands on animTime (secgame: never a NaN) */
 }
 
 /* state tick while following: parked (no local state, no local clip). Called for an actor that does not
