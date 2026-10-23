@@ -139,14 +139,29 @@ static void test_limiter(void)
 
 static void test_memories(void)
 {
-    static JaIdSet s;
+    static JaTickets s;
     static JaDeclines d;
+    uint8_t t1[JA_TICKET_BYTES], t2[JA_TICKET_BYTES], nonce[JA_NONCE_BYTES], mac[32];
     int i;
-    CHECK(!ja_ids_has(&s, 5));
-    ja_ids_add(&s, 5); ja_ids_add(&s, 5); ja_ids_add(&s, 0);
-    CHECK(ja_ids_has(&s, 5) && s.n == 1 && !ja_ids_has(&s, 0));
-    for (i = 0; i < JA_IDS + 3; i++) ja_ids_add(&s, 1000 + (uint64_t)i);
-    CHECK(s.n == JA_IDS && !ja_ids_has(&s, 5) && !ja_ids_has(&s, 1000) && ja_ids_has(&s, 1000 + JA_IDS + 2));
+    for (i = 0; i < JA_TICKET_BYTES; i++) { t1[i] = (uint8_t)(i * 7 + 1); t2[i] = (uint8_t)(i * 5 + 3); }
+    memset(nonce, 9, sizeof nonce);
+    /* rejoin tickets: only the game that holds the ticket of that guest id proves it */
+    CHECK(!ja_ticket_find(&s, 5));
+    ja_ticket_set(&s, 5, t1);
+    ja_ticket_set(&s, 0, t2);                                       /* no id: nothing kept */
+    CHECK(ja_ticket_find(&s, 5) && !ja_ticket_find(&s, 0));
+    ja_mac(t1, JA_TICKET_BYTES, nonce, 5, mac);
+    CHECK(ja_ticket_proves(&s, 5, nonce, mac));
+    CHECK(!ja_ticket_proves(&s, 6, nonce, mac));                    /* another id with the same answer */
+    ja_mac(t2, JA_TICKET_BYTES, nonce, 5, mac);
+    CHECK(!ja_ticket_proves(&s, 5, nonce, mac));                    /* the id alone, with a guessed ticket */
+    memset(mac, 0, sizeof mac);
+    CHECK(!ja_ticket_proves(&s, 5, nonce, mac));                    /* no ticket sent */
+    ja_ticket_set(&s, 5, t2);                                       /* a new admission: a new ticket */
+    ja_mac(t1, JA_TICKET_BYTES, nonce, 5, mac);
+    CHECK(!ja_ticket_proves(&s, 5, nonce, mac));                    /* the old one is no longer good */
+    for (i = 0; i < JA_TICKETS + 3; i++) ja_ticket_set(&s, 1000 + (uint64_t)i, t1);
+    CHECK(!ja_ticket_find(&s, 1000) && ja_ticket_find(&s, 1000 + JA_TICKETS + 2));   /* full: the oldest made room */
     ja_declined_add(&d, 77, "203.0.113.7", 100);
     CHECK(ja_declined_recently(&d, 77, "1.2.3.4", 100 + 59999));    /* by id */
     CHECK(ja_declined_recently(&d, 78, "203.0.113.7", 200));       /* by address (another id from there) */

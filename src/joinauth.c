@@ -39,6 +39,7 @@ typedef struct {
     volatile LONG answer;         /* the prompt's answer: 0 none yet, 1 accept, 2 decline */
     HeldMsg *head, *tail;
     int      heldN, heldBytes, heldDropped;
+    int      in;                  /* let in, and its link has not ended yet (a player of the session) */
 } Pend;
 
 static CRITICAL_SECTION s_cs;
@@ -50,7 +51,10 @@ static int      s_pwLen, s_hasPw;
 static char     s_ini[MAX_PATH];
 static unsigned s_serial;
 static JlTable  s_limit;      /* wrong passwords per address */
-static JaIdSet  s_allowed;    /* guest ids let in during this run: not asked again */
+static JaTickets s_tickets;   /* the rejoin ticket of every guest id let in during this run */
+static uint8_t  s_myTicket[JA_TICKET_BYTES];   /* guest: the ticket the host gave this game */
+static int      s_haveTicket;
+static char     s_ticketPath[MAX_PATH];
 static JaDeclines s_declined; /* declined by a click: declined again without a prompt for a minute */
 static joinauth_admit_fn  s_admit;
 static joinauth_replay_fn s_replay;
@@ -178,20 +182,28 @@ static void refuse(int peer, int code, const char *why)
     mp_log("join: player %d (%s, id %016llX, %s) refused: %s", peer + 1, p->name, (unsigned long long)p->guestId, p->addr, why);
 }
 
-/* the guest is in: mp.c sends it the world, then gets what it sent meanwhile */
+/* the guest is in: a new rejoin ticket for its guest id goes with JS_ADMITTED, mp.c sends it the world,
+ * then gets what it sent meanwhile */
 static void admit_now(int peer)
 {
     Pend *p = &s_p[peer];
     HeldMsg *h;
+    MsgJoinState m;
     EnterCriticalSection(&s_cs);
     p->state = PS_FREE;
-    ja_ids_add(&s_allowed, p->guestId);
+    p->in = 1;
+    memset(&m, 0, sizeof m);
+    m.type = M_JOINSTATE;
+    m.state = JS_ADMITTED;
+    random_bytes(m.ticket, JA_TICKET_BYTES);
+    ja_ticket_set(&s_tickets, p->guestId, m.ticket);
     h = p->head;
     p->head = p->tail = NULL;
     if (p->heldDropped) mp_log("join: player %d sent %d more messages while waiting than are kept; those were dropped", peer + 1, p->heldDropped);
     p->heldN = p->heldBytes = p->heldDropped = 0;
     LeaveCriticalSection(&s_cs);
-    send_state(peer, JS_ADMITTED, 0, 0, "");
+    net_send(peer, 1, &m, sizeof m);
+    SecureZeroMemory(&m, sizeof m);
     if (s_admit) s_admit(peer, p->blob, p->blobLen);
     while (h) {
         HeldMsg *n = h->next;
@@ -201,19 +213,28 @@ static void admit_now(int peer)
     }
 }
 
-/* after the password (or without one): in now, refused, or the prompt. 1 = in now (the caller admits). */
-static int decide(int peer)
+/* after the password (or without one): in now, refused, or the prompt. proven: the guest answered the
+ * rejoin ticket of its guest id (the same game the host let in before). 1 = in now (the caller admits). */
+static int decide(int peer, int proven)
 {
     Pend *p = &s_p[peer];
     DWORD now = GetTickCount();
-    if (!s_ask) {
-        mp_log("join: player %d (%s) joins (asking is off)", peer + 1, p->name);
-        EnterCriticalSection(&s_cs); p->state = PS_FREE; ja_ids_add(&s_allowed, p->guestId); LeaveCriticalSection(&s_cs);
+    int j, other = 0;
+    for (j = 1; j < MAX_PEERS; j++) if (j != peer && s_p[j].in && p->guestId && s_p[j].guestId == p->guestId) other = j;
+    if (proven) {
+        if (other) {   /* its own older link (a restart, a new address): it goes now, this one replaces it */
+            mp_log("join: player %d (%s) proved its ticket; its older link (player %d) is dropped", peer + 1, p->name, other + 1);
+            net_drop(other, NET_BYE_REPLACED);
+        } else mp_log("join: player %d (%s) joins without asking: let in before during this run (ticket proved)", peer + 1, p->name);
         return 1;
     }
-    if (ja_ids_has(&s_allowed, p->guestId)) {
-        mp_log("join: player %d (%s) joins without asking: let in before during this run", peer + 1, p->name);
-        EnterCriticalSection(&s_cs); p->state = PS_FREE; LeaveCriticalSection(&s_cs);
+    if (other) {   /* a guest id is no proof: never let a second game take a player's place or drop its link */
+        refuse(peer, JD_IN_SESSION, "a player with your identity is already in the session");
+        hud_toastf("%s could not join: that player is already here", p->name);
+        return 0;
+    }
+    if (!s_ask) {
+        mp_log("join: player %d (%s) joins (asking is off)", peer + 1, p->name);
         return 1;
     }
     if (ja_declined_recently(&s_declined, p->guestId, p->key, now)) {
@@ -254,15 +275,13 @@ int joinauth_host_connect(int peer, const uint8_t *blob, int len)
     ja_addr_key(p->addr, p->key);
     if (p->relayed) snprintf(p->addr, sizeof p->addr, "through the relay");
     p->since = GetTickCount();
-    if (s_hasPw) {
-        EnterCriticalSection(&s_cs);
-        p->state = PS_AUTH;
-        p->deadline = p->since + JA_AUTH_MS;
-        LeaveCriticalSection(&s_cs);
-        mp_log("join: player %d (%s, %s) connected; checking its session password", peer + 1, p->name, p->addr);
-        return 0;
-    }
-    return decide(peer);
+    EnterCriticalSection(&s_cs);   /* every guest of this protocol answers the nonce at once (M_JOINAUTH) */
+    p->state = PS_AUTH;
+    p->deadline = p->since + JA_AUTH_MS;
+    LeaveCriticalSection(&s_cs);
+    mp_log("join: player %d (%s, id %016llX, %s) connected; waiting for its answer%s", peer + 1, p->name,
+           (unsigned long long)p->guestId, p->addr, s_hasPw ? " (session password)" : "");
+    return 0;
 }
 
 static void check_answer(int peer, const uint8_t *msg, int len)
@@ -278,23 +297,29 @@ static void check_answer(int peer, const uint8_t *msg, int len)
         refuse(peer, JD_LOCKED, "too many wrong passwords - wait a minute");
         return;
     }
-    if (len < (int)sizeof *m || !(m->flags & JA_HAS_PASSWORD)) {
-        refuse(peer, JD_NO_PASSWORD, "the host has a session password: enter it in the launcher");
-        hud_toastf("%s could not join: no password", p->name);
+    if (len < (int)sizeof *m) {
+        refuse(peer, JD_NO_ANSWER, "the join answer was not understood (same mod version?)");
         return;
     }
-    ja_mac(s_pw, (size_t)s_pwLen, p->nonce, p->guestId, want);
-    ok = ja_ct_equal(want, m->mac, JA_MAC_BYTES);
-    SecureZeroMemory(want, sizeof want);
-    if (!ok) {
-        jl_fail(&s_limit, p->key, now);
-        mp_log("join: wrong session password from %s (%d of %d tries within a minute)", p->key, jl_recent(&s_limit, p->key, now), JL_MAX_FAILS);
-        refuse(peer, JD_WRONG_PASSWORD, "wrong session password");
-        hud_toastf("%s could not join: wrong password", p->name);
-        return;
+    if (s_hasPw) {
+        if (!(m->flags & JA_HAS_PASSWORD)) {
+            refuse(peer, JD_NO_PASSWORD, "the host has a session password: enter it in the launcher");
+            hud_toastf("%s could not join: no password", p->name);
+            return;
+        }
+        ja_mac(s_pw, (size_t)s_pwLen, p->nonce, p->guestId, want);
+        ok = ja_ct_equal(want, m->mac, JA_MAC_BYTES);
+        SecureZeroMemory(want, sizeof want);
+        if (!ok) {
+            jl_fail(&s_limit, p->key, now);
+            mp_log("join: wrong session password from %s (%d of %d tries within a minute)", p->key, jl_recent(&s_limit, p->key, now), JL_MAX_FAILS);
+            refuse(peer, JD_WRONG_PASSWORD, "wrong session password");
+            hud_toastf("%s could not join: wrong password", p->name);
+            return;
+        }
+        mp_log("join: player %d (%s): session password ok", peer + 1, p->name);
     }
-    mp_log("join: player %d (%s): session password ok", peer + 1, p->name);
-    if (decide(peer)) admit_now(peer);
+    if (decide(peer, (m->flags & JA_HAS_TICKET) && ja_ticket_proves(&s_tickets, p->guestId, p->nonce, m->tmac))) admit_now(peer);
 }
 
 static void hold(Pend *p, int peer, const uint8_t *msg, int len)
@@ -320,7 +345,7 @@ int joinauth_host_gate(int peer, const uint8_t *msg, int len, int reliable)
     Pend *p;
     if (!s_init || !s_isHost || peer < 1 || peer >= MAX_PEERS || !msg || len < 1) return 0;
     p = &s_p[peer];
-    if (msg[0] == M_JOINAUTH) {   /* never mp.c's; a repeat or one the host did not ask for is ignored */
+    if (msg[0] == M_JOINAUTH) {   /* never mp.c's; a repeat is ignored */
         if (p->state == PS_AUTH) check_answer(peer, msg, len);
         return 1;
     }
@@ -337,6 +362,7 @@ int joinauth_host_disconnect(int peer)
     p = &s_p[peer];
     EnterCriticalSection(&s_cs);
     was = p->state != PS_FREE;
+    p->in = 0;   /* its link ended: it is no session player any more */
     if (was && p->state != PS_CLOSING && p->state != PS_DROPPED)
         mp_log("join: player %d (%s) left before it was let in", peer + 1, p->name);
     if (was && p->state == PS_ASK) hud_toastf("%s stopped asking to join", p->name);
@@ -361,7 +387,7 @@ void joinauth_tick(void)
         LONG a;
         switch (p->state) {
         case PS_AUTH:
-            if ((LONG)(now - p->deadline) >= 0) refuse(i, JD_NO_ANSWER, "no password answer arrived (same mod version?)");
+            if ((LONG)(now - p->deadline) >= 0) refuse(i, JD_NO_ANSWER, "no join answer arrived (same mod version?)");
             break;
         case PS_ASK:
             a = InterlockedExchange(&p->answer, 0);
@@ -426,18 +452,49 @@ void joinauth_prompt_answer(unsigned serial, int accept)
 
 /* ------------------------------------------------------------------ guest */
 
+void joinauth_guest_ticket_file(const char *path)
+{
+    HANDLE f;
+    DWORD got = 0;
+    snprintf(s_ticketPath, sizeof s_ticketPath, "%s", path ? path : "");
+    s_haveTicket = 0;
+    if (!s_ticketPath[0]) return;
+    f = CreateFileA(s_ticketPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    if (ReadFile(f, s_myTicket, JA_TICKET_BYTES, &got, NULL) && got == JA_TICKET_BYTES) s_haveTicket = 1;
+    CloseHandle(f);
+}
+
+static void save_ticket(const uint8_t *t)
+{
+    HANDLE f;
+    DWORD put = 0;
+    memcpy(s_myTicket, t, JA_TICKET_BYTES);
+    s_haveTicket = 1;
+    if (!s_ticketPath[0]) return;
+    f = CreateFileA(s_ticketPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    WriteFile(f, t, JA_TICKET_BYTES, &put, NULL);
+    CloseHandle(f);
+}
+
 void joinauth_guest_connected(const void *reply, int replyLen, uint64_t guestId)
 {
     const JoinReply *r = (const JoinReply *)reply;
     MsgJoinAuth m;
-    if (!reply || replyLen < (int)sizeof *r || !(r->auth & JR_PASSWORD)) return;   /* no password wanted (or an older reply) */
+    if (!reply || replyLen < (int)sizeof *r) return;   /* an older host's reply (it refused this protocol anyway) */
     memset(&m, 0, sizeof m);
     m.type = M_JOINAUTH;
     if (s_hasPw) {
-        m.flags = JA_HAS_PASSWORD;
+        m.flags |= JA_HAS_PASSWORD;
         ja_mac(s_pw, (size_t)s_pwLen, r->nonce, guestId, m.mac);
-        mp_log("join: the host has a session password; answered with this PC's");
-    } else mp_log("join: the host has a session password and none is set here ([mp] password)");
+    }
+    if (s_haveTicket) {   /* the host's proof that this is the game it let in before (joinauth_logic.h) */
+        m.flags |= JA_HAS_TICKET;
+        ja_mac(s_myTicket, JA_TICKET_BYTES, r->nonce, guestId, m.tmac);
+    }
+    if (r->auth & JR_PASSWORD) mp_log(s_hasPw ? "join: the host has a session password; answered with this PC's"
+                                               : "join: the host has a session password and none is set here ([mp] password)");
     net_send(0, 1, &m, sizeof m);
     SecureZeroMemory(&m, sizeof m);
 }
@@ -453,7 +510,13 @@ int joinauth_guest_state(const uint8_t *msg, int len, char *why, int n)
         mp_log("join: waiting for the host to let this player in (up to %u s)", m.secs);
         return JS_WAITING;
     }
-    if (m.state == JS_ADMITTED) { mp_log("join: the host let this player in"); return JS_ADMITTED; }
+    if (m.state == JS_ADMITTED) {
+        static const uint8_t none[JA_TICKET_BYTES] = { 0 };
+        if (len >= (int)sizeof m && memcmp(m.ticket, none, sizeof none)) save_ticket(m.ticket);   /* for the next connection */
+        SecureZeroMemory(&m, sizeof m);
+        mp_log("join: the host let this player in");
+        return JS_ADMITTED;
+    }
     if (m.state == JS_DENIED) {
         char w[sizeof m.why];
         ja_clean_name(m.why, (int)sizeof m.why, w, sizeof w, "the host refused");

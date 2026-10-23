@@ -73,8 +73,8 @@ int main(void)
     SIZE(JoinBlob, 69);
     SIZE(JoinReply, 111);
     CHECK(offsetof(JoinReply, why) == 6, "JoinReply.why moved (older builds read it at +6)");
-    SIZE(MsgJoinAuth, 34);
-    SIZE(MsgJoinState, 68);
+    SIZE(MsgJoinAuth, 66);
+    SIZE(MsgJoinState, 84);
     SIZE(MsgPlayer, 5 + 64);
     SIZE(PuppetState, 64);
     CHECK(offsetof(PuppetState, carrier) == 61 && offsetof(PuppetState, lifted) == 62, "PuppetState carrier/lifted moved");

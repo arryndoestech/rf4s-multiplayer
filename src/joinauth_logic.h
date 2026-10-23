@@ -96,21 +96,42 @@ static __inline void jl_fail(JlTable *t, const char *key, uint32_t now)
     e->last = now;
 }
 
-/* ---- guest ids the host let in during this run (asked again: never) */
-#define JA_IDS 64
-typedef struct { uint64_t id[JA_IDS]; int n, next; } JaIdSet;
-static __inline int ja_ids_has(const JaIdSet *s, uint64_t id)
+/* ---- rejoin tickets: a random secret the host gives a guest when it lets it in (M_JOINSTATE JS_ADMITTED),
+ * one per guest id, new at every admission. A later connection of that guest id is the same game only
+ * when its M_JOINAUTH proves the ticket (ja_mac keyed with it, over that connection's nonce): then it
+ * joins without a prompt and may replace its own older link. A guest id alone (sent in clear in every
+ * CONNECT) proves nothing. Kept for this run of the host only. */
+#define JA_TICKET_BYTES 16
+#define JA_TICKETS      64
+typedef struct { uint64_t id; uint8_t t[JA_TICKET_BYTES]; int used; } JaTicket;
+typedef struct { JaTicket e[JA_TICKETS]; int next; } JaTickets;
+static __inline const JaTicket *ja_ticket_find(const JaTickets *s, uint64_t id)
 {
     int i;
-    for (i = 0; i < s->n; i++) if (s->id[i] == id) return 1;
-    return 0;
+    for (i = 0; i < JA_TICKETS; i++) if (s->e[i].used && s->e[i].id == id) return &s->e[i];
+    return NULL;
 }
-static __inline void ja_ids_add(JaIdSet *s, uint64_t id)
+/* the guest id's ticket becomes t (a full table: the oldest entry makes room) */
+static __inline void ja_ticket_set(JaTickets *s, uint64_t id, const uint8_t t[JA_TICKET_BYTES])
 {
-    if (!id || ja_ids_has(s, id)) return;
-    s->id[s->next] = id;   /* full: the oldest makes room */
-    s->next = (s->next + 1) % JA_IDS;
-    if (s->n < JA_IDS) s->n++;
+    JaTicket *e = (JaTicket *)ja_ticket_find(s, id);
+    if (!id) return;
+    if (!e) { e = &s->e[s->next]; s->next = (s->next + 1) % JA_TICKETS; }
+    e->used = 1;
+    e->id = id;
+    memcpy(e->t, t, JA_TICKET_BYTES);
+}
+/* 1 = mac is the answer of this guest id's ticket over nonce (constant time) */
+static __inline int ja_ticket_proves(const JaTickets *s, uint64_t id, const uint8_t nonce[JA_NONCE_BYTES], const uint8_t mac[JA_MAC_BYTES])
+{
+    const JaTicket *e = ja_ticket_find(s, id);
+    uint8_t want[JA_MAC_BYTES];
+    int ok;
+    if (!e || !id) return 0;
+    ja_mac(e->t, JA_TICKET_BYTES, nonce, id, want);
+    ok = ja_ct_equal(want, mac, JA_MAC_BYTES);
+    memset(want, 0, sizeof want);
+    return ok;
 }
 
 /* ---- declined by the host's click: the same guest id or address is declined without a prompt for

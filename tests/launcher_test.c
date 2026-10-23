@@ -302,6 +302,12 @@ static void test_fields(void)
     s.port = 0; lc_advanced_summary(&s, sum, 200); CHECK(!wcscmp(sum, L"port not valid, guest 3 game"));
     s = base(LC_HOST); wcscpy(s.relay, L"a-rather-long-relay-name.example.org:47775");
     lc_advanced_summary(&s, sum, 16); CHECK(wcslen(sum) == 15);   /* cut to the buffer */
+    /* joinapprove: the session password, as typed, in the ini or (extra game) a variable */
+    s = base(LC_JOIN); wcscpy(s.host, L"h"); wcscpy(s.password, L" pw ");
+    lc_advanced_summary(&s, sum, 200); CHECK(!wcscmp(sum, L"port 47774, password set"));
+    lc_plan(&s, &p); CHECK(ini_is(&p, L"password", L" pw ") && env_is(&p, L"RF4MP_PASSWORD", NULL));
+    s.slot = 2; lc_plan(&s, &p); CHECK(p.nIni == 0 && env_is(&p, L"RF4MP_PASSWORD", L" pw "));
+    s = base(LC_HOST); lc_plan(&s, &p); CHECK(ini_is(&p, L"password", L""));
 }
 
 static void test_real_ini(void)

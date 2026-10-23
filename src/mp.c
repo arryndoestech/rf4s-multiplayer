@@ -839,11 +839,15 @@ static int accept_guest(int peer, const void *blob, int len, void *reply, int *r
          * old player leaves cleanly instead of standing as a ghost until its 30 s timeout. A different
          * address only: net.c already replaces a reconnect from the same one. With every slot taken
          * net.c asks with peer -1 first: the dropped link's slot is then this guest's (with 3 guests a
-         * restarted one was refused as "full" until its old link timed out). */
+         * restarted one was refused as "full" until its old link timed out).
+         * joinapprove: only a link that is quiet already (no datagram for NET_QUIET_DROP_MS; a live game
+         * pings every 250 ms). The guest id comes in clear, so anyone who learned it could otherwise drop
+         * that player's live link; a live one is replaced only by a connection that proves the host's
+         * rejoin ticket for that id (joinauth.c decide), and an unproven one is refused. */
         static uint64_t s_linkId[MAX_PEERS];   /* network thread only: the guest id of each accepted link */
         int j;
         for (j = 1; j < MAX_PEERS; j++)
-            if (j != peer && s_linkId[j] == b->guestId && net_drop(j, NET_BYE_REPLACED)) {
+            if (j != peer && s_linkId[j] == b->guestId && net_quiet_ms(j) >= NET_QUIET_DROP_MS && net_drop(j, NET_BYE_REPLACED)) {
                 if (peer > 0) mp_log("player %d connected again as player %d; the old link was dropped", j + 1, peer + 1);
                 else mp_log("player %d connected again (session full); the old link was dropped", j + 1);
             }
@@ -3891,6 +3895,12 @@ void mp_init(void)
         snprintf(ini, sizeof ini, "%s\\rf4mp.ini", s_dir);
         desync_init(ini, cfg.mode == MODE_GUEST);
         joinauth_init(ini, cfg.mode == MODE_HOST, host_admit, host_replay);   /* joinapprove: [mp] password, ask_join */
+        if (cfg.mode == MODE_GUEST) {   /* the host's rejoin ticket for this guest game (its own folder) */
+            snprintf(ini, sizeof ini, "%s\\rf4mp", s_dir); CreateDirectoryA(ini, NULL);
+            snprintf(ini, sizeof ini, "%s\\rf4mp\\%s", s_dir, s_guestSub); CreateDirectoryA(ini, NULL);
+            snprintf(ini, sizeof ini, "%s\\rf4mp\\%s\\join_ticket.bin", s_dir, s_guestSub);
+            joinauth_guest_ticket_file(ini);
+        }
     }
     if (cfg.mode == MODE_GUEST && cfg.guest_slot > 1) mp_log("guest number %d on this PC (own identity, rf4mp\\%s, its own log)", cfg.guest_slot, s_guestSub);
     mp_log("rf4mp loaded: mode %s, exe %08X/%u", cfg.mode == MODE_HOST ? "host" : cfg.mode == MODE_GUEST ? "guest" : "local",

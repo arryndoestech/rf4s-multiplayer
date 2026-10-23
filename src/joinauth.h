@@ -1,30 +1,33 @@
 /* Join approval and the session password (joinauth.c, joinauth_logic.h; DESIGN.md section 3 "Join
  * approval and the session password", section 4 for the messages).
  *
- * Host: a guest the transport accepted is not a player yet. It is "pending" until (1) its M_JOINAUTH
- * answer matches the session password ([mp] password, when one is set), and (2) the host lets it in from
- * the prompt ("Ask before a new player joins", [mp] ask_join, default on), unless its guest id was let in
- * before during this run. Nothing of the world is sent to a pending guest (mp.c send_to drops it), its
+ * Host: a guest the transport accepted is not a player yet. It is "pending" until its M_JOINAUTH arrives
+ * and (1) matches the session password ([mp] password, when one is set), and (2) the host lets it in from
+ * the prompt ("Ask before a new player joins", [mp] ask_join, default on), unless it proves the rejoin
+ * ticket the host gave that guest id when it let it in before during this run (a guest id alone, sent in
+ * clear, proves nothing). Nothing of the world is sent to a pending guest (mp.c send_to drops it), its
  * messages wait here (reliable ones, bounded) and are handed to mp.c once it is in. A refusal sends
  * M_JOINSTATE JS_DENIED with the reason and drops the link a few seconds later.
  * Guest: answers the host's nonce, shows "waiting for the host" and takes a refusal. */
 #pragma once
 #include <stdint.h>
 
-#define M_JOINAUTH  70   /* g->h, reliable: MsgJoinAuth, right after the ACCEPT when JoinReply.auth has JR_PASSWORD */
+#define M_JOINAUTH  70   /* g->h, reliable: MsgJoinAuth, right after every ACCEPT (the answers to JoinReply.nonce) */
 #define M_JOINSTATE 71   /* h->g, reliable: MsgJoinState, while the guest is pending (waiting, refused) */
 
-#define JR_PASSWORD 0x01  /* JoinReply.auth: this host wants the password answer (M_JOINAUTH) */
+#define JR_PASSWORD 0x01  /* JoinReply.auth: this host has a session password (MsgJoinAuth.mac must answer it) */
 #define JR_ASK      0x02  /* JoinReply.auth: this host asks before letting a new player in */
 
-#define JA_HAS_PASSWORD 0x01   /* MsgJoinAuth.flags: the guest has a password set (else the mac is zero) */
+#define JA_HAS_PASSWORD 0x01   /* MsgJoinAuth.flags: mac answers the nonce with this PC's password (else zero) */
+#define JA_HAS_TICKET   0x02   /* MsgJoinAuth.flags: tmac answers it with the rejoin ticket this host gave (else zero) */
 
 enum { JS_WAITING = 1, JS_DENIED = 2, JS_ADMITTED = 3 };   /* MsgJoinState.state */
-enum { JD_DECLINED = 1, JD_TIMEOUT, JD_NO_PASSWORD, JD_WRONG_PASSWORD, JD_LOCKED, JD_NO_ANSWER, JD_RECENT };   /* .code */
+enum { JD_DECLINED = 1, JD_TIMEOUT, JD_NO_PASSWORD, JD_WRONG_PASSWORD, JD_LOCKED, JD_NO_ANSWER, JD_RECENT, JD_IN_SESSION };   /* .code */
 
 #pragma pack(push, 1)
-typedef struct { uint8_t type, flags; uint8_t mac[32]; } MsgJoinAuth;                       /* 34 B */
-typedef struct { uint8_t type, state, code, secs; char why[64]; } MsgJoinState;            /* 68 B; why UTF-8, NUL-terminated */
+typedef struct { uint8_t type, flags; uint8_t mac[32], tmac[32]; } MsgJoinAuth;                       /* 66 B */
+/* why: UTF-8, NUL-terminated (JS_DENIED); ticket: JS_ADMITTED, the guest's proof for its next connections */
+typedef struct { uint8_t type, state, code, secs; char why[64]; uint8_t ticket[16]; } MsgJoinState;   /* 84 B */
 #pragma pack(pop)
 
 #ifdef __cplusplus
@@ -60,7 +63,9 @@ void joinauth_set_ask(int on);               /* kept in rf4mp.ini [mp] ask_join 
 int  joinauth_has_password(void);            /* a session password is set on this PC */
 
 /* ---- guest */
-/* right after net_connect returned NET_OK (any thread): answers the host's nonce when it wants one */
+/* mp_init: where this guest game keeps the host's rejoin ticket (rf4mp\<guest>\join_ticket.bin) */
+void joinauth_guest_ticket_file(const char *path);
+/* right after net_connect returned NET_OK (any thread): answers the host's nonce (M_JOINAUTH) */
 void joinauth_guest_connected(const void *reply, int replyLen, uint64_t guestId);
 /* M_JOINSTATE: returns its state (JS_*), 0 = not understood; a refusal's reason goes into why */
 int  joinauth_guest_state(const uint8_t *msg, int len, char *why, int n);
