@@ -1543,6 +1543,21 @@ int netc_quiet_ms(NetCtx *c, int peer)
     return r;
 }
 
+int netc_peer_addr(NetCtx *c, int peer, char *buf, int n)
+{
+    int r = 0;
+    if (!buf || n <= 0) return 0;
+    buf[0] = 0;
+    if (peer < 0 || peer >= NET_MAX_PEERS) return 0;
+    EnterCriticalSection(&c->cs);
+    if (c->peer[peer].state == P_LIVE) {
+        addr_str(&c->peer[peer].addr, buf, n);
+        r = is_fake(&c->peer[peer].addr) ? 2 : 1;
+    }
+    LeaveCriticalSection(&c->cs);
+    return r;
+}
+
 int netc_timeout_ms(NetCtx *c) { return (int)c->timeoutMs; }
 
 /* Tests: a new socket on a new port, as a router's new mapping looks to the other side. */
@@ -1789,6 +1804,7 @@ int  net_punch(const char *replyCode, char *msg, int n) { return netc_punch(gctx
 int  net_nat_line(char *buf, int n) { return netc_nat_line(gctx(), buf, n); }
 int  net_link(int peer) { return netc_link(gctx(), peer); }
 int  net_quiet_ms(int peer) { return netc_quiet_ms(gctx(), peer); }
+int  net_peer_addr(int peer, char *buf, int n) { return netc_peer_addr(gctx(), peer, buf, n); }
 int  net_timeout_ms(void) { return netc_timeout_ms(gctx()); }
 void net_set_sim(int dropPct, int delayMs, int jitterMs) { netc_set_sim(gctx(), dropPct, delayMs, jitterMs); }
 void net_set_nat_sim(int flags) { netc_set_nat_sim(gctx(), flags); }

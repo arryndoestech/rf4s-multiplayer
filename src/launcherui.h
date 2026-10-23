@@ -12,6 +12,8 @@
 #define IDC_PASTE      1012
 #define IDC_RELAY      1013
 #define IDC_RELAYLBL   1014
+#define IDC_PASS       1015   /* joinapprove: the session password (masked) */
+#define IDC_PASSLBL    1016
 #define IDC_NAME       1020
 #define IDC_NAMELBL    1021
 #define IDC_GENDERLBL  1023

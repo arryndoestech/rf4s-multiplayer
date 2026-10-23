@@ -23,6 +23,7 @@
 #include "flight_logic.h"
 #include "desync.h"
 #include "stats.h"
+#include "joinauth.h"
 
 #define M_CHESTS 30   /* chests.c keeps its own define */
 
@@ -52,6 +53,7 @@ int main(void)
         { M_PVP_HEAL, "M_PVP_HEAL" },
         { M_APSESSION, "M_APSESSION" },
         { M_STATS, "M_STATS" },
+        { M_JOINAUTH, "M_JOINAUTH" }, { M_JOINSTATE, "M_JOINSTATE" },
     };
     int n = (int)(sizeof ids / sizeof ids[0]), i, j;
 
@@ -63,13 +65,16 @@ int main(void)
     CHECK(M_PLACE == 15 && M_SAVES == 1, "proto.h enum moved (M_SAVES %d, M_PLACE %d)", M_SAVES, M_PLACE);
 
     /* 2. versions this test was written against (DESIGN.md) */
-    CHECK(PROTO == 19, "PROTO %d", PROTO);
+    CHECK(PROTO == 20, "PROTO %d", PROTO);
     printf("PROTO %d, PuppetState v%d, companions v%d, monsters v%d, villagers v%d\n",
            PROTO, PUPPET_STATE_VER, COMP_VER, MON_VER, NPC_VER);
 
     /* 3. struct sizes (packed, little-endian) */
     SIZE(JoinBlob, 69);
-    SIZE(JoinReply, 94);
+    SIZE(JoinReply, 111);
+    CHECK(offsetof(JoinReply, why) == 6, "JoinReply.why moved (older builds read it at +6)");
+    SIZE(MsgJoinAuth, 34);
+    SIZE(MsgJoinState, 68);
     SIZE(MsgPlayer, 5 + 64);
     SIZE(PuppetState, 64);
     CHECK(offsetof(PuppetState, carrier) == 61 && offsetof(PuppetState, lifted) == 62, "PuppetState carrier/lifted moved");

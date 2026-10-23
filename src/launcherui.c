@@ -56,7 +56,7 @@ typedef struct {
     HFONT fTitle, fSub, fBody, fBold, fLabel, fSmall, fCard, fIcon;
     HBRUSH bBg, bPanel, bField;
     Pal c;
-    RECT panel, boxHost, boxName, boxPort, boxRelay;
+    RECT panel, boxHost, boxName, boxPort, boxRelay, boxPass;
     int panelOn, barTop;
 } Ui;
 
@@ -231,7 +231,7 @@ static BOOL CALLBACK set_child_font(HWND c, LPARAM lp)
     Ui *u = (Ui *)lp;
     int id = GetDlgCtrlID(c);
     HFONT f = id == IDC_HINT ? u->fSmall
-            : id == IDC_MODELBL || id == IDC_HOSTLBL || id == IDC_NAMELBL || id == IDC_GENDERLBL || id == IDC_RELAYLBL
+            : id == IDC_MODELBL || id == IDC_HOSTLBL || id == IDC_NAMELBL || id == IDC_GENDERLBL || id == IDC_RELAYLBL || id == IDC_PASSLBL
               || id == IDC_PORTLBL || id == IDC_SLOTLBL || id == IDC_FIXLBL ? u->fLabel : u->fBody;
     SendMessageW(c, WM_SETFONT, (WPARAM)f, FALSE);
     return TRUE;
@@ -292,6 +292,7 @@ static void gather(Ui *u, LcSettings *s)
     GetDlgItemTextW(u->wnd, IDC_HOST, s->host, LC_HOST_CH);    lc_trim(s->host);
     GetDlgItemTextW(u->wnd, IDC_RELAY, s->relay, LC_RELAY_CH); lc_trim(s->relay);
     GetDlgItemTextW(u->wnd, IDC_NAME, s->name, LC_NAME_CH);    lc_trim(s->name);
+    GetDlgItemTextW(u->wnd, IDC_PASS, s->password, LC_PASS_CH);   /* as typed */
     GetDlgItemTextW(u->wnd, IDC_PORT, num, 16);
     s->port = lc_parse_port(num);
     s->upnp = u->upnp;
@@ -426,6 +427,9 @@ static void layout(Ui *u)
             place(u, IDC_RELAYLBL, ix, iy, iw, lblH, f & LCF_RELAY);
             place_edit(u, IDC_RELAY, &u->boxRelay, ix, iy + lblH + lblGap, iw, f & LCF_RELAY);
             if (f & LCF_RELAY) iy += lblH + lblGap + boxH + S(12);
+            place(u, IDC_PASSLBL, ix, iy, iw, lblH, f & LCF_PASSWORD);   /* joinapprove */
+            place_edit(u, IDC_PASS, &u->boxPass, ix, iy + lblH + lblGap, iw, f & LCF_PASSWORD);
+            if (f & LCF_PASSWORD) iy += lblH + lblGap + boxH + S(12);
             place(u, IDC_PORTLBL, ix, iy, S(110), lblH, f & LCF_PORT);
             place_edit(u, IDC_PORT, &u->boxPort, ix, iy + lblH + lblGap, S(110), f & LCF_PORT);
             place(u, IDC_UPNP, ix + S(110) + S(18), iy + lblH + lblGap, iw - S(110) - S(18), boxH, f & LCF_UPNP);
@@ -443,10 +447,10 @@ static void layout(Ui *u)
         } else y += S(4);
     }
     if (!u->panelOn) {
-        static const int under[] = { IDC_RELAYLBL, IDC_PORTLBL, IDC_UPNP, IDC_IGNOREVER, IDC_SLOTLBL, IDC_SLOT1, IDC_SLOT1 + 1, IDC_SLOT1 + 2 };
+        static const int under[] = { IDC_RELAYLBL, IDC_PASSLBL, IDC_PORTLBL, IDC_UPNP, IDC_IGNOREVER, IDC_SLOTLBL, IDC_SLOT1, IDC_SLOT1 + 1, IDC_SLOT1 + 2 };
         for (i = 0; i < (int)(sizeof under / sizeof *under); i++) ShowWindow(item(u, under[i]), SW_HIDE);
-        ShowWindow(item(u, IDC_RELAY), SW_HIDE); ShowWindow(item(u, IDC_PORT), SW_HIDE);
-        SetRectEmpty(&u->boxRelay); SetRectEmpty(&u->boxPort); SetRectEmpty(&u->panel);
+        ShowWindow(item(u, IDC_RELAY), SW_HIDE); ShowWindow(item(u, IDC_PORT), SW_HIDE); ShowWindow(item(u, IDC_PASS), SW_HIDE);
+        SetRectEmpty(&u->boxRelay); SetRectEmpty(&u->boxPort); SetRectEmpty(&u->boxPass); SetRectEmpty(&u->panel);
     }
 
     /* the hint, then the button bar */
@@ -533,8 +537,8 @@ static void paint(Ui *u)
     HWND fo = GetFocus();
     wchar_t sub[160];
     int i, lh;
-    RECT *boxes[4];
-    int ids[4];
+    RECT *boxes[5];
+    int ids[5];
     GetClientRect(u->wnd, &cr);
     mem = CreateCompatibleDC(dc);
     bmp = CreateCompatibleBitmap(dc, cr.right, cr.bottom);
@@ -554,9 +558,9 @@ static void paint(Ui *u)
 
     /* the Advanced panel, the edit boxes (an accent border on the focused one) */
     if (u->panelOn) round_rect(mem, &u->panel, u->c.surface, u->c.border, 1, S(8));
-    boxes[0] = &u->boxHost; boxes[1] = &u->boxName; boxes[2] = &u->boxRelay; boxes[3] = &u->boxPort;
-    ids[0] = IDC_HOST; ids[1] = IDC_NAME; ids[2] = IDC_RELAY; ids[3] = IDC_PORT;
-    for (i = 0; i < 4; i++) {
+    boxes[0] = &u->boxHost; boxes[1] = &u->boxName; boxes[2] = &u->boxRelay; boxes[3] = &u->boxPort; boxes[4] = &u->boxPass;
+    ids[0] = IDC_HOST; ids[1] = IDC_NAME; ids[2] = IDC_RELAY; ids[3] = IDC_PORT; ids[4] = IDC_PASS;
+    for (i = 0; i < 5; i++) {
         int focused;
         if (IsRectEmpty(boxes[i])) continue;
         focused = fo == item(u, ids[i]);
@@ -640,7 +644,7 @@ static void draw_focus(DRAWITEMSTRUCT *di, HDC dc, const RECT *r, int inset)
 
 static int in_panel(int id)
 {
-    return id == IDC_RELAYLBL || id == IDC_PORTLBL || id == IDC_UPNP || id == IDC_IGNOREVER || id == IDC_SLOTLBL || (id >= IDC_SLOT1 && id < IDC_SLOT1 + 3);
+    return id == IDC_RELAYLBL || id == IDC_PASSLBL || id == IDC_PORTLBL || id == IDC_UPNP || id == IDC_IGNOREVER || id == IDC_SLOTLBL || (id >= IDC_SLOT1 && id < IDC_SLOT1 + 3);
 }
 
 static void draw_item(Ui *u, DRAWITEMSTRUCT *di)
@@ -839,6 +843,8 @@ static void create_children(Ui *u)
     owner_button(u, L"&Advanced", IDC_ADVANCED, WS_GROUP | WS_TABSTOP);
     label(u, L"&Relay (optional)", IDC_RELAYLBL);
     edit(u, IDC_RELAY, LC_RELAY_CH - 1, L"name:47775 (only if you use a relay)", 0);
+    label(u, L"Session pass&word (optional, the same for every player)", IDC_PASSLBL);   /* joinapprove */
+    edit(u, IDC_PASS, LC_PASS_CH - 1, L"empty = no password", ES_PASSWORD);
     label(u, L"Por&t", IDC_PORTLBL);
     edit(u, IDC_PORT, 5, L"47774", ES_NUMBER);
     owner_button(u, L"Open the port on the router (&UPnP)", IDC_UPNP, WS_GROUP | WS_TABSTOP);
@@ -856,6 +862,7 @@ static void create_children(Ui *u)
 
     SetDlgItemTextW(u->wnd, IDC_HOST, s->host);
     SetDlgItemTextW(u->wnd, IDC_RELAY, s->relay);
+    SetDlgItemTextW(u->wnd, IDC_PASS, s->password);
     SetDlgItemTextW(u->wnd, IDC_NAME, s->slot > 1 ? lc_slot_name(s->slot) : s->name);
     lc_num(num, s->port);
     SetDlgItemTextW(u->wnd, IDC_PORT, num);
@@ -1011,9 +1018,9 @@ static void command(Ui *u, int id, int code)
         if (code == BN_CLICKED || code == BN_SETFOCUS || code == BN_DOUBLECLICKED) choose(u, id);
         return;
     }
-    if (id == IDC_HOST || id == IDC_NAME || id == IDC_RELAY || id == IDC_PORT) {
+    if (id == IDC_HOST || id == IDC_NAME || id == IDC_RELAY || id == IDC_PORT || id == IDC_PASS) {
         if (code == EN_SETFOCUS || code == EN_KILLFOCUS) InvalidateRect(u->wnd, NULL, FALSE);
-        if (code == EN_CHANGE && (id == IDC_PORT || id == IDC_RELAY)) InvalidateRect(item(u, IDC_ADVANCED), NULL, FALSE);
+        if (code == EN_CHANGE && (id == IDC_PORT || id == IDC_RELAY || id == IDC_PASS)) InvalidateRect(item(u, IDC_ADVANCED), NULL, FALSE);
         return;
     }
     if (code != BN_CLICKED && !(code == BN_DOUBLECLICKED && (id == IDC_UPNP || id == IDC_IGNOREVER || id == IDC_FIXLIMIT
@@ -1062,12 +1069,12 @@ static LRESULT CALLBACK wnd_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_LBUTTONDOWN: {   /* a click in an edit box's padding focuses the edit */
         POINT pt;
-        RECT *boxes[4];
-        int ids[4], i;
+        RECT *boxes[5];
+        int ids[5], i;
         pt.x = (short)LOWORD(lp); pt.y = (short)HIWORD(lp);
-        boxes[0] = &u->boxHost; boxes[1] = &u->boxName; boxes[2] = &u->boxRelay; boxes[3] = &u->boxPort;
-        ids[0] = IDC_HOST; ids[1] = IDC_NAME; ids[2] = IDC_RELAY; ids[3] = IDC_PORT;
-        for (i = 0; i < 4; i++) if (PtInRect(boxes[i], pt)) { SetFocus(item(u, ids[i])); SendMessageW(item(u, ids[i]), EM_SETSEL, 0, -1); }
+        boxes[0] = &u->boxHost; boxes[1] = &u->boxName; boxes[2] = &u->boxRelay; boxes[3] = &u->boxPort; boxes[4] = &u->boxPass;
+        ids[0] = IDC_HOST; ids[1] = IDC_NAME; ids[2] = IDC_RELAY; ids[3] = IDC_PORT; ids[4] = IDC_PASS;
+        for (i = 0; i < 5; i++) if (PtInRect(boxes[i], pt)) { SetFocus(item(u, ids[i])); SendMessageW(item(u, ids[i]), EM_SETSEL, 0, -1); }
         return 0;
     }
     case WM_UPDATEUISTATE:   /* Alt shows the mnemonics: repaint the owner-drawn controls */

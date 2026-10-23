@@ -7,7 +7,7 @@
 #include "companions.h"
 #include "npcs.h"
 
-#define PROTO 19
+#define PROTO 20      /* 20: JoinReply.auth / .nonce, M_JOINAUTH / M_JOINSTATE (joinauth.h, join approval) */
 #define M_NPC 40      /* both, see npcs.h (NpcMsgHdr.kind NK_*) */
 enum { M_SAVES = 1, M_PLAYER, M_LOADED, M_DELTA, M_FULL, M_PAYLOAD, M_TEXT, M_OPTIONS, M_PVP_HIT, M_PVP_RESULT, M_NAME, M_VITALS, M_MONSTER, M_COMPANIONS, M_PLACE };
 #define M_SAVED     23     /* g->h, reliable, type byte only: the guest used its save menu (its character was just sent) */
@@ -25,7 +25,10 @@ enum { M_SAVES = 1, M_PLAYER, M_LOADED, M_DELTA, M_FULL, M_PAYLOAD, M_TEXT, M_OP
 /* build / label / JF_IGNORE_VERSION: version.h. name = the guest's player name (UTF-8), for the host's toasts. */
 #define JF_IGNORE_VERSION 0x01   /* JoinBlob.flags: the guest lets a different mod build through */
 typedef struct { uint32_t proto, exeStamp, exeSize; uint64_t guestId; uint64_t build; uint8_t flags; char label[16]; char name[24]; } JoinBlob;
-typedef struct { uint32_t proto; uint8_t accepted; uint8_t you; char why[64]; uint64_t build; char label[16]; } JoinReply;
+/* why stays at +6, where every older build reads it (an older guest's refusal message box shows it).
+ * auth: JR_* (joinauth.h); nonce: the password check's challenge for this connection (joinauth_logic.h). */
+typedef struct { uint32_t proto; uint8_t accepted; uint8_t you; char why[64]; uint64_t build; char label[16];
+                 uint8_t auth; uint8_t nonce[16]; } JoinReply;
 typedef struct { uint8_t type; uint8_t from; uint8_t flags; int16_t slotFile; PuppetState st; } MsgPlayer;
 typedef struct { uint8_t type; int16_t slotFile; } MsgLoaded;
 typedef struct { uint8_t type, player, reason; } MsgPeerLeft;   /* reason = NET_BYE_* (net.h) */

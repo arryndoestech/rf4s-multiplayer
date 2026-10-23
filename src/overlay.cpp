@@ -53,6 +53,7 @@ extern "C" {
 #include "pad.h"
 #include "stats.h"
 #include "noescape_logic.h"
+#include "joinauth.h"   /* joinapprove: the host's join prompt, "Ask before a new player joins" */
 void mp_log(const char *fmt, ...);
 void *mp_hook_import(const char *dll, const char *func, void *dest);
 void mp_on_quit(void);                         /* the game is closing: leave the session now */
@@ -1314,6 +1315,15 @@ static void draw_panel(void)
             if (ImGui::Checkbox(options_label(i), &v)) options_set(i, v);
         }
         savenag_draw();   /* netsave: host: the save reminder */
+        if (joinauth_is_host()) {   /* joinapprove: the host's approval of new players ([mp] ask_join) */
+            bool ask = joinauth_ask() != 0;
+            if (ImGui::Checkbox("Ask before a new player joins", &ask)) joinauth_set_ask(ask);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("A player who has not joined during this run waits until you accept it (60 s, then it is declined).\n"
+                                  "Players you let in once join again without asking until you close the game.");
+            ImGui::TextDisabled(joinauth_has_password() ? "Session password: set (players need the same one)"
+                                                        : "Session password: none (set one under Advanced in the launcher)");
+        }
         ImGui::EndTabItem();
     }
     if (ImGui::BeginTabItem("Emotes")) {
@@ -1344,6 +1354,38 @@ static void draw_panel(void)
     ImGui::End();
 }
 
+/* joinapprove: the host's "X wants to join" prompt (joinauth.c; DESIGN.md section 3 "Join approval and the
+ * session password"). Shown whenever a guest waits, F9 open or not, so a host in the middle of a fight sees
+ * it without the game stopping; it takes no input until the panel is open (F9 or the controller's combo):
+ * then Accept / Decline with the mouse, Y / N on the keyboard, or the controller's navigation. Nobody
+ * answering declines it after 60 s (joinauth_tick). The oldest request shows first. */
+static void draw_join_prompt(int panel)
+{
+    static unsigned s_focused;
+    ImGuiIO &io = ImGui::GetIO();
+    JoinPrompt p;
+    ImGuiWindowFlags fl = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings;
+    if (!joinauth_prompt(&p)) { s_focused = 0; return; }
+    overlay_note_text(p.name);
+    if (!panel) fl |= ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing;
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.08f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+    ImGui::SetNextWindowBgAlpha(0.94f);
+    if (panel && s_focused != p.serial) { ImGui::SetNextWindowFocus(); s_focused = p.serial; }   /* the controller's navigation lands here */
+    if (!panel) s_focused = 0;
+    if (!ImGui::Begin("Join request##joinauth", NULL, fl)) { ImGui::End(); return; }
+    ImGui::Text("%s (%s) wants to join.", p.name, p.addr);
+    if (p.more > 0) ImGui::TextDisabled("%d more waiting after this one.", p.more);
+    if (panel) {
+        bool keys = !io.WantTextInput;   /* not while typing in a text field (the chat tab) */
+        if (ImGui::Button("Accept (Y)") || (keys && ImGui::IsKeyPressed(ImGuiKey_Y, false))) joinauth_prompt_answer(p.serial, 1);
+        ImGui::SameLine();
+        if (ImGui::Button("Decline (N)") || (keys && ImGui::IsKeyPressed(ImGuiKey_N, false))) joinauth_prompt_answer(p.serial, 0);
+        ImGui::TextDisabled("Declined by itself in %d s.", p.secsLeft);
+    } else
+        ImGui::TextDisabled("Press F9 to answer (declined by itself in %d s).", p.secsLeft);
+    ImGui::End();
+}
+
 static void swap_hook(void *window)
 {
     /* the panel, or the HUD (name tags, player list, toasts; hud.cpp). hud_wants_frame() is a few
@@ -1369,7 +1411,7 @@ static void swap_hook(void *window)
     input = s_open || s_chat;   /* ImGui is fed the window's messages (overlay_wndproc) */
     fresh = input && !s_hadInput;
     s_hadInput = input;
-    if ((panel || chat || (!s_failed && (hud_wants_frame() || pad_wants_frame()))) && init_once()) {
+    if ((panel || chat || (!s_failed && (hud_wants_frame() || pad_wants_frame() || joinauth_prompt(NULL)))) && init_once()) {
         if (fresh) {
             /* fed again after a pause: a key released while nothing was fed (Shift let go after Enter,
              * a key held across the panel's close) would stay down in ImGui, and messages queued but
@@ -1394,6 +1436,7 @@ static void swap_hook(void *window)
         if (chat) draw_chat_box();
         if (panel && !s_statsOnly) draw_panel();
         if (panel && s_stats) draw_stats_window();
+        draw_join_prompt(panel && !s_statsOnly);   /* joinapprove: a guest waits for the host's answer */
         pad_draw();                              /* the controller's emote wheel (pad.cpp) */
 
         ImGui::Render();
