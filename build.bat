@@ -34,13 +34,17 @@ set "BDIRTY=0"
 set "BTREE="
 set "BHEAD="
 where git >nul 2>nul || goto :writeid
+rem Prefer Git for Windows when MSYS Git is earlier on PATH: the temporary index below uses a Windows path.
+set "GITCMD=git"
+if exist "%ProgramFiles%\Git\cmd\git.exe" set GITCMD="%ProgramFiles%\Git\cmd\git.exe"
+if exist "%ProgramFiles(x86)%\Git\cmd\git.exe" set GITCMD="%ProgramFiles(x86)%\Git\cmd\git.exe"
 set "GIT_INDEX_FILE=%~dp0build\buildid.index"
 if exist "%GIT_INDEX_FILE%" del "%GIT_INDEX_FILE%"
-git read-tree HEAD >nul 2>nul || goto :gitdone
-git add -A -- src build.bat >nul 2>nul || goto :gitdone
-for /f %%t in ('git write-tree 2^>nul') do set "BTREE=%%t"
-for /f %%t in ('git rev-parse HEAD: 2^>nul') do set "BHEAD=%%t"
-for /f %%t in ('git rev-parse --short HEAD 2^>nul') do set "BCOMMIT=%%t"
+%GITCMD% read-tree HEAD >nul 2>nul || goto :gitdone
+%GITCMD% add -A -- src build.bat >nul 2>nul || goto :gitdone
+for /f %%t in ('%GITCMD% write-tree 2^>nul') do set "BTREE=%%t"
+for /f %%t in ('%GITCMD% rev-parse HEAD: 2^>nul') do set "BHEAD=%%t"
+for /f %%t in ('%GITCMD% rev-parse --short HEAD 2^>nul') do set "BCOMMIT=%%t"
 :gitdone
 if exist "%GIT_INDEX_FILE%" del "%GIT_INDEX_FILE%"
 set "GIT_INDEX_FILE="

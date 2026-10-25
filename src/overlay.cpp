@@ -875,20 +875,20 @@ static int name_matches(const char *name, const char *filter)
     return 0;
 }
 
-/* "Character" (charmodel.c, DESIGN.md section 6 "Frey or Lest"): Lest or Frey. A guest plays its own in the
+/* "Gender" (charmodel.c, DESIGN.md section 6): male or female. A guest plays its own in the
  * host's world (switched now when it is there, else when it joins); the host keeps its save's. */
 static void draw_gender_combo(int guest)
 {
-    static const char *const names[3] = { "As saved (new: the host's)", "Lest", "Frey" };
+    static const char *const names[3] = { "As saved (new: the host's)", "Male", "Female" };
     int now = charmodel_gender_now(), pref = charmodel_gender_pref(), live = charmodel_gender_live(), i;
     if (!guest) {
         if (now < 0) return;
-        ImGui::TextDisabled("Character: %s (your save's)", now ? "Frey" : "Lest");
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Each guest picks Lest or Frey for itself here.\nTo look like the other one, pick it under Model.");
+        ImGui::TextDisabled("Gender: %s (your save's)", now ? "Female" : "Male");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Each guest picks a gender for itself here.\nTo look like the other one, pick it under Model.");
         return;
     }
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
-    if (ImGui::BeginCombo("Character", live && now >= 0 ? names[1 + now] : pref >= 0 ? names[1 + pref] : "Your character's own")) {
+    if (ImGui::BeginCombo("Gender", live && now >= 0 ? names[1 + now] : pref >= 0 ? names[1 + pref] : "Your character's own")) {
         for (i = 0; i < 2; i++) {   /* no "as saved" entry: until one is picked, the character keeps its own */
             bool sel = live && now >= 0 ? i == now : i == pref;
             if (ImGui::Selectable(names[1 + i], sel)) charmodel_set_gender(i);
@@ -935,6 +935,20 @@ static void draw_character_combo(void)
     }
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("Only how you look: your moves, reach and hits stay your own.\nThe other players see it too.");
+    n = charmodel_outfit_count();
+    if (n > 0) {
+        int outfit = charmodel_outfit_get();
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14);
+        if (ImGui::BeginCombo("Outfit", charmodel_outfit_name(outfit))) {
+            for (i = 0; i < n; i++) {
+                bool selected = i == outfit;
+                if (ImGui::Selectable(charmodel_outfit_name(i), selected)) charmodel_outfit_set(i);
+                if (selected) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Choose this character's outfit independently of your player's outfit.");
+    }
 }
 
 /* bossaggro: the interval of "Bosses switch their target between the players" (OPT_BOSS_THREAT), under its

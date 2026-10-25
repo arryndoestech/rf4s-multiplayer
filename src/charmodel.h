@@ -24,6 +24,10 @@ const char *charmodel_name(int i);
 int         charmodel_id(int i);
 int         charmodel_kind(int i);            /* 0 default, 1 human rig (full), 2 own rig (clips remapped) */
 const char *charmodel_name_of(int char_id);   /* label of a char id ("Default" for 0) */
+int         charmodel_outfit_count(void);       /* Default plus this character's available model variants */
+const char *charmodel_outfit_name(int i);
+int         charmodel_outfit_get(void);
+void        charmodel_outfit_set(int i);
 int         charmodel_map_icon_of_model(uint32_t model);   /* minimap face icon of a costume model (0 = Lest/Frey) */
 
 /* puppet.c: the sender's state carries the clip actually drawn (the monster clip and its time) */

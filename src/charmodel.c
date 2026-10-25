@@ -14,8 +14,8 @@
  * Actor_ApplyNpcOutfitVariant (+0xA49B0: wardrobe, swimsuit festival, script op 25/26) return at once.
  * Outfit changes still work: that function's entry is detoured (cm_outfit_hook) so that on the
  * costumed player it runs against the real character (real +0x22C and outfit, its attach suppressed)
- * and the result becomes the real outfit; the costume then shows its own file of that outfit when the
- * costume's model has one (NPC_N_LEON_SWIM for NPC_PLAYER_00_SWIM), else its plain model.
+ * and the result becomes the real outfit; the costume's separately selected variant is displayed without
+ * changing the player's actual outfit or equipment state.
  *
  * Clip side (own-rig characters only): see cm_posttick. Every clip of a monster set is
  * set +0 .. +n-1, set = rec +302 + 12584, and the game's ladder is shared with the human one up to
@@ -33,6 +33,7 @@
  * 310 / 311); a guest in the host's world switches its own player's gender for real with the game's
  * Player_SetCharacterVariantLestOrFrey (gender_tick, charmodel_switch_gender; DESIGN.md section 6). */
 #include <windows.h>
+#include <ctype.h>
 #include <string.h>
 #include <wchar.h>
 #include <stdio.h>
@@ -211,7 +212,11 @@ static const Entry *s_entry;     /* entry of s_cur */
 static uint8_t *s_actor;         /* the actor s_cur was applied to */
 static uint16_t s_realOutfit;
 static int32_t  s_realBase;      /* actor +0x22C before the first costume (the real model + 1) */
-static uint16_t s_wantRes;       /* file the costume shows: its model, or its own variant of the real outfit */
+static char s_costumeOutfit[32]; /* independent suffix, e.g. _SWIM; empty = the costume's base model */
+static char s_outfitNames[25][32];
+static char s_outfitSuffixes[25][32];
+static int s_outfitFiles[25], s_outfitCount;
+static uint16_t s_wantRes;       /* selected costume file, or its base model */
 static int  s_varFails, s_lastVar;
 /* the outfit detour (Actor_ApplyNpcOutfitVariant entry + its attach call) */
 static OutfitFn s_outfitOrig;    /* trampoline: the original function */
@@ -625,31 +630,60 @@ static void keep_outfit_bits(uint8_t *a)
 
 /* ---------------------------------------------------------------- outfits in costume */
 
-/* The costume's own file for the real outfit: the game's outfit files follow each base model
- * (NPC_PLAYER_00 +1 _PAJAMA, +2 _SWIM, +3 _WED, +4 _Z_BATH, ...; villagers have some of them, e.g.
- * NPC_N_LEON _PAJAMA/_SWIM/_WED). The real variant's suffix is looked up among the 24 files after the
- * costume's model; no match (or outfit 0) = the costume's plain model. */
-static uint16_t costume_file(const Entry *e, int32_t realBase, uint16_t outfit)
+/* Costume variants follow each base model (NPC_PLAYER_00 +1 _PAJAMA, +2 _SWIM, +3 _WED, +4 _Z_BATH, ...).
+ * The selected suffix is looked up among the 24 files after the costume's model; no match = plain model. */
+static void outfit_label(const char *suffix, char *name, size_t cap)
 {
-    const wchar_t *p0, *pv, *pc;
-    wchar_t want[128];
-    size_t n0, nc;
+    size_t i;
+    int upper = 1;
+    if (!_stricmp(suffix, "PAJAMA")) { strcpy_s(name, cap, "Pyjama"); return; }
+    if (!_stricmp(suffix, "SWIM"))   { strcpy_s(name, cap, "Swimsuit"); return; }
+    if (!_stricmp(suffix, "WED"))    { strcpy_s(name, cap, "Wedding"); return; }
+    if (!_stricmp(suffix, "Z_BATH")){ strcpy_s(name, cap, "Bath"); return; }
+    strncpy_s(name, cap, suffix, _TRUNCATE);
+    for (i = 0; name[i]; i++) {
+        if (name[i] == '_') { name[i] = ' '; upper = 1; }
+        else { name[i] = (char)(upper ? toupper((unsigned char)name[i]) : tolower((unsigned char)name[i])); upper = 0; }
+    }
+}
+
+static void costume_variants(const Entry *e)
+{
+    const wchar_t *base, *p;
+    size_t n;
     int k;
-    if (!e) return 0;
-    if (!outfit || realBase <= 1 || realBase == OUTFIT_LOCK || !table_ok()) return e->model;
-    p0 = path_of((uint32_t)realBase - 1);
-    pv = path_of((uint32_t)realBase - 1 + outfit);
-    pc = path_of(e->model);
-    n0 = wcsnlen(p0, 127);
-    nc = wcsnlen(pc, 127);
-    if (n0 < 7 || nc < 7 || _wcsicmp(p0 + n0 - 6, L".bfres") || _wcsicmp(pc + nc - 6, L".bfres")) return e->model;
-    if (_wcsnicmp(pv, p0, n0 - 6) || pv[n0 - 6] != L'_' || !path_ends((uint32_t)realBase - 1 + outfit, L".bfres")) return e->model;
-    /* want = costume stem + the real variant's suffix ("_SWIM.bfres") */
-    if (nc - 6 + wcsnlen(pv + n0 - 6, 127) >= 127) return e->model;
-    wmemcpy(want, pc, nc - 6);
-    wcscpy_s(want + (nc - 6), 128 - (nc - 6), pv + n0 - 6);
-    for (k = 1; k <= 24; k++)
-        if (!_wcsicmp(path_of(e->model + k), want)) return (uint16_t)(e->model + k);
+    s_outfitCount = 1;
+    strcpy_s(s_outfitNames[0], sizeof s_outfitNames[0], "Default");
+    s_outfitSuffixes[0][0] = 0;
+    s_outfitFiles[0] = e ? e->model : 0;
+    if (!e || !table_ok()) return;
+    base = path_of(e->model); n = wcsnlen(base, 127);
+    if (n < 7 || _wcsicmp(base + n - 6, L".bfres")) return;
+    for (k = 1; k <= 24 && s_outfitCount < 25; k++) {
+        p = path_of(e->model + k);
+        if (!_wcsnicmp(p, base, n - 6) && p[n - 6] == L'_' && path_ends(e->model + k, L".bfres")) {
+            size_t pn = wcsnlen(p, 127), suffixLen = pn - (n - 5) - 6;
+            char suffix[32];
+            wchar_t suffixWide[32];
+            if (!suffixLen || suffixLen > 31) continue;
+            s_outfitFiles[s_outfitCount] = e->model + k;
+            wmemcpy(suffixWide, p + n - 5, suffixLen);
+            suffixWide[suffixLen] = 0;
+            wcstombs_s(NULL, suffix, sizeof suffix, suffixWide, _TRUNCATE);
+            strcpy_s(s_outfitSuffixes[s_outfitCount], sizeof s_outfitSuffixes[s_outfitCount], suffix);
+            outfit_label(suffix, s_outfitNames[s_outfitCount], sizeof s_outfitNames[s_outfitCount]);
+            s_outfitCount++;
+        }
+    }
+}
+
+static uint16_t costume_file(const Entry *e)
+{
+    int i;
+    if (!e || !s_costumeOutfit[0]) return e ? e->model : 0;
+    costume_variants(e);
+    for (i = 1; i < s_outfitCount; i++)
+        if (!_stricmp(s_outfitSuffixes[i], s_costumeOutfit)) return (uint16_t)s_outfitFiles[i];
     return e->model;
 }
 
@@ -665,15 +699,15 @@ static void attach_costume_file(uint8_t *a, uint16_t file)
     if (cb) cb(a);
 }
 
-/* attach the costume file for the current real outfit now (the char_change task is not involved) */
+/* attach the independently selected costume file now (the char_change task is not involved) */
 static void show_outfit(uint8_t *a)
 {
-    uint16_t want = costume_file(s_entry, s_realBase, s_realOutfit);
+    uint16_t want = costume_file(s_entry);
     s_wantRes = want;
     if (!want || AT(uint32_t, a, A_CONTROL) & CF_CHAR_CHANGE) return;   /* the pending change attaches; the tick follows */
     if (AT(uint32_t, a, A_MODEL_RES) == want) return;
     attach_costume_file(a, want);
-    mp_log("charmodel: costume file %u for outfit %u", want, s_realOutfit);
+    mp_log("charmodel: costume file %u", want);
 }
 
 /* The only Resource_AttachToTask call inside Actor_ApplyNpcOutfitVariant: suppressed while that call
@@ -750,7 +784,7 @@ static void install_outfit_hook(void)
  * Actor_ApplyNpcOutfitVariant), and plays ordinal 1 on it. Dressed here the way Actor_ApplyNpcOutfitVariant
  * changes its body: Resource_AttachToTask(figure, file, 1), then its +0x48 callback
  * (Npc_FinalizeTeleportAndNotify: binds an idle clip, idle state). The figure gets the costume file the
- * player shows (its variant of the real outfit), the player's scale (the transform's rf3NpcParam +28,
+ * player shows (its independently selected variant), the player's scale (the transform's rf3NpcParam +28,
  * times the menu's 11264), and for the human rig the player's clip set (14497 / 14255 by gender). */
 static void dress_figure(uint8_t *f, uint8_t *a, uint32_t scale)
 {
@@ -1109,7 +1143,7 @@ static void apply(uint8_t *a, const Entry *e)
     s_actor = a;
     s_portraitLogged = 0;
     keep_outfit_bits(a);
-    s_wantRes = costume_file(e, s_realBase, s_realOutfit);   /* attached by the tick once char_change is done */
+    s_wantRes = costume_file(e);   /* attached by the tick once char_change is done */
     s_varFails = 0;
     mp_log("charmodel: you are %s (char %u, model %u, %s)", e->name, e->id, e->model,
            e->kind == 2 ? "own clips remapped" : "human clips");
@@ -1242,6 +1276,13 @@ static void gender_install(void)
         strcpy_s(slash, sizeof s_ini - (size_t)(slash - s_ini), "\\rf4mp.ini");   /* where mp.c keeps it: next to RF4S.exe */
     else
         s_ini[0] = 0;
+    if (s_ini[0]) {
+        size_t n;
+        GetPrivateProfileStringA("mp", "costume_outfit", "", s_costumeOutfit, sizeof s_costumeOutfit, s_ini);
+        /* Older builds stored the displayed suffix including its .bfres extension. */
+        n = strlen(s_costumeOutfit);
+        if (n > 6 && !_stricmp(s_costumeOutfit + n - 6, ".bfres")) s_costumeOutfit[n - 6] = 0;
+    }
     buf[0] = 0;
     if (!GetEnvironmentVariableA("RF4MP_GENDER", buf, sizeof buf) && s_ini[0])
         GetPrivateProfileStringA("mp", "gender", "", buf, sizeof buf, s_ini);
@@ -1287,6 +1328,40 @@ void charmodel_set(int id)
 }
 
 int charmodel_get(void) { return (int)s_want; }
+
+int charmodel_outfit_count(void)
+{
+    const Entry *e = entry_of((int)s_want);
+    costume_variants(e);
+    return s_outfitCount;
+}
+
+const char *charmodel_outfit_name(int i)
+{
+    const Entry *e = entry_of((int)s_want);
+    costume_variants(e);
+    return i >= 0 && i < s_outfitCount ? s_outfitNames[i] : "";
+}
+
+int charmodel_outfit_get(void)
+{
+    int i;
+    const Entry *e = entry_of((int)s_want);
+    costume_variants(e);
+    for (i = 1; i < s_outfitCount; i++) if (!_stricmp(s_outfitSuffixes[i], s_costumeOutfit)) return i;
+    return 0;
+}
+
+void charmodel_outfit_set(int i)
+{
+    char v[32];
+    const Entry *e = entry_of((int)s_want);
+    costume_variants(e);
+    if (i < 0 || i >= s_outfitCount) return;
+    strcpy_s(v, sizeof v, i ? s_outfitSuffixes[i] : "");
+    strcpy_s(s_costumeOutfit, sizeof s_costumeOutfit, v);
+    if (s_ini[0]) WritePrivateProfileStringA("mp", "costume_outfit", v[0] ? v : NULL, s_ini);
+}
 
 int charmodel_count(void) { return s_listReady ? s_count : 0; }
 const char *charmodel_name(int i) { return (s_listReady && i >= 0 && i < s_count) ? s_list[i].name : ""; }
@@ -1363,6 +1438,10 @@ void charmodel_tick(void)
         return;
     }
     if (s_cur) keep_outfit_bits(a);
+    if (s_cur && s_entry) {
+        uint16_t desired = costume_file(s_entry);
+        if (desired != s_wantRes) { s_wantRes = desired; s_varFails = 0; }
+    }
     if (s_cur && s_wantRes && AT(uint32_t, a, A_MODEL_RES) == s_wantRes) s_varFails = 0;
     /* the costume's outfit file, after char_change (or a scene's pose reset) attached the plain model;
      * also during scenes (the swimsuit festival and the wedding dress the player inside one) */
