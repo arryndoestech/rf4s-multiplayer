@@ -165,6 +165,7 @@ typedef struct {
 /* ------------------------------------------------------------------ state */
 
 static int      s_installed, s_toastOn = 1, s_trace;
+static int      s_scriptAudit;
 static uint32_t s_lastToast;
 static StepFn     s_origStep;
 static StartFn    s_origStart;
@@ -188,7 +189,11 @@ static struct { const void *vm; const uint8_t *slot; int kind, bank, pc; } s_sta
 static struct { uint8_t *vm; uint32_t id; } s_every;   /* the every-PC (defeat / area-cleared) scene running here */
 static uint8_t  s_busyMask;      /* players noted busy (from notes / the host's table) */
 /* boss rooms (v4): a late joiner's intro scene runs without its cutscene part */
-static struct { int on; uint8_t *vm; uint32_t id; uint32_t pc, pcAt, kicks; } s_skip;
+static struct { int on, noBossSpawn, openBarrier; uint8_t *vm; uint32_t id; uint32_t pc, pcAt, kicks, companionWaitAt; } s_skip;
+static int s_skipBarrierOpen, s_skipBarrierWasSet;
+static void skip_barrier_open(void);
+static void skip_barrier_restore(void);
+static void write_flag(int bit, int width, int value);
 static struct { int on; uint8_t *vm; EvClass c; } s_bossRun;   /* a boss intro running in full here */
 static void story_note(int busy);
 static struct { int on; uint8_t *vm; uint8_t *slot; uint32_t pc; EvClass c; uint32_t t; } s_bhold;
@@ -321,6 +326,7 @@ static int bank_has(const uint8_t *slot, int type, uint32_t pc, int32_t *maxKey)
                              this PC's bag (Script_Action_HandOrDropItem +0x1FF420), like the reward ops */
 #define SC_QDONE    0x200 /* op 525 CompleteQuest / 458 ShowQuestReward: a request's turn-in */
 #define SC_QACCEPT  0x400 /* op 530 CommitQuestAcceptance: a request's offer */
+#define SC_INCOMPLETE 0x1000 /* reachable bytecode could not be fully followed */
 #define SC_DONE     0x8000
 #define SCAN_MAX_STMTS 4096
 #define SCAN_STACK     96
@@ -328,6 +334,7 @@ static int bank_has(const uint8_t *slot, int type, uint32_t pc, int32_t *maxKey)
 
 static uint8_t s_seen[0x10000 / 8];
 static struct { uint32_t id; uint16_t flags; } s_scanCache[SCAN_CACHE];
+static uint32_t s_auditSeen[256];
 
 /* An action argument (a u16 offset of an expression in the bank) that is the constant 0: the leaf forms of
  * Script_EvalExpressionOrVar (+0x23EA10: tag 3 / 4 typed constant, tag 5 u16, 0x12 "0") and the one-token
@@ -351,19 +358,21 @@ static int scan_scene(const uint8_t *buf, uint32_t size, uint32_t entry)
 {
     uint16_t stack[SCAN_STACK];
     int sp = 0, n = 0, flags = 0;
+    if (!buf || entry >= size) return SC_INCOMPLETE;
     memset(s_seen, 0, sizeof s_seen);
     stack[sp++] = (uint16_t)entry;
     while (sp > 0 && n < SCAN_MAX_STMTS) {
         uint32_t pc = stack[--sp];
         for (;;) {
             uint32_t op, k, cnt;
-            if (pc + 2 > size || (s_seen[pc >> 3] & (1u << (pc & 7)))) break;
+            if (pc + 2 > size || pc >= sizeof s_seen * 8u) { flags |= SC_INCOMPLETE; break; }
+            if (s_seen[pc >> 3] & (1u << (pc & 7))) break;
             s_seen[pc >> 3] |= (uint8_t)(1u << (pc & 7));
             if (++n >= SCAN_MAX_STMTS) break;
             op = rd16(buf + pc);
-#define PUSH(t) do { if (sp < SCAN_STACK) stack[sp++] = (uint16_t)(t); } while (0)
+#define PUSH(t) do { if ((uint32_t)(t) >= size || sp >= SCAN_STACK) flags |= SC_INCOMPLETE; else stack[sp++] = (uint16_t)(t); } while (0)
             if (op < 0xFFF0) {                                   /* action: op, argc, argc x u16 */
-                if (pc + 4 > size) break;
+                if (pc + 4 > size || (uint64_t)pc + 2ull * (rd16(buf + pc + 2) + 2ull) > size) { flags |= SC_INCOMPLETE; break; }
                 if (op == 536 || op == 549) flags |= SC_SUBEV;
                 else if (op == 559) flags |= SC_FESTIVAL;
                 else if (op == 423 || op == 424 || op == 457 || op == 459 || op == 460 || op == 462 || op == 675)
@@ -379,7 +388,7 @@ static int scan_scene(const uint8_t *buf, uint32_t size, uint32_t entry)
                 pc += 2 * (rd16(buf + pc + 2) + 2);
                 continue;
             }
-            if (pc + 4 > size && op != 0xFFFF) break;
+            if (pc + 4 > size && op != 0xFFFF) { flags |= SC_INCOMPLETE; break; }
             switch (op) {
             case 0xFFFF: goto next;                              /* RET */
             case 0xFFF1: case 0xFFFD: case 0xFFFB: pc += 4; continue;   /* FRAME, RET_NZ, EVAL */
@@ -387,10 +396,10 @@ static int scan_scene(const uint8_t *buf, uint32_t size, uint32_t entry)
             case 0xFFFE: PUSH(rd16(buf + pc + 2)); pc += 4; continue;   /* CALL: target, then back here */
             case 0xFFFA: pc = rd16(buf + pc + 2); continue;      /* JMP */
             case 0xFFF8: case 0xFFF9:                            /* BR_Z / BR_NZ: expr@+2 target@+4 */
-                if (pc + 6 > size) goto next;
+                if (pc + 6 > size) { flags |= SC_INCOMPLETE; goto next; }
                 PUSH(rd16(buf + pc + 4)); pc += 6; continue;
             case 0xFFF6: case 0xFFF7:                            /* SWITCH(_CLAMP): expr, n, n targets */
-                if (pc + 6 > size) goto next;
+                if (pc + 6 > size) { flags |= SC_INCOMPLETE; goto next; }
                 cnt = rd16(buf + pc + 4);
                 for (k = 0; k < cnt && pc + 6 + 2 * k + 2 <= size; k++) PUSH(rd16(buf + pc + 6 + 2 * k));
                 if (op == 0xFFF6) goto next;
@@ -403,12 +412,13 @@ static int scan_scene(const uint8_t *buf, uint32_t size, uint32_t entry)
                 cnt = rd16(buf + pc + 2) + 1;
                 for (k = 0; k < cnt && pc + 4 + 2 * k + 2 <= size; k++) PUSH(rd16(buf + pc + 4 + 2 * k));
                 goto next;
-            default: goto next;                                  /* 0xFFF0: not an instruction */
+            default: flags |= SC_INCOMPLETE; goto next;          /* unknown VM instruction */
             }
 #undef PUSH
         }
     next:;
     }
+    if (sp > 0 || n >= SCAN_MAX_STMTS) flags |= SC_INCOMPLETE;
     return flags;
 }
 
@@ -424,6 +434,41 @@ static int scene_scan_cached(const uint8_t *slot, uint32_t id, uint32_t pc)
 }
 static int scene_flags(const uint8_t *slot, uint32_t id, uint32_t pc) { return scene_scan_cached(slot, id, pc) & ~SC_OPS; }
 static int scene_ops(const uint8_t *slot, uint32_t id, uint32_t pc)   { return scene_scan_cached(slot, id, pc) & SC_OPS; }
+
+/* Opt-in diagnostics for script authors. Reports each scene identity once, with the traits the
+ * multiplayer layer actually recognizes and whether its bytecode walker hit an unknown/invalid path. */
+static void audit_scene(const uint8_t *slot, const EvClass *c)
+{
+    uint32_t h;
+    int f;
+    char traits[128], rule[32];
+    size_t n = 0;
+    if (!s_scriptAudit || !c) return;
+    h = (c->id * 2654435761u) >> 24;
+    if (s_auditSeen[h] == c->id + 1u) return;
+    s_auditSeen[h] = c->id + 1u;
+    if (!slot || !slot[SLOT_LOADED]) { mp_log("script audit: scene %08X could not be scanned (bank slot unavailable)", c->id); return; }
+    f = scene_scan_cached(slot, c->id, (uint32_t)c->pc);
+    traits[0] = 0;
+#define TRAIT(bit, label) do { if (f & (bit)) { n += (size_t)snprintf(traits + n, sizeof traits - n, "%s%s", n ? "," : "", label); } } while (0)
+    TRAIT(SC_SPAWN, "event-actor-spawn");
+    TRAIT(SC_REWARD, "item-reward");
+    TRAIT(SC_HAND, "item-hand-off");
+    TRAIT(SC_SETFLAG, "flag-write");
+    TRAIT(SC_QDONE, "quest-completion");
+    TRAIT(SC_QACCEPT, "quest-acceptance");
+    TRAIT(SC_SUBEV, "town-event-state");
+    TRAIT(SC_FESTIVAL | SC_FESRANK, "festival");
+#undef TRAIT
+    if (!n) snprintf(traits, sizeof traits, "no-recognized-effects");
+    if (c->kind == 1 && c->bank >= 211 && c->bank <= 224) snprintf(rule, sizeof rule, "story-bank-range");
+    else if (c->kind == 1 && c->bank >= 48 && c->bank <= 210) snprintf(rule, sizeof rule, "event-bank-range");
+    else if (c->kind == 1) snprintf(rule, sizeof rule, "other-primary-bank");
+    else snprintf(rule, sizeof rule, "scene-identity");
+    mp_log("script audit: scene %08X kind=%d bank=%d pc=%04X policy=%s rule=%s traits=%s scan=%s",
+           c->id, c->kind, c->bank, c->pc, c->why, rule, traits,
+           (f & SC_INCOMPLETE) ? "INCOMPLETE-review bytecode" : "complete-known opcodes");
+}
 
 /* ---- a request turned in twice (2026-10-21: a crash, then a wrong reward)
  * The request banks 144..210 hold each request's offer (CommitQuestAcceptance, op 530) and its turn-in (type 27
@@ -870,7 +915,8 @@ static int acquire_step(uint32_t key, uint32_t id, int *holder, int oneshot)
  * is already running here (monsters.c: a streamed boss), this PC's copy of that scene runs with its
  * choreography ops completing at once: the scene still spawns this PC's own event boss (monsters.c
  * demotes it into the mirror of the authority's boss: HP bar, music, kill list, doors), and every flag
- * and music write still happens. The player stays where it entered. Dialogue lines still show. */
+ * and music write still happens. The player-walk ops still run so a late joiner can cross the arena
+ * entrance barrier; their movement wait is honored while camera choreography is skipped. */
 typedef char (__fastcall *OpFn)(void *ctx, uint8_t *vm);
 static const struct { uint16_t op; uint32_t rva; uint8_t wait; } k_skipOps[] = {
     {   2, 0x1FAB50, 1 },   /* Wait: still yields one frame (the countdown is cleared) */
@@ -878,8 +924,8 @@ static const struct { uint16_t op; uint32_t rva; uint8_t wait; } k_skipOps[] = {
     { 110, 0x1FCF20, 0 },   /* FaceEventActor */
     { 125, 0x1FBFA0, 0 },   /* MoveActorByOffsetFaceTravel */
     { 129, 0x1FC6D0, 0 },   /* WaitActorMoveDone */
-    { 142, 0x204510, 0 },   /* WalkPlayerToAndFace */
-    { 145, 0x204A00, 0 },   /* WaitPlayerMoveDone */
+    { 142, 0x204510, 1 },   /* WalkPlayerToAndFace: retain the entry scene's arena approach */
+    { 145, 0x204A00, 1 },   /* WaitPlayerMoveDone: do not continue behind the barrier mid-walk */
     { 149, 0x204C50, 0 },   /* PlayPlayerAnim */
     { 152, 0x204F70, 0 },   /* WaitPlayerAnimDone */
     { 160, 0x214390, 0 },   /* WalkEventActorTo */
@@ -892,11 +938,45 @@ static const struct { uint16_t op; uint32_t rva; uint8_t wait; } k_skipOps[] = {
     { 387, 0x21A680, 0 },   /* PlaySfxWithNpcRemap (the roar) */
     { 496, 0x201F50, 0 },   /* WalkCompanionToAndFace */
     { 498, 0x2024E0, 0 },   /* MoveCompanionByOffset */
-    { 502, 0x202EE0, 0 },   /* WaitCompanionSettled */
+    { 502, 0x202EE0, 1 },   /* finish waiting for companions; then the scene unregisters Search and sets barrier flag 99 */
 };
 #define N_SKIP ((int)(sizeof k_skipOps / sizeof k_skipOps[0]))
+#define SKIP_COMPANION_WAIT 60
 static OpFn s_skipOrig[N_SKIP];
 static int  s_skipOk;
+static OpFn s_spawnOrig[3];
+static int  s_spawnSkipOk;
+
+/* SpawnEventActor ops used by boss entry scenes. The opcode's second argument is its character ID. */
+static uint32_t spawn_char_id(uint8_t *vm)
+{
+    uint32_t n, argc, chr;
+    uint32_t *stack;
+    if (!vm) return UINT32_MAX;
+    n = *(uint32_t *)(vm + VM_STACK_TOP);
+    stack = *(uint32_t **)(vm + 0x28);
+    if (!stack || n < 11) return UINT32_MAX;
+    argc = stack[n - 1];
+    if (argc < 2 || argc > (n - 1) / 2) return UINT32_MAX;
+    chr = stack[n - 5];
+    return chr;
+}
+
+static char spawn_op(int i, void *ctx, uint8_t *vm)
+{
+    if (s_skip.on && vm == s_skip.vm) {
+        uint32_t chr = spawn_char_id(vm);
+        /* The C02 entry scene briefly spawns a Search marker at Marionetta's coordinates, then removes
+         * it later in the cutscene. A skipped late-join scene may exit before that cleanup, so omit it. */
+        if (chr == 269) { mp_log("events: skipped temporary Search actor in late boss entry"); return 0; }
+        /* An adopted authority must keep the scene's other actors but cannot spawn a second boss. */
+        if (s_skip.noBossSpawn && chr >= 200 && chr <= 253) return 0;
+    }
+    return s_spawnOrig[i](ctx, vm);
+}
+#define SPAWN_W(i) static char __fastcall spawn_w##i(void *c, uint8_t *v) { return spawn_op(i, c, v); }
+SPAWN_W(0) SPAWN_W(1) SPAWN_W(2)
+static OpFn const k_spawnW[] = { spawn_w0, spawn_w1, spawn_w2 };
 
 /* a deferred map scene that starts (or was replaced) is no longer waited for */
 static void def_drop(uint32_t id)
@@ -910,7 +990,18 @@ static char skip_op(int i, void *ctx, uint8_t *vm)
     char r;
     if (!s_skip.on || vm != s_skip.vm) return s_skipOrig[i](ctx, vm);
     if (!k_skipOps[i].wait) return 0;                    /* done at once */
+    if (k_skipOps[i].op == 142 && s_skip.openBarrier) skip_barrier_open(); /* pass the arena seal during the scripted join */
     r = s_skipOrig[i](ctx, vm);
+    if (k_skipOps[i].op == 502) {
+        if (!r) s_skip.companionWaitAt = 0;
+        else if (!s_skip.companionWaitAt) s_skip.companionWaitAt = now() ? now() : 1;
+        else if (elapsed(s_skip.companionWaitAt, SKIP_COMPANION_WAIT)) {
+            mp_log("events: companion settle wait timed out; continuing boss-room setup");
+            s_skip.companionWaitAt = 0;
+            r = 0;
+        }
+    }
+    if (k_skipOps[i].op == 145 && !r) skip_barrier_restore();
     if (*(uint32_t *)(vm + VM_STATE) == 2) *(uint32_t *)(vm + VM_WAIT) = 0;
     return r;
 }
@@ -923,7 +1014,7 @@ typedef char skipw_count_check[(sizeof k_skipW / sizeof k_skipW[0] == N_SKIP) ? 
 
 static void skip_install(void)
 {
-    int i, ok = 0;
+    int i, ok = 0, spawnOk = 0;
     for (i = 0; i < N_SKIP; i++) {
         uint64_t expect = (uint64_t)(g_base + k_skipOps[i].rva), with = (uint64_t)k_skipW[i];
         char what[48];
@@ -933,16 +1024,35 @@ static void skip_install(void)
     }
     s_skipOk = ok == N_SKIP;   /* a slot that did not match keeps the game's handler (that op plays normally) */
     if (!s_skipOk) mp_log("events: boss intro skip: %d/%d script op slots patched", ok, N_SKIP);
+    for (i = 0; i < 3; i++) {
+        uint32_t op = 153u + (uint32_t)i;
+        uint8_t *slot = (uint8_t *)RF4(RVA_SceneActionTable + 8u * op);
+        uint64_t expect, with = (uint64_t)(uintptr_t)k_spawnW[i];
+        char what[48];
+        memcpy(&expect, slot, sizeof expect);
+        s_spawnOrig[i] = (OpFn)(uintptr_t)expect;
+        snprintf(what, sizeof what, "script op %u (boss spawn guard)", op);
+        spawnOk += patch_bytes(RVA_SceneActionTable + 8u * op, (const uint8_t *)&expect, (const uint8_t *)&with, 8, what);
+    }
+    s_spawnSkipOk = spawnOk == 3;
+    if (!s_spawnSkipOk) mp_log("events: boss spawn guard: %d/3 script op slots patched", spawnOk);
 }
 
 static void skip_begin(uint8_t *vm, const EvClass *c, int state)
 {
     char k[64];
+    skip_barrier_restore();
     s_skip.on = 1; s_skip.vm = vm; s_skip.id = c->id;
-    s_skip.pc = *(uint32_t *)(vm + VM_PC); s_skip.pcAt = now(); s_skip.kicks = 0;
+    s_skip.noBossSpawn = state == 4;
+    s_skip.openBarrier = state != 2;
+    s_skip.pc = *(uint32_t *)(vm + VM_PC); s_skip.pcAt = now(); s_skip.kicks = 0; s_skip.companionWaitAt = 0;
+    if (s_skip.openBarrier) write_flag(4195, 1, 1); /* an active fight must have its own room seal, even if this route skips the vanilla setup branch */
     def_drop(c->id);   /* it runs now */
-    mp_log("events: %s: %s; its intro runs without the cutscene", key_name(c->id, k, sizeof k),
-           state == 2 ? "the boss was already defeated here" : "another player's boss fight is running here");
+    if (state == 4)
+        mp_log("events: %s: this PC adopted the active boss; its room setup runs without another boss spawn", key_name(c->id, k, sizeof k));
+    else
+        mp_log("events: %s: %s; its intro runs without the cutscene", key_name(c->id, k, sizeof k),
+               state == 2 ? "the boss was already defeated here" : "another player's boss fight is running here");
     if (state != 2) toast("Boss fight in progress: joining it.");
 }
 
@@ -1287,6 +1397,21 @@ typedef char (__fastcall *WriteFieldFn)(int bit, int width, char mode, int value
 static void write_flag(int bit, int width, int value)
 {
     if (RF4V(void *, RVA_g_gameFlagsBuffer)) ((WriteFieldFn)RF4(RVA_GameFlags_WriteField))(bit, width, 0, value);
+}
+static void skip_barrier_open(void)
+{
+    if (s_skipBarrierOpen || !RF4V(void *, RVA_g_gameFlagsBuffer)) return;
+    s_skipBarrierWasSet = read_flag(4195, 1); /* zone-2 flag 99, this PC's boss-room barrier */
+    write_flag(4195, 1, 0);
+    s_skipBarrierOpen = 1;
+    mp_log("events: temporarily opened this player's boss barrier for the late-join walk");
+}
+static void skip_barrier_restore(void)
+{
+    if (!s_skipBarrierOpen) return;
+    write_flag(4195, 1, s_skipBarrierWasSet);
+    s_skipBarrierOpen = 0;
+    mp_log("events: restored this player's boss barrier after the late-join walk");
 }
 static uint32_t *flag_dword(int bit)   /* the u32 of the flag bits holding bit (GameFlags_WritePackedBits' layout) */
 {
@@ -1775,7 +1900,7 @@ static void hold_toast(int holder)
 static int gate(uint8_t *vm, int site)
 {
     EvClass c;
-    int res, holder;
+    int res, holder, classified;
     char k[64];
     if (!s_installed || !vm) return V_RUN;
     {   /* a new scene on a vm that ran a gated one: that one is over */
@@ -1791,12 +1916,14 @@ static int gate(uint8_t *vm, int site)
     if (s_every.vm == vm) s_every.vm = NULL;           /* the every-PC scene there is over */
     if (s_park.on && s_park.vm == vm) s_park.on = 0;   /* the parked scene was replaced */
     if (s_bhold.on && s_bhold.vm == vm) s_bhold.on = 0;
-    if (s_skip.on && s_skip.vm == vm) s_skip.on = 0;   /* the skipped scene is over: a new one starts */
+    if (s_skip.on && s_skip.vm == vm) { skip_barrier_restore(); s_skip.on = 0; }   /* the skipped scene is over: a new one starts */
     if (s_fes.armVm == vm) s_fes.armVm = NULL;         /* the Volkanon scene that could join the lobby is over */
     if (s_fishVm == vm) s_fishVm = NULL;               /* start_hook arms it again for a FishingCatch scene */
     if (s_lvArm.vm == vm) s_lvArm.vm = NULL;
-    if (!others() && !s_trace && !s_skipTest) return V_RUN;
-    if (!classify(vm, &c)) {
+    if (!others() && !s_trace && !s_skipTest && !s_scriptAudit) return V_RUN;
+    classified = classify(vm, &c);
+    audit_scene(s_started.slot, &c);
+    if (!classified) {
         if (c.leave && others_on_room(c.bank)) { s_lvArm.vm = vm; s_lvArm.room = c.bank; }
         if (c.every) { s_every.vm = vm; s_every.id = c.id; }   /* pay_op: its prince points once */
         if (s_trace) mp_log("events: %s scene kind %d bank %d pc 0x%04X: ungated", site ? "start" : "kick", c.kind, c.bank, c.pc);
@@ -1809,6 +1936,10 @@ static int gate(uint8_t *vm, int site)
         int b = s_skipTest ? 1 : monsters_boss_fight_state();
         s_bossRun.vm = vm; s_bossRun.c = c; s_bossRun.on = 1;   /* runs in full now: watched by tick_skip */
         if (b == 3) { boss_room_cleared(&c); return V_DENY; }
+        if (b == 4 && !s_spawnSkipOk) {
+            mp_log("events: %s: adopted boss is active but spawn guard is unavailable; entry scene refused", key_name(c.id, k, sizeof k));
+            return V_DENY;
+        }
         if (b > 0) { skip_begin(vm, &c, b); return V_RUN; }
         if (b < 0) {   /* just arrived: wait (parked) until monsters.c has heard the others' presence */
             s_bhold.on = 1; s_bhold.vm = vm; s_bhold.slot = *(uint8_t **)(vm + VM_BANK);
@@ -2011,6 +2142,7 @@ static void tick_skip(void)
     if (!s_skip.on) return;
     if (!vm || vm_state(vm) == 1 || vm_state(vm) == 5) {
         mp_log("events: skipped intro %08X finished", s_skip.id);
+        skip_barrier_restore();
         s_skip.on = 0;
         return;
     }
@@ -2375,6 +2507,7 @@ void events_player_left(int peer)
 void events_reset(void)
 {
     int i;
+    skip_barrier_restore();
     for (i = 0; i < LV_MAX; i++) {   /* the session (or the world) ends: held leave-scene resets go in now */
         int mine = mp_player_room(mp_player_index());
         if (s_lv[i].used && mine >= 0 && mine != s_lv[i].room) lv_write(&s_lv[i], "the session ended");
@@ -2483,7 +2616,10 @@ int events_scene_spawns(void)
 static void read_test_knobs(void)
 {
     const char *e = getenv("RF4MP_EVENTTEST"), *t = getenv("RF4MP_EVENTTOAST"), *p, *sk = getenv("RF4MP_TEST_INTRO_SKIP");
+    const char *audit = getenv("RF4MP_SCRIPT_AUDIT");
     if (t) s_toastOn = atoi(t) != 0;
+    if (audit) s_scriptAudit = atoi(audit) != 0;
+    if (s_scriptAudit) mp_log("script audit: enabled; first-time scene records are written to the multiplayer log");
     if (sk && atoi(sk)) { s_skipTest = 1; mp_log("events test: boss-room entry scenes run without their intro (RF4MP_TEST_INTRO_SKIP)"); }
     if (!e) return;
     if ((p = strstr(e, "busy="))) {

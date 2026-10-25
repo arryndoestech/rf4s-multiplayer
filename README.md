@@ -38,3 +38,8 @@ the join address to give the guests, or what to forward by hand if the router re
 Logs are written to `rf4mp\logs\` in the game folder (`rf4mp_host.log`, `rf4mp_guest.log`, `rf4mp_solo.log`, and the
 last 5 runs of each as `-1` .. `-5`).
 
+For script-mod compatibility diagnostics, set `RF4MP_SCRIPT_AUDIT=1` in the environment before starting
+`rf4mp.exe`. The multiplayer log then records each scene the player enters, the effects the mod recognizes,
+the scene policy it chose, and whether its bytecode scan was incomplete. This is diagnostic output; an
+incomplete scan or an unrecognized policy means the script may need a compatibility rule in the mod.
+

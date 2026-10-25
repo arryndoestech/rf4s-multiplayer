@@ -514,6 +514,7 @@ typedef struct {
     int8_t   slot;             /* game slot: 0..9 kill list, 10/11 gate slot 0/1, -1 boss (no slot) */
     uint8_t  boss;             /* v3: id 12..15, lifetime from the destroy wrapper (boss_destroy) */
     uint8_t  gone;             /* v3, boss: its destroy ran (never dereference it again) */
+    uint8_t  adopted;          /* this boss was already fighting here when this PC took authority */
     uint16_t chr;
     uint32_t spawnTick;
     int32_t  hp, x, y;         /* cached each tick (used after the actor is gone) */
@@ -4232,7 +4233,17 @@ static void adopt_all(uint32_t epoch, int spawned, int parkedOnly)
 {
     uint8_t *gm = gate_mng(), *gateW[2] = { NULL, NULL };
     int32_t dx = (s_echo && !parkedOnly) ? s_echoDx : 0;
-    int i, g, nMon = 0, nGate = 0;
+    int i, g, nMon = 0, nGate = 0, maze = !parkedOnly && maze_room(room_id()), cellDone = 0;
+    if (maze) {
+        uint8_t *cell = cur_cell();
+        cellDone = cell && CELL_DONE(*cell & 0xF);
+        /* The handoff's SPAWNED bit can precede ProcDungeon's actual cell spawn by a frame.
+         * The old authority's cell marker is the completion signal; do not lose our queued request. */
+        if (!cellDone && s_streamFrom >= 0 && s_streamFrom < MON_PLAYERS && peer_on_room(s_streamFrom)
+            && (s_peers[s_streamFrom].cell & 0x80))
+            cellDone = CELL_DONE(s_peers[s_streamFrom].cell & 0xF);
+        if (!cellDone) spawned = 0;
+    }
     if (!gm || !s_okAdopt) {
         mp_log("monsters: adoption unavailable (%s); fresh start", gm ? "functions not verified" : "no gate manager");
         if (!parkedOnly) { mir_remove_all("cannot adopt"); s_epoch = (uint32_t)GetTickCount() ^ ((uint32_t)me_player() << 28) ^ s_tick; }
@@ -4287,6 +4298,7 @@ static void adopt_all(uint32_t epoch, int spawned, int parkedOnly)
         promote_restore(m, a);
         memset(m, 0, sizeof *m);
         trk_begin(id, a, -1, gen);
+        s_trk[id].adopted = 1;
         s_trk[id].spawnTick = s_tick - 60;
         nMon++;
     }
@@ -4329,7 +4341,8 @@ static void adopt_all(uint32_t epoch, int spawned, int parkedOnly)
     }
     if (!parkedOnly) mir_remove_all("left over after adoption");   /* gates without a record, other epochs */
     s_epoch = epoch;
-    if (spawned || nGate || nMon) { s_stashSel = 0; s_spawned = 1; }
+    if (spawned || nGate || nMon || cellDone) { s_stashSel = 0; s_spawned = 1; }
+    else if (maze) { if (!s_stashSel) s_stashSel = room_id(); s_spawned = 0; }
     set_role_raw(ROLE_AUTH, "adopted");
     mp_log("monsters: adopted room %u (epoch %08X): %d gates rebuilt, %d monsters made real%s", room_id(), epoch,
            nGate, nMon, s_stashSel ? "; the room's spawn request is still pending" : "");
@@ -5465,7 +5478,13 @@ int monsters_boss_fight_state(void)
 {
     int i, p;
     if (!s_ok || !s_okBoss || !mp_world_ready() || s_echo) return 0;
-    if (s_role == ROLE_AUTH) return 0;                       /* this PC runs the place: it is the first */
+    if (s_role == ROLE_AUTH) {
+        /* A deferred entry scene can resume just after this PC adopts the previous authority's boss.
+         * It must finish its room setup without spawning a second, locally-authoritative boss. */
+        for (i = MON_BOSS_ID0; i < MON_IDS; i++)
+            if (s_trk[i].actor && s_trk[i].adopted && !s_trk[i].gone && !s_trk[i].killSent) return 4;
+        return 0;                                             /* otherwise this PC runs the place: it is first */
+    }
     /* just entered, the role is not decided yet (about 20 frames): a boss intro that ran now ran in
      * full and then waited on a boss that became a mirror (the late player stood frozen, 2026-10-20) */
     if (s_role == ROLE_OFF && mp_others_present()) return -1;
@@ -5894,7 +5913,12 @@ void monsters_tick(void)
     if (fok) hps_party_tick();   /* hpscale: a scaled monster tamed here gets its own HP back */
     lvs_options_tick();
     if (fok) lvs_party_tick();   /* lvlscale: and its natural level */
-    if (s_role == ROLE_AUTH && s_settle >= SETTLE_TICKS) { rearm_spawner(); s_spawned = 1; }
+    if (s_role == ROLE_AUTH && s_settle >= SETTLE_TICKS) {
+        rearm_spawner();
+        /* In the maze, +98 is rearmed before the game's countdown branch actually populates the
+         * cell. Advertising SPAWNED in that gap lets a simultaneous successor discard its request. */
+        if (!maze_room(room) || (cur_cell() && CELL_DONE(*cur_cell() & 0xF))) s_spawned = 1;
+    }
 
     /* presence: every PRESENCE_EVERY ticks and on a change (also while paused or fading: the others
      * must not take the room from a player whose world is merely stopped) */
