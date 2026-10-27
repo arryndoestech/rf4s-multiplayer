@@ -110,8 +110,8 @@ static const uint32_t k_emoteSites[] = {
     0x22F29C,             /* Npc_TickSocialChatWithNearbyNpc: the chat emote (icon 1..13) */
     0x22EFF6,             /* NpcAi_ScanForNearbyVillagerAndReact: the same */
 };
-/* script ops that ask "is X here" (g_sceneActionHandlerTable +0x4FB790, 8 B per op; handler (ctx, vm), result vm +64) */
-#define NPC_RVA_SceneActionTable                  0x4FB790
+/* script ops that ask "is X here" (g_sceneActionHandlerTable +0x4DB790, 8 B per op; handler (ctx, vm), result vm +64) */
+#define NPC_RVA_SceneActionTable                  0x4DB790
 static const struct { uint16_t op; uint32_t rva; } k_hereOps[] = {
     { 240, 0x1FE4F0 }, { 241, 0x1FE4F0 },   /* IsNpcGroupPresentNearby (Script_QueryNpcGroupPresentNearby): args 1.. are villagers */
     { 257, 0x2007E0 }, { 258, 0x2007E0 },   /* IsNpcGroupFreeToComment (NpcAi_AllNpcsEligibleForFlavorComment): args 0.. */

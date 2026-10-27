@@ -1412,7 +1412,7 @@ static void flight_tick(void)
 #define GI_RVA_PickUpHostObjectSite 0x21AFEC   /* E8 Player_PickUpOrCarry in Script_VMOp_PlayerPickupSceneObject1Tile (op 589) */
 #define GI_RVA_str_furniture        0x4E5528   /* "furniture": the furniture actor's task name */
 #define GI_RVA_FurnitureTick        0x191A60   /* the furniture actor's resting tick (writes its record) */
-#define GI_RVA_SceneActionTable     0x4FB790   /* g_sceneActionHandlerTable: 702 x handler(ctx, vm) */
+#define GI_RVA_SceneActionTable     0x4DB790   /* g_sceneActionHandlerTable: 702 x handler(ctx, vm) */
 #define GI_OP_BREAK_FURNITURE       590
 #define GI_RVA_Op_BreakFurniture    0x21B000   /* Script_VMOp_DropQuestBoxItems1022And1023AndDestroy: op 590 BreakFurniture (ctx +32 = the piece) */
 #define FURN_SLOTS      64

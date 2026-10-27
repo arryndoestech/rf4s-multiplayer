@@ -17,7 +17,7 @@
  *   - crops: Tile_ResolvePickupAndAwardItem_FishingAndGeneric's player branch calls
  *     Crop_BumpStatsAndRollHarvestDropAndNpcEvent(map, tile, 0) (+0x186100) at +0x189DA1 once per crop
  *     picked by hand;
- *   - requests: script op 525 CompleteQuest = Quest_OnComplete (+0x218060, slot +0x4FC7F8 of
+ *   - requests: script op 525 CompleteQuest = Quest_OnComplete (+0x218060, slot +0x4DC7F8 of
  *     g_sceneActionHandlerTable); it pays only with a reward record (ctx +0x88: kept, or taken while the
  *     request is accepted) and a current request (Npc_GetCurrentQuestId +0x1EC4C0, a pure getter);
  *   - shipped: the bin (page 9 of g_itemDatabase) before and after each screen during which this PC held
@@ -55,7 +55,7 @@ void mp_stats_send(const void *msg, int len);   /* mp.c: reliable to the host (g
 #define ST_RVA_TameSite                       0x1F145D   /* in MonsterFarm_OnTameSuccessQueueEvent */
 #define ST_RVA_Crop_BumpStats                 0x186100
 #define ST_RVA_HarvestSite                    0x189DA1   /* Tile_ResolvePickupAndAwardItem_FishingAndGeneric, player branch */
-#define ST_RVA_SceneActionTable               0x4FB790
+#define ST_RVA_SceneActionTable               0x4DB790
 #define ST_OP_COMPLETE_QUEST                  525
 #define ST_RVA_Quest_OnComplete               0x218060
 #define ST_RVA_Npc_GetCurrentQuestId          0x1EC4C0

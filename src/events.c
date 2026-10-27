@@ -30,7 +30,7 @@ void events_toast_fallback(const char *utf8);
 #define RVA_g_currentSceneContext        0xE3CB10   /* scene context block (TickOneActor passes its address) */
 #define RVA_g_gameEventQueue             0xE3CCB0   /* = context +0x1A0: 32 x 8-byte game events, kind u16 at +0 */
 #define RVA_Toast_SpawnInstantMessage    0x4BF20
-#define RVA_SceneActionTable             0x4FB790   /* g_sceneActionHandlerTable: 702 x ScriptVMOpFn(ctx, vm) */
+#define RVA_SceneActionTable             0x4DB790   /* g_sceneActionHandlerTable: 702 x ScriptVMOpFn(ctx, vm) */
 #define RVA_GameFlags_ReadField          0x1D74B0   /* (int *out, char buf_sel, int bit, int width) -> ok */
 #define GF_REG_SUBEV_RSV                 153        /* 9-bit reserved town event (bank) */
 #define GF_REG_SUBEV_NOW                 162        /* 9-bit running town event (bank) */

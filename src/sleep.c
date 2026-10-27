@@ -34,7 +34,7 @@ int mp_night_pending(void);   /* mp.c: this PC's night is not over (a guest: the
 #define RVA_SleepSite_Immediate   0x205E58   /* E8 in Bed_TickSleepSequence, SleepInBed(0) path */
 #define RVA_SleepSite_Sequence    0x206633   /* E8 in Bed_TickSleepSequence, state 4 */
 #define RVA_Bed_TickSleepSequence 0x205CC0   /* op 204 SleepInBed handler (scene_ctx, vm) */
-#define RVA_ActionTable_Op204     0x4FBDF0   /* &g_sceneActionHandlerTable[204] (table +0x4FB790) */
+#define RVA_ActionTable_Op204     0x4DBDF0   /* &g_sceneActionHandlerTable[204] (table +0x4DB790) */
 #define SCENE_STATE_BYTE          161        /* Bed_TickSleepSequence state (0 = not started) */
 #define VM_REPLAY                 0x88       /* ScriptVMContext_t replay_cached: the next step runs END */
 #define VM_PC                     0x3C       /* ScriptVMContext_t: the next statement while an action op runs */

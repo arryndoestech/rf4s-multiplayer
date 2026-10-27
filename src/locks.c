@@ -21,7 +21,7 @@
  * (SceneAction_DispatchTableWithCleanup +0x1F4AC0) tail-jumps to the slot with rcx =
  * &g_currentSceneContext, rdx = vm. A handler returns 1 = "not done, run me again next frame",
  * 0 = done (the script moves on). */
-#define RVA_SceneActionTable            0x4FB790
+#define RVA_SceneActionTable            0x4DB790
 #define OP_OPEN_MENU                    375   /* Script_VMOp_TriggerWorldInteractionAction */
 #define OP_CAL_MENU                     376   /* Script_VMOp_BeginCalendarContextualInteraction */
 #define OP_TAKE_ANY                     428   /* Script_VMOp_TakeItemFromAnyContainer */

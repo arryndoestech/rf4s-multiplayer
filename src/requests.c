@@ -223,13 +223,13 @@ void requests_tick(void)
 
 /* ---- a request completed twice (2026-10-21 crash) ----
  * Script op 458, Script_VMOp_SpawnNpcQuestRewardPopup (+0x20E610, slot 458 of g_sceneActionHandlerTable
- * +0x4FB790), shows the turned-in request's reward. With no reward record in the scene context yet
+ * +0x4DB790), shows the turned-in request's reward. With no reward record in the scene context yet
  * (+0x88) it takes g_npcQuestRewardTemplates_12u16PerQuest only while the request's "accepted" bit is
  * set (g_npcQuestFlags +6 bit 2, +0xE9AC6A, inside region `requests`), else NULL, and then reads
  * [+0x88]+0x0A (+0x20E6C6): a crash. In a session the bit is shared: another player who turned the
  * request in first cleared it, so this player's own turn-in scene read NULL. The popup is skipped then
  * (the op is done); Quest_OnComplete (+0x218060) tests the same bit and gives nothing again. */
-#define RVA_SceneActionTable        0x4FB790
+#define RVA_SceneActionTable        0x4DB790
 #define OP_QUEST_REWARD_POPUP       458
 #define RVA_Op_QuestRewardPopup     0x20E610
 #define RVA_g_npcQuestFlags_Active  0xE9AC6A   /* g_npcQuestFlags +6: bit 2 = the current request is accepted */
