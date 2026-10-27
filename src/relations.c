@@ -51,7 +51,7 @@ int mp_guest_in_host_world(void);   /* mp.c: a guest playing the host's world (i
 #define AT(T, p, off) (*(T *)((uint8_t *)(p) + (off)))
 
 /* ---------------------------------------------------------------- RF4S.exe RVAs */
-#define REL_RVA_SceneActionTable          0x4DB790  /* g_sceneActionHandlerTable: 702 x handler(ctx, vm) */
+#define REL_RVA_SceneActionTable          0x4FB790  /* g_sceneActionHandlerTable: 702 x handler(ctx, vm) */
 #define REL_RVA_g_currentSceneContext     0xE3CB10  /* scene context block: +0x08 the scene VM, +244 choice mask[4] */
 #define REL_RVA_CondScript_EvalNamedCondA 0x23B6A0  /* (EmfEntryId, EmfContext_t *) -> bool: em.bin entry condition A */
 #define REL_SITE_T45Cond                  0x221C9C  /* NpcAi_ResolveActionEntryType45: call CondScript_EvalNamedConditionA(entry_id, &g_emfContext) */

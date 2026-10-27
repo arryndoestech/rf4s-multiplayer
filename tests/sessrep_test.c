@@ -22,7 +22,7 @@ static const struct { const char *line; int kind; } k_lines[] = {
     { "the game is closing: leaving the session", SRC_LEAVE },
     { "monsters: room 37 role off -> authority (alone on the room)", -1 },
     { "player 2 synced: full snapshot 137150 bytes (night 0)", -1 },
-    { "patched script op 375 handler at +4DC348", -1 },
+    { "patched script op 375 handler at +4FC348", -1 },
     { "chests: installed", -1 },
     /* the formats in the sources */
     { "FAULT in monsters (shared monsters): code C0000005 at RF4S.exe+1A2B3C, map 37, frame 812; switched off; restarts at the next world load (fault 1, restarts used 0 of 3). Please send this log.", SRC_FAULT },

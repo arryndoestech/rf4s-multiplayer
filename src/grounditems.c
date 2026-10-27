@@ -14,8 +14,8 @@
  *     the carried item of g_playerActor[0] (thrown or put down), and what the hooked
  *     ItemDrop_SpawnInWorld (+0xE9840) call sites drop (crop harvest, tool hits on rocks / stumps /
  *     weeds, chests and breakables, a held item that no longer fits, shearing), a maze cell's floor
- *     items (spawned on the cell's authority only) and, with killer_loot, a kill's drops (rolled on
- *     the killer's PC only);
+ *     items (spawned on the cell's authority only), boss drops (one canonical set), and, with
+ *     killer_loot, ordinary shared-monster drops (rolled on the killer's PC only);
  *   - search-spot items (each PC's own, same spots) are host-arbitrated too and removed everywhere
  *     once picked up;
  *   - the host keeps the table of live shared items, relays them to the players on the same place
@@ -34,7 +34,7 @@
  *   - after every full snapshot (join, resync, the host's morning, a day change) a guest re-announces
  *     its own items and asks for the host's whole list; every tracked item not on it (copies and the
  *     guest's own items alike) is removed, so the guest's ground follows the host's world.
- * Nothing is patched beyond E8 redirects. */
+ * E8 drop calls are redirected; Actor_OnDefeatedCleanup is wrapped to select one shared boss-loot roll. */
 #include <windows.h>
 #include <string.h>
 #include <stdlib.h>
@@ -69,6 +69,9 @@
 #define GI_RVA_g_calendarDailyRandomSeed 0xE94F98  /* u32, rolled at the day change (host-only synced region) */
 #define GI_RVA_Item_SpawnVisualTask      0xE9A20   /* (parent task, u16 *record) -> item task (tick Actor_ReleaseHeldEntityAsProjectile -> resting) */
 #define GI_RVA_KillDropSite              0xA93E2   /* E8 ItemDrop_SpawnInWorld in Actor_OnDefeatedCleanup: the kill's drop-table roll (stats +288) */
+#define GI_RVA_BossCrystalDropSite       0xA94EA   /* boss crystal ItemDrop_SpawnInWorld in Actor_OnDefeatedCleanup */
+#define GI_RVA_BossOrbDropSite           0xA95DA   /* boss orb ItemDrop_SpawnInWorld in Actor_OnDefeatedCleanup */
+#define GI_RVA_Actor_OnDefeatedCleanup   0xA8E00   /* (actor): drops kill loot, crystals/orbs, defeat event */
 #define GI_RVA_FloorItemSite             0x17AD76  /* E8 Item_SpawnVisualTask in ProcDungeon_ScatterRandomFloorItems (maze cells) */
 
 static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; } s_sig[] = {
@@ -82,6 +85,7 @@ static const struct { uint32_t rva; uint8_t n; uint8_t b[16]; const char *name; 
     { GI_RVA_Player_TickIdle,          10, {0x48,0x89,0x5C,0x24,0x18,0x57,0x48,0x83,0xEC,0x20}, "Player_TickIdle" },
     { GI_RVA_Player_TickMovementStep,  10, {0x48,0x89,0x5C,0x24,0x10,0x48,0x89,0x6C,0x24,0x18}, "Player_TickMovementStep" },
     { GI_RVA_Player_TickHoldingItem,   10, {0x40,0x53,0x48,0x83,0xEC,0x20,0x8B,0x91,0x58,0x01}, "Player_TickHoldingItem" },
+    { GI_RVA_Actor_OnDefeatedCleanup,   10, {0x40,0x55,0x53,0x48,0x8D,0x6C,0x24,0xD8,0x48,0x81}, "Actor_OnDefeatedCleanup" },
 };
 
 /* ItemDrop_SpawnInWorld call sites whose item lands because of this PC's player (E8, checked) */
@@ -129,7 +133,7 @@ static const struct { uint32_t site; const char *what; } s_dropSite[] = {
 #define CLAIM_TIMEOUT   300        /* host: a grant nobody finished is freed */
 #define GRANT_WAIT      30         /* guest: try the granted pickup this long */
 #define REPLY_WAIT      300        /* guest: give up on an unanswered claim */
-#define WATCH_TTL       900        /* a dropped item that never rests is forgotten */
+#define WATCH_TTL       900        /* a noncanonical item that never rests is forgotten */
 #define PENDING_TTL     600
 #define PICK_RANGE      (48 << 12)
 #define ECHO_DX         (32 << 12)
@@ -138,6 +142,7 @@ static const struct { uint32_t site; const char *what; } s_dropSite[] = {
 #define REMOVED_RING    512        /* host: ids taken or gone (a late re-announce of one is answered with a despawn) */
 
 typedef void *(__fastcall *DropFn)(void *record, int x, int y, char exact);
+typedef void  (__fastcall *CleanupFn)(void *actor);
 typedef void *(__fastcall *VisualFn)(void *parent, void *record);
 typedef void  (__fastcall *PickFn)(void *player, void *target);
 typedef void  (__fastcall *ActorFn)(void *actor);
@@ -147,11 +152,13 @@ typedef void  (__fastcall *DestroyFn)(void *actor, void *arg);
 
 /* room/place: where the item lies (the sharer's place when shared, the message's for a copy) */
 typedef struct { uint64_t id; uint8_t *actor; uint8_t used, origin, echo, gone, goneCounts; uint16_t room; uint32_t place, goneAt, seenAt; } Copy;
-typedef struct { uint8_t *actor; uint8_t used, rest; uint32_t since; } Watch;
+typedef struct { uint8_t *actor; uint8_t used, rest, canonical; uint32_t since; } Watch;
 typedef struct { uint64_t id; uint16_t room; uint32_t place; int32_t x, y; uint8_t rec[28]; int claimBy; uint32_t claimAt; uint8_t used; } Entry;
 typedef struct { MsgGround m; uint32_t at; uint8_t used, echo; } Pending;
 
 static int      s_ok;                 /* installed */
+static CleanupFn s_cleanupOrig;
+static int s_cleanupMode;             /* monsters.c: 0 local, 1 canonical boss roll, 2 suppress mirror copy */
 static int      s_active;             /* sharing this frame */
 static int      s_paused;             /* guest: unsynced for a moment; tracked items cannot be picked up */
 static uint32_t s_pauseTicks;
@@ -305,7 +312,13 @@ static void watch_add(uint8_t *a)
     int i;
     if (!a || watch_of(a) || copy_by_actor(a) || !hook_destroy(a)) return;
     for (i = 0; i < MAX_WATCH; i++)
-        if (!s_watch[i].used) { s_watch[i].actor = a; s_watch[i].used = 1; s_watch[i].rest = 0; s_watch[i].since = tick(); return; }
+        if (!s_watch[i].used) { s_watch[i].actor = a; s_watch[i].used = 1; s_watch[i].rest = 0; s_watch[i].canonical = 0; s_watch[i].since = tick(); return; }
+}
+static void watch_add_canonical(uint8_t *a)
+{
+    Watch *w;
+    watch_add(a);
+    if ((w = a ? watch_of(a) : NULL)) w->canonical = 1;
 }
 static Entry *entry_find(uint64_t id)
 {
@@ -831,6 +844,18 @@ static void watch_task(uint8_t *task)
     }
 }
 
+/* A canonical kill drop must not be lost just because the ground-item heartbeat is a tick stale at
+ * the instant the game spawns it. Queue it while sharing is active or briefly paused; scan_watches
+ * will share it after the session tick resumes. */
+static void watch_task_canonical(uint8_t *task)
+{
+    uint8_t *a;
+    if (!task) return;
+    if (!live() && (!s_ok || !(s_active || s_paused))) return;
+    a = AT(uint8_t *, task, TASK_WORK_BUFFER);
+    if (a && (AT(uint32_t, a, A_STATUS) & SF_ITEM)) watch_add_canonical(a);
+}
+
 /* E8 at the drop sites: the original, then watch the item until it rests. */
 static void *__fastcall drop_hook(void *rec, int x, int y, char exact)
 {
@@ -839,15 +864,61 @@ static void *__fastcall drop_hook(void *rec, int x, int y, char exact)
     return task;
 }
 
-/* E8 at +0xA93E2 (Actor_OnDefeatedCleanup, the kill's drop-table roll): shared only with killer_loot,
- * where only the killer's PC rolls a shared monster's drops (monsters.c zeroes the drop table, stats
- * +288, on every other PC), so the one roll becomes one item for everyone. In the default rule every
- * PC on the map rolls its own drops for the same kill; those stay each PC's own. The boss crystal and
- * orb drops (+0xA94EA, +0xA95DA) are rolled on every PC under both rules and stay local. */
+/* Boss cleanup runs seconds after Boss_BeginDefeatSequence on every boss mirror. Keep its actor identity
+ * around each synchronous ItemDrop call so the map authority (or the killer with killer_loot) is the
+ * only PC that rolls a shared set. The other copies still call the game's drop routine to preserve RNG
+ * and discovery side effects, then immediately destroy the unshared visual. */
+static void __fastcall cleanup_hook(void *actor)
+{
+    int prevMode = s_cleanupMode;
+    s_cleanupMode = monsters_boss_drop_mode(actor);
+    s_cleanupOrig(actor);
+    monsters_boss_drop_done(actor);
+    s_cleanupMode = prevMode;
+}
+
+static int install_cleanup_hook(void)
+{
+    static const uint8_t signature[10] = { 0x40,0x55,0x53,0x48,0x8D,0x6C,0x24,0xD8,0x48,0x81 };
+    const size_t patchLen = 8; /* end on an instruction boundary; validate the full signature */
+    uint8_t *site = (uint8_t *)RF4(GI_RVA_Actor_OnDefeatedCleanup), *block, *thunk, *tramp, jmp[8];
+    int32_t rel;
+    if (memcmp(site, signature, sizeof signature)) return 0;
+    block = exec_alloc(48);
+    if (!block) return 0;
+    thunk = block; tramp = block + 16;
+    thunk[0] = 0xFF; thunk[1] = 0x25; *(uint32_t *)(thunk + 2) = 0; *(uint64_t *)(thunk + 6) = (uint64_t)(uintptr_t)cleanup_hook;
+    memcpy(tramp, signature, patchLen);
+    tramp[8] = 0xFF; tramp[9] = 0x25; *(uint32_t *)(tramp + 10) = 0;
+    *(uint64_t *)(tramp + 14) = (uint64_t)(uintptr_t)(site + patchLen);
+    FlushInstructionCache(GetCurrentProcess(), thunk, 16);
+    FlushInstructionCache(GetCurrentProcess(), tramp, 32);
+    s_cleanupOrig = (CleanupFn)(void *)tramp;
+    rel = (int32_t)(thunk - (site + 5));
+    jmp[0] = 0xE9; memcpy(jmp + 1, &rel, 4); memset(jmp + 5, 0x90, 3);
+    if (!patch_bytes(GI_RVA_Actor_OnDefeatedCleanup, signature, jmp, sizeof jmp, "Actor_OnDefeatedCleanup (shared boss drops)")) {
+        s_cleanupOrig = NULL;
+        return 0;
+    }
+    return 1;
+}
+
+/* E8 at +0xA93E2 is the regular kill drop-table roll. Ordinary monster loot follows the existing
+ * killer_loot option. Boss cleanup uses s_cleanupMode to share exactly one boss loot roll. */
 static void *__fastcall kill_drop_hook(void *rec, int x, int y, char exact)
 {
     uint8_t *task = (uint8_t *)((DropFn)RF4(GI_RVA_ItemDrop_SpawnInWorld))(rec, x, y, exact);
-    if (options_get(OPT_KILLER_LOOT)) watch_task(task);
+    if (s_cleanupMode == 2) kill_actor(task ? AT(uint8_t *, task, TASK_WORK_BUFFER) : NULL);
+    else if (s_cleanupMode == 1 || options_get(OPT_KILLER_LOOT)) watch_task_canonical(task);
+    return task;
+}
+
+/* +0xA94EA / +0xA95DA: boss crystals and orbs, which are generated by each local defeat sequence. */
+static void *__fastcall boss_drop_hook(void *rec, int x, int y, char exact)
+{
+    uint8_t *task = (uint8_t *)((DropFn)RF4(GI_RVA_ItemDrop_SpawnInWorld))(rec, x, y, exact);
+    if (s_cleanupMode == 2) kill_actor(task ? AT(uint8_t *, task, TASK_WORK_BUFFER) : NULL);
+    else if (s_cleanupMode == 1) watch_task_canonical(task);
     return task;
 }
 
@@ -1001,7 +1072,7 @@ static void scan_watches(void)
             if (++w->rest >= REST_TICKS && can_share()) { w->used = 0; share(a); }
         } else {
             w->rest = 0;
-            if (tick() - w->since > WATCH_TTL) w->used = 0;
+            if (!w->canonical && tick() - w->since > WATCH_TTL) w->used = 0;
         }
     }
 }
@@ -1341,7 +1412,7 @@ static void flight_tick(void)
 #define GI_RVA_PickUpHostObjectSite 0x21AFEC   /* E8 Player_PickUpOrCarry in Script_VMOp_PlayerPickupSceneObject1Tile (op 589) */
 #define GI_RVA_str_furniture        0x4E5528   /* "furniture": the furniture actor's task name */
 #define GI_RVA_FurnitureTick        0x191A60   /* the furniture actor's resting tick (writes its record) */
-#define GI_RVA_SceneActionTable     0x4DB790   /* g_sceneActionHandlerTable: 702 x handler(ctx, vm) */
+#define GI_RVA_SceneActionTable     0x4FB790   /* g_sceneActionHandlerTable: 702 x handler(ctx, vm) */
 #define GI_OP_BREAK_FURNITURE       590
 #define GI_RVA_Op_BreakFurniture    0x21B000   /* Script_VMOp_DropQuestBoxItems1022And1023AndDestroy: op 590 BreakFurniture (ctx +32 = the piece) */
 #define FURN_SLOTS      64
@@ -1987,6 +2058,12 @@ int grounditems_install(void)
         mp_log("ground items: search spot hook failed; a search spot item can be picked up on every PC");
     if (!hook_call(GI_RVA_KillDropSite, GI_RVA_ItemDrop_SpawnInWorld, (void *)kill_drop_hook))
         mp_log("ground items: kill drop site +%X not hooked; monster drops stay local", GI_RVA_KillDropSite);
+    if (install_cleanup_hook()) {
+        if (!hook_call(GI_RVA_BossCrystalDropSite, GI_RVA_ItemDrop_SpawnInWorld, (void *)boss_drop_hook))
+            mp_log("ground items: boss crystal drop site +%X not hooked; crystals stay local", GI_RVA_BossCrystalDropSite);
+        if (!hook_call(GI_RVA_BossOrbDropSite, GI_RVA_ItemDrop_SpawnInWorld, (void *)boss_drop_hook))
+            mp_log("ground items: boss orb drop site +%X not hooked; orbs stay local", GI_RVA_BossOrbDropSite);
+    } else mp_log("ground items: Actor_OnDefeatedCleanup hook failed; boss drops stay local");
     if (!hook_call(GI_RVA_FloorItemSite, GI_RVA_Item_SpawnVisualTask, (void *)floor_item_hook))
         mp_log("ground items: maze floor item site +%X not hooked; those items stay on the cell authority's PC", GI_RVA_FloorItemSite);
     s_fOk = !memcmp(RF4(GI_RVA_str_furniture), "furniture", 10);

@@ -216,6 +216,8 @@ static char s_costumeOutfit[32]; /* independent suffix, e.g. _SWIM; empty = the 
 static char s_outfitNames[25][32];
 static char s_outfitSuffixes[25][32];
 static int s_outfitFiles[25], s_outfitCount;
+static uint16_t s_outfitCacheModel;
+static int s_outfitCacheReady, s_outfitCacheValid;
 static uint16_t s_wantRes;       /* selected costume file, or its base model */
 static int  s_varFails, s_lastVar;
 /* the outfit detour (Actor_ApplyNpcOutfitVariant entry + its attach call) */
@@ -651,30 +653,37 @@ static void costume_variants(const Entry *e)
 {
     const wchar_t *base, *p;
     size_t n;
-    int k;
+    int k, ready = table_ok();
+    uint16_t model = e ? e->model : UINT16_MAX;
+    if (s_outfitCacheValid && s_outfitCacheModel == model && s_outfitCacheReady == ready) return;
     s_outfitCount = 1;
     strcpy_s(s_outfitNames[0], sizeof s_outfitNames[0], "Default");
     s_outfitSuffixes[0][0] = 0;
     s_outfitFiles[0] = e ? e->model : 0;
-    if (!e || !table_ok()) return;
-    base = path_of(e->model); n = wcsnlen(base, 127);
-    if (n < 7 || _wcsicmp(base + n - 6, L".bfres")) return;
-    for (k = 1; k <= 24 && s_outfitCount < 25; k++) {
-        p = path_of(e->model + k);
-        if (!_wcsnicmp(p, base, n - 6) && p[n - 6] == L'_' && path_ends(e->model + k, L".bfres")) {
-            size_t pn = wcsnlen(p, 127), suffixLen = pn - (n - 5) - 6;
-            char suffix[32];
-            wchar_t suffixWide[32];
-            if (!suffixLen || suffixLen > 31) continue;
-            s_outfitFiles[s_outfitCount] = e->model + k;
-            wmemcpy(suffixWide, p + n - 5, suffixLen);
-            suffixWide[suffixLen] = 0;
-            wcstombs_s(NULL, suffix, sizeof suffix, suffixWide, _TRUNCATE);
-            strcpy_s(s_outfitSuffixes[s_outfitCount], sizeof s_outfitSuffixes[s_outfitCount], suffix);
-            outfit_label(suffix, s_outfitNames[s_outfitCount], sizeof s_outfitNames[s_outfitCount]);
-            s_outfitCount++;
+    if (e && ready) {
+        base = path_of(e->model); n = wcsnlen(base, 127);
+        if (n >= 7 && !_wcsicmp(base + n - 6, L".bfres")) {
+            for (k = 1; k <= 24 && s_outfitCount < 25; k++) {
+                p = path_of(e->model + k);
+                if (!_wcsnicmp(p, base, n - 6) && p[n - 6] == L'_' && path_ends(e->model + k, L".bfres")) {
+                    size_t pn = wcsnlen(p, 127), suffixLen = pn - (n - 5) - 6;
+                    char suffix[32];
+                    wchar_t suffixWide[32];
+                    if (!suffixLen || suffixLen > 31) continue;
+                    s_outfitFiles[s_outfitCount] = e->model + k;
+                    wmemcpy(suffixWide, p + n - 5, suffixLen);
+                    suffixWide[suffixLen] = 0;
+                    wcstombs_s(NULL, suffix, sizeof suffix, suffixWide, _TRUNCATE);
+                    strcpy_s(s_outfitSuffixes[s_outfitCount], sizeof s_outfitSuffixes[s_outfitCount], suffix);
+                    outfit_label(suffix, s_outfitNames[s_outfitCount], sizeof s_outfitNames[s_outfitCount]);
+                    s_outfitCount++;
+                }
+            }
         }
     }
+    s_outfitCacheModel = model;
+    s_outfitCacheReady = ready;
+    s_outfitCacheValid = 1;
 }
 
 static uint16_t costume_file(const Entry *e)

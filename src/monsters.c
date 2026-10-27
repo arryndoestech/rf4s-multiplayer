@@ -617,6 +617,9 @@ static uint32_t  s_echoAdoptAt;       /* echo Ctrl+F8: adopt the parked monsters
 static int       s_echoKeys;
 
 static Trk       s_trk[MON_IDS];
+typedef struct { const void *actor; const void *task; uint32_t chr; uint8_t mode; } BossDropRule;
+static BossDropRule s_bossDropRules[MON_IDS + MAX_MIR];
+static int s_bossDropOverflowLogged;
 static Mir       s_mir[MAX_MIR];
 static struct { uint8_t gen, valid; } s_deadGen[MON_IDS];   /* mirror side: killed ids (late states ignored) */
 static int       s_streamFrom = -1;   /* player index whose states we mirror */
@@ -1822,16 +1825,78 @@ static void trk_tick(int id)
  * queued, the boss stays; HP may never be seen at 0) or a force-defeat chain (240 / 248: every other
  * kill-list entry gets HP 0 and Actor_OnDefeatedCleanup inside the call; those are marked so their
  * removal is reported as KILL). Returns what the original returns. */
+static int boss_drop_rule_matches(const BossDropRule *r, const void *actor)
+{
+    return r->actor == actor && r->task == AT(void *, actor, A_TASK) && r->chr == AT(uint32_t, actor, A_CHAR);
+}
+
+static void boss_drop_rule_set(const void *actor, int source)
+{
+    int i, freeSlot = -1;
+    if (!actor) return;
+    for (i = 0; i < (int)(sizeof s_bossDropRules / sizeof s_bossDropRules[0]); i++) {
+        if (s_bossDropRules[i].actor == actor) {
+            if (boss_drop_rule_matches(&s_bossDropRules[i], actor)) { s_bossDropRules[i].mode = source ? 1 : 2; return; }
+            memset(&s_bossDropRules[i], 0, sizeof s_bossDropRules[i]);
+        }
+        if (!s_bossDropRules[i].actor && freeSlot < 0) freeSlot = i;
+    }
+    if (freeSlot >= 0) {
+        s_bossDropRules[freeSlot].actor = actor;
+        s_bossDropRules[freeSlot].task = AT(void *, actor, A_TASK);
+        s_bossDropRules[freeSlot].chr = AT(uint32_t, actor, A_CHAR);
+        s_bossDropRules[freeSlot].mode = source ? 1 : 2;
+    }
+    else if (!s_bossDropOverflowLogged) {
+        s_bossDropOverflowLogged = 1;
+        mp_log("monsters: boss drop rule table full; leaving further drops local rather than suppressing them");
+    }
+}
+
+int monsters_boss_drop_mode(const void *actor)
+{
+    int i;
+    if (!actor) return 0;
+    for (i = 0; i < (int)(sizeof s_bossDropRules / sizeof s_bossDropRules[0]); i++)
+        if (s_bossDropRules[i].actor == actor) {
+            if (boss_drop_rule_matches(&s_bossDropRules[i], actor)) return s_bossDropRules[i].mode;
+            memset(&s_bossDropRules[i], 0, sizeof s_bossDropRules[i]);
+        }
+    return 0;
+}
+
+void monsters_boss_drop_done(const void *actor)
+{
+    int i;
+    for (i = 0; actor && i < (int)(sizeof s_bossDropRules / sizeof s_bossDropRules[0]); i++)
+        if (s_bossDropRules[i].actor == actor) { memset(&s_bossDropRules[i], 0, sizeof s_bossDropRules[i]); return; }
+}
+
 static int64_t __fastcall defeat_hook(uint8_t *a)
 {
     uint8_t *gm = gate_mng(), *before[10];
     int id = -1, i, k;
     int64_t r;
     if (s_ok && s_okBoss && s_role == ROLE_AUTH && a) id = trk_id_of(a);
+    else if (s_role != ROLE_AUTH && a && monsters_boss_drop_mode(a)) {
+        /* A bound event boss can become this guest's real actor after a story defeat. Its marker
+         * carries that ownership across promotion; refresh the source using this final defeat. */
+        k = killer_of(a);
+        boss_drop_rule_set(a, s_killerOnly && k != MON_NOBODY && k == me_player());
+    }
+    if (id >= MON_BOSS_ID0 && id < MON_IDS) {
+        Trk *t = &s_trk[id];
+        k = killer_of(a);
+        t->killer = (uint8_t)k; /* no final attacker means no credited killer; don't reuse an old one */
+        /* Choose from this defeat's attacker; with no credited killer, the authority supplies the set. */
+        boss_drop_rule_set(a, !s_killerOnly || k == MON_NOBODY || k == me_player());
+    }
     memset(before, 0, sizeof before);
     for (i = 0; id >= 0 && gm && i < 10; i++) before[i] = AT(uint8_t *, gm, GM_KILL + 8 * i);
     r = ((DefeatFn)RF4(MON_RVA_Boss_BeginDefeatSequence))(a);
     if (id < 0) return r;
+    if (is_boss_id(id) && tick_of(a) != RF4(MON_RVA_Monster_TickBossDefeatExplosion))
+        monsters_boss_drop_done(a); /* the story path keeps the actor alive; a later defeat picks again */
     /* chain: entries that the call force-defeated (still allocated: destroyed later this frame) */
     for (i = 0; i < 10; i++) {
         if (!before[i] || before[i] == a || (k = trk_id_of(before[i])) < 0 || s_trk[k].boss) continue;
@@ -1840,7 +1905,7 @@ static int64_t __fastcall defeat_hook(uint8_t *a)
     if (is_boss_id(id) && !s_trk[id].killSent) {
         Trk *t = &s_trk[id];
         int kk = killer_of(a);
-        if (kk != MON_NOBODY) t->killer = (uint8_t)kk;
+        t->killer = (uint8_t)kk;
         t->x = AT(int32_t, a, A_X);
         t->y = AT(int32_t, a, A_Y);
         t->hp = 0;
@@ -3077,6 +3142,7 @@ static void mir_kill_boss(Mir *m, int killer)
 {
     uint8_t *a = m->actor, *task = AT(uint8_t *, a, A_TASK), *v = AT(uint8_t *, a, A_BODY_VOL);
     int reward = !s_killerOnly || killer == me_player();
+    int bound = m->bound;
     m->released = 1;
     if (!task || actor_gone(a)) return;
     /* its own post-tick (render, physics) and anim-end callback back; destroy stays wrapped */
@@ -3084,6 +3150,7 @@ static void mir_kill_boss(Mir *m, int killer)
     AT(void *, a, A_CB_ANIM_END) = RF4(MON_RVA_Npc_FinalizeTeleportAndNotify);
     if (v && m->origSaved) { AT(uint8_t, v, HV_CHANNEL) = m->bodyCh; AT(uint8_t, v, HV_TESTMASK) = m->bodyMask; AT(void *, v, HV_CB_ATTACKER) = m->bodyCb; }
     if (!m->had40) AT(uint32_t, a, A_CONTROL) &= ~0x40u;
+    boss_drop_rule_set(a, s_killerOnly && killer == me_player());
     if (boss_defeat(a, reward) == 2) {
         /* v4: the story path (239 / 236 in room 347): the boss was healed and this PC's story event is
          * queued; the boss is not destroyed and that event drives it. Own event boss: it becomes this
@@ -3097,6 +3164,7 @@ static void mir_kill_boss(Mir *m, int killer)
             m->released = 0;
             mir_remove(m, "story defeat (no own event boss here)");
         }
+        if (!bound) monsters_boss_drop_done(a);
         return;
     }
     mp_log("monsters: boss mirror id %d (char %u%s) defeated by player %d: this PC's defeat sequence runs", m->id, m->chr,
@@ -3993,6 +4061,7 @@ static void boss_mirror_tick(void)
         for (j = 0; j < s_bossKilledN; j++)
             if (bf_same_line((uint16_t)AT(uint32_t, cand[i], A_CHAR), s_bossKilled[j]) && hp_of(cand[i]) > 0) {
                 mp_log("monsters: own boss char %u: the authority already defeated it here; defeat sequence", s_bossKilled[j]);
+                boss_drop_rule_set(cand[i], 0);
                 boss_defeat(cand[i], !s_killerOnly);
                 break;
             }
@@ -4082,6 +4151,9 @@ static void promote_restore(Mir *m, uint8_t *leader)
     uint8_t *a = m->actor, *task = AT(uint8_t *, a, A_TASK), *v = AT(uint8_t *, a, A_BODY_VOL), *stats = AT(uint8_t *, a, A_STATS);
     void *fin = RF4(MON_RVA_Npc_FinalizeTeleportAndNotify);
     int i;
+    /* A bound event boss may later be defeated after it is real again, outside mir_kill_boss. Keep a
+     * suppress-by-default marker; defeat_hook refreshes it from the final killer before cleanup. */
+    if (m->bound && m->boss) boss_drop_rule_set(a, 0);
     /* the state tick and anim-end callback of a freshly spawned monster (Actor_SpawnByCharId), the
      * actor's own post-tick and destroy */
     AT(void *, task, T_TICK) = fin;
@@ -5998,6 +6070,8 @@ void monsters_world_unloading(void)
     /* s_bwrap stays: the teardown still runs the wrapped bosses' destroys, which need their originals */
     memset(s_pup, 0, sizeof s_pup);
     memset(s_hurtOf, 0, sizeof s_hurtOf);
+    memset(s_bossDropRules, 0, sizeof s_bossDropRules);
+    s_bossDropOverflowLogged = 0;
     s_hold.on = 0;            /* v8: the victim goes with the world (nothing touched) */
     memset(s_gateRec, 0, sizeof s_gateRec);
     s_role = ROLE_OFF;
