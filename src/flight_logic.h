@@ -13,6 +13,7 @@
 #define FL_TTL        600    /* thrower: an item still flying after this many ticks is reported landed */
 #define FL_STALE      30     /* watcher: no position for this many ticks: the visual goes */
 #define FL_HOLD       90     /* watcher: a landed visual waits this long for the shared ground copy */
+#define FL_INTERP_DELAY 2    /* watcher: render this many ticks behind buffered position samples */
 #define FL_EXTRAP     4      /* watcher: ticks a missing position is extrapolated from the last two */
 #define FL_MATCH_Q12  (24 << 12)   /* a ground copy this close to a landed visual (same owner and id) replaces it */
 #define FL_ENDED_RING 32     /* watcher: (sender, flight id) pairs already ended (a late position is ignored) */
@@ -114,8 +115,10 @@ typedef struct {
     uint8_t  from;           /* thrower */
     uint16_t fid;
     uint16_t word;
+    int32_t  prev[4];        /* previous x, y, z, depth sample */
     int32_t  p[4];           /* newest x, y, z, depth */
     int32_t  v[4];           /* per-tick change between the last two positions (extrapolation) */
+    uint32_t prevAt;         /* local tick of previous sample */
     uint32_t at;             /* tick of the newest position */
     uint32_t landedAt;
     void    *actor;          /* the drawn item (the game layer's; never dereferenced here) */
@@ -168,7 +171,9 @@ static __inline int fl_on_pos(FlWatch *w, int from, const FlightRec *r, uint32_t
         e->state = FLV_FLYING;
         e->from = (uint8_t)from;
         e->fid = r->fid;
+        e->prev[0] = r->x; e->prev[1] = r->y; e->prev[2] = r->z; e->prev[3] = r->depth;
         e->p[0] = r->x; e->p[1] = r->y; e->p[2] = r->z; e->p[3] = r->depth;
+        e->prevAt = now;
         e->at = now;
         e->word = r->word;
         return i;
@@ -177,6 +182,8 @@ static __inline int fl_on_pos(FlWatch *w, int from, const FlightRec *r, uint32_t
     if (e->state != FLV_FLYING) return i;
     if (now != e->at) {
         uint32_t dt = now - e->at;
+        for (k = 0; k < 4; k++) e->prev[k] = e->p[k];
+        e->prevAt = e->at;
         e->v[0] = (r->x - e->p[0]) / (int32_t)dt; e->v[1] = (r->y - e->p[1]) / (int32_t)dt;
         e->v[2] = (r->z - e->p[2]) / (int32_t)dt; e->v[3] = (r->depth - e->p[3]) / (int32_t)dt;
     }
@@ -245,4 +252,30 @@ static __inline void fl_pos_at(const FlVis *e, uint32_t now, int32_t out[4])
     if (e->state != FLV_FLYING || dt > 0x7FFFFFFF) dt = 0;
     if (dt > FL_EXTRAP) dt = FL_EXTRAP;
     for (k = 0; k < 4; k++) out[k] = e->p[k] + e->v[k] * (int32_t)dt;
+}
+
+/* Render a remote visual FL_INTERP_DELAY ticks behind the newest received sample. Interpolate within
+ * the buffered pair; if the buffer runs dry, hold before the first sample or briefly extrapolate after
+ * the newest one. The older fl_pos_at helper remains available for prediction-only callers. */
+static __inline void fl_interp_pos_at(const FlVis *e, uint32_t now, int32_t out[4])
+{
+    uint32_t playAt = now - FL_INTERP_DELAY;
+    uint32_t span = e->at - e->prevAt;
+    int32_t before = (int32_t)(playAt - e->prevAt);
+    int k;
+    if (e->state != FLV_FLYING) {
+        for (k = 0; k < 4; k++) out[k] = e->p[k];
+    } else if (before < 0) {
+        for (k = 0; k < 4; k++) out[k] = e->prev[k];
+    } else if (span && (uint32_t)before <= span) {
+        for (k = 0; k < 4; k++) {
+            int64_t delta = (int64_t)e->p[k] - e->prev[k];
+            out[k] = e->prev[k] + (int32_t)(delta * (uint32_t)before / span);
+        }
+    } else {
+        uint32_t dt = playAt - e->at;
+        if ((int32_t)dt < 0) dt = 0;
+        if (dt > FL_EXTRAP) dt = FL_EXTRAP;
+        for (k = 0; k < 4; k++) out[k] = e->p[k] + e->v[k] * (int32_t)dt;
+    }
 }

@@ -1092,8 +1092,8 @@ static void scan_watches(void)
  * g_gameMainTask with the record word (the icon sprite, as the game draws a flying item), its task tick
  * a no-op (not Actor_ReleaseHeldEntityAsProjectile: no landing, no resting tick, no RNG), the anim-end
  * callback (+0x48) a no-op, the post-tick only the scene-node sync (no hit volumes: it touches
- * nobody, nobody can pick it up), the destroy wrapped. Its position is the newest received one (carried
- * on by the last step for up to FL_EXTRAP ticks when one is late). A landed one lies at the landing
+ * nobody, nobody can pick it up), the destroy wrapped. Its position is interpolated two ticks behind
+ * the newest received one, with brief extrapolation when the buffer runs dry. A landed one lies at the landing
  * spot until the shared ground copy of that thrower's item with that id spawns within FL_MATCH_Q12
  * (run_pending: then it goes at once, so the item is never there twice for longer than a tick) or
  * FL_HOLD ticks pass; a gone one goes at once. A scene, a fade or another place removes every
@@ -1302,7 +1302,7 @@ static void flight_draw_tick(void)
             if (!s_flLogged) { s_flLogged = 1; mp_log("ground items: drawing player %d's thrown item %u in flight", e->from + 1, e->word & 0x7FF); }
         }
         a = (uint8_t *)e->actor;
-        fl_pos_at(e, tick(), q);
+        fl_interp_pos_at(e, tick(), q);
         memcpy(a + A_PREV_POS, a + A_X, 12);
         AT(int32_t, a, A_X) = q[0];
         AT(int32_t, a, A_Y) = q[1];
