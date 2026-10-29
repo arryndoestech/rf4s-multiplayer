@@ -632,6 +632,7 @@ static uint8_t *spawn_body(const PuppetState *s)
     AT(int32_t, a, A_Y) = s->y;
     AT(int32_t, a, A_Z) = s->z;
     AT(uint16_t, a, A_FACING) = s->facing;
+    AT(uint16_t, a, A_FACING2) = s->facing;
     memcpy(a + A_PREV_POS, a + A_X, 12);
 
     memset(b, 0, sizeof *b);
@@ -1785,6 +1786,10 @@ void puppet_tick(void)
         AT(int32_t, a, A_TILE_X) = c.tile_x;
         AT(int32_t, a, A_TILE_Y) = c.tile_y;
         AT(uint16_t, a, A_FACING) = c.facing;
+        /* +0x9E follows the facing on a player: a held spell reads it every frame from its caster (Water Laser,
+         * effect kind 8: EffectTask_InitArchive2127_Tick +0x1035D0 aims the beam at +0x9E + its offset). Left
+         * at the spawn's 0 here, the other players saw the beam point down whatever way the caster faced. */
+        AT(uint16_t, a, A_FACING2) = c.facing;
         AT(uint16_t, a, A_MODEL_YAW) = c.model_yaw;
         apply_anim(p, &s_body[p->body], a, &c, animTime);
         p->carrier = c.carrier;

@@ -2213,6 +2213,39 @@ Several guests may join it at once; like `accept_guest` it drops an older link o
 
 61. **Encryption and host authentication** (§4 Encryption; netcrypt 2026-10-23, offline-tested, not verified in game). Host + one guest on another PC, both from the same zip (an older zip on either side cannot join: (h) below). (a) **Join code:** the host's F9 panel (Connection tab) shows "This host's identity: XXXX-XXXX-XXXX-XXXX" and a join code of 36 characters (six groups); the guest joins with it: its log has "the host's identity ... matches the join code" and "connected as peer N (..., encrypted)", its F9 panel "The host's identity: ... (checked by the join code)"; play a few minutes (chat, a map change, a reliable download such as the save folder): all as before. (b) **Direct join, first time:** delete the guest's `rf4mp\known_hosts`; join by address: the log has "is new to this PC" and "remembered the host's identity for <address>"; `known_hosts` has one line. (c) **Direct join again:** restart the guest: "is the one known for it", no box. (d) **Changed host key:** on the host, rename `rf4mp\host_key.bin` and restart it (its F9 panel shows a new identity, the log "made this host's identity key"); the guest joins by address: a "security warning" box with both identities; No: the guest plays solo, no automatic tries; restart the guest and answer Yes: it joins and does not ask again. The same from the title (Shift+F10 after the host restarts): the box appears at the title. Put the old `host_key.bin` back afterwards (or accept the new key once more). (e) **Password:** `password=` on the host; a guest without one: "the host has a session password: enter it in the launcher"; with a wrong one: "wrong session password" (the host's log counts it); 5 wrong tries within a minute: "too many wrong passwords - wait a minute"; the right one: joins (the host's prompt as before). With `known_hosts` deleted, a guest with a password joining a host without one: "the host has no session password, but you set one". (f) **Relay:** both with `relay=` and the host behind a router that does not forward: joined by code through the relay as before (the relay prints no error). (g) **Short drop / reconnect:** pull the guest's network for 10 s: "connection lost - reconnecting", then "Reconnected" and the world catches up; turn Wi-Fi off and on so the guest gets a new port: the host's log has "now sends from ... the link moves there"; restart the host's game while the guest stays: the guest leaves at once (the log: "signed goodbye") instead of after 90 s; F9 Reconnect and a join from the title work. (h) **Old builds:** an older guest joining the new host gets "different mod version: yours is older - update the mod"; a new guest joining an older host gets "different mod version: the host's is older - it must update" within about a second. (i) **CrossOver (macOS):** host and join by code with one side under CrossOver: the log has no "WARNING: no system random source" line, the connect works, and the host key survives a restart (`rf4mp\host_key.bin`).
 
+### 18.1 Playtest fixes of 2026-10-30 (playtest 2026-10-29; checked in the IDB, built, not verified in game)
+
+- **Boss spawn guard read the wrong argument.** `Script_VMOp_SpawnEventActor` (RF4S.exe+0x213660, ops 153..155) takes the
+  character id from argument 0 (VM stack `n-3`); `n-5` is the event-actor key (100 in every boss room). `events.c`
+  read `n-5`, so the guard compared keys: it never stopped a boss and it ate the Dragon Room's key-200 actor, freezing
+  Venti's scene on both PCs. It also kept `s_skip.noBossSpawn` after the skipped intro ended. Now `vm_arg(vm, 0)`, and
+  only the skipped intro or a scene whose code is a boss setup (`SC_BOSS`) is guarded.
+- **Boss intro = `SC_BOSS`, not "spawns any event actor".** `SC_BOSS`: a constant SpawnEventActor character 200..253, or
+  op 443 `SetFlagBit(99, non-zero)`. A scan of every rf3.mc scene found every boss-room entry scene has one of the two;
+  the clinic's warp arrival (map bank 132, pc 0x02BE: four Search actors, char 269) has neither and was skipped as a
+  boss intro after every faint.
+- **Flag 99 (bit 4195) belongs to the room that raised it.** Only a boss room's MapLeaveScene (type 7) and
+  MonsterDefeatedScene clear it; `Map_OnEnter_QueueMapEvents` (+0x1EE7C0) clears 334/1041/1044/1676, not 99. The skipped
+  intro forced it on and the restore wrote it back, so the clinic left it set, the save kept it and MAP_DUNG_B11's barrier
+  stood after a reload. `skip_begin` no longer forces it, `skip_barrier_restore` keeps a seal the scene raised, and
+  `tick_barrier99` clears it when the world loads with it set or when the player is on another room than the one that
+  raised it.
+- **Late-join walk.** B02's entry walks the player in with op 125 actor 0 (`ScriptAction_MoveActorToRelativeOffset_InterruptAi`
+  +0x1FBFA0: target 0 = `g_playerActor` + offset), not op 142. The skipped intro now runs it and opens the seal for it.
+- **Spawn request lost on a room change** (monsters missing anywhere). `Scene_FinalizeMajorTransition` (+0x140FA8) sets
+  `gate_mng +98` = the map id; `gate_tick` could stash it before `monsters_tick` saw the room change, which then cleared it.
+  The new room's own request is kept, and `gate_tick` only passes a request through for a settled authority of this room.
+- **Water Laser is effect kind 8** (+0xF1E50 -> dispatch 0x13, `EffectTask_InitArchive2127` +0x103440). Its tick (+0x1035D0)
+  aims the beam at the caster's +0x9E every frame; `puppet.c` now keeps a puppet's +0x9E = its streamed facing.
+- **Guest character only from the field** (`self_calm`: no fade, arrival or scene). Mid-scene, `upload_self` sends the last
+  field capture, so Shift+F10 from a stuck cutscene no longer hands the host a mid-scene character. The host's save says
+  so in a toast when a guest is in an event (`events_busy_mask`).
+- **Villager placements from the host** (`NK_PLACES`, §10b): every second the host sends each villager's record room
+  (+188), x/y (+192/+196), facing (+200), move command (+72..+91), move delay (+212) and moving bit (+20 0x08); a guest
+  copies them into villagers with no actor on its map that are in no party, scene or talk.
+  `NpcSchedule_TickActorSpawnAndPlace` (+0x22BDF0) recomputes +20 0x20 from +188 every tick and spawns at +192/+196 when
+  +188 becomes the current room.
+
 ## 19. Dedicated server (assessed 2026-10-21; not built)
 
 Goal: a server on a VPS, running 24/7, with time stopped while nobody is connected. State sync makes this easier than lockstep did: the host already owns the world, and guests already join late with a full snapshot.

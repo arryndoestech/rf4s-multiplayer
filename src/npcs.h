@@ -44,7 +44,8 @@ enum { NK_STATES = 1,          /* authority -> place, unreliable */
        NK_OWNERS,              /* host -> every guest, reliable: who has which villager */
        NK_ROOMS,               /* guest -> host, host -> every guest (its own and each guest's), reliable: villager rooms */
        NK_CLAIM,               /* guest -> host, reliable: the villagers my scenes hold (NpcClaim) */
-       NK_CLAIMS };            /* host -> every guest, reliable: one owner per claimed villager (NpcClaims) */
+       NK_CLAIMS,              /* host -> every guest, reliable: one owner per claimed villager (NpcClaims) */
+       NK_PLACES };            /* host -> every guest, unreliable, every second: the host's villager placements (NpcPlace) */
 
 /* NpcState.flags */
 #define NSF_HIDDEN     0x01    /* node hidden / control 0x4 (a script hid it) */
@@ -166,8 +167,25 @@ typedef struct {
     uint16_t vroom[NPC_CHARS];  /* villager c's room on its owner's PC */
     uint16_t proom[4];          /* each player's room as of its last claim (0xFFFF unknown) */
 } NpcClaims;             /* 160 bytes */
+/* NK_PLACES = hdr + count x NpcPlace (hdr.count, at most NPC_MAX_PLACES): where the host's schedule has each
+ * villager, from its record. Every PLACES_EVERY ticks in two messages (1..24, 25..47). A guest copies them into
+ * the records of its villagers that have no actor on its map and are nobody's (party, scene, held talk): the
+ * schedule then runs on from the host's spot, and NpcSchedule_TickActorSpawnAndPlace (+0x22BDF0) spawns the
+ * villager at +192/+196 once +188 is the guest's room. Each PC's schedule otherwise ran on its own record, and
+ * a villager could be on two maps (or none) depending on who looked (2026-10-29). */
+typedef struct {
+    uint8_t  char_id;
+    uint8_t  moving;     /* record +20 bit 0x08 */
+    uint16_t room;       /* record +188 */
+    int32_t  x, y;       /* record +192 / +196, Q12 */
+    uint16_t facing;     /* record +200 */
+    uint16_t delay;      /* record +212 */
+    uint8_t  move[20];   /* record +72..+91: the move command (Npc_StartMoveTowards +0x225A90) */
+} NpcPlace;              /* 36 bytes */
+#define NPC_MAX_PLACES 24
 #pragma pack(pop)
 
+typedef char npc_place_size_check[(sizeof(NpcPlace) == 36) ? 1 : -1];
 typedef char npc_hdr_size_check[(sizeof(NpcMsgHdr) == 12) ? 1 : -1];
 typedef char npc_head_size_check[(sizeof(NpcStatesHead) == 16) ? 1 : -1];
 typedef char npc_state_size_check[(sizeof(NpcState) == 40) ? 1 : -1];

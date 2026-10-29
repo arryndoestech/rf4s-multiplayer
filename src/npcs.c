@@ -2845,6 +2845,73 @@ int npcs_install(uint8_t msg_type)
     return 1;
 }
 
+/* ---------------------------------------------------------------- the host's placements (NK_PLACES) */
+#define PLACES_EVERY   60         /* ticks between the host's sends (1 s) */
+#define R_MOVE         72         /* +72..+91 the move command */
+#define R_FACING       200        /* u16: the spawn facing */
+static uint32_t s_placesN, s_placesRoomN, s_placesLogAt;
+
+static void places_tick(int session)
+{
+    uint8_t buf[sizeof(NpcMsgHdr) + NPC_MAX_PLACES * sizeof(NpcPlace)];
+    int c, n = 0;
+    if (!session || me() != 0 || !field_ok() || s_tick % PLACES_EVERY != 0) return;
+    for (c = 1; c < NPC_CHARS; c++) {
+        uint8_t *r = record(c);
+        NpcPlace *p = (NpcPlace *)(buf + sizeof(NpcMsgHdr)) + n;
+        if (r) {
+            p->char_id = (uint8_t)c;
+            p->moving = (AT(uint16_t, r, R_FLAGS20) & 8) != 0;
+            p->room = AT(uint16_t, r, R_ROOM);
+            p->x = AT(int32_t, r, R_X);
+            p->y = AT(int32_t, r, R_Y);
+            p->facing = AT(uint16_t, r, R_FACING);
+            p->delay = AT(uint16_t, r, R_MOVE_DELAY);
+            memcpy(p->move, r + R_MOVE, sizeof p->move);
+            n++;
+        }
+        if (n && (n == NPC_MAX_PLACES || c == NPC_CHARS - 1)) {
+            fill_hdr((NpcMsgHdr *)buf, NK_PLACES, NPC_NOBODY, (uint8_t)n);
+            mp_npc_send_all(buf, (int)(sizeof(NpcMsgHdr) + n * sizeof(NpcPlace)));
+            n = 0;
+        }
+    }
+}
+
+static void on_places(int from, const uint8_t *msg, int len)
+{
+    const NpcMsgHdr *h = (const NpcMsgHdr *)msg;
+    const NpcPlace *p = (const NpcPlace *)(msg + sizeof *h);
+    uint16_t room = room_id();
+    int i, hostHere = h->room == room && h->place == monsters_place_key();
+    if (from != 0 || me() == 0 || !field_ok() || len < (int)(sizeof *h + h->count * sizeof *p) || h->count > NPC_MAX_PLACES) return;
+    for (i = 0; i < h->count; i++, p++) {
+        int c = p->char_id;
+        uint8_t *r = record(c);
+        if (!r || AT(void *, r, R_ACTOR)) continue;                          /* on this map: the stream or this PC drives it */
+        if (hostHere && p->room == room) continue;                           /* the host shows it here: its stream spawns it */
+        if (s_chr[c].forced || s_chr[c].heldBy >= 0 || s_cl[c].claimed) continue;
+        if (s_ownersValid && s_owner[c] != NPC_NOBODY) continue;             /* in someone's party */
+        if (s_cValid && s_cOwner[c] != NPC_NOBODY) continue;                 /* in someone's scene */
+        if ((AT(uint32_t, r, R_FLAGS48) & (4 | R_STORY_LOCK)) || (AT(uint16_t, r, R_FLAGS20) & 4)) continue;
+        if (AT(uint16_t, r, R_ROOM) != p->room) s_placesRoomN++;
+        AT(uint16_t, r, R_ROOM) = p->room;
+        AT(int32_t, r, R_X) = p->x;
+        AT(int32_t, r, R_Y) = p->y;
+        AT(uint16_t, r, R_FACING) = p->facing;
+        AT(uint16_t, r, R_MOVE_DELAY) = p->delay;
+        memcpy(r + R_MOVE, p->move, sizeof p->move);
+        AT(uint16_t, r, R_FLAGS20) = (uint16_t)((AT(uint16_t, r, R_FLAGS20) & ~8) | (p->moving ? 8 : 0));
+        s_placesN++;
+    }
+    if (s_placesRoomN && s_tick - s_placesLogAt >= 1800) {
+        mp_log("npcs: %u villager placement(s) taken from the host in the last 30 s, %u of them on another map than here",
+               s_placesN, s_placesRoomN);
+        s_placesN = s_placesRoomN = 0;
+        s_placesLogAt = s_tick;
+    }
+}
+
 void npcs_tick(void)
 {
     int role, streamFrom = -1, fok, session;
@@ -2874,6 +2941,7 @@ void npcs_tick(void)
     session = mp_others_present();
     party_tick(session);
     rooms_tick(session);
+    places_tick(session);
     cast_net_tick(session);
     cast_second_toast();
     gate_tick(session);
@@ -2927,6 +2995,7 @@ void npcs_on_message(int from_player, const uint8_t *msg, int len)
     case NK_ROOMS:  on_rooms(from_player, msg, len); return;
     case NK_CLAIM:  on_claim(from_player, msg, len); return;
     case NK_CLAIMS: on_claims(from_player, msg, len); return;
+    case NK_PLACES: on_places(from_player, msg, len); return;
     default: break;
     }
     if (h->room != room_id() || h->place != monsters_place_key()) return;   /* another place */

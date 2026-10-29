@@ -1214,6 +1214,17 @@ static uint64_t __fastcall continue_just_init_hook(uint64_t region)
 }
 
 static int s_guestSynced;              /* (defined below with the shared world) */
+int mp_local_scene(int talkToo);
+static GuestPayload s_lastSelf;
+static int s_haveLastSelf;
+/* The guest's character is taken only in the field: no fade, no arrival, no scene (talks included). A
+ * scene can hold the player in a state the field never has, and a guest stuck in one and leaving
+ * (Shift+F10 sends the character up to that moment) gave the host that state to keep; its next save put
+ * it in the sidecar and the rejoin came back without the equipped Broadsword and shield (2026-10-29). */
+static int self_calm(void)
+{
+    return !(RF4V(uint32_t, RVA_g_globalGameStateFlags) & (GSF_FADE | GSF_ARRIVING)) && !mp_local_scene(1);
+}
 static void upload_self(int force)
 {
     static uint64_t lastHash;
@@ -1222,7 +1233,10 @@ static void upload_self(int force)
     /* only while synced: a guest playing another slot file (the host refused the sync, its character
      * applied by the 300-frame fallback) would otherwise hand the host a character of another world,
      * which the host saves into its slot's sidecar and gives back at the next join */
-    if (cfg.mode != MODE_GUEST || !s_peer[0].connected || !s_guestSynced || !s_selfApplied || !capture_self(&m.p)) return;
+    if (cfg.mode != MODE_GUEST || !s_peer[0].connected || !s_guestSynced || !s_selfApplied) return;
+    if (self_calm()) { if (!capture_self(&m.p)) return; }
+    else if (s_haveLastSelf) m.p = s_lastSelf;   /* mid-scene: the last field frame (cache_self) */
+    else return;
     h = fnv(0xCBF29CE484222325ull, &m.p, sizeof m.p);
     if (h == lastHash && !force) return;
     lastHash = h;
@@ -1239,13 +1253,11 @@ static void upload_and_drain(void);
  * player can no longer be captured: what the guest did in its last seconds before the title (an
  * item dropped, a box deposit) stayed in the host's world while its bag came back from the older
  * copy, i.e. duplicated. */
-static GuestPayload s_lastSelf;
-static int s_haveLastSelf;
 static void cache_self(void)
 {
     static GuestPayload g;
     if (cfg.mode != MODE_GUEST || !s_guestSynced || !s_selfApplied) return;
-    if (RF4V(uint32_t, RVA_g_globalGameStateFlags) & (GSF_FADE | GSF_ARRIVING)) return;
+    if (!self_calm()) return;
     if (capture_self(&g)) { s_lastSelf = g; s_haveLastSelf = 1; }
 }
 static void upload_last_self(void)
@@ -1314,6 +1326,14 @@ static void __fastcall save_init_hook(void *task, uint64_t region)
     if (n < 0) return;
     if (cfg.mode == MODE_GUEST) return;   /* a guest that never joined: its own save, no sidecar */
     if (cfg.mode == MODE_HOST) savenag_saved();   /* netsave: the save reminder counts from today */
+    if (cfg.mode == MODE_HOST && (events_busy_mask() & ~1)) {
+        /* A guest's character only ever reaches the host from the field (self_calm), so this save holds
+         * it as it was before the event; the event's world changes are in as far as they have run. */
+        int p;
+        for (p = 1; p < 4; p++) if (events_busy_mask() & (1 << p)) break;
+        mp_log("saved while player %d is in an event: its character is saved as it was before the event", p + 1);
+        { char t[96]; snprintf(t, sizeof t, "Saved while Player %d is in an event: save again once it is over", p + 1); hud_toast(t); }
+    }
     s_curSlotFile = n;
     sidecar_path(path, sizeof path, n);
     for (i = 0; i < KNOWN_MAX; i++)

@@ -14,6 +14,8 @@
 /* monsters.c (v4): is another player's boss fight running on this PC's place? (1 / 2 yes, 3 the authority here already won it and stayed, 0 no, -1 unknown yet) */
 int monsters_boss_fight_state(void);
 int mp_player_index(void);   /* mp.c */
+int mp_world_ready(void);    /* mp.c */
+int mp_local_scene(int talkToo);
 /* relations.c (task hearts): the wedding, married-life and newlywed town events (banks 107..143) are the host's */
 int  relations_hosts_town_event(int bank);
 void relations_town_event_refused(int bank);
@@ -327,6 +329,11 @@ static int bank_has(const uint8_t *slot, int type, uint32_t pc, int32_t *maxKey)
                              this PC's bag (Script_Action_HandOrDropItem +0x1FF420), like the reward ops */
 #define SC_QDONE    0x200 /* op 525 CompleteQuest / 458 ShowQuestReward: a request's turn-in */
 #define SC_QACCEPT  0x400 /* op 530 CommitQuestAcceptance: a request's offer */
+#define SC_BOSS     0x800 /* a boss fight's setup: op 153/154/155 SpawnEventActor of a constant character 200..253
+                             (arg 0, Script_VMOp_SpawnEventActor +0x213660 reads it from stack[n-3]), or op 443
+                             SetFlagBit(99, non-zero), the arena barrier (zone-2 flag 99). Every boss room's entry
+                             scene has one of the two; the clinic's warp arrival (map bank 132, Search actors 269
+                             only) has neither and was taken for a boss intro (2026-10-29) */
 #define SC_INCOMPLETE 0x1000 /* reachable bytecode could not be fully followed */
 #define SC_DONE     0x8000
 #define SCAN_MAX_STMTS 4096
@@ -340,6 +347,23 @@ static uint32_t s_auditSeen[256];
 /* An action argument (a u16 offset of an expression in the bank) that is the constant 0: the leaf forms of
  * Script_EvalExpressionOrVar (+0x23EA10: tag 3 / 4 typed constant, tag 5 u16, 0x12 "0") and the one-token
  * postfix streams (0x14 / 0x17 / 0x18 / 0x19 / 0x1A / 0x01 pushes, then END 0x00). actor(player) = tag3(0). */
+static int expr_const(const uint8_t *buf, uint32_t size, uint32_t off, int32_t *v)
+{
+    if (off >= size) return 0;
+    switch (buf[off]) {
+    case 0x03: case 0x04: if (off + 5 > size) return 0; *v = (int32_t)rd32(buf + off + 1); return 1;
+    case 0x05: if (off + 3 > size) return 0; *v = rd16(buf + off + 1); return 1;
+    case 0x12: *v = 0; return 1;
+    case 0x14: case 0x15: case 0x16: if (off + 2 > size || buf[off + 1]) return 0; *v = buf[off] == 0x14 ? 0 : buf[off] == 0x15 ? -1 : 1; return 1;
+    case 0x17: if (off + 3 > size || buf[off + 2]) return 0; *v = buf[off + 1]; return 1;
+    case 0x18: if (off + 3 > size || buf[off + 2]) return 0; *v = (int8_t)buf[off + 1]; return 1;
+    case 0x19: if (off + 4 > size || buf[off + 3]) return 0; *v = rd16(buf + off + 1); return 1;
+    case 0x1A: if (off + 4 > size || buf[off + 3]) return 0; *v = (int16_t)rd16(buf + off + 1); return 1;
+    case 0x01: if (off + 6 > size || buf[off + 5]) return 0; *v = (int32_t)rd32(buf + off + 1); return 1;
+    }
+    return 0;
+}
+
 static int expr_is_zero(const uint8_t *buf, uint32_t size, uint32_t off)
 {
     if (off >= size) return 0;
@@ -378,13 +402,23 @@ static int scan_scene(const uint8_t *buf, uint32_t size, uint32_t entry)
                 else if (op == 559) flags |= SC_FESTIVAL;
                 else if (op == 423 || op == 424 || op == 457 || op == 459 || op == 460 || op == 462 || op == 675)
                     flags |= SC_REWARD;
-                else if (op >= 153 && op <= 155) flags |= SC_SPAWN;
+                else if (op >= 153 && op <= 155) {
+                    int32_t chr;
+                    flags |= SC_SPAWN;
+                    if (rd16(buf + pc + 2) >= 1 && expr_const(buf, size, rd16(buf + pc + 4), &chr) && chr >= 200 && chr <= 253)
+                        flags |= SC_BOSS;
+                }
                 else if (op == 569) flags |= SC_FESRANK;
                 else if ((op == 208 || op == 209) && rd16(buf + pc + 2) >= 1 && pc + 6 <= size
                          && expr_is_zero(buf, size, rd16(buf + pc + 4)))
                     flags |= SC_HAND;
                 else if (op == 525 || op == 458) flags |= SC_QDONE;
                 else if (op == 530) flags |= SC_QACCEPT;
+                if (op == 443 && rd16(buf + pc + 2) >= 2) {
+                    int32_t id, val;
+                    if (expr_const(buf, size, rd16(buf + pc + 4), &id) && id == 99
+                        && (!expr_const(buf, size, rd16(buf + pc + 6), &val) || val)) flags |= SC_BOSS;
+                }
                 flags |= op == 443 ? SC_SETFLAG : SC_OTHEROP;
                 pc += 2 * (rd16(buf + pc + 2) + 2);
                 continue;
@@ -453,6 +487,7 @@ static void audit_scene(const uint8_t *slot, const EvClass *c)
     traits[0] = 0;
 #define TRAIT(bit, label) do { if (f & (bit)) { n += (size_t)snprintf(traits + n, sizeof traits - n, "%s%s", n ? "," : "", label); } } while (0)
     TRAIT(SC_SPAWN, "event-actor-spawn");
+    TRAIT(SC_BOSS, "boss-setup");
     TRAIT(SC_REWARD, "item-reward");
     TRAIT(SC_HAND, "item-hand-off");
     TRAIT(SC_SETFLAG, "flag-write");
@@ -949,26 +984,37 @@ static OpFn s_spawnOrig[3];
 static int  s_spawnSkipOk;
 static const uint32_t k_spawnRva[3] = { 0x213660, 0x2138D0, 0x213AE0 };
 
-/* SpawnEventActor ops used by boss entry scenes. The opcode's second argument is its character ID. */
-static uint32_t spawn_char_id(uint8_t *vm)
+/* An action op's argument i as Script_VMStep hands it to the handler: stack[n - 1] = argc, argument i at
+ * stack[n - 3 - 2 i] (the handlers' own reads, e.g. Script_VMOp_SpawnEventActor +0x213660). */
+static uint32_t vm_arg(uint8_t *vm, uint32_t i)
 {
-    uint32_t n, argc, chr;
+    uint32_t n, argc;
     uint32_t *stack;
     if (!vm) return UINT32_MAX;
     n = *(uint32_t *)(vm + VM_STACK_TOP);
     stack = *(uint32_t **)(vm + 0x28);
-    if (!stack || n < 11) return UINT32_MAX;
+    if (!stack || n < 1) return UINT32_MAX;
     argc = stack[n - 1];
-    if (argc < 2 || argc > (n - 1) / 2) return UINT32_MAX;
-    chr = stack[n - 5];
-    return chr;
+    if (argc <= i || n < 2 * argc + 1) return UINT32_MAX;
+    return stack[n - 3 - 2 * i];
 }
+
+/* SpawnEventActor(char, key, x, y, facing): the character id is argument 0 (argument 1 is the event
+ * actor key, 100 in every boss room; reading that one took the Dragon Room's key-200 actor for a boss) */
+static uint32_t spawn_char_id(uint8_t *vm) { return vm_arg(vm, 0); }
 
 static char spawn_op(int i, void *ctx, uint8_t *vm)
 {
     uint32_t chr = spawn_char_id(vm);
-    if (chr >= 200 && chr <= 253) {
-        int suppress = s_skip.noBossSpawn;
+    int skipped = s_skip.on && vm == s_skip.vm;
+    /* A boss room's own setup scene: the skipped intro, or the scene that started here when its reachable
+     * code is a boss setup (SC_BOSS). Any other scene (story, the clinic, Venti's room) spawns as usual: its
+     * next ops wait on the actor it spawns, so suppressing it there froze the scene (2026-10-29). */
+    int bossScene = skipped || (vm == s_started.vm && s_started.slot && s_started.slot[SLOT_LOADED]
+                    && (scene_flags(s_started.slot, EV_SCENE_ID(s_started.kind, s_started.bank, s_started.pc),
+                                    (uint32_t)s_started.pc) & SC_BOSS));
+    if (chr >= 200 && chr <= 253 && bossScene) {
+        int suppress = skipped && s_skip.noBossSpawn;
         int state = suppress ? 1 : monsters_boss_fight_state();
         /* The guarded op can run outside the original entry VM too (including a second local event chosen
          * from different story flags). Once this PC is mirroring, has adopted, or has already cleared the
@@ -976,7 +1022,7 @@ static char spawn_op(int i, void *ctx, uint8_t *vm)
         if (state == 1 || state == 3 || state == 4) suppress = 1;
         if (suppress) {
             mp_log("events: suppressed duplicate boss spawn (op %d, character %u, fight state %d%s)",
-                   153 + i, chr, state, vm == s_skip.vm ? "" : ", other VM");
+                   153 + i, chr, state, skipped ? "" : ", other VM");
             return 0;
         }
     }
@@ -1000,9 +1046,14 @@ static void def_drop(uint32_t id)
 static char skip_op(int i, void *ctx, uint8_t *vm)
 {
     char r;
+    int playerWalk;
     if (!s_skip.on || vm != s_skip.vm) return s_skipOrig[i](ctx, vm);
-    if (!k_skipOps[i].wait) return 0;                    /* done at once */
-    if (k_skipOps[i].op == 142 && s_skip.openBarrier) skip_barrier_open(); /* pass the arena seal during the scripted join */
+    /* op 125 with actor 0 moves the player (ScriptAction_MoveActorToRelativeOffset_InterruptAi +0x1FBFA0:
+     * target 0 = g_playerActor + offset): B02's entry walks the player 144 units into the arena with it, not
+     * op 142. Done at once, the late joiner stayed outside and the barrier rose in front of it (2026-10-29). */
+    playerWalk = k_skipOps[i].op == 142 || (k_skipOps[i].op == 125 && vm_arg(vm, 0) == 0);
+    if (!k_skipOps[i].wait && !playerWalk) return 0;     /* done at once */
+    if (playerWalk && s_skip.openBarrier) skip_barrier_open(); /* pass the arena seal during the scripted join */
     r = s_skipOrig[i](ctx, vm);
     if (k_skipOps[i].op == 502) {
         if (!r) s_skip.companionWaitAt = 0;
@@ -1057,10 +1108,11 @@ static void skip_begin(uint8_t *vm, const EvClass *c, int state)
     s_skip.noBossSpawn = state == 1 || state == 4;
     s_skip.openBarrier = state != 2;
     s_skip.pc = *(uint32_t *)(vm + VM_PC); s_skip.pcAt = now(); s_skip.kicks = 0; s_skip.companionWaitAt = 0;
-    if (s_skip.openBarrier) {
-        write_flag(4195, 1, 1); /* preserve the active fight's room seal */
-        skip_barrier_open();    /* let a late joiner cross immediately, before the walk op runs */
-    }
+    /* Let a late joiner cross at once, before the walk op runs. The scene's own SetFlagBit(99, 1) still runs
+     * (op 443 is not skipped) and raises this player's seal behind it. Forcing flag 99 on here left it set for
+     * good when the "intro" was not a boss room (the clinic) or ended before the seal op: the flag is saved,
+     * and only a boss room's leave / defeat scene clears it (MAP_DUNG_B11 sealed after a reload, 2026-10-29). */
+    if (s_skip.openBarrier) skip_barrier_open();
     def_drop(c->id);   /* it runs now */
     if (state == 4)
         mp_log("events: %s: this PC adopted the active boss; its room setup runs without another boss spawn", key_name(c->id, k, sizeof k));
@@ -1088,7 +1140,7 @@ static int boss_intro(uint8_t *vm, const EvClass *c)
     const uint8_t *slot = *(uint8_t *const *)(vm + VM_BANK);
     /* map enter / warp arrival scenes, and walk-in boxes that start a fight (a boss room whose fight
      * begins at a box: refused, the late player stood frozen until the boss died, 2026-10-20) */
-    return (c->policy == POL_DEFER || c->box) && slot && (scene_flags(slot, c->id, (uint32_t)c->pc) & SC_SPAWN);
+    return (c->policy == POL_DEFER || c->box) && slot && (scene_flags(slot, c->id, (uint32_t)c->pc) & SC_BOSS);
 }
 
 /* ------------------------------------------------------------------ festival contests together
@@ -1425,7 +1477,7 @@ static void skip_barrier_open(void)
 static void skip_barrier_restore(void)
 {
     if (!s_skipBarrierOpen) return;
-    write_flag(4195, 1, s_skipBarrierWasSet);
+    write_flag(4195, 1, s_skipBarrierWasSet | read_flag(4195, 1));   /* keep a seal the scene raised meanwhile */
     s_skipBarrierOpen = 0;
     mp_log("events: restored this player's boss barrier after the late-join walk");
 }
@@ -1705,7 +1757,7 @@ static void defer_scene(const EvClass *c)
 {
     int i, freeI = -1, oldI = -1;
     int bossIntro = (c->policy == POL_DEFER || c->box) && s_started.slot
-                 && (scene_flags(s_started.slot, c->id, (uint32_t)c->pc) & SC_SPAWN);
+                 && (scene_flags(s_started.slot, c->id, (uint32_t)c->pc) & SC_BOSS);
     char k[64];
     if (c->policy != POL_DEFER) return;
     for (i = 0; i < DEF_MAX; i++) {
@@ -2500,9 +2552,49 @@ int events_on_message(int peer, const uint8_t *msg, int len)
     return 0;
 }
 
+/* Zone-2 flag 99 (bit 4195) is "this player is sealed in the fight of the room it stands in": a boss room's
+ * entry scene sets it (SetFlagBit(99, 1)), only that room's MapLeaveScene (type 7: GetFlagBit(99) ->
+ * SetFlagBit(99, 0)) and MonsterDefeatedScene clear it; Map_OnEnter_QueueMapEvents (+0x1EE7C0) does not.
+ * Left set in any other room (a faint warp out of a fight, a leave scene another player held, a skipped
+ * intro), it is saved, and every flag-99 barrier (MOBJ 48, f13 = 99) of the next boss room stands at once:
+ * MAP_DUNG_B11 stayed sealed with no Chimera, also after a reload (2026-10-29). So: the flag belongs to the
+ * room where it was raised. Set in a loaded world (no game saves inside a fight) or still set on another
+ * room, it is cleared here. */
+static struct { int on, prev; uint16_t room, setRoom; } s_f99;
+static void tick_barrier99(void)
+{
+    uint16_t room;
+    int cur;
+    if (!mp_world_ready() || !RF4V(void *, RVA_g_gameFlagsBuffer)) { s_f99.on = 0; return; }
+    if (s_skipBarrierOpen) return;   /* the late-join walk holds it open; skip_barrier_restore puts it back */
+    room = RF4V(uint16_t, RVA_g_currentRoomId);
+    cur = read_flag(4195, 1);
+    if (!s_f99.on) {
+        if (mp_local_scene(1)) return;   /* wait for the field */
+        s_f99.on = 1; s_f99.room = room; s_f99.setRoom = 0xFFFF;
+        if (cur) {
+            write_flag(4195, 1, 0); cur = 0;
+            mp_log("events: cleared this player's boss barrier flag (zone-2 flag 99) left set in the loaded world (room %u)", room);
+        }
+        s_f99.prev = cur;
+        return;
+    }
+    if (cur && !s_f99.prev) s_f99.setRoom = room;
+    if (room != s_f99.room) {
+        if (cur && s_f99.setRoom != room) {
+            write_flag(4195, 1, 0); cur = 0;
+            mp_log("events: cleared this player's boss barrier flag (zone-2 flag 99): raised on room %d, now on room %u",
+                   s_f99.setRoom == 0xFFFF ? -1 : (int)s_f99.setRoom, room);
+        }
+        s_f99.room = room;
+    }
+    s_f99.prev = cur;
+}
+
 void events_tick(void)
 {
     if (!s_installed) return;
+    tick_barrier99();
     if (mp_is_host()) tick_test();
     if (s_selfReply.used && due(s_selfReply.at)) {
         s_selfReply.used = 0;
@@ -2584,6 +2676,7 @@ void events_reset(void)
 
 /* chat.c (uimove): this PC's player is held at op 559 in the festival lobby; chat stays open there */
 int events_lobby_waiting(void) { return s_fes.state == FS_WAIT; }
+int events_busy_mask(void) { return s_busyMask; }
 
 int events_busy_text(char *buf, int n)
 {

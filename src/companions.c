@@ -933,8 +933,9 @@ static void apply_sfx(Act *e, uint8_t *a, const CompState *s, uint32_t su)
  * reasons are in spellfx.h (sfx_kind_replayable) */
 static int fx_replayable(uint16_t k) { return sfx_kind_replayable(k); }
 
-/* Water Laser (effect kind 79) reads actor +0x9E to build its beam directions. Player puppets only
- * stream their primary facing, so the secondary field can retain the default downward angle there. */
+/* Effect kind 79 (Effect_Kind79_Sfx2295_Disp34x5 +0xF5060, a five-way fan) reads actor +0x9E once at the
+ * cast for its five directions. Water Laser is kind 8 (+0xF1E50): its beam task reads +0x9E every frame,
+ * which puppet.c keeps equal to the streamed facing on a player puppet. */
 static uint16_t fx_facing2(uint16_t kind, uint16_t face9c, uint16_t face9e)
 {
     return kind == 79 ? face9c : face9e;

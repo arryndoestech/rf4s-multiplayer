@@ -4880,7 +4880,9 @@ static void run_tames(void)
 static void __fastcall gate_tick(uint8_t *work)
 {
     int maze = maze_room(room_id());
-    if (s_ok && work && (!maze || s_okMaze) && !(s_role == ROLE_AUTH && s_settle >= SETTLE_TICKS)) {
+    /* s_role / s_settle are the room monsters_tick last saw: on a new room's first ticks they are still the
+     * old room's (a settled authority), and the request went to the game unwithheld before any role here */
+    if (s_ok && work && (!maze || s_okMaze) && !(s_role == ROLE_AUTH && s_settle >= SETTLE_TICKS && s_room == room_id())) {
         uint16_t sel = AT(uint16_t, work, GM_SELECTOR);
         if (sel) { s_stashSel = sel; AT(uint16_t, work, GM_SELECTOR) = 0; }
     }
@@ -6038,7 +6040,11 @@ void monsters_tick(void)
         memset(s_deadGen, 0, sizeof s_deadGen);
         memset(s_gateRec, 0, sizeof s_gateRec);
         s_streamFrom = -1;
-        s_stashSel = 0;
+        /* the new room's own request (Scene_FinalizeMajorTransition +0x140FA8 sets gate_mng +98 = the map id)
+         * may be stashed already: gate_tick of the new map can run before this tick sees the room change.
+         * Cleared with the old room's, the room had no gates on any PC until it was entered again (spawns
+         * missing here and there in every dungeon, 2026-10-29). */
+        if (room == s_room || s_stashSel != room) s_stashSel = 0;
         s_spawned = 0;
         s_settle = 0;
         s_echoAdoptAt = 0;
