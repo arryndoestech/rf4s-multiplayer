@@ -1034,6 +1034,33 @@ static char spawn_op(int i, void *ctx, uint8_t *vm)
     }
     return s_spawnOrig[i](ctx, vm);
 }
+/* Clock ops (mp.c "scene clock ops"): 465 SetCalendarPauseFlagFromBit0 (+0x20CD10: arg != 0 clears the run
+ * byte, calendar work +60), 467 SetTime (+0x20CB70), 469 SetOrAddCalendarDate (+0x20C970). Each runs as is,
+ * then mp.c gets the calendar before and after. */
+static const uint32_t *clock_work(void);
+void mp_scene_clock(int op, const uint32_t before[5], const uint32_t after[5], int pausedNow);   /* mp.c */
+static OpFn s_clockOrig[3];
+static const uint16_t k_clockOp[3]  = { 465, 467, 469 };
+static const uint32_t k_clockRva[3] = { 0x20CD10, 0x20CB70, 0x20C970 };
+static char clock_op(int i, void *ctx, uint8_t *vm)
+{
+    const uint32_t *w = clock_work();
+    uint32_t before[5] = { 0 }, after[5] = { 0 };
+    uint32_t arg = vm_arg(vm, 0);   /* op 465: bit 0 set = stop the clock (read before the op pops it) */
+    char r;
+    if (w) memcpy(before, w + 1, sizeof before);
+    r = s_clockOrig[i](ctx, vm);
+    w = clock_work();
+    if (w && others()) {
+        memcpy(after, w + 1, sizeof after);
+        mp_scene_clock(k_clockOp[i], before, after, k_clockOp[i] == 465 && arg != UINT32_MAX && (arg & 1));
+    }
+    return r;
+}
+#define CLOCK_W(i) static char __fastcall clock_w##i(void *c, uint8_t *v) { return clock_op(i, c, v); }
+CLOCK_W(0) CLOCK_W(1) CLOCK_W(2)
+static OpFn const k_clockW[] = { clock_w0, clock_w1, clock_w2 };
+
 #define SPAWN_W(i) static char __fastcall spawn_w##i(void *c, uint8_t *v) { return spawn_op(i, c, v); }
 SPAWN_W(0) SPAWN_W(1) SPAWN_W(2)
 static OpFn const k_spawnW[] = { spawn_w0, spawn_w1, spawn_w2 };
@@ -1100,6 +1127,14 @@ static void skip_install(void)
     }
     s_spawnSkipOk = spawnOk == 3;
     if (!s_spawnSkipOk) mp_log("events: boss spawn guard: %d/3 script op slots patched", spawnOk);
+    for (i = 0; i < 3; i++) {
+        uint64_t expect = (uint64_t)(uintptr_t)RF4(k_clockRva[i]);
+        uint64_t with = (uint64_t)(uintptr_t)k_clockW[i];
+        char what[48];
+        s_clockOrig[i] = (OpFn)(uintptr_t)expect;
+        snprintf(what, sizeof what, "script op %u (scene clock)", k_clockOp[i]);
+        patch_bytes(RVA_SceneActionTable + 8u * k_clockOp[i], (const uint8_t *)&expect, (const uint8_t *)&with, 8, what);
+    }
 }
 
 static void skip_begin(uint8_t *vm, const EvClass *c, int state)

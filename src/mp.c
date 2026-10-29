@@ -1378,6 +1378,11 @@ static int s_loneResync;
 /* host (daybugs): the guests' messages held through the night are being applied (host_morning) */
 static int s_applyingHeld;
 
+#define RVA_g_calendarTask 0xE96008   /* CalendarTask_t*: work +0xB0 (the clock region) */
+static uint32_t s_clockFenceUntil, s_clockFenceMin;
+/* a clock reading (minute, hour, day, season, year) as minutes since year 0 */
+static uint32_t clk_minutes(const uint32_t t[5]) { return ((((t[4] * 4u + t[3]) * 30u + t[2]) * 24u + t[1]) * 60u) + t[0]; }
+
 /* The clock region (calendar work +4..+23: minute, hour, day, season, year; the later time wins).
  * A full snapshot copies it as is: the world arrives with it. A delta never jumps the clock across an
  * hour, which would skip the per-hour callbacks (NPC schedules, flag clears, 6:00 day work, 8:00
@@ -1392,6 +1397,8 @@ static int clock_write_hook(void *ctx, int region, uint32_t off, void *dst, cons
     w = (uint32_t *)((uint8_t *)dst - off) - 1;   /* dst is the run's start inside the element; work +0 = seconds */
     memcpy(want, w + 1, sizeof want);
     memcpy((uint8_t *)want + off, src, len);
+    /* a scene just set the time back on every PC: a later clock sent before the others had it is ignored */
+    if (s_clockFenceUntil && (int32_t)(s_clockFenceUntil - s_tick) > 0 && clk_minutes(want) > s_clockFenceMin + 15) return 1;
     /* the same day: minutes copied, a later hour rolled by this PC's own clock, the seconds restarted
      * (clock_logic.h; clockpause 2026-10-23: the pure rule moved there for tests/clock_test.c, unchanged).
      * A PC in a menu or a scene follows the others' time this way while its own clock stands. */
@@ -1415,6 +1422,156 @@ static int clock_write_hook(void *ctx, int region, uint32_t off, void *dst, cons
         mp_log("clock: a guest's later day reached the host (%u-%u-%u %u:%02u)", want[4], want[3], want[2] + 1, want[1], want[0]);
         return 1;
     }
+}
+
+/* ------------------------------------------------------------------ scene clock ops, authoritative
+ *
+ * The clock region's later time wins, so a scene that set the time back (op 467 SetTime / 469
+ * SetOrAddCalendarDate to an earlier time) was undone within a game minute by the other PCs' clocks, and
+ * op 465 SetCalendarPauseFlag stopped only its own PC's clock, which the others' minutes moved on. Now the
+ * PC whose scene ran the op sends the result (events.c wraps the three slots): an earlier time is set on
+ * every PC the way the op sets it, and a scene stop holds every PC's clock until the stopping PC's runs
+ * again. A later time keeps the region's rule, which rolls every crossed hour with its callbacks. */
+#define RVA_Calendar_NormalizeTimeCarry     0x19BF60
+#define RVA_Calendar_FastForwardForSleep    0x19BCF0
+#define RVA_BottomUI_RefreshClockAndWeather 0x85D80
+#define CAL_SET_FLAGS    56   /* u32: |= 4 (and 0x10 around the fast-forward), as the ops do */
+#define CAL_SET_MASK     64   /* u32: |= 0xFFFF */
+#define CAL_RUN          60   /* u8: 1 = the clock runs (cleared by dialogue lines and op 465) */
+#define CAL_SLEEPWORK    48   /* u32: 0 during the ops' fast-forward */
+#define CLOCK_FENCE      (5 * 60)        /* frames: the other PCs' later clock still in flight is ignored */
+#define CLOCK_PAUSE_MAX  (30 * 60 * 60)  /* frames: a stop whose end never came is let go */
+enum { CS_TIME = 1, CS_PAUSE = 2 };
+#pragma pack(push, 1)
+typedef struct { uint8_t type, from, what, paused; uint32_t t[5]; } MsgClockSet;   /* t = minute, hour, day, season, year */
+#pragma pack(pop)
+static int      s_pauseFrom = -1;        /* player whose scene stopped the clock (-1 none); = s_me on that PC */
+static uint32_t s_pauseAt, s_pauseSentAt, s_pauseRunN;
+
+static uint8_t *cal_work(void)
+{
+    uint8_t *task = RF4V(uint8_t *, RVA_g_calendarTask);
+    return task ? *(uint8_t **)(task + TASK_WORK_BUFFER) : NULL;
+}
+
+static void clock_send(const MsgClockSet *m, int except)
+{
+    int i;
+    if (cfg.mode == MODE_GUEST) { if (s_guestSynced) send_to(0, 1, m, sizeof *m); return; }
+    for (i = 1; i < MAX_PEERS; i++) if (i != except && s_peer[i].synced) send_to(i, 1, m, sizeof *m);
+}
+
+/* set the time on this PC the way ops 467 / 469 do: the fields, the carry, the fast-forward, the clock UI */
+static void clock_set_here(const uint32_t t[5])
+{
+    uint8_t *w = cal_work();
+    uint8_t run;
+    uint32_t sleep;
+    if (!w) return;
+    *(uint32_t *)w = 0;
+    memcpy(w + 4, t, 20);
+    *(uint32_t *)(w + CAL_SET_FLAGS) |= 4;
+    *(uint32_t *)(w + CAL_SET_MASK) |= 0xFFFF;
+    ((void (__fastcall *)(int *))RF4(RVA_Calendar_NormalizeTimeCarry))((int *)w);
+    run = w[CAL_RUN];
+    sleep = *(uint32_t *)(w + CAL_SLEEPWORK);
+    *(uint32_t *)(w + CAL_SET_FLAGS) |= 0x10;
+    w[CAL_RUN] = 1;
+    *(uint32_t *)(w + CAL_SLEEPWORK) = 0;
+    ((void (__fastcall *)(void *))RF4(RVA_Calendar_FastForwardForSleep))(w);
+    *(uint32_t *)(w + CAL_SLEEPWORK) = sleep;
+    w[CAL_RUN] = run != 0;
+    ((void (__fastcall *)(void))RF4(RVA_BottomUI_RefreshClockAndWeather))();
+    s_clockFenceUntil = s_tick + CLOCK_FENCE;
+    s_clockFenceMin = clk_minutes(t);
+}
+
+/* events.c, after op 465 / 467 / 469 ran on this PC: before / after = calendar work +4..+23 */
+void mp_scene_clock(int op, const uint32_t before[5], const uint32_t after[5], int pausedNow)
+{
+    MsgClockSet m;
+    if (!world_ready() || !mp_others_present() || (cfg.mode == MODE_GUEST && !s_guestSynced)) return;
+    memset(&m, 0, sizeof m);
+    m.type = M_CLOCKSET;
+    m.from = (uint8_t)s_me;
+    if (op == 465) {
+        if (!pausedNow || s_pauseFrom == s_me) return;
+        m.what = CS_PAUSE; m.paused = 1;
+        memcpy(m.t, after, sizeof m.t);
+        s_pauseFrom = s_me; s_pauseAt = s_tick; s_pauseRunN = 0; s_pauseSentAt = s_tick;
+        mp_log("clock: this PC's scene stopped the clock (op 465); stopped for everyone until it runs here again");
+        clock_send(&m, -1);
+        return;
+    }
+    if (clk_minutes(after) >= clk_minutes(before)) return;   /* later: the region's rule carries it with every hour's callbacks */
+    m.what = CS_TIME;
+    memcpy(m.t, after, sizeof m.t);
+    s_clockFenceUntil = s_tick + CLOCK_FENCE;
+    s_clockFenceMin = clk_minutes(after);
+    mp_log("clock: this PC's scene set the time back to %u-%u-%u %u:%02u (op %d); set for everyone",
+           after[4], after[3], after[2] + 1, after[1], after[0], op);
+    clock_send(&m, -1);
+}
+
+static void on_clockset(int peer, const MsgClockSet *m)
+{
+    int from = cfg.mode == MODE_HOST ? peer : m->from;
+    if (!world_ready() || from == s_me || from < 0 || from >= MAX_PEERS) return;
+    if (m->what == CS_TIME) {
+        if (m->t[0] > 59 || m->t[1] > 23 || m->t[2] > 29 || m->t[3] > 3) return;
+        clock_set_here(m->t);
+        mp_log("clock: player %d's scene set the time to %u-%u-%u %u:%02u", from + 1, m->t[4], m->t[3], m->t[2] + 1, m->t[1], m->t[0]);
+    } else if (m->what == CS_PAUSE) {
+        if (m->paused) {
+            if (s_pauseFrom != from) mp_log("clock: player %d's scene stopped the clock; stopped here too", from + 1);
+            s_pauseFrom = from; s_pauseAt = s_tick;
+        } else if (s_pauseFrom == from) {
+            uint8_t *w = cal_work();
+            s_pauseFrom = -1;
+            if (w && !mp_local_scene(1)) w[CAL_RUN] = 1;   /* a scene running here sets it at its end */
+            mp_log("clock: player %d's clock runs again; so does this one", from + 1);
+        }
+    } else return;
+    if (cfg.mode == MODE_HOST) { MsgClockSet r = *m; r.from = (uint8_t)from; clock_send(&r, peer); }
+}
+
+static void clock_pause_end(const char *why)
+{
+    MsgClockSet m;
+    uint8_t *w = cal_work();
+    int from = s_pauseFrom;
+    if (from < 0) return;
+    s_pauseFrom = -1;
+    if (w && !mp_local_scene(1)) w[CAL_RUN] = 1;
+    mp_log("clock: the shared clock stop ends (%s)", why);
+    if (cfg.mode == MODE_HOST || from == s_me) {
+        memset(&m, 0, sizeof m);
+        m.type = M_CLOCKSET; m.from = (uint8_t)from; m.what = CS_PAUSE; m.paused = 0;
+        clock_send(&m, -1);
+    }
+}
+
+/* every frame: the stopping PC watches its own clock; the others keep theirs stopped */
+static void clock_pause_tick(void)
+{
+    uint8_t *w = cal_work();
+    if (s_pauseFrom < 0) return;
+    if (!world_ready() || !w || !mp_others_present()) { s_pauseFrom = -1; return; }
+    if (s_pauseFrom == s_me) {
+        /* dialogue lines clear the run byte and a scene's end sets it: 30 frames running = the stop is over */
+        if (w[CAL_RUN]) { if (++s_pauseRunN >= 30) { clock_pause_end("its clock runs again"); return; } }
+        else s_pauseRunN = 0;
+        if (s_tick - s_pauseSentAt >= 300) {   /* a player joining meanwhile hears it too */
+            MsgClockSet m;
+            memset(&m, 0, sizeof m);
+            m.type = M_CLOCKSET; m.from = (uint8_t)s_me; m.what = CS_PAUSE; m.paused = 1;
+            clock_send(&m, -1);
+            s_pauseSentAt = s_tick;
+        }
+        return;
+    }
+    if (s_tick - s_pauseAt > CLOCK_PAUSE_MAX) { clock_pause_end("no end came for 30 minutes"); return; }
+    w[CAL_RUN] = 0;
 }
 
 static int write_hook(void *ctx, int region, uint32_t off, void *dst, const void *src, uint32_t len)
@@ -2587,6 +2744,10 @@ static void handle_msg(int peer, uint8_t *msg, int len)
         PEER_LOG(peer, "%s: %.*s", peer == 0 ? "host" : "a guest", len - 1 < 200 ? len - 1 : 200, (const char *)msg + 1);   /* secnet: a line, not megabytes into the log; secrelay: nor a line per message */
         if (cfg.mode == MODE_GUEST) s_guestSynced = 0;
         break;
+    case M_CLOCKSET:
+        if (len >= (int)sizeof(MsgClockSet) && (cfg.mode == MODE_HOST ? s_peer[peer].synced : (peer == 0 && s_guestSynced)))
+            on_clockset(peer, (const MsgClockSet *)msg);
+        break;
     case M_PEERLEFT:   /* another guest left: forget it here as the host did */
         if (cfg.mode == MODE_GUEST && peer == 0 && len >= (int)sizeof(MsgPeerLeft))
             guest_other_left(((MsgPeerLeft *)msg)->player, ((MsgPeerLeft *)msg)->reason);
@@ -2846,6 +3007,7 @@ static void pump_network(void)
         } else if (ev.type == NET_EV_DISCONNECT) {
             s_peer[i].connected = 0;
             s_peer[i].synced = 0;
+            if (cfg.mode == MODE_HOST && i > 0 && s_pauseFrom == i) clock_pause_end("its player left");
             if (cfg.mode == MODE_HOST && i > 0) { ss_peer_leave(i - 1); locks_player_left(i); events_player_left(i); world_player_left(i); grounditems_player_left(i, 1); sharedfiles_peer_left(i); apsession_host_peer_left(i); }
             if (cfg.mode == MODE_HOST && i > 0) {   /* the other guests forget it too (guest_other_left) */
                 MsgPeerLeft pl;
@@ -3039,6 +3201,7 @@ static void session_frame(void)
     if (s_tick % 30 == 0) GUARDED("zone2 log", log_zone2_changes());
     GUARDED("locks", locks_tick());
     GUARDED("events", events_tick());
+    GUARDED("scene clock", clock_pause_tick());
     apply_options();
     host_state_tick(0);
     guest_quickjoin_tick();

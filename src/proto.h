@@ -14,6 +14,7 @@ enum { M_SAVES = 1, M_PLAYER, M_LOADED, M_DELTA, M_FULL, M_PAYLOAD, M_TEXT, M_OP
 #define M_HOSTSTATE 25     /* h->g, reliable: MsgHostState, on connect and whenever it changes (quick join) */
 #define M_SAVESREQ  26     /* g->h, reliable, type byte only: send me M_SAVES again (my copy of your slot is older) */
 /* 27 = M_GROUND (grounditems.h): shared ground items */
+#define M_CLOCKSET  72     /* both, reliable: MsgClockSet, a scene's clock op on its PC (g->h, relayed h->g) */
 #define M_PEERLEFT  50     /* h->g, reliable: MsgPeerLeft, to the other guests when a guest disconnects */
 #define PF_IN_WORLD 0x01   /* arrived in the field of a loaded world */
 #define PF_IN_BED   0x02   /* waiting in bed for the night (sleep.c) */
