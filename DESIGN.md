@@ -2240,6 +2240,13 @@ Several guests may join it at once; like `accept_guest` it drops an older link o
 - **Guest character only from the field** (`self_calm`: no fade, arrival or scene). Mid-scene, `upload_self` sends the last
   field capture, so Shift+F10 from a stuck cutscene no longer hands the host a mid-scene character. The host's save says
   so in a toast when a guest is in an event (`events_busy_mask`).
+- **The host's save waits for a guest's event** (`events_save_allowed`, called where `locks.c` already refuses a guest's diary:
+  OpenMenu id 1 and `Player_OpenMenuByKind` kind 5, +0x16CEB0). A scene writes its flags one statement at a time, so a
+  save halfway through keeps its spent trigger without its reward, next chapter or barrier reset. While a guest's busy
+  bit (story, town event, map scene) is up, the save menu does not open and a toast says why; opening it again within
+  10 s saves anyway, and an event older than 5 minutes no longer blocks (a guest frozen in a broken scene). A guest that
+  leaves clears its bit. Blocking inside `rf3BackupSaveInit` was not an option: with no save task
+  `SaveLoadMenu_TickAwaitSaveComplete` (+0x157A90) shows "saved", and its failure branch calls `SaveSlot_Clear`.
 - **Villager placements from the host** (`NK_PLACES`, §10b): every second the host sends each villager's record room
   (+188), x/y (+192/+196), facing (+200), move command (+72..+91), move delay (+212) and moving bit (+20 0x08); a guest
   copies them into villagers with no actor on its map that are in no party, scene or talk.

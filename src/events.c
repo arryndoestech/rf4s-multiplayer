@@ -191,6 +191,8 @@ static struct { int due; uint32_t at; } s_morning;   /* a guest owner's type 62 
 static struct { const void *vm; const uint8_t *slot; int kind, bank, pc; } s_started;   /* the last scene start */
 static struct { uint8_t *vm; uint32_t id; } s_every;   /* the every-PC (defeat / area-cleared) scene running here */
 static uint8_t  s_busyMask;      /* players noted busy (from notes / the host's table) */
+static uint32_t s_busySince[4];  /* when each player's busy bit came up (events_save_allowed) */
+static void tick_busy_since(void);
 /* boss rooms (v4): a late joiner's intro scene runs without its cutscene part */
 static struct { int on, noBossSpawn, openBarrier; uint8_t *vm; uint32_t id; uint32_t pc, pcAt, kicks, companionWaitAt; } s_skip;
 static int s_skipBarrierOpen, s_skipBarrierWasSet;
@@ -2595,6 +2597,7 @@ void events_tick(void)
 {
     if (!s_installed) return;
     tick_barrier99();
+    tick_busy_since();
     if (mp_is_host()) tick_test();
     if (s_selfReply.used && due(s_selfReply.at)) {
         s_selfReply.used = 0;
@@ -2632,6 +2635,7 @@ void events_player_left(int peer)
     if (peer < 4) host_fes_leave(peer);   /* the lobby no longer waits for it (nor its contest) */
     host_chain_release(peer, "its owner left");   /* its town event is anyone's now */
     s_busyMask &= (uint8_t)~(1u << peer);
+    if (peer < 4) s_busySince[peer] = 0;
 }
 
 void events_reset(void)
@@ -2677,6 +2681,44 @@ void events_reset(void)
 /* chat.c (uimove): this PC's player is held at op 559 in the festival lobby; chat stays open there */
 int events_lobby_waiting(void) { return s_fes.state == FS_WAIT; }
 int events_busy_mask(void) { return s_busyMask; }
+
+/* Host: the save menu waits while a guest is in an event (story, town event, map scene). Such a scene writes
+ * its flags one statement at a time: saved halfway, its trigger is spent while its reward, next chapter or
+ * barrier reset never ran, and a reload cannot start it again. Not for ever: a guest frozen in a broken scene
+ * would stop every save, so an event older than SAVE_WAIT_MAX no longer counts, and opening the save again
+ * within SAVE_FORCE_WINDOW of a refusal saves anyway. A guest that leaves clears its bit (events_player_left). */
+#define SAVE_WAIT_MAX      (5 * 60 * 60)   /* frames */
+#define SAVE_FORCE_WINDOW  (10 * 60)
+static uint32_t s_saveRefusedAt;
+static void tick_busy_since(void)
+{
+    int p;
+    for (p = 1; p < 4; p++) {
+        if (!(s_busyMask & (1u << p))) s_busySince[p] = 0;
+        else if (!s_busySince[p]) s_busySince[p] = now() | 1;
+    }
+}
+int events_save_allowed(void)
+{
+    int p, who = -1;
+    char t[112];
+    if (!mp_is_host() || !others()) return 1;
+    for (p = 1; p < 4 && who < 0; p++)
+        if ((s_busyMask & (1u << p)) && s_busySince[p] && !elapsed(s_busySince[p], SAVE_WAIT_MAX)) who = p;
+    if (who < 0) return 1;
+    if (s_saveRefusedAt && !elapsed(s_saveRefusedAt, SAVE_FORCE_WINDOW)) {
+        s_saveRefusedAt = 0;
+        mp_log("events: saving while player %d is in an event (asked twice)", who + 1);
+        snprintf(t, sizeof t, "Saving anyway: Player %d's event may be only half in this save", who + 1);
+        toast(t);
+        return 1;
+    }
+    s_saveRefusedAt = now() | 1;
+    mp_log("events: save refused: player %d is in an event", who + 1);
+    snprintf(t, sizeof t, "Player %d is in a cutscene: save once it ends (open the save again within 10 s to save anyway)", who + 1);
+    toast(t);
+    return 0;
+}
 
 int events_busy_text(char *buf, int n)
 {

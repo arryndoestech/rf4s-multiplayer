@@ -9,6 +9,7 @@
 #include "patch.h"
 #include "rf4s.h"
 #include "locks.h"
+#include "events.h"
 #include "hud.h"
 #include "options.h"
 #include "state_sync.h"
@@ -361,6 +362,7 @@ static void diary_refused(void) { toast("Only the host can write in the diary.")
 static void __fastcall open_menu_kind_hook(void *player, int kind)
 {
     if (kind == 5 && mp_guest_in_host_world()) { diary_refused(); return; }
+    if (kind == 5 && !events_save_allowed()) return;   /* host: a guest's event is half done */
     ((void (__fastcall *)(void *, int))RF4(RVA_Player_OpenMenuByKind))(player, kind);
 }
 
@@ -372,6 +374,7 @@ static char menu_op(OpFn orig, void *ctx, void *vm, int argk)
     if (!vm_arg((const uint8_t *)vm, argk, &id)) return orig(ctx, vm);
     id &= 0xFF;
     if (argk == 1 && id == OPENMENU_SAVE && mp_guest_in_host_world()) { diary_refused(); return 0; }   /* op done, nothing opened */
+    if (argk == 1 && id == OPENMENU_SAVE && !events_save_allowed()) return 0;
     if (!active() && !resyncing()) return orig(ctx, vm);
     if (!(need = mask_for_menu(id, &any))) return orig(ctx, vm);
     if (s_menu.phase == MS_OPENING && s_menu.id == id) return open_now(orig, ctx, vm);

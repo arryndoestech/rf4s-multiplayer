@@ -76,7 +76,8 @@ void events_reset(void);            /* this PC's world unloaded, or the session 
 /* For the overlay: "Player 2 is in an event" while another player holds a token for long enough
  * to be noted; returns 0 (and buf = "") when nobody is. */
 int  events_busy_text(char *buf, int n);
-int  events_busy_mask(void);   /* bit p: player p is in a gated event (story, town event, map scene) */
+int  events_busy_mask(void);
+int  events_save_allowed(void);   /* host: 0 = a guest is in an event, the save menu is refused (with a toast) */   /* bit p: player p is in a gated event (story, town event, map scene) */
 
 /* For the overlay: the running town event's owner. Returns 2 when it is this player's (the panel then
  * offers events_chain_release), 1 for another player's, 0 (buf = "") when no town event is owned. */
