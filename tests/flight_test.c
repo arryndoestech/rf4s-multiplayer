@@ -21,6 +21,7 @@ int main(void)
     FlightRec r;
     int32_t q[4];
     int i, j, k;
+    uint32_t t;
 
     /* wire sizes */
     CHECK(sizeof(MsgFlightHdr) == 12 && sizeof(FlightRec) == 24);
@@ -52,12 +53,12 @@ int main(void)
         /* the thrower left (its own room is 30 now): the item flies on in room 12 */
         CHECK(fl_leg_step(&g, &was, 1, 1, 106, 12, 30, 0, 5, &more) == FLS_POS && more && g.room == 12);
         /* an exit moved it to room 13: the leg in 12 ends as gone, a new leg in 13 follows it */
-        CHECK(fl_leg_step(&g, &was, 1, 1, 107, 13, 12, 0, 5, &more) == FLS_END_GONE && more);
-        CHECK(was.fid == 4 && was.room == 12 && g.fid == 5 && g.room == 13 && g.place == 0 && g.since == 107);
+        CHECK(fl_leg_step(&g, &was, 1, 1, 107, 13, 12, 0, 6, &more) == FLS_END_GONE && more);
+        CHECK(was.fid == 4 && was.room == 12 && g.fid == 6 && g.room == 13 && g.place == 0 && g.since == 107);
         CHECK(fl_leg_step(&g, &was, 1, 1, 110, 13, 12, 0, 6, &more) == FLS_POS && more && was.room == 13);
-        CHECK(fl_leg_step(&g, &was, 1, 0, 111, 13, 12, 0, 6, &more) == FLS_END_LANDED && !more && was.fid == 5 && was.room == 13);
+        CHECK(fl_leg_step(&g, &was, 1, 0, 111, 13, 12, 0, 6, &more) == FLS_END_LANDED && !more && was.fid == 6);
         /* the new leg's TTL counts from the move */
-        g.fid = 5; g.room = 13; g.place = 0; g.since = 107;
+        g.fid = 6; g.room = 13; g.place = 0; g.since = 107;
         CHECK(fl_leg_step(&g, &was, 1, 1, 107 + FL_TTL, 13, 12, 0, 6, &more) == FLS_POS);
         CHECK(fl_leg_step(&g, &was, 1, 1, 108 + FL_TTL, 13, 12, 0, 6, &more) == FLS_END_LANDED && !more);
         /* moved into a maze room: the leg ends, nothing follows */
@@ -65,35 +66,56 @@ int main(void)
         CHECK(fl_leg_step(&g, &was, 1, 1, 5, 442, 12, 0, 8, &more) == FLS_END_GONE && !more && g.fid == 7 && was.room == 12);
         /* destroyed (a maze exit destroys it; used up, water): gone in its leg's room, whatever the room reads */
         g.fid = 9; g.room = 12; g.place = 0; g.since = 0;
-        CHECK(fl_leg_step(&g, &was, 0, 0, 5, 12, 12, 0, 10, &more) == FLS_END_GONE && !more && was.room == 12);
+        CHECK(fl_leg_step(&g, &was, 0, 0, 5, 12, 12, 0, 10, &more) == FLS_END_GONE && !more && was.fid == 9);
     }
 
-    /* a flight: positions, velocity, extrapolation */
+    /* a flight: buffered samples and the playback clock (one sender tick per local tick, behind the
+     * newest sample by the adaptive delay; a steady one-per-tick stream plays back undistorted) */
     memset(&w, 0, sizeof w);
     r = rec(5, 0x0800 | 100, 1000, 2000, -50, 0);
     i = fl_on_pos(&w, 2, &r, 10);
     CHECK(i >= 0 && w.v[i].state == FLV_FLYING && w.v[i].actor == NULL && w.v[i].from == 2 && w.v[i].fid == 5);
-    r = rec(5, 0x0800 | 100, 1300, 2100, -80, 0);
-    CHECK(fl_on_pos(&w, 2, &r, 11) == i);
-    CHECK(w.v[i].v[0] == 300 && w.v[i].v[1] == 100 && w.v[i].v[2] == -30);
-    fl_pos_at(&w.v[i], 11, q);
-    CHECK(q[0] == 1300 && q[1] == 2100 && q[2] == -80 && q[3] == 7);
-    fl_pos_at(&w.v[i], 13, q);                                   /* two ticks late: carried on */
-    CHECK(q[0] == 1900 && q[1] == 2300);
-    fl_pos_at(&w.v[i], 11 + FL_EXTRAP + 20, q);                  /* capped */
-    CHECK(q[0] == 1300 + 300 * FL_EXTRAP);
-    r = rec(5, 0x0800 | 100, 1900, 2300, -60, 0);                /* a gap of two ticks: per-tick step */
-    fl_on_pos(&w, 2, &r, 13);
-    CHECK(w.v[i].v[0] == 300 && w.v[i].v[2] == 10);
-    CHECK(fl_find(&w, 3, 5) < 0 && fl_find(&w, 2, 6) < 0);        /* keyed by thrower and flight id */
+    CHECK(w.v[i].ringN == 1 && w.v[i].ringAt[0] == 10 && w.v[i].ringP[0][0] == 1000);
+    fl_render(&w.v[i], q);
+    CHECK(q[0] == 1000 && q[1] == 2000 && q[2] == -50 && q[3] == 7);   /* the clock is before the first sample: hold it */
+    for (t = 11; t < 40; t++) {
+        r = rec(5, 0x0800 | 100, 1000 + (int32_t)(t - 10) * 100, 2000, -50, 0);
+        CHECK(fl_on_pos(&w, 2, &r, t) == i);
+        fl_render(&w.v[i], q);
+        CHECK(q[0] == 1000 + (t > 14 ? (int32_t)(t - 14) : 0) * 100);   /* FL_DELAY_START behind the newest, undistorted */
+    }
+    /* a late sample (a two-tick gap) does not jump the drawn position: it plays on between the buffered ones */
+    {
+        int32_t xBefore;
+        fl_render(&w.v[i], q);
+        xBefore = q[0];
+        r = rec(5, 0x0800 | 100, 1000 + (int32_t)(t - 10 + 2) * 100, 2000, -50, 0);   /* two ticks late */
+        fl_on_pos(&w, 2, &r, t + 2);
+        fl_render(&w.v[i], q);
+        CHECK(q[0] <= 1000 + (int32_t)(t - 10 + 2) * 100 && q[0] >= xBefore);   /* never past the newest, never back */
+        CHECK(fl_find(&w, 3, 5) < 0 && fl_find(&w, 2, 6) < 0);                 /* keyed by thrower and flight id */
+    }
+    /* two samples in one tick: the later replaces the earlier (one buffered position per tick) */
+    memset(&w, 0, sizeof w);
+    r = rec(6, 0x0800 | 100, 100, 0, 0, 0);
+    i = fl_on_pos(&w, 2, &r, 50);
+    r = rec(6, 0x0800 | 100, 200, 0, 0, 0);
+    CHECK(fl_on_pos(&w, 2, &r, 50) == i && w.v[i].ringN == 1 && w.v[i].ringP[0][0] == 200);
+    /* the ring keeps at most FL_RING samples; the oldest falls out, the drawn position stays within the stream */
+    for (t = 51; t < 50 + FL_RING + 40; t++) {
+        r = rec(6, 0x0800 | 100, 200 + (int32_t)(t - 50) * 10, 0, 0, 0);
+        fl_on_pos(&w, 2, &r, t);
+        fl_render(&w.v[i], q);
+        CHECK(w.v[i].ringN <= FL_RING && q[0] >= 200 && q[0] <= 200 + (int32_t)(t - 50) * 10);
+    }
 
-    /* landing: held, a late position is ignored, the copy replaces it */
-    r = rec(5, 0x0800 | 100, 8 << 12, 9 << 12, 0, 0);
-    CHECK(fl_on_end(&w, 2, &r, 20) == i && w.v[i].state == FLV_LANDED && w.v[i].p[0] == (8 << 12));
-    fl_pos_at(&w.v[i], 25, q);
-    CHECK(q[0] == (8 << 12) && q[1] == (9 << 12));               /* landed: no extrapolation */
-    r = rec(5, 0x0800 | 100, 1, 1, 0, 0);
-    CHECK(fl_on_pos(&w, 2, &r, 21) == -1 && w.v[i].p[0] == (8 << 12));   /* late unreliable position */
+    /* landing: held at the spot, a late position is ignored, the copy replaces it (the flight of fid 6 above) */
+    r = rec(6, 0x0800 | 100, 8 << 12, 9 << 12, 0, 0);
+    CHECK(fl_on_end(&w, 2, &r, t) == i && w.v[i].state == FLV_LANDED && w.v[i].p[0] == (8 << 12));
+    fl_render(&w.v[i], q);
+    CHECK(q[0] == (8 << 12) && q[1] == (9 << 12) && q[2] == 0 && q[3] == 7);   /* landed: the rest spot */
+    r = rec(6, 0x0800 | 100, 1, 1, 0, 0);
+    CHECK(fl_on_pos(&w, 2, &r, t + 1) == -1 && w.v[i].p[0] == (8 << 12));   /* late unreliable position */
     CHECK(fl_on_copy(&w, 1, 100, 8 << 12, 9 << 12) < 0);          /* another owner's copy */
     CHECK(fl_on_copy(&w, 2, 101, 8 << 12, 9 << 12) < 0);          /* another item */
     CHECK(fl_on_copy(&w, 2, 100, 40 << 12, 9 << 12) < 0);         /* too far */

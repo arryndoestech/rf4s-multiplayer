@@ -1092,12 +1092,14 @@ static void scan_watches(void)
  * g_gameMainTask with the record word (the icon sprite, as the game draws a flying item), its task tick
  * a no-op (not Actor_ReleaseHeldEntityAsProjectile: no landing, no resting tick, no RNG), the anim-end
  * callback (+0x48) a no-op, the post-tick only the scene-node sync (no hit volumes: it touches
- * nobody, nobody can pick it up), the destroy wrapped. Its position is interpolated two ticks behind
- * the newest received one, with brief extrapolation when the buffer runs dry. A landed one lies at the landing
- * spot until the shared ground copy of that thrower's item with that id spawns within FL_MATCH_Q12
- * (run_pending: then it goes at once, so the item is never there twice for longer than a tick) or
- * FL_HOLD ticks pass; a gone one goes at once. A scene, a fade or another place removes every
- * visual. The pure rules are flight_logic.h (tests/flight_test.c). */
+ * nobody, nobody can pick it up), the destroy wrapped. Its positions are buffered (flight_logic.h) and
+ * played back on a fractional clock a few ticks (adaptive, as the player mirrors, DESIGN.md section 7
+ * "Smoothing") behind the newest received one, interpolated between buffered samples: a late packet
+ * changes the delay, not the drawn speed. A landed one lies at the landing spot until the shared ground copy
+ * of that thrower's item with that id spawns within FL_MATCH_Q12 (run_pending: then it goes at once,
+ * so the item is never there twice for longer than a tick) or FL_HOLD ticks pass; a gone one goes at
+ * once. A scene, a fade or another place removes every visual. The pure rules are flight_logic.h
+ * (tests/flight_test.c). */
 typedef struct { uint8_t *actor; FlLeg leg; uint16_t word; int32_t last[4]; uint8_t used; } FlOut;   /* leg: fid, room, place, since */
 static FlOut    s_flOut[FL_MAX];      /* thrower: this player's items in flight */
 static uint16_t s_flSerial;
@@ -1302,7 +1304,7 @@ static void flight_draw_tick(void)
             if (!s_flLogged) { s_flLogged = 1; mp_log("ground items: drawing player %d's thrown item %u in flight", e->from + 1, e->word & 0x7FF); }
         }
         a = (uint8_t *)e->actor;
-        fl_interp_pos_at(e, tick(), q);
+        fl_render(e, q);
         memcpy(a + A_PREV_POS, a + A_X, 12);
         AT(int32_t, a, A_X) = q[0];
         AT(int32_t, a, A_Y) = q[1];

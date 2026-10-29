@@ -1,6 +1,6 @@
 /* fz_flight - flight_logic.h's watcher, fed M_FLIGHT records as grounditems.c hands them over: the input
  * is a stream of [u8 op][u8 from][u8 dt][FlightRec 24 B]; op % 4: a position (fl_on_pos), an end
- * (fl_on_end), a ground copy appearing (fl_on_copy), a tick (fl_tick + fl_pos_at of every visual).
+ * (fl_on_end), a ground copy appearing (fl_on_copy), a tick (fl_tick + fl_render of every visual).
  * Checked: indexes in range, a visual's state one of FLV_*. */
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,7 +44,7 @@ void fuzz_one(const uint8_t *data, size_t n)
         for (i = 0; i < FL_VIS_MAX; i++) {
             int32_t pos[4];
             if (w.v[i].state > FLV_DEAD) fuzz_fail("visual %d in state %d", i, w.v[i].state);
-            fl_pos_at(&w.v[i], now, pos);
+            fl_render(&w.v[i], pos);
             if (w.v[i].state == FLV_DEAD) w.v[i].state = FLV_FREE;   /* the game layer frees it */
         }
         if (w.endedPos < 0 || w.endedPos >= FL_ENDED_RING) fuzz_fail("ended ring position %d", w.endedPos);

@@ -5,6 +5,7 @@
 #pragma once
 #include <stdint.h>
 #include <string.h>
+#include "adaptdelay.h"
 
 #define M_FLIGHT      53     /* message type (both ways, see grounditems.c): MsgFlightHdr + n x FlightRec */
 #define FL_VER        1
@@ -13,8 +14,10 @@
 #define FL_TTL        600    /* thrower: an item still flying after this many ticks is reported landed */
 #define FL_STALE      30     /* watcher: no position for this many ticks: the visual goes */
 #define FL_HOLD       90     /* watcher: a landed visual waits this long for the shared ground copy */
-#define FL_INTERP_DELAY 2    /* watcher: render this many ticks behind buffered position samples */
-#define FL_EXTRAP     4      /* watcher: ticks a missing position is extrapolated from the last two */
+#define FL_RING       32     /* watcher: position samples buffered per flight */
+#define FL_DELAY_START 4     /* watcher: render this many ticks behind the newest sample (adaptdelay.h) */
+#define FL_DELAY_LO   1.5    /* watcher: one sample per tick: closer plays gaps */
+#define FL_DELAY_HI   12.0   /* watcher: the most the delay grows to (a bad stretch of the link) */
 #define FL_MATCH_Q12  (24 << 12)   /* a ground copy this close to a landed visual (same owner and id) replaces it */
 #define FL_ENDED_RING 32     /* watcher: (sender, flight id) pairs already ended (a late position is ignored) */
 
@@ -110,17 +113,25 @@ static __inline int fl_leg_step(FlLeg *g, FlLeg *sent, int alive, int flying, ui
 
 enum { FLV_FREE = 0, FLV_FLYING, FLV_LANDED, FLV_DEAD };   /* DEAD: the game layer removes the actor, then frees */
 
+/* One flight as drawn here: the positions received, buffered (FL_RING) and played back on a
+ * fractional clock FL_DELAY_START ticks (adaptive, adaptdelay.h) behind the newest one (DESIGN.md
+ * section 7 "Smoothing" keeps the player and monster mirrors the same way: a late packet changes
+ * the delay, not the drawn speed). */
 typedef struct {
     uint8_t  state;          /* FLV_* */
     uint8_t  from;           /* thrower */
     uint16_t fid;
     uint16_t word;
-    int32_t  prev[4];        /* previous x, y, z, depth sample */
-    int32_t  p[4];           /* newest x, y, z, depth */
-    int32_t  v[4];           /* per-tick change between the last two positions (extrapolation) */
-    uint32_t prevAt;         /* local tick of previous sample */
-    uint32_t at;             /* tick of the newest position */
+    int32_t  p[4];           /* a landed one's rest spot (FLK_END; unused while flying) */
+    uint32_t at;             /* local tick of the newest sample (FL_STALE) */
     uint32_t landedAt;
+    uint8_t  ringN;          /* buffered samples (0..FL_RING) */
+    int      ringHead;       /* ring index of the newest sample */
+    uint32_t ringAt[FL_RING];
+    int32_t  ringP[FL_RING][4];
+    double   play;           /* playback clock (local ticks) */
+    int      playValid;
+    AdaptDelay ad;           /* how far behind the newest sample it plays */
     void    *actor;          /* the drawn item (the game layer's; never dereferenced here) */
 } FlVis;
 
@@ -171,23 +182,21 @@ static __inline int fl_on_pos(FlWatch *w, int from, const FlightRec *r, uint32_t
         e->state = FLV_FLYING;
         e->from = (uint8_t)from;
         e->fid = r->fid;
-        e->prev[0] = r->x; e->prev[1] = r->y; e->prev[2] = r->z; e->prev[3] = r->depth;
-        e->p[0] = r->x; e->p[1] = r->y; e->p[2] = r->z; e->p[3] = r->depth;
-        e->prevAt = now;
-        e->at = now;
-        e->word = r->word;
-        return i;
+        e->ringHead = FL_RING - 1;   /* the first sample goes to ring slot 0 */
+        ad_reset(&e->ad, FL_DELAY_START);
+    } else {
+        e = &w->v[i];
+        if (e->state != FLV_FLYING) return i;
     }
-    e = &w->v[i];
-    if (e->state != FLV_FLYING) return i;
-    if (now != e->at) {
-        uint32_t dt = now - e->at;
-        for (k = 0; k < 4; k++) e->prev[k] = e->p[k];
-        e->prevAt = e->at;
-        e->v[0] = (r->x - e->p[0]) / (int32_t)dt; e->v[1] = (r->y - e->p[1]) / (int32_t)dt;
-        e->v[2] = (r->z - e->p[2]) / (int32_t)dt; e->v[3] = (r->depth - e->p[3]) / (int32_t)dt;
+    if (e->ringN && e->ringAt[e->ringHead] == now) {
+        for (k = 0; k < 4; k++) e->ringP[e->ringHead][k] = (k == 0) ? r->x : (k == 1) ? r->y : (k == 2) ? r->z : r->depth;
+    } else {   /* two in one tick: the later replaces the earlier (the tick is the only clock here) */
+        e->ringHead = (e->ringHead + 1) % FL_RING;
+        e->ringAt[e->ringHead] = now;
+        e->ringP[e->ringHead][0] = r->x; e->ringP[e->ringHead][1] = r->y;
+        e->ringP[e->ringHead][2] = r->z; e->ringP[e->ringHead][3] = r->depth;
+        if (e->ringN < FL_RING) e->ringN++;
     }
-    e->p[0] = r->x; e->p[1] = r->y; e->p[2] = r->z; e->p[3] = r->depth;
     e->at = now;
     e->word = r->word;
     return i;
@@ -204,7 +213,6 @@ static __inline int fl_on_end(FlWatch *w, int from, const FlightRec *r, uint32_t
     e = &w->v[i];
     if (r->gone) { e->state = FLV_DEAD; return i; }
     e->p[0] = r->x; e->p[1] = r->y; e->p[2] = r->z; e->p[3] = r->depth;
-    memset(e->v, 0, sizeof e->v);
     e->state = FLV_LANDED;
     e->landedAt = now;
     return i;
@@ -243,39 +251,53 @@ static __inline int fl_tick(FlWatch *w, uint32_t now)
     return n;
 }
 
-/* Where to draw a visual at `now`: the newest position, carried on by the last per-tick change for up
- * to FL_EXTRAP ticks while positions are late (a landed one stays put). */
-static __inline void fl_pos_at(const FlVis *e, uint32_t now, int32_t out[4])
+/* Where to draw a visual this tick: step the playback clock and interpolate within the buffered
+ * samples (a landed one stays at its rest spot). The clock never passes the newest sample, so a
+ * late one is absorbed by the delay instead of freezing and snapping the drawn position. */
+static __inline int fl_ring_idx(const FlVis *e, int off)   /* off 0 = oldest sample .. ringN-1 = newest */
 {
-    uint32_t dt = now - e->at;
-    int k;
-    if (e->state != FLV_FLYING || dt > 0x7FFFFFFF) dt = 0;
-    if (dt > FL_EXTRAP) dt = FL_EXTRAP;
-    for (k = 0; k < 4; k++) out[k] = e->p[k] + e->v[k] * (int32_t)dt;
+    int idx = (e->ringHead + 1 + off - e->ringN) % FL_RING;
+    return idx < 0 ? idx + FL_RING : idx;
 }
 
-/* Render a remote visual FL_INTERP_DELAY ticks behind the newest received sample. Interpolate within
- * the buffered pair; if the buffer runs dry, hold before the first sample or briefly extrapolate after
- * the newest one. The older fl_pos_at helper remains available for prediction-only callers. */
-static __inline void fl_interp_pos_at(const FlVis *e, uint32_t now, int32_t out[4])
+static __inline void fl_render(FlVis *e, int32_t out[4])
 {
-    uint32_t playAt = now - FL_INTERP_DELAY;
-    uint32_t span = e->at - e->prevAt;
-    int32_t before = (int32_t)(playAt - e->prevAt);
-    int k;
+    double target, err;
+    int k, i0 = -1, kk;
     if (e->state != FLV_FLYING) {
         for (k = 0; k < 4; k++) out[k] = e->p[k];
-    } else if (before < 0) {
-        for (k = 0; k < 4; k++) out[k] = e->prev[k];
-    } else if (span && (uint32_t)before <= span) {
+        return;
+    }
+    target = (double)e->at - e->ad.d;
+    if (!e->playValid) { e->play = target; e->playValid = 1; }
+    else {
+        e->play += 1.0;   /* one sender tick per local tick (absorbs jitter and clock drift) */
+        err = target - e->play;
+        if (err > 30.0 || err < -30.0) e->play = target;   /* resync after a stall */
+        else e->play += err * 0.05;                         /* drift toward the target delay */
+    }
+    ad_note(&e->ad, (double)e->at - e->play, FL_DELAY_LO, FL_DELAY_HI);
+    if (e->play > (double)e->at) e->play = (double)e->at;   /* never extrapolate */
+    if (e->play < 0) e->play = 0;
+    for (kk = 0; kk < e->ringN; kk++) {
+        if ((double)e->ringAt[fl_ring_idx(e, kk)] <= e->play) i0 = kk; else break;
+    }
+    if (i0 < 0) {   /* the clock is before the first sample: hold it */
+        int idx = fl_ring_idx(e, 0);
+        for (k = 0; k < 4; k++) out[k] = e->ringP[idx][k];
+        return;
+    }
+    if (i0 == e->ringN - 1) {   /* at the newest sample (the clock is clamped to it) */
+        for (k = 0; k < 4; k++) out[k] = e->ringP[e->ringHead][k];
+        return;
+    }
+    {
+        int a0 = fl_ring_idx(e, i0), a1 = fl_ring_idx(e, i0 + 1);
+        double span = (double)(e->ringAt[a1] - e->ringAt[a0]);
+        double t = span > 0 ? (e->play - e->ringAt[a0]) / span : 1.0;
         for (k = 0; k < 4; k++) {
-            int64_t delta = (int64_t)e->p[k] - e->prev[k];
-            out[k] = e->prev[k] + (int32_t)(delta * (uint32_t)before / span);
+            double v = (double)e->ringP[a0][k] + ((double)e->ringP[a1][k] - e->ringP[a0][k]) * t;
+            out[k] = (int32_t)(v + (v >= 0 ? 0.5 : -0.5));
         }
-    } else {
-        uint32_t dt = playAt - e->at;
-        if ((int32_t)dt < 0) dt = 0;
-        if (dt > FL_EXTRAP) dt = FL_EXTRAP;
-        for (k = 0; k < 4; k++) out[k] = e->p[k] + e->v[k] * (int32_t)dt;
     }
 }
