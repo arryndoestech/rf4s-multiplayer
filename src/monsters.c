@@ -2878,6 +2878,41 @@ static Mir *mir_by_actor(const uint8_t *a)
     for (i = 0; i < MAX_MIR; i++) if (s_mir[i].actor == a) return &s_mir[i];
     return NULL;
 }
+
+/* puppet.c: the carried-player state names a shared monster by id + generation, never by a process-local
+ * actor pointer. A mirror resolves to itself; the authority resolves the same key to its tracked actor. */
+int monsters_carrier_key(const void *actor, uint8_t *id, uint8_t *gen)
+{
+    int i;
+    Mir *m;
+    if (!s_ok || !actor || !id || !gen) return 0;
+    for (i = 0; i < MON_IDS; i++) {
+        Trk *t = &s_trk[i];
+        if (t->actor == actor && !t->killSent && !t->gone) {
+            *id = (uint8_t)i; *gen = t->gen;
+            return 1;
+        }
+    }
+    m = mir_by_actor((const uint8_t *)actor);
+    if (m && !m->released && !m->parked && m->id >= 0 && m->id < MON_IDS) {
+        *id = (uint8_t)m->id; *gen = m->gen;
+        return 1;
+    }
+    return 0;
+}
+
+void *monsters_carrier_actor(uint8_t id, uint8_t gen)
+{
+    Mir *m;
+    Trk *t;
+    if (!s_ok || id >= MON_IDS) return NULL;
+    m = mir_live(id);
+    if (m && m->gen == gen && m->actor && !actor_gone(m->actor)) return m->actor;
+    t = &s_trk[id];
+    if (t->actor && t->gen == gen && !t->killSent && !t->gone) return t->actor;
+    return NULL;
+}
+
 /* requests.c: is this actor one of this PC's mirrors (alive or killed and not destroyed yet)? Its
  * defeat cleanup is a copy of the authority's kill. */
 int monsters_is_mirror_actor(const void *actor) { return mir_by_actor((const uint8_t *)actor) != NULL; }
@@ -3688,6 +3723,18 @@ static int grab_hold_begin(const InHit *e, uint8_t *tgt)
     s_hold.range = h->crit_q12;
     for (i = 0; i < 7; i++) s_hold.proc[i] = h->proc[i];
     mp_log("monsters: id %d grabbed %s: held (slam range %u)", h->id, h->target ? "my companion" : "me", s_hold.range);
+    return 1;
+}
+
+/* puppet.c: on the victim's PC, expose an active forwarded grab as a monster carrier. The victim's
+ * PuppetState then lets every observer attach its puppet to the matching boss mirror's right hand. */
+int monsters_grab_carrier_key(const void *victim, uint8_t *id, uint8_t *gen)
+{
+    Mir *m;
+    if (!s_okHold || !s_hold.on || !victim || s_hold.victim != victim || !id || !gen || s_hold.id >= MON_IDS) return 0;
+    m = mir_live(s_hold.id);
+    if (!m || m->gen != s_hold.gen || m->released || m->parked) return 0;
+    *id = s_hold.id; *gen = s_hold.gen;
     return 1;
 }
 

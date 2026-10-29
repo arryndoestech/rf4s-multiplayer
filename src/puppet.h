@@ -6,8 +6,10 @@
 #include <stdint.h>
 
 #define PUPPET_MAX_PEERS   3        /* peer index 1..3 (0 = this PC, never a puppet) */
-#define PUPPET_STATE_VER   5        /* 2: carried item, held models, riding; 3: mount_char (companions.c seats the rider);
-                                       4: carried = the whole record word (id + quantity); 5: carrier */
+#define PUPPET_STATE_VER   5        /* 2: carried item, held models, riding; 3: mount_char; 4: carried record;
+                                       5: carrier key (player, or monster id + generation) */
+
+#define PUPPET_CARRIER_MONSTER 0x80 /* carrier byte: low nibble is tracked monster id; mount_char is its generation */
 
 /* PuppetState.flags */
 #define PST_IN_FIELD   0x01   /* sender is in the field on `map` (not loading, no fade): show a body */
@@ -57,9 +59,8 @@ typedef struct {
     uint16_t shield;       /* stats +182 secondary held-model item id; bit 15 = suppressed by dual blades */
     uint16_t accessory;    /* stats +184 tertiary held-model item id (category 0x23, head-bone model) */
     uint8_t  equip_hide;   /* PEQ_* */
-    uint16_t mount_char;   /* v3: char id (actor +0x08) of the ridden monster (actor +0x108) while PST_RIDING, else 0 */
-    uint8_t  carrier;      /* v5: player index + 1 of the player whose puppet carries the sender (glove grab: actor
-                              +0x110 is that puppet and the tick is Actor_TickWhileCarriedByMount), 0 = none */
+    uint16_t mount_char;   /* v3: ridden monster char; v5: monster carrier generation when carrier's high bit is set */
+    uint8_t  carrier;      /* v5: player index + 1, or PUPPET_CARRIER_MONSTER | tracked monster id; 0 = none */
     uint16_t lifted;       /* char id (actor +0x08) of a non-item actor the sender carries overhead (a glove-grabbed
                               monster, a battle-seed plant, a companion: stats +178 = 1108, tick
                               Actor_TickHeldItem_FollowOrThrowOrDrop); 0 = none. Was reserved (zero) before 2026-10-21 */

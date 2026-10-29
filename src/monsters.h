@@ -425,6 +425,12 @@ void monsters_want_place(void);
 /* v11, monspawn.c (event-actor stream): 1 = monsters.c streams `actor` (tracked on an authority) or shows
  * it as a mirror (a bound own copy): the scene-fight rules own it, the visual stream leaves it out */
 int  monsters_actor_shared(const void *actor);
+/* puppet.c (PuppetState v5): map a carried player to a tracked monster. `monsters_carrier_key` resolves a
+ * local monster actor; `monsters_grab_carrier_key` resolves an active forwarded grab on this victim; the mirror
+ * or authority actor for that (id, generation) is returned by monsters_carrier_actor. */
+int  monsters_carrier_key(const void *actor, uint8_t *id, uint8_t *gen);
+int  monsters_grab_carrier_key(const void *victim, uint8_t *id, uint8_t *gen);
+void *monsters_carrier_actor(uint8_t id, uint8_t gen);
 /* v11, monspawn.c: send hdr(MK_EACTORS, to everyone on this place, count) + payload, unreliable (echo mode:
  * looped back into monspawn_on_actors). 0 = not sent (shared monsters off, no world) */
 int  monsters_send_actors(const void *payload, int len, uint8_t count);

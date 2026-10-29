@@ -19,6 +19,7 @@
 #include "rf4s.h"
 #include "patch.h"
 #include "puppet.h"
+#include "monsters.h"
 #include "adaptdelay.h"
 #include "charmodel.h"
 #include "pvp.h"
@@ -273,7 +274,8 @@ typedef struct {
     int      hide;             /* sender hidden, or a scene runs here */
     uint32_t spawnFails;
     uint8_t *mountWant;        /* companions.c: this peer's mount puppet (puppet_set_mount), NULL = none */
-    uint8_t  carrier;          /* PuppetState.carrier of the state shown (player index + 1 of the carrier, 0 none) */
+    uint8_t  carrier;          /* PuppetState.carrier of the state shown (player or tracked monster) */
+    uint16_t carrierGen;       /* v5: generation of a monster carrier (stored in PuppetState.mount_char) */
     uint16_t lifted;           /* PuppetState.lifted of the state shown */
 } Peer;
 
@@ -419,33 +421,43 @@ void puppet_shadow_forget(void *actor)
         if (AT(void *, sh, SH_LIST + 8 * i) == actor) AT(void *, sh, SH_LIST + 8 * i) = NULL;
 }
 
-/* ---------------------------------------------------------------- carried by another player
- * A glove grab (pvp_grab.inc) attaches the victim's own player to the attacker's puppet on the victim's
+/* ---------------------------------------------------------------- carried by a player or monster
+ * A glove grab (pvp_grab.inc) and Marionetta's attack attach the victim to a carrier on the victim's
  * PC with Actor_OnGrabbedByMount (+0xAA020); its tick Actor_TickWhileCarriedByMount (+0xAA1C0) then
  * copies the carrier's x/y/depth and sets the victim's node translation to the carrier's signal-slot
  * R hand (+0x250 -> +0x64). Only x/y/depth reach the stream, so everywhere else the victim's puppet stood
- * inside the carrier. PuppetState.carrier names the carrier (player index + 1); its body here is this
- * PC's own player (the attacker's PC) or that player's puppet (a third PC), and the puppet's node gets
- * the same R hand translation after its sync, as the carried tick does. The slot is written by the
- * draw-list walk (CalculateWorld), so this is the last frame's hand, as in the game. */
+ * inside the carrier. PuppetState.carrier names either the player carrier or a shared monster id and
+ * generation; each peer resolves it to the local player, tracked boss, or boss mirror and applies the same
+ * R hand translation after sync. Forwarded grab-slam holds use this same follow while active. The slot is
+ * written by the draw-list walk (CalculateWorld), so this is the last frame's hand, as in the game. */
 int mp_player_index(void);   /* mp.c */
 
-static uint8_t *carrier_body(int code)
+static uint8_t *carrier_body(int code, uint16_t gen)
 {
     int me = mp_player_index(), pl = code - 1;
+    if ((code & 0xF0) == PUPPET_CARRIER_MONSTER)
+        return monsters_carrier_actor((uint8_t)(code & 0x0F), (uint8_t)gen);
     if (code <= 0 || pl > PUPPET_MAX_PEERS) return NULL;
     if (pl == me) return (uint8_t *)party()[0];
     return (uint8_t *)puppet_actor(pl == 0 ? me : pl);   /* on a guest the host's puppet has the guest's own index */
 }
 
-static void follow_carrier(uint8_t *a, uint8_t *node, int code)
+static void follow_carrier(uint8_t *a, uint8_t *node, int code, uint16_t gen)
 {
-    uint8_t *c = carrier_body(code), *slot;
+    uint8_t *c = carrier_body(code, gen), *slot, *cn;
     int i;
-    if (!c || c == a || !(slot = AT(uint8_t *, c, A_SIGNAL_SLOT)) || AT(int32_t, slot, SS_IDX_R) < 0) return;
+    if (!c || c == a) return;
     for (i = 1; i <= PUPPET_MAX_PEERS; i++)   /* two bodies carrying each other (stale states): neither moves */
-        if (s_peer[i].body >= 0 && s_body[s_peer[i].body].actor == c && carrier_body(s_peer[i].carrier) == a) return;
-    memcpy(node + NODE_TRANS, slot + SS_HAND_R + MTX_T, 12);
+        if (s_peer[i].body >= 0 && s_body[s_peer[i].body].actor == c
+            && carrier_body(s_peer[i].carrier, s_peer[i].carrierGen) == a) return;
+    slot = AT(uint8_t *, c, A_SIGNAL_SLOT);
+    if (slot && AT(int32_t, slot, SS_IDX_R) >= 0) {
+        memcpy(node + NODE_TRANS, slot + SS_HAND_R + MTX_T, 12);
+        return;
+    }
+    /* Some monster rigs have no resolved R-hand bone; keep the puppet visible at the carrier's origin. */
+    cn = AT(uint8_t *, c, A_NODE);
+    if (cn) memcpy(node + NODE_TRANS, cn + NODE_TRANS, 12);
 }
 
 /* ---------------------------------------------------------------- puppet task hooks */
@@ -476,7 +488,7 @@ static void __fastcall puppet_posttick(void *actor)
         for (i = 1; i <= PUPPET_MAX_PEERS; i++) {
             if (s_peer[i].body < 0 || s_body[s_peer[i].body].actor != a) continue;
             if (s_peer[i].hide) AT(uint32_t, node, N_FLAGS) |= 1;   /* the sync cleared it; the renderer runs after the tick */
-            if (s_peer[i].carrier) follow_carrier(a, node, s_peer[i].carrier);
+            if (s_peer[i].carrier) follow_carrier(a, node, s_peer[i].carrier, s_peer[i].carrierGen);
         }
     }
 }
@@ -1571,13 +1583,24 @@ int puppet_capture(PuppetState *o)
     o->scale = (uint16_t)AT(int32_t, a, A_SCALE_X);
     if (s_busyOk && ((char (__fastcall *)(void *))RF4(PUP_RVA_Npc_IsBusyOrInaccessible))(a)) o->flags |= PST_STUNNED;
     if (puppet_actor_dizzy(a)) o->flags |= PST_DIZZY;   /* stunfx: the dizzy tick (+0xA9F60) runs: the others draw the chicks */
-    {   /* carried by another player's puppet here (a glove grab): who, so the others draw it in those hands */
+    {   /* carry state is streamed so every peer can draw the body at the same carrier hand */
         uint8_t *cr = AT(uint8_t *, a, A_CARRIER), *t = AT(uint8_t *, a, A_TASK);
         int k = cr ? puppet_player_of(cr) : 0, me = mp_player_index();
-        if (k && t && AT(void *, t, P_TASK_TICK) == RF4(PUP_RVA_Actor_TickWhileCarriedByMount))
-            o->carrier = (uint8_t)(((me > 0 && k == me) ? 0 : k) + 1);
+        uint8_t id, gen;
+        if (t && AT(void *, t, P_TASK_TICK) == RF4(PUP_RVA_Actor_TickWhileCarriedByMount)) {
+            if (k) o->carrier = (uint8_t)(((me > 0 && k == me) ? 0 : k) + 1);
+            else if (cr && monsters_carrier_key(cr, &id, &gen)) {
+                o->carrier = (uint8_t)(PUPPET_CARRIER_MONSTER | id);
+                o->mount_char = gen;
+            }
+        }
+        /* The forwarded grab-slam path keeps its victim in monsters.c rather than setting A_CARRIER. */
+        if (!o->carrier && monsters_grab_carrier_key(a, &id, &gen)) {
+            o->carrier = (uint8_t)(PUPPET_CARRIER_MONSTER | id);
+            o->mount_char = gen;
+        }
     }
-    if (AT(uint32_t, a, A_STATUS_FLAGS) & SF_RIDING) {
+    if ((AT(uint32_t, a, A_STATUS_FLAGS) & SF_RIDING) && !o->carrier) {
         uint8_t *m = AT(uint8_t *, a, A_HELD_ENTITY);
         o->flags |= PST_RIDING;
         if (m) o->mount_char = (uint16_t)AT(uint32_t, m, 0x08);
@@ -1738,7 +1761,7 @@ void puppet_tick(void)
         int want = fieldNow && nw && (s_tick - p->rxTick) < STALE_TICKS && (nw->flags & PST_IN_FIELD) && nw->map == room;
 
         if (p->body >= 0 && (!want || p->room != room)) despawn_peer(p, !fieldNow ? "field not ready" : "peer elsewhere / stale");
-        if (!want) { p->playValid = 0; p->carrier = 0; p->lifted = 0; continue; }
+        if (!want) { p->playValid = 0; p->carrier = 0; p->carrierGen = 0; p->lifted = 0; continue; }
         advance_clock(p);
         if (!sample(p, &c, &animTime)) continue;
         if (p->body < 0) {
@@ -1765,6 +1788,7 @@ void puppet_tick(void)
         AT(uint16_t, a, A_MODEL_YAW) = c.model_yaw;
         apply_anim(p, &s_body[p->body], a, &c, animTime);
         p->carrier = c.carrier;
+        p->carrierGen = c.mount_char;
         p->lifted = c.lifted;
         apply_equipment(&s_body[p->body], a, &c);
         apply_carried(&s_body[p->body], a, (c.flags & PST_RIDING) ? 0 : c.carried);
