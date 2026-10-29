@@ -33,13 +33,12 @@
  * and the kinds that act without hit volumes (broadcasts, summons, ...) are never replayed.
  * v5: the message also carries this PC's PLAYER's own effects (PlayerFxBlock after the entries): op 43
  * effect casts (spells, staff shots, rune abilities) and op 42 actions (weapon-skill / charge / ex-move
- * visuals) of g_playerActor[0]'s attack timeline. The receiver casts them on that player's puppet
- * (puppet.c) when the puppet's playback reaches the cast, visual only (DESIGN.md section 7 "Spells"). */
+ * visuals) of g_playerActor[0]'s attack timeline. v6 adds caster-side spell actor transforms and lifetimes;
+ * receivers draw those samples on the replayed effects instead of choosing targets locally. */
 #pragma once
 #include <stdint.h>
 
-#define COMP_VER        5       /* 2: CSF_KO, CompState.emote; 3: ailments, hp_q8, sounds; 4: effects (124-byte CompState);
-                                   5: PlayerFxBlock after the entries (the player's own effects) */
+#define COMP_VER        6       /* v5: PlayerFxBlock; v6: caster-side visual samples for player effects */
 #define COMP_MAX        3       /* party slots 1, 2 + a mount outside the party */
 #define COMP_SEND_EVERY 2       /* sender ticks between messages (30 Hz) */
 
@@ -118,7 +117,7 @@ typedef struct {
 #define PFX_MAX         4       /* casts per message (a message every COMP_SEND_EVERY frames) */
 typedef struct {
     uint8_t  op;            /* PFX_OP_*; 0 = empty */
-    uint8_t  reserved;
+    uint8_t  cast_seq;      /* unique number for matching this cast's streamed visual tasks */
     uint16_t id;            /* effect kind (g_currentEffectKind +0xE956AC after the call) / action id (op operand) */
     int16_t  level;         /* g_currentEffectLevel (+0xE956A8): the charge level; 0 for an action */
     uint16_t pseq;          /* PuppetState.seq of this PC's last capture before the cast: when the puppet plays it */
@@ -132,24 +131,39 @@ typedef struct {
     PlayerFx fx[PFX_MAX];   /* newest first (fx[i] has number seq - i) */
 } PlayerFxBlock;            /* 132 bytes */
 
+/* v6: snapshots of the caster's live spell actors, so receivers render the same trajectory/lifetime. */
+#define PFX_VISUAL_MAX 32
+typedef struct {
+    uint8_t  cast_seq;      /* PlayerFx.cast_seq */
+    uint8_t  root;          /* direct effect-task child ordinal created by the cast */
+    uint8_t  node_flags;    /* bits 1..7: actor ordinal; bit 0: actor visible */
+    int32_t  x, y, z, depth;/* actor transform in Q12 */
+    uint16_t facing;
+} PlayerFxVisual;           /* 21 bytes */
+typedef struct {
+    uint16_t tick;          /* sender's stream tick */
+    uint8_t  count;
+    PlayerFxVisual v[PFX_VISUAL_MAX];
+} PlayerFxVisualBlock;      /* 675 bytes */
+
 typedef struct {
     uint8_t  type;          /* proto message type (M_COMPANIONS) */
     uint8_t  from;          /* sender's player index (the host rewrites it when relaying) */
     uint16_t seq;           /* sender's tick counter (advances COMP_SEND_EVERY per message) */
     uint16_t map;           /* sender's g_currentRoomId */
-    uint8_t  count;         /* entries that follow (0..COMP_MAX); length = 8 + count * 124 + 132 */
+    uint8_t  count;         /* entries that follow (0..COMP_MAX) */
     uint8_t  version;       /* COMP_VER */
     CompState e[COMP_MAX];
-    uint8_t  room[sizeof(PlayerFxBlock)];   /* v5: the PlayerFxBlock follows the `count` entries (at 8 + count * 124) */
-} MsgCompanions;            /* 8 + 3 * 124 + 132 = 512 bytes max, sent with only `count` entries and the block */
+    uint8_t  room[sizeof(PlayerFxBlock) + sizeof(PlayerFxVisualBlock)]; /* player effects follow the entries */
+} MsgCompanions;            /* 8 + 3 * 124 + 132 + 675 = 1187 bytes max */
 #pragma pack(pop)
 
 typedef char comp_fx_size_check[(sizeof(CompFx) == 16) ? 1 : -1];
 typedef char comp_state_size_check[(sizeof(CompState) == 124) ? 1 : -1];
-typedef char comp_pfx_size_check[(sizeof(PlayerFx) == 32 && sizeof(PlayerFxBlock) == 132) ? 1 : -1];
-typedef char comp_msg_size_check[(sizeof(MsgCompanions) == 512) ? 1 : -1];
+typedef char comp_pfx_size_check[(sizeof(PlayerFx) == 32 && sizeof(PlayerFxBlock) == 132 && sizeof(PlayerFxVisual) == 21 && sizeof(PlayerFxVisualBlock) == 675) ? 1 : -1];
+typedef char comp_msg_size_check[(sizeof(MsgCompanions) == 1187) ? 1 : -1];
 #define COMP_MSG_HDR 8
-#define COMP_MSG_LEN(count) (COMP_MSG_HDR + (count) * (int)sizeof(CompState) + (int)sizeof(PlayerFxBlock))
+#define COMP_MSG_LEN(count) (COMP_MSG_HDR + (count) * (int)sizeof(CompState) + (int)sizeof(PlayerFxBlock) + (int)sizeof(PlayerFxVisualBlock))
 
 /* Healing other players (partyheal, DESIGN.md section 7 "Healing other players"): the caster's PC sends one
  * PartyHeal to each other player its Cure / Cure All / Medi* reached (M_PVP_HEAL, reliable, caster -> host ->

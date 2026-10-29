@@ -191,6 +191,11 @@ static const uint8_t s_sigBossAggr[26] = {0xF7,0x47,0x10,0x00,0x08,0x00,0x00,0x7
 #define T_POST_TICK    0x40
 #define T_DESTROY      0x50
 #define T_WORK         0xB0
+#define T_FIRST_CHILD  0x60
+#define T_CHILD_NEXT   0x70
+#define PFX_ROOTS      32
+#define PFX_ROOT_CHILDREN 128
+#define PFX_HOOKS      128
 #define TF_KILL        0x100u
 
 #define A_TASK         0x000
@@ -353,6 +358,8 @@ typedef struct {
 } Act;
 
 typedef struct { uint32_t su; uint8_t have, count; CompState e[COMP_MAX]; uint16_t map; } Snap;
+typedef struct { uint8_t *parent, *task; uint8_t cast_seq, root, misses; uint32_t seen_su, check_su; } PfxRoot;
+typedef struct { uint8_t *task; void *post; uint8_t peer, cast_seq, root, node; uint32_t seen; } PfxHook;
 
 typedef struct {
     Snap     ring[RING];
@@ -374,6 +381,10 @@ typedef struct {
     uint8_t  pfxSeq;              /* PlayerFxBlock.seq last queued */
     int      pfxN;
     struct { PlayerFx f; uint32_t at; } pfxQ[PFXQ];   /* oldest first; at = s_tick when queued */
+    PfxRoot  pfxRoots[PFX_ROOTS];
+    PlayerFxVisualBlock pfxVisualPrev, pfxVisualNow;
+    uint32_t pfxVisualPrevSu, pfxVisualNowSu;
+    int      pfxVisualHave;
     /* partyheal: the heals this player's casts sent to this PC (spellfx.h sfx_heal_new) */
     int      healInit;
     uint16_t healLast;
@@ -417,6 +428,8 @@ static int      s_capPfx43, s_capPfx42; /* v5: sender: the player's op 43 casts 
 static int      s_okPfx;                /* v5: receiver casts player effects on puppets */
 static uint8_t  s_pfxSeq;               /* sender: the player's effects seen (mod 256) */
 static PlayerFx s_pfxRec[PFX_MAX];      /* sender: the newest ones, newest first (op 0 = none) */
+static PfxRoot  s_pfxRoots[PFX_ROOTS];  /* sender: active player-effect task roots */
+static PfxHook  s_pfxHooks[PFX_HOOKS];  /* receiver: apply caster transform after an effect actor's tick */
 static int      s_pfxLogTx, s_pfxLogRx;
 static struct { Act *entry; uint8_t *actor; CompState state; uint32_t srcU; } s_fxPending[PUPPET_MAX_PEERS + 1][COMP_MAX];
 static int      s_okHeal;               /* partyheal: heals are sent and applied (functions as expected, s_okPfx) */
@@ -927,6 +940,117 @@ static uint16_t fx_facing2(uint16_t kind, uint16_t face9c, uint16_t face9e)
     return kind == 79 ? face9c : face9e;
 }
 
+static int pfx_task_is_actor(uint8_t *t)
+{
+    uint8_t *a = t ? AT(uint8_t *, t, T_WORK) : NULL;
+    return a && AT(uint8_t *, a, A_TASK) == t;
+}
+
+/* Direct effect children are stable to enumerate on both the sender and its replay puppet. */
+static int pfx_children(uint8_t *parent, uint8_t *out[PFX_ROOT_CHILDREN])
+{
+    uint8_t *first, *t;
+    int n = 0, guard = 0;
+    if (!parent || !(first = AT(uint8_t *, parent, T_FIRST_CHILD))) return 0;
+    t = first;
+    do {
+        if (n < PFX_ROOT_CHILDREN) out[n++] = t;
+        t = AT(uint8_t *, t, T_CHILD_NEXT);
+    } while (t && t != first && ++guard < 4096);
+    return n;
+}
+
+static int pfx_child_was(uint8_t *t, uint8_t *const *old, int n)
+{
+    int i;
+    for (i = 0; i < n; i++) if (old[i] == t) return 1;
+    return 0;
+}
+
+static void pfx_roots_added(PfxRoot *roots, uint8_t *parent, uint8_t *const *old, int nold, uint8_t seq)
+{
+    uint8_t *children[PFX_ROOT_CHILDREN];
+    int n, i, ordinal = 0, j;
+    n = pfx_children(parent, children);
+    for (i = 0; i < n; i++) {
+        uint8_t *t = children[i];
+        int free_slot = -1;
+        if (!pfx_task_is_actor(t) || pfx_child_was(t, old, nold) || (AT(uint32_t, t, T_FLAGS) & TF_KILL)) continue;
+        for (j = 0; j < PFX_ROOTS; j++) if (!roots[j].task) { free_slot = j; break; }
+        if (free_slot >= 0) {
+            roots[free_slot].parent = parent;
+            roots[free_slot].task = t;
+            roots[free_slot].cast_seq = seq;
+            roots[free_slot].root = (uint8_t)ordinal;
+            roots[free_slot].misses = 0;
+            roots[free_slot].seen_su = 0;
+            roots[free_slot].check_su = 0;
+        }
+        ordinal++;
+    }
+}
+
+static int pfx_root_attached(const PfxRoot *r)
+{
+    uint8_t *children[PFX_ROOT_CHILDREN];
+    int n, i;
+    if (!r->parent || !r->task) return 0;
+    n = pfx_children(r->parent, children);
+    for (i = 0; i < n; i++) if (children[i] == r->task) return 1;
+    return 0;
+}
+
+static void pfx_roots_prune(PfxRoot *roots)
+{
+    int i;
+    for (i = 0; i < PFX_ROOTS; i++) if (roots[i].task && !pfx_root_attached(&roots[i])) memset(&roots[i], 0, sizeof roots[i]);
+}
+
+static int pfx_visual_actor(uint8_t *t, uint8_t castSeq, uint8_t root, uint8_t node, PlayerFxVisual *v)
+{
+    uint8_t *a, *n;
+    if (!pfx_task_is_actor(t) || (AT(uint32_t, t, T_FLAGS) & TF_KILL)) return 0;
+    a = AT(uint8_t *, t, T_WORK);
+    memset(v, 0, sizeof *v);
+    v->cast_seq = castSeq; v->root = root; v->node_flags = (uint8_t)(node << 1);
+    v->x = AT(int32_t, a, A_X); v->y = AT(int32_t, a, A_Y);
+    v->z = AT(int32_t, a, A_Z); v->depth = AT(int32_t, a, A_DEPTH);
+    v->facing = AT(uint16_t, a, A_FACING);
+    n = AT(uint8_t *, a, A_NODE);
+    if (!n || !(AT(uint32_t, n, N_FLAGS) & 1)) v->node_flags |= 1;
+    return 1;
+}
+
+/* Breadth-first task walk gives sender and receiver the same actor ordinal. */
+static void pfx_visual_collect_root(const PfxRoot *r, PlayerFxVisualBlock *b)
+{
+    uint8_t *q[256];
+    int head = 0, tail = 0, node = 0;
+    if (!r->task || !pfx_root_attached(r)) return;
+    q[tail++] = r->task;
+    while (head < tail && b->count < PFX_VISUAL_MAX) {
+        uint8_t *t = q[head++], *children[PFX_ROOT_CHILDREN];
+        PlayerFxVisual v;
+        int n, i;
+        if (pfx_visual_actor(t, r->cast_seq, r->root, (uint8_t)node, &v)) {
+            b->v[b->count++] = v;
+            node++;
+        }
+        n = pfx_children(t, children);
+        for (i = 0; i < n && tail < (int)(sizeof q / sizeof q[0]); i++) q[tail++] = children[i];
+    }
+}
+
+static void pfx_visual_capture(PlayerFxVisualBlock *b)
+{
+    int i;
+    memset(b, 0, sizeof *b);
+    b->tick = (uint16_t)mp_tick();
+    pfx_roots_prune(s_pfxRoots);
+    for (i = 0; i < PFX_ROOTS && b->count < PFX_VISUAL_MAX; i++)
+        if (s_pfxRoots[i].task) pfx_visual_collect_root(&s_pfxRoots[i], b);
+}
+
 /* How many task levels above a hit volume's owner the task of a companion puppet is (0 = the puppet owns
  * it), -1 = none. Every volume in the pool belongs to an actor (HitTask_RegisterChildTaskInChannels +0x243000
  * is called for combat volumes only by Actor_PostTickEnvironmentalAndStatusDamage +0xA0530), and everything a
@@ -964,18 +1088,6 @@ static int body_depth(const uint8_t *vol, uint8_t *const *bodies, int nb)
     return d;
 }
 
-/* the target volume's owner is a field monster (status 4, not a player, item or projectile) */
-static int monster_target(const uint8_t *vol)
-{
-    int r = 0;
-    __try {
-        uint8_t *o = AT(uint8_t *, vol, HV_OWNER);
-        uint32_t st = o ? AT(uint32_t, o, A_STATUS) : 0;
-        r = (st & SF_WILD) && !(st & SF_NOT_MONSTER);
-    } __except (EXCEPTION_EXECUTE_HANDLER) { r = 0; }
-    return r;
-}
-
 int companions_pair_filter(void *av, void *bv)
 {
     int i, any = 0;
@@ -989,12 +1101,11 @@ int companions_pair_filter(void *av, void *bv)
         uint8_t *bodies[PUPPET_MAX_PEERS];
         int nb = 0, da, db;
         for (i = 1; i <= PUPPET_MAX_PEERS; i++) if ((bodies[nb] = (uint8_t *)puppet_actor(i)) != NULL) nb++;
-        if (!nb) return 0;
         da = body_depth((const uint8_t *)av, bodies, nb);
         db = body_depth((const uint8_t *)bv, bodies, nb);
-        /* Replayed projectiles must count collisions with remote player bodies too. This only connects the
-         * local visual projectile; pvp_pair_cb skips its hit handler, so it cannot apply duplicate damage. */
-        return sfx_pair_rule(da, db, da >= 1 && (monster_target((const uint8_t *)bv) || db == 0));
+        /* Player spell replicas are visuals. The caster's transform samples control their path and lifetime;
+         * local hit pairs must not choose a different target or end the effect early. */
+        if (da >= 1 || db >= 1) return 1;
     }
     return 0;
 }
@@ -1020,11 +1131,12 @@ static int fx_slot_of(const uint8_t *actor)
 }
 
 /* v5, sender: one effect of this PC's player (numbered; the newest PFX_MAX ride in every message) */
-static void pfx_push(uint8_t op, uint16_t id, int16_t level, const uint8_t *a, uint16_t f9c, uint16_t f9e, uint64_t rng, const int32_t pos[3])
+static uint8_t pfx_push(uint8_t op, uint16_t id, int16_t level, const uint8_t *a, uint16_t f9c, uint16_t f9e, uint64_t rng, const int32_t pos[3])
 {
     PlayerFx f;
     memset(&f, 0, sizeof f);
     f.op = op; f.id = id; f.level = level;
+    f.cast_seq = (uint8_t)(s_pfxSeq + 1);
     f.pseq = puppet_capture_seq();   /* the state captured before this tick chain: the cast's moment */
     f.face9c = f9c; f.face9e = f9e;
     f.x = pos[0]; f.y = pos[1]; f.depth = pos[2];
@@ -1038,6 +1150,7 @@ static void pfx_push(uint8_t op, uint16_t id, int16_t level, const uint8_t *a, u
                id, level, f.pseq);
     }
     (void)a;
+    return s_pfxSeq;
 }
 
 static void heal_send(uint8_t *caster, uint16_t k, int16_t level);
@@ -1045,6 +1158,8 @@ static void heal_send(uint8_t *caster, uint16_t k, int16_t level);
 static int64_t __fastcall op43_hook(void *animTask)
 {
     uint8_t *t = (uint8_t *)animTask, *a = NULL, *op = NULL;
+    uint8_t *oldKids[PFX_ROOT_CHILDREN];
+    int oldN = 0;
     uint16_t kind0 = 0;
     int slot = -1, me = 0;
     int32_t arg = 0, pos[3] = {0, 0, 0};
@@ -1064,6 +1179,7 @@ static int64_t __fastcall op43_hook(void *animTask)
             pos[0] = AT(int32_t, a, A_X); pos[1] = AT(int32_t, a, A_Y); pos[2] = AT(int32_t, a, A_DEPTH);
             kind0 = RF4V(uint16_t, CMP_RVA_g_currentEffectKind);
             RF4V(uint16_t, CMP_RVA_g_currentEffectKind) = COMP_FX_NONE;
+            if (me) oldN = pfx_children(AT(uint8_t *, a, A_TASK), oldKids);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) { slot = -1; me = 0; }
     r = ((AnimOpFn)RF4(CMP_RVA_AnimEvent_Op43))(animTask);
@@ -1074,7 +1190,10 @@ static int64_t __fastcall op43_hook(void *animTask)
             f.kind = k;
             f.level = RF4V(int16_t, CMP_RVA_g_currentEffectLevel);
             if (slot >= 0) fx_push(slot, &f);
-            else pfx_push(PFX_OP_EFFECT, k, f.level, a, f.face9c, f.face9e, f.rng, pos);
+            else {
+                uint8_t seq = pfx_push(PFX_OP_EFFECT, k, f.level, a, f.face9c, f.face9e, f.rng, pos);
+                pfx_roots_added(s_pfxRoots, AT(uint8_t *, a, A_TASK), oldKids, oldN, seq);
+            }
             /* partyheal: Cure / Cure All / Medi* of this player or a party companion reach the other players too */
             if (sfx_heal_reach(k)) __try { heal_send(a, k, f.level); } __except (EXCEPTION_EXECUTE_HANDLER) {}
         }
@@ -1363,12 +1482,13 @@ static void heal_run(void)
 static void pfx_cast(int peer, uint8_t *a, const PlayerFx *f)
 {
     uint8_t *task, *stats, *inner;
+    uint8_t *oldKids[PFX_ROOT_CHILDREN];
     int32_t pos[3], hp = 0;
     uint16_t f9c, f9e, iw = 0, kind0;
     int16_t lvl0;
     uint64_t rng;
     SfxParty party;
-    int isParty = 0;
+    int isParty = 0, oldN = 0;
     KindFn h = NULL;
     if (!a || task_killed(a) || !(task = AT(uint8_t *, a, A_TASK))) return;
     if (f->op == PFX_OP_EFFECT) {
@@ -1388,6 +1508,7 @@ static void pfx_cast(int peer, uint8_t *a, const PlayerFx *f)
     lvl0 = RF4V(int16_t, CMP_RVA_g_currentEffectLevel);
     if ((stats = AT(uint8_t *, a, A_STATS)) != NULL) hp = AT(int32_t, stats, 0);
     if ((inner = AT(uint8_t *, a, A_INNER)) != NULL) iw = AT(uint16_t, inner, I_ACTION_WORD);
+    if (f->op == PFX_OP_EFFECT && !isParty) oldN = pfx_children(task, oldKids);
     __try {
         AT(int32_t, a, A_X) = f->x;
         AT(int32_t, a, A_Y) = f->y;
@@ -1399,7 +1520,10 @@ static void pfx_cast(int peer, uint8_t *a, const PlayerFx *f)
             RF4V(int16_t, CMP_RVA_g_currentEffectLevel) = f->level;
             RF4V(uint16_t, CMP_RVA_g_currentEffectKind) = f->id;
             if (isParty) pfx_party(peer, a, &party);
-            else h(task, a);
+            else {
+                h(task, a);
+                pfx_roots_added(s_peer[peer].pfxRoots, task, oldKids, oldN, f->cast_seq);
+            }
         } else {
             /* op 42's payload: x, y (+0x58), depth (+0x60), byte +20 bit 0 */
             uint8_t pl[112];
@@ -1442,6 +1566,26 @@ static void pfx_receive(Peer *p, const PlayerFxBlock *b, int32_t dx_q12)
     }
 }
 
+static void pfx_visual_receive(Peer *p, const PlayerFxVisualBlock *b, uint32_t su, int32_t dx_q12)
+{
+    int i;
+    if (!p || !b || b->count > PFX_VISUAL_MAX) return;
+    {
+        PlayerFxVisualBlock adjusted = *b;
+        for (i = 0; i < adjusted.count; i++) adjusted.v[i].x += dx_q12;
+        if (!p->pfxVisualHave) {
+            p->pfxVisualPrev = adjusted;
+            p->pfxVisualPrevSu = su;
+            p->pfxVisualHave = 1;
+        } else {
+            p->pfxVisualPrev = p->pfxVisualNow;
+            p->pfxVisualPrevSu = p->pfxVisualNowSu;
+        }
+        p->pfxVisualNow = adjusted;
+        p->pfxVisualNowSu = su;
+    }
+}
+
 /* v5, receiver: cast what is due (spellfx.h sfx_due), keep what waits, drop the rest */
 static void pfx_run(int peer, Peer *p)
 {
@@ -1455,6 +1599,172 @@ static void pfx_run(int peer, Peer *p)
         if (r == SFX_CAST) __try { pfx_cast(peer, (uint8_t *)body, &p->pfxQ[i].f); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     }
     p->pfxN = j;
+}
+
+static const PlayerFxVisual *pfx_visual_find(const PlayerFxVisualBlock *b, uint8_t cast, uint8_t root, uint8_t node)
+{
+    int i;
+    if (!b || b->count > PFX_VISUAL_MAX) return NULL;
+    for (i = 0; i < b->count; i++)
+        if (b->v[i].cast_seq == cast && b->v[i].root == root && (b->v[i].node_flags >> 1) == node) return &b->v[i];
+    return NULL;
+}
+
+static int pfx_visual_sample(Peer *p, const PfxRoot *r, uint8_t node, double at, PlayerFxVisual *out)
+{
+    const PlayerFxVisual *a, *b;
+    double t = 1.0, den;
+    a = pfx_visual_find(&p->pfxVisualPrev, r->cast_seq, r->root, node);
+    b = pfx_visual_find(&p->pfxVisualNow, r->cast_seq, r->root, node);
+    if (!a && !b) return 0;
+    if (!a) { *out = *b; return 1; }
+    if (!b) { *out = *a; return 1; }
+    den = (double)p->pfxVisualNowSu - p->pfxVisualPrevSu;
+    if (den > 0.0) t = (at - p->pfxVisualPrevSu) / den;
+    if (t < 0.0) t = 0.0; else if (t > 1.0) t = 1.0;
+    *out = *b;
+    out->x = a->x + (int32_t)((b->x - (int64_t)a->x) * t);
+    out->y = a->y + (int32_t)((b->y - (int64_t)a->y) * t);
+    out->z = a->z + (int32_t)((b->z - (int64_t)a->z) * t);
+    out->depth = a->depth + (int32_t)((b->depth - (int64_t)a->depth) * t);
+    out->facing = (uint16_t)(a->facing + (int32_t)((int16_t)(b->facing - a->facing) * t));
+    return 1;
+}
+
+typedef void (__fastcall *PfxPostFn)(void *actor);
+
+static PfxRoot *pfx_root_find(Peer *p, uint8_t cast, uint8_t root)
+{
+    int i;
+    for (i = 0; i < PFX_ROOTS; i++)
+        if (p->pfxRoots[i].task && p->pfxRoots[i].cast_seq == cast && p->pfxRoots[i].root == root) return &p->pfxRoots[i];
+    return NULL;
+}
+
+static PfxHook *pfx_hook_find(uint8_t *task)
+{
+    int i;
+    for (i = 0; i < PFX_HOOKS; i++) if (s_pfxHooks[i].task == task) return &s_pfxHooks[i];
+    return NULL;
+}
+
+/* The game moves effect actors in their tick. Apply the caster's sample in post-tick, immediately before
+ * the effect's normal post-tick syncs the scene node, so the rendered node uses the sampled transform. */
+static void __fastcall pfx_visual_posttick(void *actor)
+{
+    uint8_t *a = (uint8_t *)actor, *task = a ? AT(uint8_t *, a, A_TASK) : NULL;
+    PfxHook *h = task ? pfx_hook_find(task) : NULL;
+    void *post = h ? h->post : NULL;
+    if (h && h->peer >= 1 && h->peer <= PUPPET_MAX_PEERS) {
+        Peer *p = &s_peer[h->peer];
+        PfxRoot *r = pfx_root_find(p, h->cast_seq, h->root);
+        PlayerFxVisual v;
+        double at = p->playValid ? p->play : p->pfxVisualNowSu;
+        if (r && pfx_visual_sample(p, r, h->node, at, &v)) {
+            AT(int32_t, a, A_X) = v.x;
+            AT(int32_t, a, A_Y) = v.y;
+            AT(int32_t, a, A_Z) = v.z;
+            AT(int32_t, a, A_DEPTH) = v.depth;
+            AT(uint16_t, a, A_FACING) = v.facing;
+            if (AT(uint8_t *, a, A_NODE)) {
+                uint8_t *scene = AT(uint8_t *, a, A_NODE);
+                if (v.node_flags & 1) AT(uint32_t, scene, N_FLAGS) |= 1;
+                else AT(uint32_t, scene, N_FLAGS) &= ~1u;
+            }
+        }
+    }
+    if (post && post != (void *)pfx_visual_posttick) ((PfxPostFn)post)(actor);
+}
+
+static void pfx_hook_task(uint8_t *task, uint8_t peer, uint8_t cast, uint8_t root, uint8_t node)
+{
+    PfxHook *h = pfx_hook_find(task);
+    int i;
+    if (!h) {
+        for (i = 0; i < PFX_HOOKS; i++) if (!s_pfxHooks[i].task) { h = &s_pfxHooks[i]; break; }
+        if (!h) return;
+        h->task = task;
+        h->post = AT(void *, task, T_POST_TICK);
+    }
+    h->peer = peer; h->cast_seq = cast; h->root = root; h->node = node; h->seen = s_tick;
+    AT(void *, task, T_POST_TICK) = (void *)pfx_visual_posttick;
+}
+
+static void pfx_hooks_prune(void)
+{
+    int i;
+    for (i = 0; i < PFX_HOOKS; i++) if (s_pfxHooks[i].task && s_pfxHooks[i].seen != s_tick) {
+        uint8_t *task = s_pfxHooks[i].task;
+        __try {
+            if (AT(void *, task, T_POST_TICK) == (void *)pfx_visual_posttick)
+                AT(void *, task, T_POST_TICK) = s_pfxHooks[i].post;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        memset(&s_pfxHooks[i], 0, sizeof s_pfxHooks[i]);
+    }
+}
+
+static void pfx_hooks_clear(int peer)
+{
+    int i;
+    for (i = 0; i < PFX_HOOKS; i++) if (s_pfxHooks[i].task && (!peer || s_pfxHooks[i].peer == peer)) {
+        uint8_t *task = s_pfxHooks[i].task;
+        __try {
+            if (AT(void *, task, T_POST_TICK) == (void *)pfx_visual_posttick)
+                AT(void *, task, T_POST_TICK) = s_pfxHooks[i].post;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        memset(&s_pfxHooks[i], 0, sizeof s_pfxHooks[i]);
+    }
+}
+
+static void pfx_hook_root(Peer *p, int peer, const PfxRoot *r)
+{
+    uint8_t *q[256];
+    int head = 0, tail = 0, node = 0;
+    q[tail++] = r->task;
+    while (head < tail) {
+        uint8_t *t = q[head++], *children[PFX_ROOT_CHILDREN];
+        PlayerFxVisual v;
+        int n, i;
+        if (pfx_visual_actor(t, r->cast_seq, r->root, (uint8_t)node, &v)) {
+            pfx_hook_task(t, (uint8_t)peer, r->cast_seq, r->root, (uint8_t)node);
+            node++;
+        }
+        n = pfx_children(t, children);
+        for (i = 0; i < n && tail < (int)(sizeof q / sizeof q[0]); i++) q[tail++] = children[i];
+    }
+    (void)p;
+}
+
+static int pfx_visual_has_root(const PlayerFxVisualBlock *b, const PfxRoot *r)
+{
+    int i;
+    if (!b || b->count > PFX_VISUAL_MAX) return 0;
+    for (i = 0; i < b->count; i++) if (b->v[i].cast_seq == r->cast_seq && b->v[i].root == r->root) return 1;
+    return 0;
+}
+
+static void pfx_visual_apply_root(Peer *p, int peer, PfxRoot *r)
+{
+    if (!r->task || !pfx_root_attached(r)) { memset(r, 0, sizeof *r); return; }
+    if (r->check_su != p->pfxVisualNowSu) {
+        r->check_su = p->pfxVisualNowSu;
+        if (pfx_visual_has_root(&p->pfxVisualNow, r)) { r->misses = 0; r->seen_su = p->pfxVisualNowSu; }
+        else if (r->misses < 255) r->misses++;
+    }
+    if (r->misses >= 3) {
+        AT(uint32_t, r->task, T_FLAGS) |= TF_KILL;
+        memset(r, 0, sizeof *r);
+        return;
+    }
+    pfx_hook_root(p, peer, r);
+}
+
+static void pfx_visual_apply(Peer *p)
+{
+    int i;
+    if (!p->pfxVisualHave) return;
+    pfx_roots_prune(p->pfxRoots);
+    for (i = 0; i < PFX_ROOTS; i++) if (p->pfxRoots[i].task) pfx_visual_apply_root(p, (int)(p - s_peer), &p->pfxRoots[i]);
 }
 
 /* Receiver: the casts of a sampled message that the puppet has not replayed yet. */
@@ -1926,6 +2236,7 @@ int companions_capture(MsgCompanions *m)
         b->seq = s_pfxSeq;
         memcpy(b->fx, s_pfxRec, sizeof b->fx);
     }
+    pfx_visual_capture((PlayerFxVisualBlock *)((uint8_t *)m + COMP_MSG_HDR + n * (int)sizeof(CompState) + sizeof(PlayerFxBlock)));
     return COMP_MSG_LEN(n);
 }
 
@@ -1961,9 +2272,12 @@ void companions_on_message(int peer, const MsgCompanions *m, int len)
         memset(p->held, 0, sizeof p->held);
         for (i = 0; i < m->count && i < COMP_MAX; i++) p->held[i] = m->e[i].farm_slot_p1;
         p->heldTick = s_tick;
-        /* v5: the player's effects (absent from a message without the block, e.g. the test bot's) */
-        if (len >= COMP_MSG_LEN(m->count))
+        /* v5/v6: the player's effects and caster-side visual state. */
+        if (len >= COMP_MSG_LEN(m->count)) {
             pfx_receive(p, (const PlayerFxBlock *)((const uint8_t *)m + COMP_MSG_HDR + m->count * (int)sizeof(CompState)), s_echoDx);
+            pfx_visual_receive(p, (const PlayerFxVisualBlock *)((const uint8_t *)m + COMP_MSG_HDR + m->count * (int)sizeof(CompState)
+                                + sizeof(PlayerFxBlock)), su, s_echoDx);
+        }
     }
     p->any = 1;
 }
@@ -2064,9 +2378,11 @@ void companions_effects_tick(void)
 {
     int i, k;
     if (!s_ok) return;
+    pfx_hooks_prune();
     for (i = 1; i <= PUPPET_MAX_PEERS; i++) {
         Peer *p = &s_peer[i];
         if (p->pfxN) pfx_run(i, p);
+        pfx_visual_apply(p);
         for (k = 0; k < COMP_MAX; k++) {
             if (s_fxPending[i][k].entry && s_fxPending[i][k].actor)
                 apply_fx(s_fxPending[i][k].entry, s_fxPending[i][k].actor,
@@ -2099,12 +2415,16 @@ void *companions_hp(int peer, int slot, float *frac)
 void companions_world_unloading(void)
 {
     int i, k;
+    pfx_hooks_clear(0);
+    memset(s_pfxRoots, 0, sizeof s_pfxRoots);
     /* the game tears the task tree down; comp_destroy still runs per actor and frees its entry */
     for (i = 0; i <= PUPPET_MAX_PEERS; i++) {
         for (k = 0; k < COMP_MAX; k++) s_peer[i].act[k] = -1;
         s_peer[i].playValid = 0;
         s_peer[i].mountSet = NULL;
         s_peer[i].pfxN = 0;   /* v5: nothing in flight survives a teardown */
+        memset(s_peer[i].pfxRoots, 0, sizeof s_peer[i].pfxRoots);
+        s_peer[i].pfxVisualHave = 0;
     }
     s_healInN = s_healOutN = 0;   /* partyheal: a heal belongs to the place it was cast on */
     for (i = 0; i < MAX_ACT; i++) if (s_act[i].actor) s_act[i].dying = 1;
@@ -2119,11 +2439,14 @@ void companions_forget_peer(int peer)
     int i;
     if (!s_ok || peer < 1 || peer > PUPPET_MAX_PEERS) return;
     p = &s_peer[peer];
+    pfx_hooks_clear(peer);
     peer_drop_all(p, peer, "peer left");
     for (i = 0; i < RING; i++) p->ring[i].have = 0;
     p->any = 0;
     p->pfxInit = 0;
     p->pfxN = 0;
+    memset(p->pfxRoots, 0, sizeof p->pfxRoots);
+    p->pfxVisualHave = 0;
     p->healInit = 0;   /* partyheal: a rejoined game numbers its heals from 1 again */
     memset(p->held, 0, sizeof p->held);   /* its monsters stop counting as out: barn_tick resumes them */
     /* now, not on the next tick: a session end (mp.c) may run companions_world_unloading right after this,

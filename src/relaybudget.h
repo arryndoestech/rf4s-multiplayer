@@ -8,7 +8,7 @@
  * stream cannot skip it) and a backlog that does not drain drops the link.
  *
  * Honest peak, counted from the senders (DESIGN.md section 4 message table; 60 frames a second), for a
- * guest that is the authority of its place: every 2 frames M_PLAYER (69 B), M_COMPANIONS (<= 512 B),
+ * guest that is the authority of its place: every 2 frames M_PLAYER (69 B), M_COMPANIONS (<= 1,187 B),
  * MK_STATES (<= 788 B), MK_EACTORS (<= 1,064 B), NK_STATES and a scene's cast NK_STATES (<= 1,084 B each),
  * M_BARN (<= 324 B), M_FLIGHT (<= 204 B) and a thrown crate (M_CHESTS kind 4), plus MK_PRESENCE / MK_VIS /
  * MK_GATES / M_VITALS: about 300 unreliable messages and at most ~160 KB a second. Reliable ones come

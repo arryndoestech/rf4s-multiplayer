@@ -91,7 +91,8 @@ static void test_layout(void)
 {
     CHECK(sizeof(PlayerFx) == 32 && sizeof(PlayerFxBlock) == 132, "PlayerFx %u, block %u", (unsigned)sizeof(PlayerFx), (unsigned)sizeof(PlayerFxBlock));
     CHECK(offsetof(PlayerFx, pseq) == 6 && offsetof(PlayerFx, x) == 12 && offsetof(PlayerFx, rng) == 24, "PlayerFx offsets");
-    CHECK(COMP_MSG_LEN(0) == 140 && COMP_MSG_LEN(COMP_MAX) == (int)sizeof(MsgCompanions), "message lengths %d / %d", COMP_MSG_LEN(0), COMP_MSG_LEN(COMP_MAX));
+    CHECK(sizeof(PlayerFxVisual) == 21 && sizeof(PlayerFxVisualBlock) == 675, "visual sample %u, block %u", (unsigned)sizeof(PlayerFxVisual), (unsigned)sizeof(PlayerFxVisualBlock));
+    CHECK(COMP_MSG_LEN(0) == 815 && COMP_MSG_LEN(COMP_MAX) == (int)sizeof(MsgCompanions), "message lengths %d / %d", COMP_MSG_LEN(0), COMP_MSG_LEN(COMP_MAX));
     CHECK(COMP_MSG_LEN(COMP_MAX) <= 1188, "fits one unreliable datagram (NET_MAX_UNREL)");
 }
 
