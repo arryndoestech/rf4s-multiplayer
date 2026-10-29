@@ -3077,6 +3077,7 @@ static void session_frame(void)
     GUARDED("companions", companions_tick());
     GUARDED("pvp", pvp_frame());
     GUARDED("monsters", monsters_tick());
+    GUARDED("spell effects", companions_effects_tick());
     GUARDED("monspawn", monspawn_tick());
     GUARDED("npcs", npcs_tick());
     GUARDED("barnsync", barnsync_tick());
@@ -3530,6 +3531,7 @@ static void local_frame(void)
     }
     monsters_local_echo(getenv("RF4MP_MON_ECHO") != NULL, 48 << 12);
     GUARDED("monsters", monsters_tick());
+    GUARDED("spell effects", companions_effects_tick());
     GUARDED("grounditems", grounditems_tick(ready && getenv("RF4MP_GI_ECHO") != NULL));   /* shared ground items with an echo copy */
     if (ready && options_get(OPT_SHOW_PLAYERS)) {   /* the echo gets a name and vitals like a real player */
         static int named;

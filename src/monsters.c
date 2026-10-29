@@ -1940,7 +1940,25 @@ static void trk_update(void)
         for (i = 0; i < n; i++) {
             int id;
             int fresh;
+            uint16_t chr;
             if (trk_any_of(bosses[i]) >= 0 || hp_of(bosses[i]) <= 0) continue;
+            chr = (uint16_t)AT(uint32_t, bosses[i], A_CHAR);
+            /* A late joiner can adopt the streamed boss while its deferred room-entry scene is
+             * resuming. Some scene paths still create a local copy despite the spawn-op guard. Keep
+             * the adopted actor as the sole boss and destroy any same-character copy before tracking
+             * it as another authority boss. */
+            for (id = MON_BOSS_ID0; id < MON_IDS; id++) {
+                Trk *kept = &s_trk[id];
+                if (kept->actor && kept->adopted && !kept->gone && !kept->killSent
+                    && kept->chr == chr && hp_of(kept->actor) > 0) break;
+            }
+            if (id < MON_IDS || monsters_has_boss_char(chr)) {
+                int keptId = id < MON_IDS ? id : -1;
+                AT(uint32_t, bosses[i], A_FLAGS) |= 0x10000000u; /* hide it before its destroy countdown */
+                ((ActorFn)RF4(MON_RVA_Task_MarkForDestruction))(bosses[i]);
+                mp_log("monsters: discarded duplicate boss char %u; existing shared boss remains (id %d)", chr, keptId);
+                continue;
+            }
             for (id = MON_BOSS_ID0; id < MON_IDS && s_trk[id].actor; id++) {}
             if (id == MON_IDS) break;
             fresh = hps_find(bosses[i]) < 0;
@@ -2132,7 +2150,11 @@ static int vis_capture(uint8_t *a, MonVis *v)
         }
         v->flags |= MVF_TINT;
     }
-    if (AT(uint32_t, a, A_CONTROL) & 0x80000) v->flags |= MVF_SPIKE;
+    /* Stream both transitions: several bosses set this during their low-HP rage action. */
+    if (AT(uint32_t, a, A_FLAGS) & 0x800) {
+        v->flags |= MVF_SPIKE_VALID;
+        if (AT(uint32_t, a, A_CONTROL) & 0x80000) v->flags |= MVF_SPIKE;
+    }
     return v->flags != 0;
 }
 
@@ -2879,6 +2901,25 @@ static Mir *mir_by_actor(const uint8_t *a)
     return NULL;
 }
 
+/* True when this room already has a live shared copy of this boss. A late joiner's
+ * deferred intro must not spawn a second local copy while its mirror is active. */
+int monsters_has_boss_char(uint32_t chr)
+{
+    int i;
+    if (!s_ok || !boss_char(chr)) return 0;
+    for (i = 0; i < MAX_MIR; i++) {
+        Mir *m = &s_mir[i];
+        if (m->actor && m->boss && !m->released && !m->parked && m->chr == chr
+            && !actor_gone(m->actor) && hp_of(m->actor) > 0) return 1;
+    }
+    for (i = MON_BOSS_ID0; i < MON_IDS; i++) {
+        Trk *t = &s_trk[i];
+        if (t->actor && t->boss && !t->gone && !t->killSent && t->chr == chr
+            && hp_of(t->actor) > 0) return 1;
+    }
+    return 0;
+}
+
 /* puppet.c: the carried-player state names a shared monster by id + generation, never by a process-local
  * actor pointer. A mirror resolves to itself; the authority resolves the same key to its tracked actor. */
 int monsters_carrier_key(const void *actor, uint8_t *id, uint8_t *gen)
@@ -3541,6 +3582,10 @@ static void vis_apply(Mir *m)
     uint8_t *a = m->actor, *model = AT(uint8_t *, a, A_MODEL), *node = AT(uint8_t *, a, A_NODE);
     int i;
     if (!model) return;
+    if (m->vis.flags & MVF_SPIKE_VALID) {
+        if (m->vis.flags & MVF_SPIKE) AT(uint32_t, a, A_CONTROL) |= 0x80000u;
+        else AT(uint32_t, a, A_CONTROL) &= ~0x80000u;
+    }
     if ((m->vis.flags & MVF_PHASE) && s_okVisFn[VISF_PHASE] && node && !(AT(uint32_t, node, N_FLAGS) & 2)
         && !(AT(uint32_t, a, A_FLAGS) & 0x200)) {
         /* Boss_TickProgressiveDamageOrDeathSequenceWithSfx: model +400 = phase, then the secondary
@@ -5597,6 +5642,14 @@ int monsters_boss_fight_state(void)
 {
     int i, p;
     if (!s_ok || !s_okBoss || !mp_world_ready() || s_echo) return 0;
+    /* Presence is authoritative while a new client is choosing its local boss variant. Check it even
+     * before role resolution: a room entrant can briefly look like AUTH before adopting the stream. */
+    for (p = 0; p < MON_PLAYERS; p++)
+        if (p != me_player() && peer_on_room(p) && (s_peers[p].flags & MPF_BOSS)) return 1;
+    /* A player who stayed here already cleared the room. Local story flags may offer the next variant
+     * (Yokmir's Dead Tree after Ambrosia); it still belongs to that player's progression. */
+    for (p = 0; p < MON_PLAYERS; p++)
+        if (p != me_player() && peer_on_room(p) && (s_peers[p].flags & MPF_AUTH) && (s_peers[p].flags & MPF_BOSSDONE)) return 3;
     if (s_role == ROLE_AUTH) {
         /* A deferred entry scene can resume just after this PC adopts the previous authority's boss.
          * It must finish its room setup without spawning a second, locally-authoritative boss. */
@@ -5610,13 +5663,6 @@ int monsters_boss_fight_state(void)
     for (i = 0; i < MAX_MIR; i++)
         if (s_mir[i].actor && s_mir[i].boss && !s_mir[i].released && !s_mir[i].parked) return 1;
     for (i = 0; i < MON_IDS - MON_BOSS_ID0; i++) if (s_bossPend[i].have) return 1;
-    for (p = 0; p < MON_PLAYERS; p++)
-        if (p != me_player() && peer_on_room(p) && (s_peers[p].flags & MPF_BOSS)) return 1;
-    /* the authority here already won this room's fight on its visit and stayed: this PC finds the room
-     * cleared as it does. Its intro would spawn the next boss (Yokmir's Dead Tree after Ambrosia) on
-     * this PC only, where nobody else could see or fight it (2026-10-21) */
-    for (p = 0; p < MON_PLAYERS; p++)
-        if (p != me_player() && peer_on_room(p) && (s_peers[p].flags & MPF_AUTH) && (s_peers[p].flags & MPF_BOSSDONE)) return 3;
     if (s_bossKilledN) return 2;
     /* just arrived with other players on this map: their presence (every 15 ticks) is not in yet */
     if (mp_map_others() > 0 && s_settle < SETTLE_TICKS + 2 * PRESENCE_EVERY + 10) return -1;

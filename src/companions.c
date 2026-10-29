@@ -418,6 +418,7 @@ static int      s_okPfx;                /* v5: receiver casts player effects on 
 static uint8_t  s_pfxSeq;               /* sender: the player's effects seen (mod 256) */
 static PlayerFx s_pfxRec[PFX_MAX];      /* sender: the newest ones, newest first (op 0 = none) */
 static int      s_pfxLogTx, s_pfxLogRx;
+static struct { Act *entry; uint8_t *actor; CompState state; uint32_t srcU; } s_fxPending[PUPPET_MAX_PEERS + 1][COMP_MAX];
 static int      s_okHeal;               /* partyheal: heals are sent and applied (functions as expected, s_okPfx) */
 static uint16_t s_healSerial;           /* sender: heals sent (each cast that reached another player) */
 static MsgPartyHeal s_healOut[HEALQ];   /* sender: to send (oldest first) */
@@ -919,6 +920,13 @@ static void apply_sfx(Act *e, uint8_t *a, const CompState *s, uint32_t su)
  * reasons are in spellfx.h (sfx_kind_replayable) */
 static int fx_replayable(uint16_t k) { return sfx_kind_replayable(k); }
 
+/* Water Laser (effect kind 79) reads actor +0x9E to build its beam directions. Player puppets only
+ * stream their primary facing, so the secondary field can retain the default downward angle there. */
+static uint16_t fx_facing2(uint16_t kind, uint16_t face9c, uint16_t face9e)
+{
+    return kind == 79 ? face9c : face9e;
+}
+
 /* How many task levels above a hit volume's owner the task of a companion puppet is (0 = the puppet owns
  * it), -1 = none. Every volume in the pool belongs to an actor (HitTask_RegisterChildTaskInChannels +0x243000
  * is called for combat volumes only by Actor_PostTickEnvironmentalAndStatusDamage +0xA0530), and everything a
@@ -984,7 +992,9 @@ int companions_pair_filter(void *av, void *bv)
         if (!nb) return 0;
         da = body_depth((const uint8_t *)av, bodies, nb);
         db = body_depth((const uint8_t *)bv, bodies, nb);
-        return sfx_pair_rule(da, db, da >= 1 && monster_target((const uint8_t *)bv));
+        /* Replayed projectiles must count collisions with remote player bodies too. This only connects the
+         * local visual projectile; pvp_pair_cb skips its hit handler, so it cannot apply duplicate damage. */
+        return sfx_pair_rule(da, db, da >= 1 && (monster_target((const uint8_t *)bv) || db == 0));
     }
     return 0;
 }
@@ -1383,7 +1393,7 @@ static void pfx_cast(int peer, uint8_t *a, const PlayerFx *f)
         AT(int32_t, a, A_Y) = f->y;
         AT(int32_t, a, A_DEPTH) = f->depth;
         AT(uint16_t, a, A_FACING) = f->face9c;
-        AT(uint16_t, a, A_FACING2) = f->face9e;
+        AT(uint16_t, a, A_FACING2) = fx_facing2(f->id, f->face9c, f->face9e);
         RF4V(uint64_t, CMP_RVA_g_mmixRandomState) = f->rng;
         if (f->op == PFX_OP_EFFECT) {
             RF4V(int16_t, CMP_RVA_g_currentEffectLevel) = f->level;
@@ -1472,7 +1482,7 @@ static void apply_fx(Act *e, uint8_t *a, const CompState *s, uint32_t su)
         if ((stats = AT(uint8_t *, a, A_STATS)) != NULL) hp = AT(int32_t, stats, 0);
         __try {
             AT(uint16_t, a, A_FACING) = f->face9c;
-            AT(uint16_t, a, A_FACING2) = f->face9e;
+            AT(uint16_t, a, A_FACING2) = fx_facing2(f->kind, f->face9c, f->face9e);
             RF4V(uint64_t, CMP_RVA_g_mmixRandomState) = f->rng;
             ((EffectFn)RF4(CMP_RVA_Effect_ApplyByKindAndSpawn))(task, f->kind, f->level);
         } __except (EXCEPTION_EXECUTE_HANDLER) {}
@@ -1967,6 +1977,7 @@ void companions_tick(void)
     fieldNow = field_ok();
     room = room_id();
     scene = scene_on();
+    memset(s_fxPending, 0, sizeof s_fxPending);
     if (world_ok()) {   /* sender: see every +320 change, not only those at the 30 Hz capture */
         uint8_t *own[COMP_MAX], *mount;
         own_actors(own, &mount);
@@ -1978,7 +1989,6 @@ void companions_tick(void)
         uint8_t *mountNow = NULL;
         /* companions live with the player puppet: same map, in the field, not stale */
         int want = fieldNow && p->any && (s_tick - p->rxTick) < STALE_TICKS && p->map == room && puppet_actor(i) != NULL;
-        if (p->pfxN) pfx_run(i, p);   /* v5: the player's effects on its puppet (puppet_tick placed it this frame) */
         if (!want) {
             for (k = 0; k < COMP_MAX; k++) if (p->act[k] >= 0) { peer_drop_all(p, i, !fieldNow ? "field not ready" : "player gone / elsewhere / stale"); break; }
             p->playValid = 0;
@@ -2029,7 +2039,10 @@ void companions_tick(void)
             puppet_dizzy_show(a, (c.flags & CSF_DIZZY) != 0, !e->hide);   /* stunfx: the dizzy chicks */
             apply_emote(e, a, &c, srcU);
             apply_sfx(e, a, &c, srcU);
-            apply_fx(e, a, &c, srcU);
+            s_fxPending[i][k].entry = e;
+            s_fxPending[i][k].actor = a;
+            s_fxPending[i][k].state = c;
+            s_fxPending[i][k].srcU = srcU;
             e->ail = c.ailments;
             e->hpq = c.hp_q8;
             e->hpOk = (c.hp_q8 || (c.flags & CSF_KO)) && !(c.flags & CSF_MOUNT);
@@ -2043,6 +2056,23 @@ void companions_tick(void)
         if (mountNow != p->mountSet) { p->mountSet = mountNow; puppet_set_mount(i, mountNow); }
     }
     barn_tick();
+}
+
+/* Homing and hit effects need the mirrored monsters' body volumes in the hit pool. monsters_tick()
+ * registers those after companions_tick(), so replay all queued effects here before the game runs tasks. */
+void companions_effects_tick(void)
+{
+    int i, k;
+    if (!s_ok) return;
+    for (i = 1; i <= PUPPET_MAX_PEERS; i++) {
+        Peer *p = &s_peer[i];
+        if (p->pfxN) pfx_run(i, p);
+        for (k = 0; k < COMP_MAX; k++) {
+            if (s_fxPending[i][k].entry && s_fxPending[i][k].actor)
+                apply_fx(s_fxPending[i][k].entry, s_fxPending[i][k].actor,
+                         &s_fxPending[i][k].state, s_fxPending[i][k].srcU);
+        }
+    }
 }
 
 void *companions_actor(int peer, int slot)

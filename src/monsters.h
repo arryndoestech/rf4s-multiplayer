@@ -94,7 +94,7 @@ typedef struct { uint8_t id, gen, kind, a6, a7, pad[3]; int32_t value, dx, dy; }
 #define MSF_UNTOUCHABLE 0x10   /* control_flags 0x20 (Combat_ResolveHit would reject hits) */
 #define MSF_FRESH       0x20   /* spawned in the last 30 authority ticks: play the spawn puff */
 #define MSF_BOSS        0x40   /* a boss (id 12..15, actor flag 0x800) */
-#define MSF_EVENT       0x80   /* a monster a map scene spawned (monspawn.c): a mirror PC binds its own copy */
+#define MSF_EVENT       0x80   /* a non-boss monster a map scene spawned: a mirror PC binds its own copy */
 
 /* MonHit.flags */
 #define MHF_PROJECTILE  0x01   /* the attack volume belonged to a spell/projectile (owner flag 0x100) */
@@ -304,7 +304,8 @@ typedef struct {
 #define MVF_PHASE       0x01   /* phase is valid (Crystal Mammoth 205/206 progressive-damage tick) */
 #define MVF_BONES       0x02   /* bones is valid (Ancient Bone 222 part visibility) */
 #define MVF_TINT        0x04   /* tint is valid (Heaven's Gate 246..248 four-part RGB) */
-#define MVF_SPIKE       0x08   /* control 0x80000 (spike armour / part-flash state; informational) */
+#define MVF_SPIKE       0x08   /* control 0x80000 (spike armour / part-flash state) */
+#define MVF_SPIKE_VALID 0x10   /* this actor's control 0x80000 state is present, including when clear */
 typedef struct {
     uint8_t  id, gen;
     uint8_t  flags;      /* MVF_* */
@@ -431,6 +432,7 @@ int  monsters_actor_shared(const void *actor);
 int  monsters_carrier_key(const void *actor, uint8_t *id, uint8_t *gen);
 int  monsters_grab_carrier_key(const void *victim, uint8_t *id, uint8_t *gen);
 void *monsters_carrier_actor(uint8_t id, uint8_t gen);
+int  monsters_has_boss_char(uint32_t chr);
 /* v11, monspawn.c: send hdr(MK_EACTORS, to everyone on this place, count) + payload, unreliable (echo mode:
  * looped back into monspawn_on_actors). 0 = not sent (shared monsters off, no world) */
 int  monsters_send_actors(const void *payload, int len, uint8_t count);

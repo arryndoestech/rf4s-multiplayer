@@ -189,6 +189,8 @@ int  companions_capture(MsgCompanions *m);
 void companions_on_message(int peer, const MsgCompanions *m, int len);
 /* Every frame on the game thread, AFTER puppet_tick() (also in mode=local). */
 void companions_tick(void);
+/* Player and companion spell effects after monsters_tick() registers mirror bodies, before Task_RunTickChain(). */
+void companions_effects_tick(void);
 /* The live companion puppet in CSLOT_* `slot` (0..COMP_MAX-1) of player-puppet `peer` (1..PUPPET_MAX_PEERS),
  * or NULL (none, despawned / dying, task killed, companion puppets off). NULL from the despawn on; a
  * pointer is good for the rest of the frame (companions_tick runs before monsters_tick). */

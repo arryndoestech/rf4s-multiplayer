@@ -177,8 +177,9 @@ static struct { int state; uint8_t seq; uint32_t key, id; uint8_t granted, holde
 /* a parked scene. hold: its trigger used something up, so a refusal keeps it parked (asked again every
  * HOLD_RETRY frames from holdSince on) instead of ending it. one: the one-shot game event that started it. */
 static struct { int on; uint8_t *vm; uint8_t *slot; uint32_t pc; EvClass c; uint32_t t; int hold, holder; uint32_t holdSince, next; OneKept one; } s_park;
-typedef struct { int on; EvClass c; int room; uint32_t t, next, grantAt; int granted; } DefScene;
+typedef struct { int on; EvClass c; int room; uint32_t t, next, grantAt; int granted, bossIntro; } DefScene;
 static DefScene s_def[DEF_MAX];
+static uint32_t s_deferredBossRestart;
 static OneKept  s_one[ONE_MAX];
 /* the running town event's owner (DESIGN.md section 13, "Town events belong to their starter").
  * s_chain: the host's table; s_chainView: what this PC was told (on the host the same). */
@@ -913,10 +914,10 @@ static int acquire_step(uint32_t key, uint32_t id, int *holder, int oneshot)
  * sound), then sets the fight up: the boss music (PlayMusic + FLG_BGM_NOT_RETURN), the room's fight
  * flags (e.g. SetFlagBit(99)), MakeActorUntameable, WarpMonstersToPlayer. When another player's fight
  * is already running here (monsters.c: a streamed boss), this PC's copy of that scene runs with its
- * choreography ops completing at once: the scene still spawns this PC's own event boss (monsters.c
- * demotes it into the mirror of the authority's boss: HP bar, music, kill list, doors), and every flag
- * and music write still happens. The player-walk ops still run so a late joiner can cross the arena
- * entrance barrier; their movement wait is honored while camera choreography is skipped. */
+ * choreography ops completing at once. It must not spawn a second boss: monsters.c binds a boss
+ * already spawned here, or shows the streamed boss as a mirror. Other event actors, flags and music
+ * setup still run. The player-walk ops still run so a late joiner can cross the arena entrance barrier;
+ * their movement wait is honored while camera choreography is skipped. */
 typedef char (__fastcall *OpFn)(void *ctx, uint8_t *vm);
 static const struct { uint16_t op; uint32_t rva; uint8_t wait; } k_skipOps[] = {
     {   2, 0x1FAB50, 1 },   /* Wait: still yields one frame (the countdown is cleared) */
@@ -965,13 +966,23 @@ static uint32_t spawn_char_id(uint8_t *vm)
 
 static char spawn_op(int i, void *ctx, uint8_t *vm)
 {
+    uint32_t chr = spawn_char_id(vm);
+    if (chr >= 200 && chr <= 253) {
+        int suppress = s_skip.noBossSpawn;
+        int state = suppress ? 1 : monsters_boss_fight_state();
+        /* The guarded op can run outside the original entry VM too (including a second local event chosen
+         * from different story flags). Once this PC is mirroring, has adopted, or has already cleared the
+         * other player's fight, no local event boss may take over the room. */
+        if (state == 1 || state == 3 || state == 4) suppress = 1;
+        if (suppress) {
+            mp_log("events: suppressed duplicate boss spawn (op %d, character %u, fight state %d%s)",
+                   153 + i, chr, state, vm == s_skip.vm ? "" : ", other VM");
+            return 0;
+        }
+    }
     if (s_skip.on && vm == s_skip.vm) {
-        uint32_t chr = spawn_char_id(vm);
-        /* The C02 entry scene briefly spawns a Search marker at Marionetta's coordinates, then removes
-         * it later in the cutscene. A skipped late-join scene may exit before that cleanup, so omit it. */
-        if (chr == 269) { mp_log("events: skipped temporary Search actor in late boss entry"); return 0; }
-        /* An adopted authority must keep the scene's other actors but cannot spawn a second boss. */
-        if (s_skip.noBossSpawn && chr >= 200 && chr <= 253) return 0;
+        /* The C02 entry scene's temporary Search marker is not needed once its cutscene is skipped. */
+        if (spawn_char_id(vm) == 269) { mp_log("events: skipped temporary Search actor in late boss entry"); return 0; }
     }
     return s_spawnOrig[i](ctx, vm);
 }
@@ -1043,13 +1054,18 @@ static void skip_begin(uint8_t *vm, const EvClass *c, int state)
     char k[64];
     skip_barrier_restore();
     s_skip.on = 1; s_skip.vm = vm; s_skip.id = c->id;
-    s_skip.noBossSpawn = state == 4;
+    s_skip.noBossSpawn = state == 1 || state == 4;
     s_skip.openBarrier = state != 2;
     s_skip.pc = *(uint32_t *)(vm + VM_PC); s_skip.pcAt = now(); s_skip.kicks = 0; s_skip.companionWaitAt = 0;
-    if (s_skip.openBarrier) write_flag(4195, 1, 1); /* an active fight must have its own room seal, even if this route skips the vanilla setup branch */
+    if (s_skip.openBarrier) {
+        write_flag(4195, 1, 1); /* preserve the active fight's room seal */
+        skip_barrier_open();    /* let a late joiner cross immediately, before the walk op runs */
+    }
     def_drop(c->id);   /* it runs now */
     if (state == 4)
         mp_log("events: %s: this PC adopted the active boss; its room setup runs without another boss spawn", key_name(c->id, k, sizeof k));
+    else if (state == 1)
+        mp_log("events: %s: another player's boss is active; its room setup runs without spawning a duplicate", key_name(c->id, k, sizeof k));
     else
         mp_log("events: %s: %s; its intro runs without the cutscene", key_name(c->id, k, sizeof k),
                state == 2 ? "the boss was already defeated here" : "another player's boss fight is running here");
@@ -1688,10 +1704,16 @@ static void tick_leave(void)
 static void defer_scene(const EvClass *c)
 {
     int i, freeI = -1, oldI = -1;
+    int bossIntro = (c->policy == POL_DEFER || c->box) && s_started.slot
+                 && (scene_flags(s_started.slot, c->id, (uint32_t)c->pc) & SC_SPAWN);
     char k[64];
     if (c->policy != POL_DEFER) return;
     for (i = 0; i < DEF_MAX; i++) {
-        if (s_def[i].on && s_def[i].c.id == c->id) { s_def[i].next = now() + DEFER_RETRY; return; }   /* already waiting */
+        if (s_def[i].on && s_def[i].c.id == c->id) {
+            s_def[i].next = now() + DEFER_RETRY;
+            s_def[i].bossIntro |= bossIntro;
+            return;
+        }   /* already waiting */
         if (!s_def[i].on) { if (freeI < 0) freeI = i; }
         else if (oldI < 0 || (int32_t)(s_def[i].t - s_def[oldI].t) < 0) oldI = i;
     }
@@ -1703,6 +1725,7 @@ static void defer_scene(const EvClass *c)
     memset(&s_def[i], 0, sizeof s_def[i]);
     s_def[i].on = 1; s_def[i].c = *c; s_def[i].room = RF4V(uint16_t, RVA_g_currentRoomId);
     s_def[i].t = now(); s_def[i].next = now() + DEFER_RETRY;
+    s_def[i].bossIntro = bossIntro;
 }
 
 /* ------------------------------------------------------------------ one-shot game events
@@ -1920,7 +1943,7 @@ static int gate(uint8_t *vm, int site)
     if (s_fes.armVm == vm) s_fes.armVm = NULL;         /* the Volkanon scene that could join the lobby is over */
     if (s_fishVm == vm) s_fishVm = NULL;               /* start_hook arms it again for a FishingCatch scene */
     if (s_lvArm.vm == vm) s_lvArm.vm = NULL;
-    if (!others() && !s_trace && !s_skipTest && !s_scriptAudit) return V_RUN;
+    if (!others() && !s_trace && !s_skipTest && !s_scriptAudit && !s_deferredBossRestart) return V_RUN;
     classified = classify(vm, &c);
     audit_scene(s_started.slot, &c);
     if (!classified) {
@@ -1929,6 +1952,20 @@ static int gate(uint8_t *vm, int site)
         if (s_trace) mp_log("events: %s scene kind %d bank %d pc 0x%04X: ungated", site ? "start" : "kick", c.kind, c.bank, c.pc);
         return V_RUN;
     }
+    /* A boss entry that had to wait for another player's scene token is restarted only after that
+     * scene finishes. Carry its identity across the restart so the cutscene and SpawnEventActor do not
+     * run a second time just because the streamed boss/authority state arrives a few frames later. */
+    if (s_deferredBossRestart == c.id) {
+        s_deferredBossRestart = 0;
+        if (s_skipOk && s_spawnSkipOk) {
+            skip_begin(vm, &c, 1);
+            mp_log("events: %s: deferred boss entry resumes with its intro and boss spawn suppressed", key_name(c.id, k, sizeof k));
+            return V_RUN;
+        }
+        mp_log("events: %s: deferred boss entry refused because its cutscene/spawn guards are unavailable", key_name(c.id, k, sizeof k));
+        return V_DENY;
+    }
+    if (s_deferredBossRestart) s_deferredBossRestart = 0;
     if (s_trace) mp_log("events: %s scene %08X -> %s (%s)%s", site ? "start" : "kick", c.id,
                         key_name(c.key, k, sizeof k), c.why, c.hostOnly ? " host-only" : "");
     /* v4: a boss room's entry scene while another player's fight runs here: no token, no intro */
@@ -2203,6 +2240,7 @@ static void tick_defer(void)
         *(uint32_t *)(ctx + CTX_PENDING_PC) = (uint32_t)d->c.pc;
         *(uint32_t *)(ctx + CTX_AUX) |= 1;
         *(uint64_t *)RF4(RVA_g_gameEventQueue) = GE_RUN_PENDING_PC;
+        if (d->bossIntro) s_deferredBossRestart = d->c.id;
         mp_log("events: deferred scene %08X restarted", d->c.id);
         d->on = 0;   /* the kick-off at +0x1F512D finds the token held and runs it */
         {            /* handed back unless the scene starts (run_add clears relAt) */
@@ -2526,6 +2564,7 @@ void events_reset(void)
     memset(&s_chainView, 0, sizeof s_chainView);
     memset(&s_morning, 0, sizeof s_morning);
     memset(&s_started, 0, sizeof s_started);
+    s_deferredBossRestart = 0;
     memset(&s_every, 0, sizeof s_every);
     memset(&s_pay, 0, sizeof s_pay);
     memset(s_paid, 0, sizeof s_paid);

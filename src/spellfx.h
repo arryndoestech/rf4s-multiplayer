@@ -220,14 +220,14 @@ static int sfx_due(int visible, double past, uint32_t waited)
 
 /* The pair rule for a player puppet's replayed effects (pvp.c's pair handler asks companions_pair_filter
  * first). depthA / depthB = task levels between a puppet body and the volume's owner (0 = the body itself,
- * -1 = not in a body's subtree); targetMonster = the target's owner is a field monster (+0x10 & 4, none of
- * 0x111). 0 = not ours; 1 = never a hit (nothing recorded); 2 = counted without the handler: the game marks
+ * -1 = not in a body's subtree); targetMonsterOrPuppet = the target is a field monster or remote player body.
+ * 0 = not ours; 1 = never a hit (nothing recorded); 2 = counted without the handler: the game marks
  * the projectile's volume connected (so it bursts or stops as it does on the caster's PC on the same
  * monster) and nothing happens to the monster here (its hit is the caster's, through monsters.c). The body's
  * own volumes (depth 0: friendly fire, solid players, monsters.c's hurt volume) are not touched. */
-static int sfx_pair_rule(int depthA, int depthB, int targetMonster)
+static int sfx_pair_rule(int depthA, int depthB, int targetMonsterOrPuppet)
 {
     if (depthB >= 1) return 1;
-    if (depthA >= 1) return targetMonster ? 2 : 1;
+    if (depthA >= 1) return targetMonsterOrPuppet ? 2 : 1;
     return 0;
 }

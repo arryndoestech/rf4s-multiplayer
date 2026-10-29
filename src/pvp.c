@@ -690,7 +690,7 @@ static int16_t __fastcall pvp_pair_cb(uint8_t *a, uint8_t *b)
     {   /* a companion puppet's or a player puppet's replayed effect: never a hit here (companions.c) */
         int cf = companions_pair_filter(a, b);
         if (cf == 2) {
-            /* a player's replayed spell meets a field monster: counted without the handler, so the game gives the
+            /* a player's replayed spell meets a field monster or remote player: counted without the handler, so the game gives the
              * effect's volume "connected" (0x408, HitTask_IteratePairsAndDispatchCollisionWithDedup +0x243440) and it
              * bursts or stops as on the caster's PC; the target's +0x8C gets back what it had before the pair
              * (Hit_InvokePairHandlersAndRecordRecentHitId +0x244010 saved it at scratch +72 and ORed 0x804 in), so
