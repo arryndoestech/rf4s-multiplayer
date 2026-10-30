@@ -77,3 +77,17 @@ static int mr_scan(uint8_t *prev, const uint8_t *cur, int nbytes, const int32_t 
     if (*whole) n = 0;                           /* the whole sheet covers every room of it */
     return n;
 }
+
+/* The maps of `sheet` that have a rectangle (no maze floor), up to max: a finished sheet drawn room by
+ * room (mapreveal.c says why not through the game's whole-sheet branch). Returns how many. */
+#define MR_SHEET_MAPS_MAX 64
+static int mr_sheet_maps(const int32_t *recs, int nmaps, int sheet, uint16_t *out, int max)
+{
+    int m, n = 0;
+    if (!recs || sheet < 0) return 0;
+    for (m = 0; m < nmaps && m < MR_MAPS && n < max; m++) {
+        const int32_t *r = recs + m * MR_REC_INTS;
+        if (!mr_is_maze(m) && r[0] == sheet && r[5] && r[6]) out[n++] = (uint16_t)m;
+    }
+    return n;
+}

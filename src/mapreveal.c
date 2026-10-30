@@ -114,8 +114,8 @@ void mapreveal_tick(void)
     uint8_t *task, *work;
     uint32_t gsf, flags, sheetFile;
     const int32_t *recs;
-    uint16_t maps[MR_PER_TICK];
-    int room, n, whole, i;
+    uint16_t maps[MR_SHEET_MAPS_MAX];
+    int room, n, whole, i, sheet, complete;
     if (++s_frame % MR_EVERY) return;
     if (!s_ok || !s_shared || !mp_world_ready()) { s_have = 0; return; }
     gsf = RF4V(uint32_t, RVA_g_globalGameStateFlags);
@@ -136,13 +136,31 @@ void mapreveal_tick(void)
     }
     n = mr_scan(s_prev, bits(), MR_BYTES, recs, MR_MAPS, room, maps, MR_PER_TICK, &whole);
     if (!n && !whole) return;
-    __try {
-        if (whole) ((BindRegionFn)RF4(MR_RVA_Minimap_BindRegionForMap))((uint16_t)room);
-        for (i = 0; i < n; i++) ((BindRegionFn)RF4(MR_RVA_Minimap_BindRegionForMap))(maps[i]);
-    } __except (mp_fault_filter(GetExceptionInformation(), "mapreveal", "the live minimap reveal",
-                                "rooms the others explore show at your next map entry")) {
-        s_ok = 0;
-        return;
+    /* never the redraw's whole-sheet branch (taken while the sheet-complete bit 872 + sheet is set): it
+     * copies a full 512 x 512 x 4 picture out of the sheet buffer (work +16), whose readable bytes end 0x50
+     * short of that (the committed heap region ends at work +16 + 0xFFFB0), so it read past the end at
+     * RF4S.exe+1C5F20 (Image_BlitRectAndUploadTexture) when another player finished a sheet (2026-10-30,
+     * map 272). The game never reaches it: a finished sheet is built without fog (work +80 0x80 clear). So
+     * the bit is clear for the call and each room's rectangle is copied; a finished sheet = all its rooms. */
+    sheet = room >= 0 && room < MR_MAPS && !mr_is_maze(room) ? recs[room * MR_REC_INTS] : -1;
+    if (whole) n = mr_sheet_maps(recs, MR_MAPS, sheet, maps, MR_SHEET_MAPS_MAX);
+    {
+        uint8_t *b = bits(), mask = 0, *cb = NULL;
+        if (sheet >= 0 && MR_SHEET_BIT0 + sheet < MR_BYTES * 8) {
+            cb = b + ((MR_SHEET_BIT0 + sheet) >> 3);
+            mask = (uint8_t)(1u << ((MR_SHEET_BIT0 + sheet) & 7));
+        }
+        complete = cb && (*cb & mask);
+        __try {
+            if (complete) *cb &= (uint8_t)~mask;
+            for (i = 0; i < n; i++) ((BindRegionFn)RF4(MR_RVA_Minimap_BindRegionForMap))(maps[i]);
+            if (complete) *cb |= mask;
+        } __except (mp_fault_filter(GetExceptionInformation(), "mapreveal", "the live minimap reveal",
+                                    "rooms the others explore show at your next map entry")) {
+            if (complete) *cb |= mask;
+            s_ok = 0;
+            return;
+        }
     }
     if (s_drawn < 20 || (s_drawn + n) / 50 != s_drawn / 50)
         mp_log("mapreveal: %s drawn on this minimap (room %d)", whole ? "the whole sheet another player finished" : "room(s) another player explored", room);
