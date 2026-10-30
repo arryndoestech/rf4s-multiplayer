@@ -2300,6 +2300,8 @@ Several guests may join it at once; like `accept_guest` it drops an older link o
   The story check (`NpcAi_CheckSpecialEventCondition` +0x1FEAB0, answered false while another player held the story) now
   answers false only for 10 s after a story scene of this PC was refused, so harmless story scenes (a region blocker, bank
   211 type 71 pc 0x1966) start on a guest while the host's chapter talk holds the story.
+  The scene scan cache (`s_scanCache`) is keyed on the bank's buffer and size too and dropped every 10 s, so a hot-reloaded
+  rf3.mc is judged by its new code at once (new buffer or size) or within 10 s (a same-size edit in place).
 - **Desync checks forget a guest that leaves or reloads** (`desync_player_left`, defined but never called before).
 - **Villager placements from the host** (`NK_PLACES`, §10b): every second the host sends each villager's record room
   (+188), x/y (+192/+196), facing (+200), move command (+72..+91), move delay (+212) and moving bit (+20 0x08); a guest

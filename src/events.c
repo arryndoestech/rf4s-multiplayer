@@ -386,7 +386,11 @@ static int harmless_op(uint32_t op) { return op < 1024 && (k_harmlessOps[op >> 3
 #define SCAN_CACHE     512
 
 static uint8_t s_seen[0x10000 / 8];
-static struct { uint32_t id; uint16_t flags; } s_scanCache[SCAN_CACHE];
+/* keyed on the scene and on the bank's buffer and size: a bank reloaded into the running game (the modkit's hot
+ * reload) gets a new buffer or size and is scanned again; a same-size edit in place is caught by the whole cache
+ * being dropped every SCAN_CACHE_LIFE frames (events_tick) */
+static struct { uint32_t id; uint16_t flags; const uint8_t *buf; uint32_t size; } s_scanCache[SCAN_CACHE];
+#define SCAN_CACHE_LIFE 600
 static uint32_t s_auditSeen[256];
 
 /* An action argument (a u16 offset of an expression in the bank) that is the constant 0: the leaf forms of
@@ -507,11 +511,16 @@ static int scan_scene(const uint8_t *buf, uint32_t size, uint32_t entry)
 static int scene_scan_cached(const uint8_t *slot, uint32_t id, uint32_t pc)
 {
     uint32_t h = (id * 2654435761u) >> 23;   /* 9 bits */
+    const uint8_t *buf = *(uint8_t *const *)(slot + SLOT_BUF);
+    uint32_t size = *(const uint32_t *)(slot + SLOT_SIZE);
     int f;
-    if (s_scanCache[h].id == id && (s_scanCache[h].flags & SC_DONE)) return s_scanCache[h].flags & ~SC_DONE;
-    f = scan_scene(*(uint8_t *const *)(slot + SLOT_BUF), *(const uint32_t *)(slot + SLOT_SIZE), pc);
+    if (s_scanCache[h].id == id && (s_scanCache[h].flags & SC_DONE) && s_scanCache[h].buf == buf && s_scanCache[h].size == size)
+        return s_scanCache[h].flags & ~SC_DONE;
+    f = scan_scene(buf, size, pc);
     s_scanCache[h].id = id;
     s_scanCache[h].flags = (uint16_t)(f | SC_DONE);
+    s_scanCache[h].buf = buf;
+    s_scanCache[h].size = size;
     return f;
 }
 static int scene_flags(const uint8_t *slot, uint32_t id, uint32_t pc) { return scene_scan_cached(slot, id, pc) & ~SC_OPS; }
@@ -2719,6 +2728,10 @@ static void tick_barrier99(void)
 void events_tick(void)
 {
     if (!s_installed) return;
+    {   /* a bank edited in place (same buffer, same size) is scanned again within SCAN_CACHE_LIFE frames */
+        static uint32_t cacheAt;
+        if (!cacheAt || elapsed(cacheAt, SCAN_CACHE_LIFE)) { memset(s_scanCache, 0, sizeof s_scanCache); cacheAt = now() | 1; }
+    }
     tick_barrier99();
     tick_busy_since();
     if (mp_is_host()) tick_test();
