@@ -16,6 +16,8 @@ int main(void)
     CHECK(pcr_classify(0x2042060u, 1) == PCR_HIT);            /* crate as spawned: 0x2000 | 0x2040020 | 0x40 */
     CHECK(pcr_classify(0x2002060u, 1) == PCR_HIT);            /* theatre table / chair: 0x2000 | 0x2000020 | 0x40 */
     CHECK(pcr_classify(0x3042060u, 1) == PCR_NO_DAMAGE);      /* f9 crate */
+    CHECK(pcr_classify(0x00002000u, 1) == PCR_HIT);           /* a bird (any map object): armed by the throw */
+    CHECK(pcr_classify(0x00002000u, 0) == PCR_NOT);
     CHECK(pcr_classify(0x2042060u, 0) == PCR_NOT);            /* thrown by someone else / not thrown */
     CHECK(pcr_classify(0x00000010u, 1) == PCR_NOT);           /* an item: item_hit's */
     CHECK(pcr_classify(0x02000010u, 1) == PCR_NOT);

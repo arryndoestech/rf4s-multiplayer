@@ -321,10 +321,24 @@ static const uint8_t s_sigBusy[10] = {0x48,0x8B,0x01,0x48,0x8B,0x48,0x38,0x48,0x
 /* Npc_IsBusyOrInaccessible(actor); without its expected bytes every actor counts as busy (no grab, no item) */
 static int is_busy(void *a) { return !s_okBusy || ((char (__fastcall *)(void *))RF4(RVA_Npc_IsBusy_pvp))(a) != 0; }
 
+/* Deadly bird mode (OPT_DEADLY_BIRDS): a bird this player throws (a map object, +0x10 = 0x2000, armed by
+ * Item_ApplyThrowVelocity with AttackInfo_AllocOrInitForActor and Combat_ResolveHit, base 60 + 2 x the thrower's
+ * stat) gets a base that reaches Combat_ComputeDamage's cap (+0x95A70 clamps one hit to 99999 at +0x9610E): the
+ * game's own hit then faints a player or kills a monster. 150000 stays clear of 32-bit overflow in the damage
+ * maths (Q12 multipliers). A hit on another player or a shared monster carries the base as it is (pvp.c, monsters.c). */
+#define DEADLY_BIRD_BASE      150000
+#define RVA_Bird_DrawCallback 0x147BA0   /* actor +0x48 of a bird map object (Critter_InitBirdOrDespawn +0x1474A0) */
 static void __fastcall throw_hook(void *item, void *vel, char status20)
 {
     uint8_t *it = (uint8_t *)item, *me = local_actor();
     ((ThrowFn)RF4(RVA_Item_ApplyThrowVelocity))(item, vel, status20);
+    __try {
+        if (it && me && options_get(OPT_DEADLY_BIRDS) && AT(uint8_t *, it, A_THROWER) == me
+            && AT(void *, it, 0x48) == RF4(RVA_Bird_DrawCallback) && AT(uint8_t *, it, A_ATTACK_VOL)) {
+            AT(int32_t, AT(uint8_t *, it, A_ATTACK_VOL), AI_BASE) = DEADLY_BIRD_BASE;
+            mp_log("pvp: deadly bird thrown");
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
     __try { grounditems_on_throw(item); }   /* its flight is shown to the other players (any option) */
     __except (EXCEPTION_EXECUTE_HANDLER) {}
     __try {

@@ -1899,6 +1899,7 @@ The phase `REG_FES_STATUS` is driven by the shared clock on every PC (`NpcAi_Per
 **Session value (bossaggro).** `[options] boss_threat_secs` (3..30, default 10): about how many seconds between two target rolls (each interval is randomised by ±30 %). It is the fourth session value (`OPTV_BOSS_THREAT_SECS`, after `no_escape`) and travels in `MsgOptionsEx` like the hpscale values (an older peer reads only the values it knows; a newer peer of an older host keeps the default). In the F9 Options tab a slider under the checkbox while it is on (host only; a guest sees it greyed); the hpscale sliders loop only over the two HP values now.
 
 | 17 | `lvl_scale` | 0 | session | lvlscale: shared field monsters and bosses gain a percent of their level per player beyond the first, by the session values below; read by `monsters.c` when it starts tracking a monster, before the HP scaling (§10 Level scaling with the player count). Not verified in game. |
+| 18 | `deadly_birds` | 0 | session | Deadly bird mode: a bird this player throws gets attack base 150000, which reaches `Combat_ComputeDamage`'s 99999 cap (+0x9610E): it faints a player (friendly fire on) and kills a monster or knocks out what it hits (`pvp.c` throw_hook) |
 
 **Session values (lvlscale).** `[options] lvl_scale_monsters` and `lvl_scale_bosses` (percent of the level added per extra player, 0..50, steps of 5, default 10): the fifth and sixth session values (`OPTV_LVL_MONSTER`, `OPTV_LVL_BOSS`, after `boss_threat_secs`), sent in `MsgOptionsEx` like the others (6 of `OPTV_WIRE_MAX` 8; an older peer reads only the values it knows, a newer peer of an older host keeps the defaults). In the F9 Options tab two sliders under the checkbox while it is on (host only; a guest sees them greyed).
 
@@ -2269,6 +2270,12 @@ Several guests may join it at once; like `accept_guest` it drops an older link o
   guest's later clock put the host at minute 59 every frame, an hour roll its stopped clock never made. Now a PC whose
   context has the bit, run byte +60 clear and no scene running for 30 frames sends the stop with its time; the others
   take that time and hold their clocks; the stopping PC ignores later clock deltas while it lasts.
+- **Birds** (2026-10-30). Each PC spawns its own birds (map object type 27, `Critter_InitBirdOrDespawn` +0x1474A0, its own
+  roll), so a carried bird had no twin elsewhere. `PuppetState.lifted` = 0xFFFE marks a bird (map objects all have char
+  1001; a bird is told by its draw callback, actor +0x48 = +0x147BA0); the watcher uses its nearest free bird at any
+  distance, or makes one from the map's bird record with spawn chance 0 (`Map_SpawnEntityByCategoryAndIdx` +0x13FAB0,
+  category 1001). Every map object is made with +0x10 = 0x2000 (+0x13FB1C), the bit `Item_ApplyThrowVelocity` arms a
+  throw for (Combat_ResolveHit, base 60 + 2 x stat), so `pcr_classify` takes any thrown map object, birds included.
 - **Desync checks forget a guest that leaves or reloads** (`desync_player_left`, defined but never called before).
 - **Villager placements from the host** (`NK_PLACES`, §10b): every second the host sends each villager's record room
   (+188), x/y (+192/+196), facing (+200), move command (+72..+91), move delay (+212) and moving bit (+20 0x08); a guest

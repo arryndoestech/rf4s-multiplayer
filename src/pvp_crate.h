@@ -7,13 +7,19 @@
  * object, handler Combat_ResolveHit) with the thrower's channel and test mask. What it meets in flight is
  * hit by the object itself; Combat_ResolveHit (+0xA2A50) gives an f9 crate (+0x10 bit 0x1000000) the
  * water-floating state (Actor_BeginWaterFloatingState, call +0xA372C after the bit test at +0xA371F)
- * and returns before the damage, so it hurts nothing. */
+ * and returns before the damage, so it hurts nothing.
+ * Every map object is made with +0x10 = 0x2000 (Map_SpawnEntityByCategoryAndIdx +0x13FB1C), and that bit is
+ * what Item_ApplyThrowVelocity's armed branch tests (flags & 0x2010), so any thrown map object hits the same
+ * way: a bird too (OBJ_BIRD_*, map-object init Critter_InitBirdOrDespawn +0x1474A0, plain 0x2000; a thrown
+ * bird shows a damage number on a villager). It was left out, the bird met the other player and did nothing
+ * (2026-10-30). */
 #pragma once
 #include <stdint.h>
 
 #define PCR_F_ITEM       0x10u        /* an item actor: item_hit / thrown items, not this */
 #define PCR_F_PROJECTILE 0x100u       /* a spell / projectile: its owner chain, not this */
 #define PCR_F_CARRIABLE  0x2000000u   /* crate, theatre table / chair */
+#define PCR_F_MAPOBJ     0x2000u      /* any map object (birds included): armed by the throw */
 #define PCR_F_F9         0x1000000u   /* the flagless "f9" crates: no damage */
 
 enum { PCR_NOT = 0, PCR_HIT = 1, PCR_NO_DAMAGE = 2 };
@@ -22,7 +28,7 @@ enum { PCR_NOT = 0, PCR_HIT = 1, PCR_NO_DAMAGE = 2 };
  * PC's player */
 static __inline int pcr_classify(uint32_t flags, int thrown_by_me)
 {
-    if (!(flags & PCR_F_CARRIABLE) || (flags & (PCR_F_ITEM | PCR_F_PROJECTILE)) || !thrown_by_me) return PCR_NOT;
+    if (!(flags & (PCR_F_CARRIABLE | PCR_F_MAPOBJ)) || (flags & (PCR_F_ITEM | PCR_F_PROJECTILE)) || !thrown_by_me) return PCR_NOT;
     return (flags & PCR_F_F9) ? PCR_NO_DAMAGE : PCR_HIT;
 }
 

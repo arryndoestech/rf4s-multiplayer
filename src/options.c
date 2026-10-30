@@ -44,6 +44,8 @@ static const OptDesc s_desc[OPT_COUNT] = {
     { "boss_threat",      "Bosses switch their target between the players", 1, 0 },
     /* lvlscale: monster / boss level scaling with the player count, off by default (the factors: s_vdesc) */
     { "lvl_scale",        "Monsters and bosses gain levels with more players", 1, 0 },
+    /* deadly birds: a joke option, off by default */
+    { "deadly_birds",     "Deadly bird mode (a thrown bird kills what it hits)", 1, 0 },
 };
 
 static volatile LONG s_val[OPT_COUNT];

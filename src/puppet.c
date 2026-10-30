@@ -1483,6 +1483,11 @@ static void hold_pose_step(uint8_t *a)
     else if (s_hpPhase == HPP_THROWING) { s_hpMode = PUPPET_HOLD_OFF; s_hpPhase = HPP_NONE; }
 }
 
+/* a bird map object: its draw callback (actor +0x48), set by Critter_InitBirdOrDespawn (+0x1474A0) */
+#define PUP_RVA_Bird_DrawCallback 0x147BA0
+#define LIFTED_BIRD 0xFFFE      /* PuppetState.lifted: a bird (map objects share char 1001: the char says nothing) */
+static int is_bird(const uint8_t *a) { return a && AT(void *, a, 0x48) == RF4(PUP_RVA_Bird_DrawCallback); }
+
 /* ---------------------------------------------------------------- lifted actors
  * PuppetState.lifted names the char of a non-item actor the sender carries. Here that actor is a
  * monster mirror (monsters.c: only the room's authority can grab a monster, a mirror's tick is empty so
@@ -1493,26 +1498,58 @@ static void hold_pose_step(uint8_t *a)
  * lifted pose), then its own post-tick draws it there. Visual only: nothing is sent, nothing else changes. */
 #define LIFT_RANGE   (40 << 12)
 #define LIFT_ABOVE   4
+/* Birds (map objects, OBJ_BIRD_*) are each PC's own: every PC spawns them from the map's records with its own
+ * random roll (Critter_InitBirdOrDespawn +0x1474A0), so the bird another player carries has no twin here and
+ * nothing was shown (2026-10-30). Here the nearest free bird of this map stands in, at any distance; with none,
+ * one is made from the map's own bird record (MOBJ type 27) with its spawn chance (record dword 8) set to 0,
+ * which skips the roll, through Map_SpawnEntityByCategoryAndIdx (+0x13FAB0, category 1001, what
+ * Map_SpawnAllEntities does for each record). */
+#define BIRD_MOBJ_TYPE      27
+#define BIRD_SPAWN_GAP      120      /* frames between stand-in spawns */
+#define MAPWORK_MOBJ_N      652      /* i16 MOBJ records (world.c) */
+#define MAPWORK_MOBJ_P      280      /* int32_t *[]: 64-byte records */
+#define PUP_RVA_Map_SpawnEntityByCategoryAndIdx 0x13FAB0
+static uint32_t s_birdSpawnAt;
+static void bird_spawn_standin(void)
+{
+    uint8_t *mt = RF4V(uint8_t *, PUP_RVA_g_currentMapTask), *mw = mt ? AT(uint8_t *, mt, TASK_WORK) : NULL;
+    int i, n;
+    if (!mw || (s_birdSpawnAt && s_tick - s_birdSpawnAt < BIRD_SPAWN_GAP)) return;
+    s_birdSpawnAt = s_tick | 1;
+    n = AT(int16_t, mw, MAPWORK_MOBJ_N);
+    for (i = 0; i < n; i++) {
+        int32_t *r = AT(int32_t *, mw, MAPWORK_MOBJ_P + 8 * i), cfg[16];
+        if (!r || (uint16_t)r[0] != BIRD_MOBJ_TYPE) continue;
+        memcpy(cfg, r, sizeof cfg);
+        cfg[8] = 0;   /* no despawn roll */
+        ((void (__fastcall *)(void *, uint32_t, uint16_t *))RF4(PUP_RVA_Map_SpawnEntityByCategoryAndIdx))(mw, 1001, (uint16_t *)cfg);
+        mp_log("puppet: a bird stands in for the one another player carries (this map's bird record %d)", i);
+        return;
+    }
+    mp_log("puppet: another player carries a bird, and this map has no bird record to show one");
+}
+
 static void lift_one(uint8_t *pp, uint16_t chr)
 {
     uint8_t *root = RF4V(uint8_t *, PUP_RVA_g_gameMainTask), *first, *t, *best = NULL;
     int64_t bd = 0;
-    int guard = 0;
+    int guard = 0, bird = chr == LIFTED_BIRD;
     if (!root || !(first = AT(uint8_t *, root, 0x60))) return;   /* TASK_FIRST_CHILD */
     t = first;
     do {
         uint8_t *a = AT(uint8_t *, t, TASK_WORK);
         /* an actor's work +0 is its task; not every child is an actor (g_char, +0xAD050) */
-        if (a && a != pp && AT(uint8_t *, a, 0) == t && AT(uint32_t, a, 0x08) == chr && !(AT(uint32_t, a, A_STATUS_FLAGS) & (1 | SF_ITEM))
-            && !(AT(uint32_t, t, P_TASK_FLAGS) & 0x100)) {
+        if (a && a != pp && AT(uint8_t *, a, 0) == t && (bird ? is_bird(a) : AT(uint32_t, a, 0x08) == chr)
+            && !(AT(uint32_t, a, A_STATUS_FLAGS) & (1 | SF_ITEM)) && !(AT(uint32_t, t, P_TASK_FLAGS) & 0x100)
+            && !(bird && AT(void *, t, P_TASK_TICK) == RF4(PUP_RVA_Actor_TickHeldItem))) {   /* not one carried here */
             int64_t dx = (int64_t)AT(int32_t, a, A_X) - AT(int32_t, pp, A_X), dy = (int64_t)AT(int32_t, a, A_Y) - AT(int32_t, pp, A_Y);
-            if (dx >= -LIFT_RANGE && dx <= LIFT_RANGE && dy >= -LIFT_RANGE && dy <= LIFT_RANGE && (!best || dx * dx + dy * dy < bd)) {
+            if ((bird || (dx >= -LIFT_RANGE && dx <= LIFT_RANGE && dy >= -LIFT_RANGE && dy <= LIFT_RANGE)) && (!best || dx * dx + dy * dy < bd)) {
                 best = a; bd = dx * dx + dy * dy;
             }
         }
         t = AT(uint8_t *, t, 0x70);   /* TASK_CHILD_NEXT */
     } while (t && t != first && ++guard < 8192);
-    if (!best) return;
+    if (!best) { if (bird) bird_spawn_standin(); return; }
     AT(int32_t, best, A_X) = AT(int32_t, pp, A_X);
     AT(int32_t, best, A_Y) = AT(int32_t, pp, A_Y);
     AT(int32_t, best, A_DEPTH) = AT(int32_t, pp, A_DEPTH);
@@ -1641,7 +1678,7 @@ int puppet_capture(PuppetState *o)
         if (AT(uint16_t, stats, STATS_HELD) == HELD_NON_ITEM && ent && !(o->flags & PST_RIDING)
             && !(AT(uint32_t, ent, A_STATUS_FLAGS) & (SF_ITEM | SF_CRATE | SF_FURNITURE))
             && AT(uint8_t *, ent, A_TASK) && AT(void *, AT(uint8_t *, ent, A_TASK), P_TASK_TICK) == RF4(PUP_RVA_Actor_TickHeldItem))
-            o->lifted = (uint16_t)AT(uint32_t, ent, 0x08);
+            o->lifted = is_bird(ent) ? LIFTED_BIRD : (uint16_t)AT(uint32_t, ent, 0x08);
     }
     charmodel_capture_anim(o);   /* an own-rig costume: the monster clip actually drawn, not the human one */
     return o->map;

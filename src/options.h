@@ -26,6 +26,7 @@ enum {
     OPT_BOSS_THREAT,       /* session: a boss switches its target between the players in the fight (monsters.c, OPTV_BOSS_THREAT_SECS) */
     /* lvlscale: monster / boss level scaling with the player count */
     OPT_LVL_SCALE,         /* session: shared field monsters and bosses gain levels per extra player (monsters.c, OPTV_LVL_*) */
+    OPT_DEADLY_BIRDS,      /* session: a thrown bird hits for the game's damage cap (pvp.c throw_hook) */
     OPT_COUNT
 };
 
