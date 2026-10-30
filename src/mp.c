@@ -665,6 +665,36 @@ static void give_starting_weapon(uint8_t *rec)
     mp_log("new character: a Broadsword in the weapon slot");
 }
 
+/* The global record (g_playerEquipmentBonus) reaches the live stats only when the player actor is made:
+ * Equipment_ApplyBonuses (+0xAE16C) copies it to stats +416..+515 and derives stats +0..+40 from it; the
+ * recompute (Actor_ReapplyEquipmentAndRecomputeStats) does not read it. Do the same here, so the loaded
+ * player is this PC's level, XP and bases, not the host's (2026-10-30: a level-5 guest came back level 2).
+ * Its additive resistance terms (stats +60/+68/+72/+76 from record +460..+466) were added for the old
+ * record when the actor was made: move them by the difference. */
+static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+static void record_to_stats(uint8_t *st)
+{
+    const uint8_t *rec = (const uint8_t *)RF4(RVA_g_playerEquipmentBonus);
+    uint8_t old[100];
+    memcpy(old, st + STATS_RECORD, 100);
+    memcpy(st + STATS_RECORD, rec, 100);
+    *(int32_t *)(st + 0)  = *(int32_t *)(st + 416);
+    *(int32_t *)(st + 8)  = *(int32_t *)(st + 420);
+    *(int32_t *)(st + 4)  = (int32_t)*(uint16_t *)(st + 424) << 12;
+    *(int32_t *)(st + 12) = *(uint16_t *)(st + 426);
+    *(int32_t *)(st + 16) = *(int32_t *)(st + 428) & 0xFFFFFF;
+    *(int32_t *)(st + 20) = *(int32_t *)(st + 432) & 0xFFFFFF;
+    *(int32_t *)(st + 24) = *(int32_t *)(st + 436) & 0xFFFFFF;
+    *(int32_t *)(st + 28) = *(uint16_t *)(st + 452);
+    *(int32_t *)(st + 32) = *(uint16_t *)(st + 454);
+    *(int32_t *)(st + 36) = *(uint16_t *)(st + 456);
+    *(int32_t *)(st + 40) = *(uint16_t *)(st + 458);
+    *(int32_t *)(st + 60) = clampi(*(int32_t *)(st + 60) + *(uint16_t *)(rec + 44) - *(uint16_t *)(old + 44), 0, 0x4000);
+    *(int32_t *)(st + 68) = clampi(*(int32_t *)(st + 68) - *(uint16_t *)(rec + 46) + *(uint16_t *)(old + 46), 0, 4096);
+    *(int32_t *)(st + 72) = clampi(*(int32_t *)(st + 72) + (*(uint16_t *)(rec + 48) & 0x3FFF) - (*(uint16_t *)(old + 48) & 0x3FFF), 0, 4096);
+    *(int32_t *)(st + 76) = clampi(*(int32_t *)(st + 76) + *(uint16_t *)(rec + 50) - *(uint16_t *)(old + 50), -4096, 4096);
+}
+
 static void apply_self(const GuestPayload *g)
 {
     uint8_t *actor = (uint8_t *)party()[0], *stats, *skills, *inner, *pe = item_page(0), *pb = item_page(1), *pr = item_page(2);
@@ -687,8 +717,8 @@ static void apply_self(const GuestPayload *g)
     }
     if (g) {
         if (g->bag_slot_count && g->bag_slot_count <= BAG_SLOTS) *(uint16_t *)(pb + 8) = g->bag_slot_count;
-        /* Equipment_ApplyBonuses copies the global record into stats+416 during the recompute */
         memcpy(RF4(RVA_g_playerEquipmentBonus), g->record, 100);
+        if (stats) record_to_stats(stats);
         if (skills) memcpy(skills, g->skills, 320);
         if (g->version >= 4) {   /* the buff and its timer; Actor_ReapplyEquipmentAndRecomputeStats below adds it */
             memcpy(actor + ACTOR_FOOD_BUFF, g->food_buff, 28);
@@ -717,6 +747,7 @@ static void apply_self(const GuestPayload *g)
         if (cfg.mode == MODE_GUEST) {
             RF4V(uint32_t, RVA_g_runeMedals) = 0;   /* not a copy of the host's: medals convert to shared gold */
             new_character_record();                  /* level 1 with no skills, not the host's character */
+            if (stats) record_to_stats(stats);
             if (skills) memset(skills, 0, 320);
             give_starting_weapon(pe + PAGE_HDR + SLOT_SIZE * 1);   /* not the host's weapon either */
             charmodel_switch_gender(actor, charmodel_gender_target(actor, -1));   /* Lest or Frey: this PC's choice, else the host's */
