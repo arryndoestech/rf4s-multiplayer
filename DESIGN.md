@@ -2264,6 +2264,11 @@ Several guests may join it at once; like `accept_guest` it drops an older link o
   the host: on another map there, actor map id +0x54 and the record get the host's room, so the game removes it
   (`Actor_RecomputePerFrameVisibilityFlags` +0x9FA70 sets 0x40000000, `NpcSchedule_TickActorSpawnAndPlace` destroys);
   on this map, the host's move command and delay, and the host's spot when more than 8 tiles off.
+- **A story clock stop is shared from its state** (2026-10-30, same-PC test: host frozen at 8:59, guest at 15:45). The
+  host's scene context held op 465's bit (+0x74 0x10000) from before the guest joined, so no stop was ever sent; the
+  guest's later clock put the host at minute 59 every frame, an hour roll its stopped clock never made. Now a PC whose
+  context has the bit, run byte +60 clear and no scene running for 30 frames sends the stop with its time; the others
+  take that time and hold their clocks; the stopping PC ignores later clock deltas while it lasts.
 - **Desync checks forget a guest that leaves or reloads** (`desync_player_left`, defined but never called before).
 - **Villager placements from the host** (`NK_PLACES`, §10b): every second the host sends each villager's record room
   (+188), x/y (+192/+196), facing (+200), move command (+72..+91), move delay (+212) and moving bit (+20 0x08); a guest

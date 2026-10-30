@@ -1383,6 +1383,7 @@ static int s_applyingHeld;
 
 #define RVA_g_calendarTask 0xE96008   /* CalendarTask_t*: work +0xB0 (the clock region) */
 static uint32_t s_clockFenceUntil, s_clockFenceMin;
+static int      s_pauseFrom = -1;        /* player whose scene stopped the clock (-1 none); = s_me on that PC */
 /* a clock reading (minute, hour, day, season, year) as minutes since year 0 */
 static uint32_t clk_minutes(const uint32_t t[5]) { return ((((t[4] * 4u + t[3]) * 30u + t[2]) * 24u + t[1]) * 60u) + t[0]; }
 
@@ -1400,6 +1401,8 @@ static int clock_write_hook(void *ctx, int region, uint32_t off, void *dst, cons
     w = (uint32_t *)((uint8_t *)dst - off) - 1;   /* dst is the run's start inside the element; work +0 = seconds */
     memcpy(want, w + 1, sizeof want);
     memcpy((uint8_t *)want + off, src, len);
+    /* this PC's story holds the clock for everyone: its time is the time (the others take it from the stop) */
+    if (s_pauseFrom >= 0 && s_pauseFrom == s_me) return 1;
     /* a scene just set the time back on every PC: a later clock sent before the others had it is ignored */
     if (s_clockFenceUntil && (int32_t)(s_clockFenceUntil - s_tick) > 0 && clk_minutes(want) > s_clockFenceMin + 15) return 1;
     /* the same day: minutes copied, a later hour rolled by this PC's own clock, the seconds restarted
@@ -1448,7 +1451,6 @@ enum { CS_TIME = 1, CS_PAUSE = 2 };
 #pragma pack(push, 1)
 typedef struct { uint8_t type, from, what, paused; uint32_t t[5]; } MsgClockSet;   /* t = minute, hour, day, season, year */
 #pragma pack(pop)
-static int      s_pauseFrom = -1;        /* player whose scene stopped the clock (-1 none); = s_me on that PC */
 static uint32_t s_pauseAt, s_pauseSentAt, s_pauseRunN;
 
 static uint8_t *cal_work(void)
@@ -1500,7 +1502,7 @@ void mp_scene_clock(int op, const uint32_t before[5], const uint32_t after[5], i
     if (op == 465) {
         if (!pausedNow || s_pauseFrom == s_me) return;
         m.what = CS_PAUSE; m.paused = 1;
-        memcpy(m.t, after, sizeof m.t);
+        memcpy(m.t, after, sizeof m.t);   /* the held time: the others take it */
         s_pauseFrom = s_me; s_pauseAt = s_tick; s_pauseRunN = 0; s_pauseSentAt = s_tick;
         mp_log("clock: this PC's scene stopped the clock (op 465); stopped for everyone until it runs here again");
         clock_send(&m, -1);
@@ -1526,8 +1528,12 @@ static void on_clockset(int peer, const MsgClockSet *m)
         mp_log("clock: player %d's scene set the time to %u-%u-%u %u:%02u", from + 1, m->t[4], m->t[3], m->t[2] + 1, m->t[1], m->t[0]);
     } else if (m->what == CS_PAUSE) {
         if (m->paused) {
-            if (s_pauseFrom != from) mp_log("clock: player %d's scene stopped the clock; stopped here too", from + 1);
+            uint8_t *w = cal_work();
+            if (s_pauseFrom != from) mp_log("clock: player %d's story holds the clock at %u:%02u; held here too", from + 1, m->t[1], m->t[0]);
             s_pauseFrom = from; s_pauseAt = s_tick;
+            /* the held time is the stopping PC's (later or earlier): set here as the ops set it */
+            if (w && m->t[0] <= 59 && m->t[1] <= 23 && m->t[2] <= 29 && m->t[3] <= 3 && (m->t[1] || m->t[0] || m->t[4])
+                && clk_minutes((const uint32_t *)(w + 4)) != clk_minutes(m->t)) clock_set_here(m->t);
         } else if (s_pauseFrom == from) {
             uint8_t *w = cal_work();
             s_pauseFrom = -1;
@@ -1555,22 +1561,49 @@ static void clock_pause_end(const char *why)
 }
 
 /* every frame: the stopping PC watches its own clock; the others keep theirs stopped */
+/* This PC's story holds its clock: the scene context's op-465 bit (+0x74 0x10000: NpcAi_FinalizeEventAndPostTick
+ * +0x1F663A does not set the run byte again at a scene's end) with the run byte clear, outside a scene. Taken
+ * from the state, not only from the op: a stop made before the session or before a guest joined was never
+ * sent, the other clock ran on, and the region's rule put this PC at minute 59 every frame, an hour roll its
+ * stopped clock never made: frozen at 8:59 while the guest's time ran (2026-10-30). */
+#define RVA_g_currentSceneContext_mp 0xE3CB10
+#define CTX_STOP_BIT 0x10000u
+static uint32_t s_stopSeenN;
+static int my_story_stop(void)
+{
+    uint8_t *w = cal_work();
+    uint32_t ctx74 = *(uint32_t *)((uint8_t *)RF4(RVA_g_currentSceneContext_mp) + 0x74);
+    return w && (ctx74 & CTX_STOP_BIT) && !w[CAL_RUN] && !mp_local_scene(1);
+}
+static void clock_stop_send(int paused)
+{
+    MsgClockSet m;
+    uint8_t *w = cal_work();
+    memset(&m, 0, sizeof m);
+    m.type = M_CLOCKSET; m.from = (uint8_t)s_me; m.what = CS_PAUSE; m.paused = (uint8_t)paused;
+    if (w) memcpy(m.t, w + 4, sizeof m.t);   /* the held time: the others take it */
+    clock_send(&m, -1);
+    s_pauseSentAt = s_tick;
+}
+
 static void clock_pause_tick(void)
 {
     uint8_t *w = cal_work();
-    if (s_pauseFrom < 0) return;
-    if (!world_ready() || !w || !mp_others_present()) { s_pauseFrom = -1; return; }
+    if (!world_ready() || !w || !mp_others_present()) { s_pauseFrom = -1; s_stopSeenN = 0; return; }
+    if (s_pauseFrom < 0) {
+        if (!my_story_stop()) { s_stopSeenN = 0; return; }
+        if (++s_stopSeenN < 30) return;
+        s_pauseFrom = s_me; s_pauseAt = s_tick; s_pauseRunN = 0;
+        mp_log("clock: this PC's story holds its clock (op 465) at %u:%02u; held for everyone until it runs again",
+               *(uint32_t *)(w + 8), *(uint32_t *)(w + 4));
+        clock_stop_send(1);
+        return;
+    }
     if (s_pauseFrom == s_me) {
         /* dialogue lines clear the run byte and a scene's end sets it: 30 frames running = the stop is over */
-        if (w[CAL_RUN]) { if (++s_pauseRunN >= 30) { clock_pause_end("its clock runs again"); return; } }
+        if (w[CAL_RUN]) { if (++s_pauseRunN >= 30) { s_stopSeenN = 0; clock_pause_end("its clock runs again"); return; } }
         else s_pauseRunN = 0;
-        if (s_tick - s_pauseSentAt >= 300) {   /* a player joining meanwhile hears it too */
-            MsgClockSet m;
-            memset(&m, 0, sizeof m);
-            m.type = M_CLOCKSET; m.from = (uint8_t)s_me; m.what = CS_PAUSE; m.paused = 1;
-            clock_send(&m, -1);
-            s_pauseSentAt = s_tick;
-        }
+        if (s_tick - s_pauseSentAt >= 300) clock_stop_send(1);   /* a player joining meanwhile hears it too */
         return;
     }
     if (s_tick - s_pauseAt > CLOCK_PAUSE_MAX) { clock_pause_end("no end came for 5 minutes"); return; }
