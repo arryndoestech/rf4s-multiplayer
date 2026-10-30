@@ -672,8 +672,9 @@ static void give_starting_weapon(uint8_t *rec)
  * Its additive resistance terms (stats +60/+68/+72/+76 from record +460..+466) were added for the old
  * record when the actor was made: move them by the difference. */
 static int clampi(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
-static void record_to_stats(uint8_t *st)
+static void record_to_stats(uint8_t *actor, uint8_t *st)
 {
+    uint8_t *inner = *(uint8_t **)(actor + ACTOR_INNER);
     const uint8_t *rec = (const uint8_t *)RF4(RVA_g_playerEquipmentBonus);
     uint8_t old[100];
     memcpy(old, st + STATS_RECORD, 100);
@@ -693,6 +694,46 @@ static void record_to_stats(uint8_t *st)
     *(int32_t *)(st + 68) = clampi(*(int32_t *)(st + 68) - *(uint16_t *)(rec + 46) + *(uint16_t *)(old + 46), 0, 4096);
     *(int32_t *)(st + 72) = clampi(*(int32_t *)(st + 72) + (*(uint16_t *)(rec + 48) & 0x3FFF) - (*(uint16_t *)(old + 48) & 0x3FFF), 0, 4096);
     *(int32_t *)(st + 76) = clampi(*(int32_t *)(st + 76) + *(uint16_t *)(rec + 50) - *(uint16_t *)(old + 50), -4096, 4096);
+    /* the saved status bits (record +32, low 14 bits: poison, seal, ...) go onto actor +180 for the old
+     * record's, and bit 0x4000 is ActorInner +1880 bit 0x80000, as Equipment_ApplyBonuses sets them */
+    *(uint32_t *)(actor + 180) = (*(uint32_t *)(actor + 180) & ~(*(uint32_t *)(old + 32) & 0x3FFFu)) | (*(uint32_t *)(rec + 32) & 0x3FFFu);
+    if (inner) {
+        if (*(uint32_t *)(rec + 32) & 0x4000u) *(uint32_t *)(inner + 1880) |= 0x80000u;
+        else *(uint32_t *)(inner + 1880) &= ~0x80000u;
+    }
+}
+
+/* A guest's own character in the save globals the game reloads the player from. PlayerSetup_PostLoadFinalize
+ * (+0x83FC0: a faint's respawn through Game_OnReturnFromCutsceneOrLoad_RelinkAndDispatch +0x8852D, and the
+ * world's boot) takes the skills from g_saveBuffer_skillsRoot (Actor_InitSkillArray +0xB23B0), the record
+ * from g_playerEquipmentBonus (Equipment_ApplyBonuses) and the watering can's charges from the save body.
+ * On a guest those were the host's (its save) or this character as it joined: a faint gave the guest the
+ * host's skills and took back the levels of the session. They are written as the game's save build does
+ * (rf3BackupSaveDataBuild: Save_SerializePlayerEquipment, the skills, the can), from apply_self and from
+ * every calm frame (cache_self). That copy of the host's save is never written to a file. */
+#define RVA_Save_SerializePlayerEquipment 0xAE750   /* (actor): live stats -> g_playerEquipmentBonus for the player */
+#define RVA_g_saveBuffer_skillsRoot       0xE7825C   /* 40 x {u32 level, u32 xp}; the player's 320 B */
+#define RVA_g_saveBody_wateringCanCharges 0xE7292F   /* u8, slot file +0x37 */
+static void own_globals(uint8_t *actor)
+{
+    static const uint8_t head[12] = { 0x8B,0x41,0x10,0x4C,0x8B,0xC1,0x41,0xBB,0x00,0x80,0x00,0x00 };
+    static int bad;
+    uint8_t *skills, *inner;
+    if (cfg.mode != MODE_GUEST || !actor) return;
+    if (memcmp(RF4(RVA_Save_SerializePlayerEquipment), head, sizeof head)) {
+        if (!bad++) mp_log("guest character: Save_SerializePlayerEquipment differs; a faint can reload the host's skills");
+        return;
+    }
+    ((PreTickFn)RF4(RVA_Save_SerializePlayerEquipment))(actor);
+    {   /* it packs actor +488 into the outfit bits 18..23: the real outfit there while a costume is on (charmodel.c) */
+        uint32_t bits = ((uint32_t)charmodel_real_outfit(*(uint16_t *)(actor + ACTOR_OUTFIT)) & 0x3F) << 18;
+        uint32_t *rec = (uint32_t *)((uint8_t *)RF4(RVA_g_playerEquipmentBonus) + 32);
+        uint8_t *st = *(uint8_t **)(actor + ACTOR_STATS);
+        *rec = (*rec & ~0xFC0000u) | bits;
+        if (st) *(uint32_t *)(st + STATS_RECORD + 32) = (*(uint32_t *)(st + STATS_RECORD + 32) & ~0xFC0000u) | bits;
+    }
+    if ((skills = *(uint8_t **)(actor + ACTOR_SKILLS)) != NULL) memcpy(RF4(RVA_g_saveBuffer_skillsRoot), skills, 320);
+    if ((inner = *(uint8_t **)(actor + ACTOR_INNER)) != NULL) RF4V(uint8_t, RVA_g_saveBody_wateringCanCharges) = inner[INNER_WATERING_CAN];
 }
 
 static void apply_self(const GuestPayload *g)
@@ -718,7 +759,7 @@ static void apply_self(const GuestPayload *g)
     if (g) {
         if (g->bag_slot_count && g->bag_slot_count <= BAG_SLOTS) *(uint16_t *)(pb + 8) = g->bag_slot_count;
         memcpy(RF4(RVA_g_playerEquipmentBonus), g->record, 100);
-        if (stats) record_to_stats(stats);
+        if (stats) record_to_stats(actor, stats);
         if (skills) memcpy(skills, g->skills, 320);
         if (g->version >= 4) {   /* the buff and its timer; Actor_ReapplyEquipmentAndRecomputeStats below adds it */
             memcpy(actor + ACTOR_FOOD_BUFF, g->food_buff, 28);
@@ -747,7 +788,7 @@ static void apply_self(const GuestPayload *g)
         if (cfg.mode == MODE_GUEST) {
             RF4V(uint32_t, RVA_g_runeMedals) = 0;   /* not a copy of the host's: medals convert to shared gold */
             new_character_record();                  /* level 1 with no skills, not the host's character */
-            if (stats) record_to_stats(stats);
+            if (stats) record_to_stats(actor, stats);
             if (skills) memset(skills, 0, 320);
             give_starting_weapon(pe + PAGE_HDR + SLOT_SIZE * 1);   /* not the host's weapon either */
             charmodel_switch_gender(actor, charmodel_gender_target(actor, -1));   /* Lest or Frey: this PC's choice, else the host's */
@@ -761,6 +802,7 @@ static void apply_self(const GuestPayload *g)
         *(int32_t *)(stats + 4) = (int32_t)*(const uint16_t *)(rec + 8) << 12;
     }
     ((PreTickFn)RF4(RVA_Player_PostLoadRefreshEquippedSlots))(actor);       /* HUD icons */
+    own_globals(actor);
     charmodel_resume();
 }
 
@@ -1316,6 +1358,7 @@ static void cache_self(void)
     if (cfg.mode != MODE_GUEST || !s_guestSynced || !s_selfApplied) return;
     if (!self_calm()) return;
     if (capture_self(&g)) { s_lastSelf = g; s_haveLastSelf = 1; }
+    own_globals((uint8_t *)party()[0]);
 }
 static void upload_last_self(void)
 {
