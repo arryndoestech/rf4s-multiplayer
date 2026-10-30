@@ -2276,6 +2276,21 @@ Several guests may join it at once; like `accept_guest` it drops an older link o
   distance, or makes one from the map's bird record with spawn chance 0 (`Map_SpawnEntityByCategoryAndIdx` +0x13FAB0,
   category 1001). Every map object is made with +0x10 = 0x2000 (+0x13FB1C), the bit `Item_ApplyThrowVelocity` arms a
   throw for (Combat_ResolveHit, base 60 + 2 x stat), so `pcr_classify` takes any thrown map object, birds included.
+- **Hazards** (world.c, 2026-10-30). Falling rocks (MOBJ 31, tick +0x149550, drop E8 +0x1496EF kinds 94/95) and eruptions
+  (54/55, init +0x150B60 rolls the first delay, tick +0x150DE0 kind 0x44): the place's monster authority runs them and sends
+  each firing (`M_WOBJ` `WO_HAZARD`: type, spawn spot, the spot, the kind); the others do not tick them and fire the same
+  effect on their copy. The proximity trap (59, tick +0x150AF0) also starts for a puppet within 0x40000 in x. Storms (29)
+  and wind zones (30) are left as they are; 33, 34 and 54-only maps do not exist in the shipped maps.
+- **One-time pickups** (grounditems.c): MOBJ 35 (+0x149980, mushrooms 48..53) rolls with a seed every PC shares (day seed,
+  room, spot), its item (E8 +0x149B2E) is picked up the search-spot way (host decides, the others remove their copy).
+- **Op 465 to every PC** (`CS_STOPBIT`): story scenes run on one PC, so a stop on one PC and its release on another left the
+  holder's scene-context bit set (clock at 8:00). Stop and release now set or clear the bit everywhere.
+- **Villagers blend into a stream** (npcs.c `apply_follow`): the offset from the streamed spot fades over 30 frames
+  when a villager starts following (more than 6 tiles off still snaps).
+- **Logs**: the minute's `clock:` line has the game day, time and clock state (`runs` / `stopped`, `(story stop)`);
+  `scene: starts ...` for each gated scene (at most once per scene per 10 s); a log stops at 8 MB.
+- **Options**: labels without parentheses, the explanations are tooltips (`OptDesc.tip`, `options_tip`); the Session tab
+  starts with the host's join code and Copy (`natpanel_code_row`).
 - **Desync checks forget a guest that leaves or reloads** (`desync_player_left`, defined but never called before).
 - **Villager placements from the host** (`NK_PLACES`, §10b): every second the host sends each villager's record room
   (+188), x/y (+192/+196), facing (+200), move command (+72..+91), move delay (+212) and moving bit (+20 0x08); a guest
