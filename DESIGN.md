@@ -2291,6 +2291,12 @@ Several guests may join it at once; like `accept_guest` it drops an older link o
   `scene: starts ...` for each gated scene (at most once per scene per 10 s); a log stops at 8 MB.
 - **Options**: labels without parentheses, the explanations are tooltips (`OptDesc.tip`, `options_tip`); the Session tab
   starts with the host's join code and Copy (`natpanel_code_row`).
+- **Harmless scenes run without the event lock** (events.c `k_harmlessOps`, `SC_UNSAFE`, 2026-10-30). A gated scene whose reachable
+  code holds only the 309 ops that show or move things (dialogue, waits, camera, fades, sound, reads, moves and animations,
+  WarpToMap of this PC's player) and no EVAL touching a game variable runs on every PC that triggers it: a "you can't go there
+  yet" box was refused while another player held the lock and the player walked past it. In the shipped rf3.mc that is 18 of
+  39 walk-in boxes, 197 of 945 map-bank talks, 31 of 280 story warp arrivals, 19 of 246 map-entry scenes. Log: `scene: ... only
+  shows and moves things; runs here without the event lock`. The F9 option "Players are solid" is now "Player Collision".
 - **Desync checks forget a guest that leaves or reloads** (`desync_player_left`, defined but never called before).
 - **Villager placements from the host** (`NK_PLACES`, §10b): every second the host sends each villager's record room
   (+188), x/y (+192/+196), facing (+200), move command (+72..+91), move delay (+212) and moving bit (+20 0x08); a guest

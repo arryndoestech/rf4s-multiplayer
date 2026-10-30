@@ -32,7 +32,7 @@ static const OptDesc s_desc[OPT_COUNT] = {
     { "shared_supplies",  "Shared compost and fodder",                1, 1 },
     { "shared_bin",       "Shared shipping bin",                      1, 1 },
     { "show_status",      "Show connection status",                   0, 1, "The status line in the lower left." },
-    { "solid_players",    "Players are solid",                        1, 1, "No walking through each other." },
+    { "solid_players",    "Player Collision",                         1, 1, "No walking through each other." },
     { "throw_items",      "Thrown items reach other players",         1, 1, "Food heals and medicine cures the player it hits, friendly fire or not." },
     /* hpscale: monster / boss HP scaling with the player count (the factors: s_vdesc below) */
     { "hp_scale",         "Monsters and bosses get more HP with more players", 1, 0 },

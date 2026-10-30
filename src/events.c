@@ -337,6 +337,49 @@ static int bank_has(const uint8_t *slot, int type, uint32_t pc, int32_t *maxKey)
                              scene has one of the two; the clinic's warp arrival (map bank 132, Search actors 269
                              only) has neither and was taken for a boss intro (2026-10-29) */
 #define SC_INCOMPLETE 0x1000 /* reachable bytecode could not be fully followed */
+#define SC_UNSAFE   0x2000 /* an action op outside k_harmlessOps, or an EVAL (it may assign): the scene changes state */
+
+/* Script ops that only show or move things (309 of them, picked from tools/modding refdata/opcode_table.json by
+ * category, 2026-10-30): dialogue (text, speakers, portraits, boxes, choices; not the friendship / flag / item
+ * ones, nor 319 / 320 nicknames), waits, the camera, fades and tints, music and sounds, reads (queries without
+ * dice or caches; EvalCondScript), and moving, turning, animating, freezing or warping (same map) the player and
+ * characters (85..152, 174, 185, 211, 250..254, 286, 393..395, 665), and 332 WarpToMap (this PC's player only). Excluded besides: 377 / 378, 524, 555 / 556,
+ * 569, 698. A scene whose reachable code holds only these and no EVAL changes nothing another PC would see, so
+ * it runs on every PC that triggers it, without the event lock: a "you can't go there yet" scene was refused on
+ * a PC while another player held the lock, and that player walked past the block (2026-10-30). */
+static const uint8_t k_harmlessOps[128] = {
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xBF, 0xFE, 0xAF, 0xCE, 0xAA, 0xAA,
+    0xAA, 0xE3, 0x23, 0xC1, 0x00, 0x40, 0x40, 0xFE, 0xFE, 0x0E, 0x28, 0x00, 0x1C, 0x39, 0xAB, 0xD4,
+    0x56, 0x32, 0x07, 0x4D, 0x01, 0x00, 0x60, 0x00, 0x12, 0xD2, 0x4F, 0x45, 0x55, 0xE9, 0x19, 0xF8,
+    0xFF, 0xCF, 0xD8, 0xB9, 0x15, 0x00, 0x03, 0x87, 0x00, 0x20, 0x40, 0x00, 0x86, 0x2C, 0x00, 0x03,
+    0x00, 0x40, 0x60, 0x00, 0x40, 0x00, 0xA2, 0xA1, 0xE3, 0x07, 0x01, 0x00, 0xDD, 0xC0, 0x41, 0xD8,
+    0xD2, 0x17, 0x04, 0x52, 0x17, 0x40, 0xE0, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+};
+/* An EVAL statement's expression (u16 offset at +2) that touches no game variable: only the scene's registers
+ * (reg0..reg9), literals and operators, e.g. "reg1 += 12". A packed variable (0x02) or a variable array (0x06)
+ * may be a game flag it assigns: then the scene changes state. Token layouts as Script_EvalExpressionOrVar
+ * (+0x23EA10) reads them (a single-leaf form 3 / 4 / 5 / 0x11..0x13 assigns nothing). */
+static int eval_local(const uint8_t *buf, uint32_t size, uint32_t off)
+{
+    int n = 0;
+    if (off >= size) return 0;
+    if (buf[off] == 3 || buf[off] == 4 || buf[off] == 5 || (buf[off] >= 0x11 && buf[off] <= 0x13)) return 1;
+    while (off < size && n++ < 64) {
+        uint8_t t = buf[off];
+        if (t == 0x00) return 1;                                   /* END */
+        if (t == 0x01) off += 5;                                   /* i32 literal */
+        else if (t >= 0x07 && t <= 0x10) off += 1;                 /* reg0..reg9 */
+        else if (t >= 0x14 && t <= 0x16) off += 1;                 /* 0 / -1 / 1 */
+        else if (t == 0x17 || t == 0x18) off += 2;
+        else if (t == 0x19 || t == 0x1A) off += 3;
+        else if (t >= 0x80) off += 1;                              /* operator */
+        else return 0;                                             /* a variable, or a token not known here */
+    }
+    return 0;
+}
+static int harmless_op(uint32_t op) { return op < 1024 && (k_harmlessOps[op >> 3] >> (op & 7) & 1); }
 #define SC_DONE     0x8000
 #define SCAN_MAX_STMTS 4096
 #define SCAN_STACK     96
@@ -421,6 +464,7 @@ static int scan_scene(const uint8_t *buf, uint32_t size, uint32_t entry)
                     if (expr_const(buf, size, rd16(buf + pc + 4), &id) && id == 99
                         && (!expr_const(buf, size, rd16(buf + pc + 6), &val) || val)) flags |= SC_BOSS;
                 }
+                if (!harmless_op(op)) flags |= SC_UNSAFE;
                 flags |= op == 443 ? SC_SETFLAG : SC_OTHEROP;
                 pc += 2 * (rd16(buf + pc + 2) + 2);
                 continue;
@@ -428,7 +472,8 @@ static int scan_scene(const uint8_t *buf, uint32_t size, uint32_t entry)
             if (pc + 4 > size && op != 0xFFFF) { flags |= SC_INCOMPLETE; break; }
             switch (op) {
             case 0xFFFF: goto next;                              /* RET */
-            case 0xFFF1: case 0xFFFD: case 0xFFFB: pc += 4; continue;   /* FRAME, RET_NZ, EVAL */
+            case 0xFFFB: if (!eval_local(buf, size, rd16(buf + pc + 2))) flags |= SC_UNSAFE; pc += 4; continue;   /* EVAL */
+            case 0xFFF1: case 0xFFFD: pc += 4; continue;                    /* FRAME, RET_NZ */
             case 0xFFFC: pc += 6; continue;                      /* DIALOG */
             case 0xFFFE: PUSH(rd16(buf + pc + 2)); pc += 4; continue;   /* CALL: target, then back here */
             case 0xFFFA: pc = rd16(buf + pc + 2); continue;      /* JMP */
@@ -2039,6 +2084,18 @@ static int gate(uint8_t *vm, int site)
         if (c.leave && others_on_room(c.bank)) { s_lvArm.vm = vm; s_lvArm.room = c.bank; }
         if (c.every) { s_every.vm = vm; s_every.id = c.id; }   /* pay_op: its prince points once */
         if (s_trace) mp_log("events: %s scene kind %d bank %d pc 0x%04X: ungated", site ? "start" : "kick", c.kind, c.bank, c.pc);
+        return V_RUN;
+    }
+    if (others() && s_started.slot && s_started.vm == vm
+        && !(scene_flags(s_started.slot, c.id, (uint32_t)c.pc) & (SC_UNSAFE | SC_INCOMPLETE))) {   /* only shows and moves things */
+        static uint32_t loggedId[8];
+        static int ln;
+        int j, seen = 0;
+        for (j = 0; j < 8; j++) if (loggedId[j] == c.id) seen = 1;
+        if (!seen) {
+            loggedId[ln] = c.id; ln = (ln + 1) % 8;
+            mp_log("scene: %s only shows and moves things; runs here without the event lock", key_name(c.key, k, sizeof k));
+        }
         return V_RUN;
     }
     /* A boss entry that had to wait for another player's scene token is restarted only after that
