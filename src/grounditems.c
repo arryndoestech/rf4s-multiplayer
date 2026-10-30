@@ -663,13 +663,80 @@ static uint8_t *spot_item(int k)
     return a;
 }
 
-/* `a` is one of the manager's live search-spot items */
+/* One-time pickups (MOBJ 35, Actor_SpawnOneTimeItemAndSetFlag +0x149980: 28 records on 11 maps, FIELD_08 /
+ * 14..17, DUNG_A04, ...): unless its zone-2 flag (record +52) is set, a chance roll (record +32 / 255) and an
+ * item roll (Mushroom 48..53) with the gameplay RNG, Item_SpawnVisualTask (E8 +0x149B2E) at the spot, then
+ * the flag. Each PC rolled its own, so a player could see a mushroom the other did not, and both could take
+ * one. In a session the rolls use a seed every PC shares (the day's seed, the room, the spot), so every PC
+ * makes the same mushroom at the same spot, and its pickup goes the search-spot way: the host decides, the
+ * others' copy goes. The gameplay RNG is put back after the call. */
+#define GI_RVA_g_mapObjTypeInitTable 0x4CF530
+#define GI_RVA_Init_OneTimeItem      0x149980
+#define GI_RVA_OneTimeSpawnSite      0x149B2E   /* E8 Item_SpawnVisualTask in Actor_SpawnOneTimeItemAndSetFlag */
+#define ONE_MAX 8
+static struct { uint8_t *a; uint16_t map; } s_once[ONE_MAX];
+static int s_onceNext, s_inOnce, s_onceOk;
+static uint8_t *s_onceItem;
+typedef uint64_t (__fastcall *OnceInitFn)(void *actor, void *desc);
+typedef void *(__fastcall *SpawnVisFn)(void *parent, void *record);
+
+static uint8_t *once_item(int i)
+{
+    uint8_t *a = s_once[i].a;
+    if (!a) return NULL;
+    if (dying(a) || AT(uint16_t, a, 0x54) != s_once[i].map) { s_once[i].a = NULL; return NULL; }
+    return a;
+}
+static int once_index(const void *a)
+{
+    int i;
+    for (i = 0; a && i < ONE_MAX; i++) if (s_once[i].a == (const uint8_t *)a && once_item(i)) return i;
+    return -1;
+}
+
+static void *__fastcall once_spawn_hook(void *parent, void *record)
+{
+    void *t = ((SpawnVisFn)RF4(GI_RVA_Item_SpawnVisualTask))(parent, record);
+    if (s_inOnce && t) s_onceItem = AT(uint8_t *, (uint8_t *)t, 0xB0);
+    return t;
+}
+
+static uint64_t __fastcall once_init(void *actor, void *desc)
+{
+    uint8_t *a = (uint8_t *)actor;
+    uint64_t rng = RF4V(uint64_t, GI_RVA_g_mmixRandomState), r;
+    uint16_t room = RF4V(uint16_t, RVA_g_currentRoomId);
+    int shared = s_active && a;
+    if (shared) {
+        uint64_t seed = (uint64_t)day_seed() * 0x9E3779B97F4A7C15ull ^ ((uint64_t)room << 40)
+                      ^ ((uint64_t)(uint32_t)(AT(int32_t, a, A_X) >> 12) << 20) ^ (uint32_t)(AT(int32_t, a, A_Y) >> 12);
+        RF4V(uint64_t, GI_RVA_g_mmixRandomState) = seed;
+    }
+    s_inOnce = 1; s_onceItem = NULL;
+    r = ((OnceInitFn)RF4(GI_RVA_Init_OneTimeItem))(actor, desc);
+    s_inOnce = 0;
+    if (shared) RF4V(uint64_t, GI_RVA_g_mmixRandomState) = rng;
+    if (shared && s_onceItem) {
+        s_once[s_onceNext].a = s_onceItem; s_once[s_onceNext].map = room;
+        s_onceNext = (s_onceNext + 1) % ONE_MAX;
+        mp_log("ground items: one-time pickup item %u on map %u (%d, %d), the same on every PC",
+               AT(uint16_t, s_onceItem, A_RECORD) & 0x7FF, room, AT(int32_t, s_onceItem, A_X) >> 12, AT(int32_t, s_onceItem, A_Y) >> 12);
+    }
+    return r;
+}
+
+/* `a` is one of the manager's live search-spot items, or a one-time pickup */
 static int is_spot_item(const void *a)
 {
     int k;
     if (!a) return 0;
     for (k = 0; k < 2; k++) if (spot_item(k) == (const uint8_t *)a) return 1;
-    return 0;
+    return once_index(a) >= 0;
+}
+static uint16_t spot_map_of(const uint8_t *a)
+{
+    int i = once_index(a);
+    return i >= 0 ? s_once[i].map : AT(uint16_t, s_spotMng, 220);
 }
 
 /* remove this PC's items on spots taken elsewhere today */
@@ -677,7 +744,19 @@ static void spot_sweep(void)
 {
     int k;
     uint16_t map;
-    if (!s_spotMng || !s_spotN) return;
+    if (!s_spotN) return;
+    __try {
+        for (k = 0; k < ONE_MAX; k++) {
+            uint8_t *a = once_item(k);
+            if (a && !AT(void *, a, A_CARRIER) && spot_taken(s_once[k].map, AT(int32_t, a, A_X), AT(int32_t, a, A_Y))) {
+                kill_actor(a);
+                s_once[k].a = NULL;
+                mp_log("ground items: one-time pickup on map %u (%d, %d) was picked up by another player; removed here",
+                       s_once[k].map, AT(int32_t, a, A_X) >> 12, AT(int32_t, a, A_Y) >> 12);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { memset(s_once, 0, sizeof s_once); }
+    if (!s_spotMng) return;
     __try {
         map = AT(uint16_t, s_spotMng, 220);
         for (k = 0; k < 2; k++) {
@@ -707,7 +786,7 @@ static void *__fastcall spot_roll_hook(void *mng, void *spots, void *archive)
 static void spot_msg(MsgGround *m, int kind, const uint8_t *a)
 {
     msg_init(m, kind, 0);
-    m->room = AT(uint16_t, s_spotMng, 220);
+    m->room = spot_map_of(a);
     m->place = day_seed();
     m->x = AT(int32_t, a, A_X);
     m->y = AT(int32_t, a, A_Y);
@@ -2058,6 +2137,12 @@ int grounditems_install(void)
     }
     if (!hook_call(GI_RVA_SearchSpawnSite, GI_RVA_SearchItem_RollSpots, (void *)spot_roll_hook))
         mp_log("ground items: search spot hook failed; a search spot item can be picked up on every PC");
+    {   /* one-time pickups (MOBJ 35): the same roll on every PC, the pickup the search-spot way */
+        uint64_t e = (uint64_t)RF4(GI_RVA_Init_OneTimeItem), w = (uint64_t)once_init;
+        s_onceOk = hook_call(GI_RVA_OneTimeSpawnSite, GI_RVA_Item_SpawnVisualTask, (void *)once_spawn_hook)
+                && patch_bytes(GI_RVA_g_mapObjTypeInitTable + 8u * 35, (const uint8_t *)&e, (const uint8_t *)&w, 8, "map object init 35 (one-time pickup)");
+        if (!s_onceOk) mp_log("ground items: one-time pickups not shared (a mushroom spot rolls on each PC)");
+    }
     if (!hook_call(GI_RVA_KillDropSite, GI_RVA_ItemDrop_SpawnInWorld, (void *)kill_drop_hook))
         mp_log("ground items: kill drop site +%X not hooked; monster drops stay local", GI_RVA_KillDropSite);
     if (install_cleanup_hook()) {
