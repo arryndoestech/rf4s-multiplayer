@@ -2055,6 +2055,17 @@ static int gate(uint8_t *vm, int site)
         return V_DENY;
     }
     if (s_deferredBossRestart) s_deferredBossRestart = 0;
+    {   /* every gated scene that starts here, once per scene id per 10 s (villager talks are not gated: not here) */
+        static uint32_t lastId[8], lastAt[8];
+        static int next;
+        int j, seen = 0;
+        for (j = 0; j < 8; j++) if (lastId[j] == c.id && !elapsed(lastAt[j], 600)) seen = 1;
+        if (!seen && !s_trace) {
+            lastId[next] = c.id; lastAt[next] = now(); next = (next + 1) % 8;
+            mp_log("scene: %s %s (kind %d bank %d pc 0x%04X, %s)", site ? "starts" : "resumes", key_name(c.key, k, sizeof k),
+                   c.kind, c.bank, c.pc, c.why);
+        }
+    }
     if (s_trace) mp_log("events: %s scene %08X -> %s (%s)%s", site ? "start" : "kick", c.id,
                         key_name(c.key, k, sizeof k), c.why, c.hostOnly ? " host-only" : "");
     /* v4: a boss room's entry scene while another player's fight runs here: no token, no intro */

@@ -79,27 +79,50 @@ static CRITICAL_SECTION s_logLock;
 static int   s_installCapture;         /* mp_init's install runs: lines saying something is off are listed (fault guard) */
 static void  fault_capture(const char *line);
 
+/* The game's time on the minute's "clock:" line: day, hour:minute and whether the clock runs (calendar work
+ * +60) or is held by a story stop (scene context +0x74 0x10000). Read-only, any thread. */
+#define LOG_MAX_BYTES (8u << 20)   /* a log stops here (one line says so): a loop cannot fill the disk */
+static void log_game_time(char *b, size_t n)
+{
+    b[0] = 0;
+    __try {
+        uint8_t *task = RF4V(uint8_t *, 0xE96008), *w = task ? *(uint8_t **)(task + 0xB0) : NULL;   /* g_calendarTask, work */
+        uint32_t ctx74 = *(uint32_t *)((uint8_t *)RF4(0xE3CB10) + 0x74);                             /* g_currentSceneContext */
+        if (w) snprintf(b, n, "; game y%u s%u d%u %u:%02u, clock %s%s", *(uint32_t *)(w + 20), *(uint32_t *)(w + 16),
+                        *(uint32_t *)(w + 12) + 1, *(uint32_t *)(w + 8), *(uint32_t *)(w + 4), w[60] ? "runs" : "stopped",
+                        (ctx74 & 0x10000) ? " (story stop)" : "");
+    } __except (EXCEPTION_EXECUTE_HANDLER) { b[0] = 0; }
+}
+
 void mp_log(const char *fmt, ...)
 {
     va_list ap;
     static DWORD clockAt;   /* the last "clock:" line (sessrep.c, DESIGN.md section 16b): at the start and every 60 s */
     static int clockOnce;
+    static unsigned long bytes;
+    static int full;
     DWORD now;
     if (!s_log) return;
     EnterCriticalSection(&s_logLock);   /* the network thread logs too */
     now = GetTickCount();
+    if (full) { LeaveCriticalSection(&s_logLock); return; }
     if (!clockOnce || now - clockAt >= 60000) {   /* the wall clock for this [ms] (tools/sessionlog.py aligns on it) */
-        char c[96];
+        char c[96], g[96];
         clockOnce = 1;
         clockAt = now;
         sessrep_clock(c, sizeof c);
-        fprintf(s_log, "[%6lu] %s\n", (unsigned long)(now % 1000000), c);
+        log_game_time(g, sizeof g);
+        bytes += (unsigned long)fprintf(s_log, "[%6lu] %s%s\n", (unsigned long)(now % 1000000), c, g);
     }
-    fprintf(s_log, "[%6lu] ", (unsigned long)(now % 1000000));
+    bytes += (unsigned long)fprintf(s_log, "[%6lu] ", (unsigned long)(now % 1000000));
     va_start(ap, fmt);
-    vfprintf(s_log, fmt, ap);
+    bytes += (unsigned long)vfprintf(s_log, fmt, ap);
     va_end(ap);
     fputc('\n', s_log);
+    if (++bytes > LOG_MAX_BYTES) {
+        fprintf(s_log, "[%6lu] log full (%u MB): nothing more is written this run\n", (unsigned long)(now % 1000000), LOG_MAX_BYTES >> 20);
+        full = 1;
+    }
     fflush(s_log);
     LeaveCriticalSection(&s_logLock);
     {
