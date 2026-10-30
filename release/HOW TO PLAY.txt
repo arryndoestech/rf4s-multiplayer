@@ -92,14 +92,12 @@ GUEST (joining a friend)
 WITHOUT THE WINDOW
 ------------------
 Everything still works as before the window existed:
-- The .bat files that come with the mod start the game without the window
-  (see HOST AND GUEST ON THE SAME PC).
 - "rf4mp.exe --no-launcher" starts with rf4mp.ini as it is, no window (for
   a shortcut, or Steam's launch options). Edit rf4mp.ini with Notepad then:
   mode=host / mode=guest / mode=off, host=<join address or join code>,
   name=<your name>, gender=lest or frey (guests), port, upnp, relay.
-- When the variable RF4MP_MODE is set (the .bat files set it), there is no
-  window either.
+- When the environment variable RF4MP_MODE is set (host / guest), there is
+  no window either.
 
 OTHER OPTIONS (before any other arguments; the rest go to RF4S.exe)
 - --ignore-version: play with someone on a different mod build.
@@ -126,10 +124,6 @@ With the window:
 2. When the host is in its world, start rf4mp.exe again: "Join a game" with
    the address 127.0.0.1, Start.
 3. In the second window press STORY MODE: it joins the first window's world.
-With the .bat files (they leave rf4mp.ini as it is):
-1. Double-click "Start host.bat" and load your save in that window.
-2. When the host is in its world, double-click "Start guest (same PC).bat".
-3. In the second window press STORY MODE: it joins the first window's world.
 Only the window in front receives the keyboard; click a window to control it.
 The guest plays on a copy of the host's saves, so your own saves are only ever
 written by the host window.
@@ -138,8 +132,7 @@ Up to 4 games on one PC (a 4-player test): after the first guest has joined,
 start rf4mp.exe again, choose "Join a game" and under Advanced set "Extra game
 on this PC" to "Guest 2" (it fills in 127.0.0.1 and the name "Player 3"),
 press Start and STORY MODE in that window; then the same with "Guest 3". Such a start saves nothing in
-rf4mp.ini. "Start guest 2 (same PC).bat" and "Start guest 3 (same PC).bat"
-do the same. Each extra guest has its own player (guest_id_2 / guest_id_3 in
+rf4mp.ini. Each extra guest has its own player (guest_id_2 / guest_id_3 in
 rf4mp.ini, made on its first start), its own copy of the host's files
 (rf4mp\guest2, rf4mp\guest3) and its own log (rf4mp_guest2.log,
 rf4mp_guest3.log). Four games need a lot of memory and graphics power.
