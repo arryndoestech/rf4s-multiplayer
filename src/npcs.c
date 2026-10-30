@@ -289,6 +289,8 @@ typedef struct {
     uint32_t  heldAt;
     /* mirror: the authority's outfit (outfit_sync); variants + 1, 0 = none */
     uint32_t  followAt;           /* s_tick it entered FOLLOW */
+    int32_t   blendX, blendY;     /* FOLLOW: where it stood minus the stream's spot when it started following */
+    uint8_t   blendLeft, blendSet;
     uint32_t  outfitAt;
     uint8_t   outfitReq;          /* the streamed outfit last acted on */
     uint8_t   outfitOurs;         /* what it wore right after our change (a different value = the local game changed it) */
@@ -704,6 +706,8 @@ static void held_sync(Hook *h, uint8_t *a, uint16_t want)
     h->heldOurs = it;
 }
 
+#define FOLLOW_BLEND     30              /* frames */
+#define FOLLOW_BLEND_MAX (6 << 15)       /* 6 map tiles in Q12 world units: farther still snaps */
 static void apply_follow(Hook *h, uint8_t *a)
 {
     NpcState s;
@@ -715,6 +719,21 @@ static void apply_follow(Hook *h, uint8_t *a)
     if (!sample(h->chr, &s, &animTime, &stampA, &bracketed)) return;
     __try { held_sync(h, a, s.held_item); } __except (EXCEPTION_EXECUTE_HANDLER) {}
     memcpy(a + A_PREV, a + A_X, 8);
+    /* A villager this PC drove until now (the host arrived: its stream takes over, npc_role) stood a little off
+     * the stream's spot; snapped there, every villager on the map jumped (2026-10-30). The offset fades out over
+     * FOLLOW_BLEND frames instead (a far one, another map's walk, still snaps). */
+    if (!h->blendSet) {
+        int32_t dx = AT(int32_t, a, A_X) - s.x, dy = AT(int32_t, a, A_Y) - s.y;
+        h->blendSet = 1;
+        if (dx > -FOLLOW_BLEND_MAX && dx < FOLLOW_BLEND_MAX && dy > -FOLLOW_BLEND_MAX && dy < FOLLOW_BLEND_MAX && (dx || dy)) {
+            h->blendX = dx; h->blendY = dy; h->blendLeft = FOLLOW_BLEND;
+        } else h->blendLeft = 0;
+    }
+    if (h->blendLeft) {
+        h->blendLeft--;
+        s.x += (int32_t)((int64_t)h->blendX * h->blendLeft / FOLLOW_BLEND);
+        s.y += (int32_t)((int64_t)h->blendY * h->blendLeft / FOLLOW_BLEND);
+    }
     AT(int32_t, a, A_X) = s.x;
     AT(int32_t, a, A_Y) = s.y;
     AT(int32_t, a, A_Z) = s.z;
@@ -967,7 +986,7 @@ static void set_mode(Hook *h, int mode, int holdFor)
         if (node && !(AT(uint32_t, h->actor, A_CONTROL) & 4)) AT(uint32_t, node, N_FLAGS) &= ~1u;
     }
     if (mode == MODE_HOLD) hold_begin(h, holdFor);
-    if (mode == MODE_FOLLOW) { h->appliedStamp = 0; h->followAt = s_tick; h->outfitReq = 0; }
+    if (mode == MODE_FOLLOW) { h->appliedStamp = 0; h->followAt = s_tick; h->outfitReq = 0; h->blendSet = 0; }
     if ((h->mode == MODE_HIDE) != (mode == MODE_HIDE))
         mp_log("npcs: villager %u %s%s", h->chr, mode == MODE_HIDE ? "hidden here: " : "shown again", mode == MODE_HIDE ? s_modeWhy : "");
     h->mode = mode;
