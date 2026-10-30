@@ -5762,6 +5762,9 @@ int monsters_echo(int32_t *dx)
     return s_ok && s_echo;
 }
 
+/* npcs.c: is player p on this PC's place now (its presence is fresh)? */
+int monsters_peer_here(int p) { return s_ok && !s_echo && mp_world_ready() && p >= 0 && p < MON_PLAYERS && p != me_player() && peer_on_room(p); }
+
 uint32_t monsters_place_key(void)
 {
     return (s_ok && mp_world_ready()) ? place_now() : 0;

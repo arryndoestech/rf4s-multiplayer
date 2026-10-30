@@ -1099,6 +1099,23 @@ static int sample_ring(const Ent *ring, double play, int playValid, NpcState *ou
     return 1;
 }
 
+/* The villagers' role on this place. The monsters' authority is whoever simulates the place (often the player
+ * who arrived first), but each PC plans its villagers' days with its own random rolls, so a guest's villagers
+ * stood on other maps than the host's: a guest that reached a map first had the host spawn the guest's
+ * villagers there and drop them again on the next map, and every player saw them jump (2026-10-30). The host's
+ * world is the one that is saved: wherever the host is, its villagers are shown (the host streams them even as
+ * a monster mirror, a guest follows the host's stream). Without the host on the place, the monsters' role. */
+static int npc_role(int *streamFrom)
+{
+    int sf = -1, r = monsters_place_role(&sf);
+    if (r != 0) {
+        if (me() == 0) { r = 1; sf = -1; }
+        else if (monsters_peer_here(0)) { r = 2; sf = 0; }
+    }
+    if (streamFrom) *streamFrom = sf;
+    return r;
+}
+
 static int stream_fresh(void) { return s_src >= 0 && s_haveNewest && s_tick - s_lastRx < STREAM_FRESH; }
 
 /* ---------------------------------------------------------------- scene cast: a claimant's stream (receiver)
@@ -1159,7 +1176,7 @@ static void on_states(int from, const uint8_t *msg, int len)
     int i, c, streamFrom = -1;
     if (len < (int)(sizeof *h + sizeof *hd) || len < (int)(sizeof *h + sizeof *hd) + h->count * (int)sizeof(NpcState)) return;
     if (hd->cast) { on_cast(from, hd, st, h->count); return; }
-    if (monsters_place_role(&streamFrom) != 2 || from != streamFrom) return;   /* only the place's authority */
+    if (npc_role(&streamFrom) != 2 || from != streamFrom) return;   /* only the place's villager authority */
     if (from != s_src) stream_reset(from);
     if (s_haveNewest && (int32_t)(hd->tick - s_newest) < -600) stream_reset(from);   /* the authority restarted its clock */
     if (!s_haveNewest || (int32_t)(hd->tick - s_newest) > 0) { s_newest = hd->tick; s_haveNewest = 1; }
@@ -1871,7 +1888,7 @@ static void on_busy(int from, const uint8_t *msg, int len)
     const NpcMsgHdr *h = (const NpcMsgHdr *)msg;
     const NpcBusy *b = (const NpcBusy *)(msg + sizeof *h);
     if (len < (int)(sizeof *h + sizeof *b) || h->to != me() || b->char_id == 0 || b->char_id >= NPC_CHARS) return;
-    if (monsters_place_role(NULL) != 1) return;
+    if (npc_role(NULL) != 1) return;
     if (b->on) {
         if (s_chr[b->char_id].heldBy != from) mp_log("npcs: player %d talks with villager %u", from + 1, b->char_id);
         s_chr[b->char_id].heldBy = (int8_t)from;
@@ -2847,9 +2864,10 @@ int npcs_install(uint8_t msg_type)
 
 /* ---------------------------------------------------------------- the host's placements (NK_PLACES) */
 #define PLACES_EVERY   60         /* ticks between the host's sends (1 s) */
+#define PLACES_SNAP    64         /* script units (8 per map tile): a shown villager this far from the host's spot is put there */
 #define R_MOVE         72         /* +72..+91 the move command */
 #define R_FACING       200        /* u16: the spawn facing */
-static uint32_t s_placesN, s_placesRoomN, s_placesLogAt;
+static uint32_t s_placesN, s_placesRoomN, s_placesLogAt, s_placesGone, s_placesSnap;
 
 static void places_tick(int session)
 {
@@ -2860,12 +2878,19 @@ static void places_tick(int session)
         uint8_t *r = record(c);
         NpcPlace *p = (NpcPlace *)(buf + sizeof(NpcMsgHdr)) + n;
         if (r) {
+            uint8_t *a = town_actor(c);
             p->char_id = (uint8_t)c;
             p->moving = (AT(uint16_t, r, R_FLAGS20) & 8) != 0;
             p->room = AT(uint16_t, r, R_ROOM);
             p->x = AT(int32_t, r, R_X);
             p->y = AT(int32_t, r, R_Y);
             p->facing = AT(uint16_t, r, R_FACING);
+            if (a) {   /* shown here: the record's position is the one it was spawned at, the actor walks on */
+                p->room = room_id();
+                p->x = AT(int32_t, a, A_X);
+                p->y = AT(int32_t, a, A_Y);
+                p->facing = AT(uint16_t, a, A_FACING);
+            }
             p->delay = AT(uint16_t, r, R_MOVE_DELAY);
             memcpy(p->move, r + R_MOVE, sizeof p->move);
             n++;
@@ -2887,13 +2912,46 @@ static void on_places(int from, const uint8_t *msg, int len)
     if (from != 0 || me() == 0 || !field_ok() || len < (int)(sizeof *h + h->count * sizeof *p) || h->count > NPC_MAX_PLACES) return;
     for (i = 0; i < h->count; i++, p++) {
         int c = p->char_id;
-        uint8_t *r = record(c);
-        if (!r || AT(void *, r, R_ACTOR)) continue;                          /* on this map: the stream or this PC drives it */
-        if (hostHere && p->room == room) continue;                           /* the host shows it here: its stream spawns it */
+        uint8_t *r = record(c), *a;
+        if (!r) continue;
         if (s_chr[c].forced || s_chr[c].heldBy >= 0 || s_cl[c].claimed) continue;
         if (s_ownersValid && s_owner[c] != NPC_NOBODY) continue;             /* in someone's party */
         if (s_cValid && s_cOwner[c] != NPC_NOBODY) continue;                 /* in someone's scene */
         if ((AT(uint32_t, r, R_FLAGS48) & (4 | R_STORY_LOCK)) || (AT(uint16_t, r, R_FLAGS20) & 4)) continue;
+        if (AT(void *, r, R_ACTOR)) {
+            /* shown on this map. With the host here its stream drives it (npc_role); without, this PC's own
+             * schedule did, from its own rolls: it follows the host's placement instead */
+            if (hostHere || npc_role(NULL) != 1 || !(a = town_actor(c)) || !field_ok() || mp_local_scene(1)) continue;   /* a mirror follows its stream */
+            if (p->room != room) {
+                /* the host has it on another map: it walks off here the game's way. An actor whose map id (+0x54)
+                 * is not the current room gets control 0x40000000 (Actor_RecomputePerFrameVisibilityFlags +0x9FA70)
+                 * and NpcSchedule_TickActorSpawnAndPlace (+0x22BDF0) destroys it and goes back to the record */
+                AT(uint16_t, r, R_ROOM) = p->room;
+                AT(int32_t, r, R_X) = p->x;
+                AT(int32_t, r, R_Y) = p->y;
+                AT(uint16_t, r, R_FACING) = p->facing;
+                AT(uint32_t, a, A_ROOM) = p->room;
+                s_placesGone++;
+                continue;
+            }
+            /* the host has it here too: walk to the host's target; far off (another PC's walk took it
+             * elsewhere), put it where the host has it */
+            AT(uint16_t, r, R_MOVE_DELAY) = p->delay;
+            memcpy(r + R_MOVE, p->move, sizeof p->move);
+            AT(uint16_t, r, R_FLAGS20) = (uint16_t)((AT(uint16_t, r, R_FLAGS20) & ~8) | (p->moving ? 8 : 0));
+            {
+                int32_t dx = (AT(int32_t, a, A_X) - p->x) >> 12, dy = (AT(int32_t, a, A_Y) - p->y) >> 12;
+                if (dx * dx + dy * dy > PLACES_SNAP * PLACES_SNAP) {
+                    memcpy(a + A_PREV, a + A_X, 8);
+                    AT(int32_t, a, A_X) = p->x;
+                    AT(int32_t, a, A_Y) = p->y;
+                    AT(uint16_t, a, A_FACING) = p->facing;
+                    s_placesSnap++;
+                }
+            }
+            continue;
+        }
+        if (hostHere && p->room == room) continue;                           /* the host shows it here: its stream spawns it */
         if (AT(uint16_t, r, R_ROOM) != p->room) s_placesRoomN++;
         AT(uint16_t, r, R_ROOM) = p->room;
         AT(int32_t, r, R_X) = p->x;
@@ -2904,10 +2962,10 @@ static void on_places(int from, const uint8_t *msg, int len)
         AT(uint16_t, r, R_FLAGS20) = (uint16_t)((AT(uint16_t, r, R_FLAGS20) & ~8) | (p->moving ? 8 : 0));
         s_placesN++;
     }
-    if (s_placesRoomN && s_tick - s_placesLogAt >= 1800) {
-        mp_log("npcs: %u villager placement(s) taken from the host in the last 30 s, %u of them on another map than here",
-               s_placesN, s_placesRoomN);
-        s_placesN = s_placesRoomN = 0;
+    if ((s_placesRoomN || s_placesGone || s_placesSnap) && s_tick - s_placesLogAt >= 1800) {
+        mp_log("npcs: from the host's placements in the last 30 s: %u records (%u moved to another map), %u shown here sent "
+               "away, %u shown here put back on the host's spot", s_placesN, s_placesRoomN, s_placesGone, s_placesSnap);
+        s_placesN = s_placesRoomN = s_placesGone = s_placesSnap = 0;
         s_placesLogAt = s_tick;
     }
 }
@@ -2958,7 +3016,7 @@ void npcs_tick(void)
         stream_reset(-1);
         return;
     }
-    role = monsters_place_role(&streamFrom);
+    role = npc_role(&streamFrom);
     if (role != s_role) {
         mp_log("npcs: room %u villager role %s", room, role == 1 ? "authority" : role == 2 ? "mirror" : "off");
         s_role = role;

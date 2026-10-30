@@ -223,6 +223,7 @@ int  npcs_scene_owner(uint16_t c);
 /* ---------------------------------------------------------------- needed (existing) */
 int  monsters_place_role(int *stream_from);   /* monsters.c: 0 off, 1 authority, 2 mirror (+ whose stream) */
 uint32_t monsters_place_key(void);
+int  monsters_peer_here(int p);                 /* monsters.c: player p is on this place (fresh presence) */
 int  mp_player_index(void);
 int  mp_world_ready(void);
 int  mp_map_others(void);

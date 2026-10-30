@@ -389,6 +389,7 @@ void monsters_local_echo(int on, int32_t dx_q12);
  * places), else (run/floor/layout hash << 8) | cell index. Two players are on the same map when
  * their room ids AND place keys are equal (mp.c peer_on_my_map). */
 uint32_t monsters_place_key(void);
+int      monsters_peer_here(int p);   /* player p is on this PC's place (fresh presence) */
 /* v3: every tick, in a loop until it returns 0: 1 = send *out (type and from filled by mp.c) as
  * M_PLACE, reliable, to every other player. Fires on a place change, every 60 ticks, and for every
  * maze run record this PC proposes (guest) or decides (host). */

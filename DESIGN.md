@@ -2257,6 +2257,13 @@ Several guests may join it at once; like `accept_guest` it drops an older link o
 - **New game notices** (2026-10-30): a host starting a new game while hosting gets the toast that the others can join
   after its first save (`new_game_hook`). A guest at the title gets a toast when the quick-join state turns to "the host's
   new game is not saved yet" and when it turns ready (`guest_quickjoin_notice`); the F9 line said it before, nothing else did.
+- **Villagers follow the host** (2026-10-30, after a same-PC test: villager 5 on map 48 on the guest and on 28 on the host;
+  each PC rolls its villagers' days itself). `npc_role` (npcs.c): wherever the host is, it streams the villagers even as a
+  monster mirror and a guest follows it; without the host, the monsters' role as before. `NK_PLACES` now carries a shown
+  villager's actor position, and a guest that runs the villagers of a map without the host makes its shown ones follow
+  the host: on another map there, actor map id +0x54 and the record get the host's room, so the game removes it
+  (`Actor_RecomputePerFrameVisibilityFlags` +0x9FA70 sets 0x40000000, `NpcSchedule_TickActorSpawnAndPlace` destroys);
+  on this map, the host's move command and delay, and the host's spot when more than 8 tiles off.
 - **Desync checks forget a guest that leaves or reloads** (`desync_player_left`, defined but never called before).
 - **Villager placements from the host** (`NK_PLACES`, §10b): every second the host sends each villager's record room
   (+188), x/y (+192/+196), facing (+200), move command (+72..+91), move delay (+212) and moving bit (+20 0x08); a guest
