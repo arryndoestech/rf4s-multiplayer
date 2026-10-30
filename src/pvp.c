@@ -335,8 +335,19 @@ static void __fastcall throw_hook(void *item, void *vel, char status20)
     __try {
         if (it && me && options_get(OPT_DEADLY_BIRDS) && AT(uint8_t *, it, A_THROWER) == me
             && AT(void *, it, 0x48) == RF4(RVA_Bird_DrawCallback) && AT(uint8_t *, it, A_ATTACK_VOL)) {
-            AT(int32_t, AT(uint8_t *, it, A_ATTACK_VOL), AI_BASE) = DEADLY_BIRD_BASE;
-            mp_log("pvp: deadly bird thrown");
+            /* by colour (sprite actor +472 = 1262 + 0..3): blue sleep, brown paralysis, green poison, pink the
+             * damage cap. A status is a sure proc: Combat_GetStatusProcMask (+0x961B0) rolls chance i (attack +340 + 2 i,
+             * Q12, less the target's resistance) into status bit 1 << i: 0 poison, 2 paralysis, 3 sleep. Villagers
+             * take none (the game skips NPC-flagged actors). Other players and shared monsters get the chances
+             * with the hit (pvp.c, monsters.c). */
+            static const char *const k_name[4] = { "blue: sleep", "brown: paralysis", "green: poison", "pink: the damage cap" };
+            static const int k_proc[4] = { 3, 2, 0, -1 };
+            uint8_t *v = AT(uint8_t *, it, A_ATTACK_VOL);
+            int c = (int)AT(uint32_t, it, 472) - 1262;
+            if (c < 0 || c > 3) c = 3;
+            if (k_proc[c] < 0) AT(int32_t, v, AI_BASE) = DEADLY_BIRD_BASE;
+            else AT(uint16_t, v, AI_PROC + 2 * k_proc[c]) = 0xFFFF;
+            mp_log("pvp: deadly bird thrown (%s)", k_name[c]);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
     __try { grounditems_on_throw(item); }   /* its flight is shown to the other players (any option) */

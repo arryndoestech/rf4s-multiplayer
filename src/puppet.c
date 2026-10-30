@@ -1485,8 +1485,27 @@ static void hold_pose_step(uint8_t *a)
 
 /* a bird map object: its draw callback (actor +0x48), set by Critter_InitBirdOrDespawn (+0x1474A0) */
 #define PUP_RVA_Bird_DrawCallback 0x147BA0
-#define LIFTED_BIRD 0xFFFE      /* PuppetState.lifted: a bird (map objects share char 1001: the char says nothing) */
+/* PuppetState.lifted 0xFFF0 + colour: a bird (map objects share char 1001: the char says nothing). Its colour is
+ * its sprite, actor +472 = archive 1262 + 0..3 (OBJ_BIRD_BLUE / BROWN / GREEN / PINK), rolled at its init. */
+#define LIFTED_BIRD0  0xFFF0
+#define BIRD_SPRITE0  1262
+#define A_SPRITE_ID   472
+#define PUP_RVA_Resource_AttachToTask 0x9F100   /* (actor, archive, 2 = sprite): detaches the old one first */
 static int is_bird(const uint8_t *a) { return a && AT(void *, a, 0x48) == RF4(PUP_RVA_Bird_DrawCallback); }
+static int lifted_is_bird(uint16_t l) { return l >= LIFTED_BIRD0 && l <= LIFTED_BIRD0 + 3; }
+static int bird_colour(const uint8_t *a)
+{
+    int c = (int)AT(uint32_t, a, A_SPRITE_ID) - BIRD_SPRITE0;
+    return c >= 0 && c <= 3 ? c : 0;
+}
+/* the stand-in shows the carried bird's colour: the sprite as Critter_InitBirdOrDespawn binds it, its scale again */
+static void bird_paint(uint8_t *a, int colour)
+{
+    uint8_t *spr;
+    if ((int)AT(uint32_t, a, A_SPRITE_ID) == BIRD_SPRITE0 + colour) return;
+    ((void (__fastcall *)(void *, int, int))RF4(PUP_RVA_Resource_AttachToTask))(a, BIRD_SPRITE0 + colour, 2);
+    if ((spr = AT(uint8_t *, a, 40)) != NULL) { AT(uint32_t, spr, 804) = 1051372203u; AT(uint32_t, spr, 808) = 1051372203u; }   /* 1/3, as the init */
+}
 
 /* ---------------------------------------------------------------- lifted actors
  * PuppetState.lifted names the char of a non-item actor the sender carries. Here that actor is a
@@ -1533,7 +1552,7 @@ static void lift_one(uint8_t *pp, uint16_t chr)
 {
     uint8_t *root = RF4V(uint8_t *, PUP_RVA_g_gameMainTask), *first, *t, *best = NULL;
     int64_t bd = 0;
-    int guard = 0, bird = chr == LIFTED_BIRD;
+    int guard = 0, bird = lifted_is_bird(chr);
     if (!root || !(first = AT(uint8_t *, root, 0x60))) return;   /* TASK_FIRST_CHILD */
     t = first;
     do {
@@ -1550,6 +1569,7 @@ static void lift_one(uint8_t *pp, uint16_t chr)
         t = AT(uint8_t *, t, 0x70);   /* TASK_CHILD_NEXT */
     } while (t && t != first && ++guard < 8192);
     if (!best) { if (bird) bird_spawn_standin(); return; }
+    if (bird) bird_paint(best, chr - LIFTED_BIRD0);
     AT(int32_t, best, A_X) = AT(int32_t, pp, A_X);
     AT(int32_t, best, A_Y) = AT(int32_t, pp, A_Y);
     AT(int32_t, best, A_DEPTH) = AT(int32_t, pp, A_DEPTH);
@@ -1678,7 +1698,7 @@ int puppet_capture(PuppetState *o)
         if (AT(uint16_t, stats, STATS_HELD) == HELD_NON_ITEM && ent && !(o->flags & PST_RIDING)
             && !(AT(uint32_t, ent, A_STATUS_FLAGS) & (SF_ITEM | SF_CRATE | SF_FURNITURE))
             && AT(uint8_t *, ent, A_TASK) && AT(void *, AT(uint8_t *, ent, A_TASK), P_TASK_TICK) == RF4(PUP_RVA_Actor_TickHeldItem))
-            o->lifted = is_bird(ent) ? LIFTED_BIRD : (uint16_t)AT(uint32_t, ent, 0x08);
+            o->lifted = is_bird(ent) ? (uint16_t)(LIFTED_BIRD0 + bird_colour(ent)) : (uint16_t)AT(uint32_t, ent, 0x08);
     }
     charmodel_capture_anim(o);   /* an own-rig costume: the monster clip actually drawn, not the human one */
     return o->map;
