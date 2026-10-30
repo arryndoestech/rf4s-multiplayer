@@ -1316,6 +1316,7 @@ static void draw_panel(void)
         ImGui::BeginDisabled(guest != 0);
         if (ImGui::Checkbox(options_label(i), &v)) options_set(i, v);
         ImGui::EndDisabled();
+        if (options_tip(i) && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("%s", options_tip(i));
         if (i == OPT_HP_SCALE) draw_hp_scale(guest);   /* hpscale: its factors */
         if (i == OPT_BOSS_THREAT) draw_boss_threat(guest);   /* bossaggro: its interval */
         if (i == OPT_LVL_SCALE) draw_lvl_scale(guest);   /* lvlscale: its factors */
@@ -1329,6 +1330,7 @@ static void draw_panel(void)
             if (options_is_session(i) || options_hidden(i)) continue;
             v = options_get(i) != 0;
             if (ImGui::Checkbox(options_label(i), &v)) options_set(i, v);
+            if (options_tip(i) && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", options_tip(i));
         }
         savenag_draw();   /* netsave: host: the save reminder */
         if (joinauth_is_host()) {   /* joinapprove: the host's approval of new players ([mp] ask_join) */

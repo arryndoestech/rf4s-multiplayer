@@ -18,12 +18,12 @@
 #include "bossaggro.h"   /* bossaggro: BA_SECS_* */
 #include "lvlscale.h"   /* lvlscale: LVS_PCT_* */
 
-typedef struct { const char *key, *label; int session, def; } OptDesc;
+typedef struct { const char *key, *label; int session, def; const char *tip; } OptDesc;   /* tip: the panel's tooltip, or NULL */
 
 static const OptDesc s_desc[OPT_COUNT] = {
     { "shared_gold",      "Shared gold",                              1, 1 },
     { "shared_materials", "Shared lumber and stone",                  1, 1 },
-    { "friendly_fire",    "Friendly fire (players can hurt each other)", 1, 0 },
+    { "friendly_fire",    "Friendly fire",                            1, 0, "Players can hurt each other." },
     { "sleep_together",   "The night needs everyone in bed",          1, 1 },
     { "show_players",     "Show the other players on my map",         0, 1 },
     { "show_names",       "Show names above the other players",       0, 1 },
@@ -31,21 +31,21 @@ static const OptDesc s_desc[OPT_COUNT] = {
     { "killer_loot",      "Monster drops only for the player who lands the kill", 1, 0 },
     { "shared_supplies",  "Shared compost and fodder",                1, 1 },
     { "shared_bin",       "Shared shipping bin",                      1, 1 },
-    { "show_status",      "Show connection status (lower left)",      0, 1 },
-    { "solid_players",    "Players are solid (no walking through each other)", 1, 1 },
-    { "throw_items",      "Thrown items reach other players (food, medicine)", 1, 1 },
+    { "show_status",      "Show connection status",                   0, 1, "The status line in the lower left." },
+    { "solid_players",    "Players are solid",                        1, 1, "No walking through each other." },
+    { "throw_items",      "Thrown items reach other players",         1, 1, "Food heals and medicine cures the player it hits, friendly fire or not." },
     /* hpscale: monster / boss HP scaling with the player count (the factors: s_vdesc below) */
     { "hp_scale",         "Monsters and bosses get more HP with more players", 1, 0 },
     /* stats (session stats): off by default; the F9 "Session stats" button works either way */
     { "show_session_stats", "Show session stats when a session ends", 0, 0 },
     /* mapreveal: on by default: the game keeps one map record per world (the host's save), shared as before */
-    { "shared_map",       "Shared map reveal (maps one player explored show for everyone)", 1, 1 },
+    { "shared_map",       "Shared map reveal",                        1, 1, "Maps one player explored show for everyone." },
     /* bossaggro (threat split for bosses): off by default, it changes the game's balance (the interval: s_vdesc) */
     { "boss_threat",      "Bosses switch their target between the players", 1, 0 },
     /* lvlscale: monster / boss level scaling with the player count, off by default (the factors: s_vdesc) */
     { "lvl_scale",        "Monsters and bosses gain levels with more players", 1, 0 },
     /* deadly birds: a joke option, off by default */
-    { "deadly_birds",     "Deadly bird mode (a thrown bird kills what it hits)", 1, 0 },
+    { "deadly_birds",     "Deadly bird mode",                         1, 0, "A thrown bird hits for the game's damage cap: it kills what it hits." },
 };
 
 static volatile LONG s_val[OPT_COUNT];
@@ -183,6 +183,7 @@ void options_apply_session_bits(uint32_t b)
 }
 
 const char *options_label(int id) { return id >= 0 && id < OPT_COUNT ? s_desc[id].label : "?"; }
+const char *options_tip(int id)   { return id >= 0 && id < OPT_COUNT ? s_desc[id].tip : NULL; }
 
 /* ---------------------------------------------------------------- session values (hpscale)
  * Numbers the host decides, like the session options: [options] key in its rf4mp.ini, sent after the
