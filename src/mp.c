@@ -1440,7 +1440,7 @@ static int clock_write_hook(void *ctx, int region, uint32_t off, void *dst, cons
 #define CAL_RUN          60   /* u8: 1 = the clock runs (cleared by dialogue lines and op 465) */
 #define CAL_SLEEPWORK    48   /* u32: 0 during the ops' fast-forward */
 #define CLOCK_FENCE      (5 * 60)        /* frames: the other PCs' later clock still in flight is ignored */
-#define CLOCK_PAUSE_MAX  (30 * 60 * 60)  /* frames: a stop whose end never came is let go */
+#define CLOCK_PAUSE_MAX  (5 * 60 * 60)   /* frames: a stop whose end never came is let go */
 enum { CS_TIME = 1, CS_PAUSE = 2 };
 #pragma pack(push, 1)
 typedef struct { uint8_t type, from, what, paused; uint32_t t[5]; } MsgClockSet;   /* t = minute, hour, day, season, year */
@@ -1570,7 +1570,7 @@ static void clock_pause_tick(void)
         }
         return;
     }
-    if (s_tick - s_pauseAt > CLOCK_PAUSE_MAX) { clock_pause_end("no end came for 30 minutes"); return; }
+    if (s_tick - s_pauseAt > CLOCK_PAUSE_MAX) { clock_pause_end("no end came for 5 minutes"); return; }
     w[CAL_RUN] = 0;
 }
 
