@@ -459,12 +459,15 @@ static int guest_plays_host_world(void);
 #define RVA_Game_NewGame_InitWorldData 0x88AA0
 #define RVA_NewGameInitCallSite        0x888A3
 typedef int64_t (__fastcall *NewGameFn)(void);
+static int s_netUp;                    /* (defined below with the session state) */
 static int64_t __fastcall new_game_hook(void)
 {
     int64_t r = ((NewGameFn)RF4(RVA_Game_NewGame_InitWorldData))();
     s_worldLoaded = 1;
     s_curSlotFile = -1;
     mp_log("frame %u: new game started (no slot until its first save)", s_tick);
+    if (cfg.mode == MODE_HOST && s_netUp)
+        hud_toast("New game: the other players can join once you save it for the first time.");
     return r;
 }
 
@@ -1766,12 +1769,36 @@ static void guest_apply_pack(void)
     s_savesAsked = 0;
 }
 
+/* Guest at the title: what the F9 line says, also as a toast when it changes to "the host's new game is not
+ * saved yet" or "ready to join" (a host starting a new game, then saving it for the first time). */
+static void guest_quickjoin_notice(void)
+{
+    static int last = -1;
+    int st = mp_quickjoin_state(NULL);
+    const char *host = hud_player_name(0);
+    char t[128];
+    if (s_worldLoaded || st == QJ_OFF) { last = -1; return; }
+    if (st == last) return;
+    if (!host[0]) host = "The host";
+    if (st == QJ_HOST_UNSAVED) {
+        snprintf(t, sizeof t, "%s started a new game: you can join after its first save.", host);
+        hud_toast(t);
+        mp_log("quick join: the host plays a new game that is not saved yet");
+    } else if (st == QJ_READY && last >= 0) {
+        snprintf(t, sizeof t, "%s's world is ready: press Story Mode to join.", host);
+        hud_toast(t);
+        mp_log("quick join: the host's world can be joined");
+    }
+    last = st;
+}
+
 static void guest_quickjoin_tick(void)
 {
     if (cfg.mode != MODE_GUEST) return;
     guest_apply_pack();
     if (s_haveHostState && s_hostState.in_world && s_hostState.slot_file > 0 && !guest_copy_current()) mp_quickjoin_fetch();
     quickjoin_tick();   /* a Story Mode press that waits for the host joins once it is ready */
+    guest_quickjoin_notice();
 }
 
 int mp_quickjoin_state(int *slotFile)

@@ -2254,6 +2254,9 @@ Several guests may join it at once; like `accept_guest` it drops an older link o
 - **The host back at the title sends every guest there too** (2026-10-30): `M_HOSTSTATE` going from in a world to not
   (`world_ready`: off only while the host is at the title or loading) sets the guest's `s_toTitle`, as the host quitting
   does, with a toast; Story Mode joins its next world. Before, the guest played on alone with nothing counted.
+- **New game notices** (2026-10-30): a host starting a new game while hosting gets the toast that the others can join
+  after its first save (`new_game_hook`). A guest at the title gets a toast when the quick-join state turns to "the host's
+  new game is not saved yet" and when it turns ready (`guest_quickjoin_notice`); the F9 line said it before, nothing else did.
 - **Desync checks forget a guest that leaves or reloads** (`desync_player_left`, defined but never called before).
 - **Villager placements from the host** (`NK_PLACES`, §10b): every second the host sends each villager's record room
   (+188), x/y (+192/+196), facing (+200), move command (+72..+91), move delay (+212) and moving bit (+20 0x08); a guest
