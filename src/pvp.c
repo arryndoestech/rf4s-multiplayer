@@ -346,7 +346,7 @@ static void __fastcall throw_hook(void *item, void *vel, char status20)
             int c = (int)AT(uint32_t, it, 472) - 1262;
             if (c < 0 || c > 3) c = 3;
             if (k_proc[c] < 0) AT(int32_t, v, AI_BASE) = DEADLY_BIRD_BASE;
-            else AT(uint16_t, v, AI_PROC + 2 * k_proc[c]) = 0xFFFF;
+            else AT(uint16_t, v, AI_PROC + 2 * k_proc[c]) = 0x7FFF;   /* signed Q12 (movsx at +0x96238): 0xFFFF would be -1, never */
             mp_log("pvp: deadly bird thrown (%s)", k_name[c]);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
