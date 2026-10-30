@@ -2297,6 +2297,9 @@ Several guests may join it at once; like `accept_guest` it drops an older link o
   yet" box was refused while another player held the lock and the player walked past it. In the shipped rf3.mc that is 18 of
   39 walk-in boxes, 197 of 945 map-bank talks, 31 of 280 story warp arrivals, 19 of 246 map-entry scenes. Log: `scene: ... only
   shows and moves things; runs here without the event lock`. The F9 option "Players are solid" is now "Player Collision".
+  The story check (`NpcAi_CheckSpecialEventCondition` +0x1FEAB0, answered false while another player held the story) now
+  answers false only for 10 s after a story scene of this PC was refused, so harmless story scenes (a region blocker, bank
+  211 type 71 pc 0x1966) start on a guest while the host's chapter talk holds the story.
 - **Desync checks forget a guest that leaves or reloads** (`desync_player_left`, defined but never called before).
 - **Villager placements from the host** (`NK_PLACES`, §10b): every second the host sends each villager's record room
   (+188), x/y (+192/+196), facing (+200), move command (+72..+91), move delay (+212) and moving bit (+20 0x08); a guest

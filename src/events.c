@@ -1989,10 +1989,15 @@ static int      s_storyBusy;          /* another player's BUSY note for the stor
 static uint32_t s_storyBusyAt, s_storyRefusedAt;
 #define STORY_NOTE_MAX   7200         /* a BUSY note older than 2 min no longer blocks (a FREE got lost) */
 #define STORY_REFUSE_GAP 600          /* after a refusal with no note: 10 s */
+/* Blocked only after a story scene of this PC was actually refused (10 s), not for as long as another player
+ * holds the story: answered false then, the check also kept this PC's harmless story scenes from starting at
+ * all, so a "you can't leave yet" region (bank 211 type 71 pc 0x1966, map 64: Clorica / Volkanon and a walk
+ * back) never ran on a guest while the host's chapter talk (type 72 pc 0x1ABC) held the story, and the guest
+ * walked out (2026-10-30). Now such a scene starts, and the gate runs it unlocked (SC_UNSAFE clear); a scene
+ * that changes state is refused there, and that refusal stops the restarts for STORY_REFUSE_GAP. */
 static int story_blocked(void)
 {
     if (!others() || is_held(EVK_STORY)) return 0;
-    if (s_storyBusy && !elapsed(s_storyBusyAt, STORY_NOTE_MAX)) return 1;
     return s_storyRefusedAt && !elapsed(s_storyRefusedAt, STORY_REFUSE_GAP);
 }
 static void story_note(int busy)
