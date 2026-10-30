@@ -2251,6 +2251,9 @@ Several guests may join it at once; like `accept_guest` it drops an older link o
   60 frames (`NOTE_AFTER`) after the grant. A guest returns its token 12 frames after its scene ends (`RELEASE_DELAY`).
 - **Map-entry flags on load.** Besides flag 99, a loaded world clears bits 334 (`FLG_QUEST_GEN_STOP`), 1041, 1044 and
   1676 if set: scenes set them, only a map entry clears them (`Map_OnEnter_QueueMapEvents` +0x1EE7F3..+0x1EE81C).
+- **The host back at the title sends every guest there too** (2026-10-30): `M_HOSTSTATE` going from in a world to not
+  (`world_ready`: off only while the host is at the title or loading) sets the guest's `s_toTitle`, as the host quitting
+  does, with a toast; Story Mode joins its next world. Before, the guest played on alone with nothing counted.
 - **Desync checks forget a guest that leaves or reloads** (`desync_player_left`, defined but never called before).
 - **Villager placements from the host** (`NK_PLACES`, §10b): every second the host sends each villager's record room
   (+188), x/y (+192/+196), facing (+200), move command (+72..+91), move delay (+212) and moving bit (+20 0x08); a guest

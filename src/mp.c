@@ -2690,7 +2690,17 @@ static void handle_msg(int peer, uint8_t *msg, int len)
         break;
     case M_HOSTSTATE:
         if (cfg.mode == MODE_GUEST && len >= (int)sizeof(MsgHostState)) {
-            s_hostState = *(MsgHostState *)msg;
+            const MsgHostState *hs = (const MsgHostState *)msg;
+            /* The host left its world (its title, or a load). The world was the host's, and the host now ignores
+             * this PC (every guest unsynced, its character dropped): played on, nothing counted and nothing said
+             * so, and the host's next load handed this PC a full snapshot while its character kept the solo
+             * stretch (2026-10-30). Back to the title as when the host quits; Story Mode joins its next world. */
+            if (s_haveHostState && s_hostState.in_world && !hs->in_world && s_worldLoaded && guest_plays_host_world() && !s_toTitle) {
+                s_toTitle = 1;
+                mp_log("the host left its world; back to the title (the world was the host's)");
+                hud_toast("The host went back to the title. Press Story Mode once the host is back in its world.");
+            }
+            s_hostState = *hs;
             s_haveHostState = 1;
             PEER_LOG(peer, "host state: %s, slot file %d; my copy is %s", s_hostState.in_world ? "in the world" : "not in a world",
                      s_hostState.slot_file, guest_copy_current() ? "current" : "missing or older");   /* secrelay: rate-limited */
