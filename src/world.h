@@ -70,7 +70,8 @@ typedef char world_alloc_size_check[(sizeof(MsgWorldAlloc) == 18) ? 1 : -1];
  * world_on_message consumes WO_TOUCH; the produce kinds fall through to barnsync_on_message. */
 #define M_WOBJ    47        /* message type; clear of every other module's ids (barnsync.h lists them) */
 #define WO_VER    1
-enum { WO_TOUCH = 1, WO_PROD_CLAIM = 2, WO_PROD_GRANT = 3 };
+enum { WO_TOUCH = 1, WO_PROD_CLAIM = 2, WO_PROD_GRANT = 3,
+       WO_HAZARD = 4 };     /* the place's monster authority -> host -> the others: a hazard fired (world.c "Hazards") */
 #define WO_IDS    12        /* = WO_TOUCH_MAX (wobj_logic.h) */
 
 #pragma pack(push, 1)

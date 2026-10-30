@@ -538,6 +538,7 @@ static void tick_pools_host(void)
 }
 
 static void on_touch(int peer, const MsgWorldObj *m);
+static void on_hazard(int peer, const MsgWorldObj *m);
 static void sw_forget(int peer);
 
 int world_on_message(int peer, const uint8_t *msg, int len)
@@ -545,6 +546,10 @@ int world_on_message(int peer, const uint8_t *msg, int len)
     const MsgWorldAlloc *m = (const MsgWorldAlloc *)msg;
     if (len >= 2 && msg[0] == M_WOBJ && msg[1] == WO_TOUCH) {   /* the produce kinds are barnsync.c's */
         if (len >= (int)sizeof(MsgWorldObj) && s_installed) on_touch(peer, (const MsgWorldObj *)msg);
+        return 1;
+    }
+    if (len >= 2 && msg[0] == M_WOBJ && msg[1] == WO_HAZARD) {
+        if (len >= (int)sizeof(MsgWorldObj) && s_installed) on_hazard(peer, (const MsgWorldObj *)msg);
         return 1;
     }
     if (len < 1 || msg[0] != M_WALLOC) return 0;
@@ -1254,6 +1259,211 @@ static uint64_t __fastcall init_switch63(void *a, void *d)
     return r;
 }
 
+/* ---- hazards (2026-10-30)
+ *
+ * Map-object hazards ran on each PC with its own random rolls and timers, so the players saw different
+ * rocks and eruptions. Shipped maps use: falling rocks (MOBJ 31, MapObj_TickFallingRockHazard +0x149550:
+ * countdown, then a random walkable spot within the radius, Effect_ApplyByKindAndSpawn kind 94 / 95 at the
+ * E8 +0x1496EF with the actor moved there for the call; K51..), eruptions (54 / 55, MapObj_InitEruptionHazard
+ * +0x150B60 rolls the first delay 0..127, MapObj_TickEruptionHazard +0x150DE0 fires kind 0x44 every period;
+ * E84, H..), and the proximity trap (59, Actor_TickProximityTriggeredEffect +0x150AF0: a 48-frame burst of
+ * kind 0x122 once this PC's player is within 0x40000 in x; C17). Storms (29) push every actor the same way
+ * (their roll only places particles) and wind zones (30) push whoever stands in them: left as they are.
+ * In a session the place's monster authority runs the rocks and eruptions and sends each firing (WO_HAZARD:
+ * type, spawn spot, the spot it fired at, the effect kind); the others do not tick them and fire the same
+ * effect at the same spot on their copy, so the same rock falls everywhere and each PC's own player takes
+ * its hit. The trap also starts for another player's character near it. */
+#define RVA_Init_FallingRock     0x1494A0
+#define RVA_Tick_FallingRock     0x149550
+#define RVA_RockEffectSite       0x1496EF   /* E8 Effect_ApplyByKindAndSpawn in MapObj_TickFallingRockHazard */
+#define RVA_Init_Eruption        0x150B60
+#define RVA_Tick_Eruption        0x150DE0
+#define RVA_Init_ProxTrap        0x1508F0
+#define RVA_Tick_ProxTrap        0x150AF0
+#define RVA_Effect_ApplyByKind   0xECEC0    /* Effect_ApplyByKindAndSpawn(task, kind, level) */
+#define HZ_MAX       48
+#define HZ_TIMER     576                    /* eruption: u32 frame count, reset to 0 when it fires */
+#define HZ_TRAP_RUN  576                    /* trap: u32 burst counter (0 = waiting) */
+#define HZ_TRAP_REACH 0x40000
+typedef uint64_t (__fastcall *EffectFn)(void *task, uint32_t kind, int level);
+typedef void (__fastcall *TickFn)(void *actor);
+extern void *puppet_actor(int peer);   /* puppet.c: live body of peer 1..3 */
+int monsters_place_role(int *stream_from);   /* monsters.c: 0 off, 1 authority, 2 mirror */
+static struct { uint8_t *a; int16_t type, sx, sy; uint16_t room; uint32_t place; } s_haz[HZ_MAX];
+static int s_hazOk, s_hazRockSite;
+static uint32_t s_hazSent, s_hazRx, s_hazLogAt;
+
+static int hz_shared(void) { return s_hazOk && mp_session_running() && mp_world_ready(); }
+static int hz_authority(void) { return monsters_place_role(NULL) == 1; }
+
+static void hz_register(uint8_t *a, int type)
+{
+    uint16_t room = RF4V(uint16_t, RVA_g_currentRoomId);
+    uint32_t place = monsters_place_key();
+    int i, freeI = -1;
+    for (i = 0; i < HZ_MAX; i++) {
+        if (s_haz[i].a && (s_haz[i].room != room || s_haz[i].place != place)) s_haz[i].a = NULL;   /* another map's: gone */
+        if (s_haz[i].a == a) freeI = i;
+        if (freeI < 0 && !s_haz[i].a) freeI = i;
+    }
+    if (freeI < 0) return;
+    s_haz[freeI].a = a; s_haz[freeI].type = (int16_t)type;
+    s_haz[freeI].sx = (int16_t)(*(int32_t *)(a + 0x58) >> 12); s_haz[freeI].sy = (int16_t)(*(int32_t *)(a + 0x5C) >> 12);
+    s_haz[freeI].room = room; s_haz[freeI].place = place;
+}
+
+static int hz_find_a(const uint8_t *a)
+{
+    int i;
+    for (i = 0; i < HZ_MAX; i++) if (s_haz[i].a == a) return i;
+    return -1;
+}
+
+static void hz_send(int i, int32_t x, int32_t y, uint32_t kind)
+{
+    MsgWorldObj m;
+    int p;
+    memset(&m, 0, sizeof m);
+    m.type = M_WOBJ; m.kind = WO_HAZARD; m.from = (uint8_t)mp_player_index(); m.n = 8;
+    m.room = s_haz[i].room; m.ver = WO_VER; m.place = s_haz[i].place;
+    m.ids[0] = s_haz[i].type; m.ids[1] = s_haz[i].sx; m.ids[2] = s_haz[i].sy;
+    memcpy(&m.ids[3], &x, 4); memcpy(&m.ids[5], &y, 4);
+    m.ids[7] = (int16_t)kind;
+    if (mp_is_host()) { for (p = 1; p < 4; p++) if (mp_peer_synced(p)) mp_world_send(p, &m, sizeof m); }
+    else if (mp_peer_synced(0)) mp_world_send(0, &m, sizeof m);
+    s_hazSent++;
+}
+
+/* falling rock: the authority's drop goes out with its spot (the actor stands there for the call) */
+static uint64_t __fastcall rock_effect_hook(void *task, uint32_t kind, int level)
+{
+    __try {
+        uint8_t *a = task ? *(uint8_t **)((uint8_t *)task + TASK_WORK_BUFFER) : NULL;
+        int i = a ? hz_find_a(a) : -1;
+        if (i >= 0 && hz_shared() && hz_authority()) hz_send(i, *(int32_t *)(a + 0x58), *(int32_t *)(a + 0x5C), kind);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return ((EffectFn)RF4(RVA_Effect_ApplyByKind))(task, kind, level);
+}
+
+static void __fastcall rock_tick(void *actor)
+{
+    if (hz_shared() && !hz_authority()) return;   /* the authority's drops arrive instead */
+    ((TickFn)RF4(RVA_Tick_FallingRock))(actor);
+}
+
+static void __fastcall eruption_tick(void *actor)
+{
+    uint8_t *a = (uint8_t *)actor;
+    uint32_t before;
+    if (hz_shared() && !hz_authority()) return;
+    before = *(uint32_t *)(a + HZ_TIMER);
+    ((TickFn)RF4(RVA_Tick_Eruption))(actor);
+    __try {
+        int i;
+        if (hz_shared() && before && *(uint32_t *)(a + HZ_TIMER) == 0 && (i = hz_find_a(a)) >= 0)   /* it fired */
+            hz_send(i, *(int32_t *)(a + 0x58), *(int32_t *)(a + 0x5C), 0x44);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+
+static void __fastcall trap_tick(void *actor)
+{
+    uint8_t *a = (uint8_t *)actor;
+    __try {
+        if (hz_shared() && *(uint32_t *)(a + HZ_TRAP_RUN) == 0) {
+            int p;
+            for (p = 1; p <= 3; p++) {
+                uint8_t *pp = (uint8_t *)puppet_actor(p);
+                int32_t dx;
+                if (!pp) continue;
+                dx = *(int32_t *)(pp + 0x58) - *(int32_t *)(a + 0x58);
+                if (dx < 0) dx = -dx;
+                if (dx < HZ_TRAP_REACH) { *(uint32_t *)(a + HZ_TRAP_RUN) = 1; break; }   /* another player walked in */
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    ((TickFn)RF4(RVA_Tick_ProxTrap))(actor);
+}
+
+static void hz_adopt(uint8_t *a, int type, uint32_t origTick, void *ours)
+{
+    uint8_t *t = a ? *(uint8_t **)a : NULL;
+    if (!t || *(void **)(t + TASK_TICK) != RF4(origTick)) return;
+    *(void **)(t + TASK_TICK) = ours;
+    hz_register(a, type);
+}
+static uint64_t __fastcall init_rock(void *a, void *d)
+{
+    uint64_t r = ((ObjInitFn)RF4(RVA_Init_FallingRock))(a, d);
+    __try { hz_adopt((uint8_t *)a, 31, RVA_Tick_FallingRock, (void *)rock_tick); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return r;
+}
+static uint64_t __fastcall init_eruption(void *a, void *d)
+{
+    uint64_t r = ((ObjInitFn)RF4(RVA_Init_Eruption))(a, d);
+    __try { hz_adopt((uint8_t *)a, 55, RVA_Tick_Eruption, (void *)eruption_tick); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return r;
+}
+static uint64_t __fastcall init_trap(void *a, void *d)
+{
+    uint64_t r = ((ObjInitFn)RF4(RVA_Init_ProxTrap))(a, d);
+    __try { hz_adopt((uint8_t *)a, 59, RVA_Tick_ProxTrap, (void *)trap_tick); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return r;
+}
+
+/* another PC's hazard fired: the same effect at the same spot on this PC's copy (matched by type and spawn spot) */
+static void on_hazard(int peer, const MsgWorldObj *m)
+{
+    int from = mp_is_host() ? peer : m->from, i, p;
+    int32_t x, y;
+    if (from < 0 || from >= 4 || from == mp_player_index() || m->ver != WO_VER || m->n < 8) return;
+    if (!mp_is_host() && peer != 0) return;
+    if (mp_is_host()) {                                             /* relay to the other guests */
+        MsgWorldObj r = *m;
+        r.from = (uint8_t)from;
+        for (p = 1; p < 4; p++) if (p != from && mp_peer_synced(p)) mp_world_send(p, &r, sizeof r);
+    }
+    if (!hz_shared() || m->room != RF4V(uint16_t, RVA_g_currentRoomId) || m->place != monsters_place_key()) return;
+    if ((uint16_t)m->ids[7] != 94 && (uint16_t)m->ids[7] != 95 && (uint16_t)m->ids[7] != 0x44) return;   /* secgame: only these kinds */
+    memcpy(&x, &m->ids[3], 4); memcpy(&y, &m->ids[5], 4);
+    for (i = 0; i < HZ_MAX; i++) {
+        uint8_t *a = s_haz[i].a, *t;
+        int32_t ox, oy;
+        if (!a || s_haz[i].type != (m->ids[0] == 54 ? 55 : m->ids[0]) || s_haz[i].sx != m->ids[1] || s_haz[i].sy != m->ids[2]
+            || s_haz[i].room != m->room || s_haz[i].place != m->place) continue;
+        __try {
+            if (!(t = *(uint8_t **)a)) return;
+            ox = *(int32_t *)(a + 0x58); oy = *(int32_t *)(a + 0x5C);
+            *(int32_t *)(a + 0x58) = x; *(int32_t *)(a + 0x5C) = y;
+            ((EffectFn)RF4(RVA_Effect_ApplyByKind))(t, (uint16_t)m->ids[7], 0);
+            *(int32_t *)(a + 0x58) = ox; *(int32_t *)(a + 0x5C) = oy;
+            s_hazRx++;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        break;
+    }
+    if (mp_tick() - s_hazLogAt >= 1800 && (s_hazSent || s_hazRx)) {
+        mp_log("world: hazards in the last 30 s: %u firings sent, %u received and played here", s_hazSent, s_hazRx);
+        s_hazSent = s_hazRx = 0; s_hazLogAt = mp_tick();
+    }
+}
+
+static void hz_install(void)
+{
+    static const struct { int type; uint32_t init; void *ours; const char *what; } k[] = {
+        { 31, RVA_Init_FallingRock, (void *)init_rock,     "map object init 31 (falling rocks)" },
+        { 54, RVA_Init_Eruption,    (void *)init_eruption, "map object init 54 (eruption)" },
+        { 55, RVA_Init_Eruption,    (void *)init_eruption, "map object init 55 (eruption)" },
+        { 59, RVA_Init_ProxTrap,    (void *)init_trap,     "map object init 59 (proximity trap)" },
+    };
+    int i, n = 0;
+    s_hazRockSite = hook_call(RVA_RockEffectSite, RVA_Effect_ApplyByKind, (void *)rock_effect_hook);
+    for (i = 0; i < (int)(sizeof k / sizeof k[0]); i++) {
+        uint64_t e = (uint64_t)RF4(k[i].init), w = (uint64_t)k[i].ours;
+        n += patch_bytes(RVA_g_mapObjTypeInitTable + 8u * (uint32_t)k[i].type, (const uint8_t *)&e, (const uint8_t *)&w, 8, k[i].what);
+    }
+    s_hazOk = s_hazRockSite && n == 4;
+    if (!s_hazOk) mp_log("world: hazards not shared (rock site %d, %d/4 init slots)", s_hazRockSite, n);
+}
+
 static void send_touches(const int16_t *ids, int n, uint16_t room, uint32_t place)
 {
     MsgWorldObj m;
@@ -1456,6 +1666,7 @@ void world_install(void)
         if (!s_swOk) mp_log("world: floor switch tick or init slot has unexpected bytes; hold-down switches are per PC");
         ok += s_swOk;
     }
+    hz_install();   /* hazards: falling rocks, eruptions, the proximity trap */
     s_installed = 1;
     mp_log("world: %d/16 hooks; regions crop %d objects %d furniture %d npc %d monster %d",
            ok, s_rgCrop, s_rgObj, s_rgReg, s_rgNpcRec, s_rgMonRec);
