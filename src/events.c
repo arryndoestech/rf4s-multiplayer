@@ -1053,7 +1053,7 @@ static char clock_op(int i, void *ctx, uint8_t *vm)
     w = clock_work();
     if (w && others()) {
         memcpy(after, w + 1, sizeof after);
-        mp_scene_clock(k_clockOp[i], before, after, k_clockOp[i] == 465 && arg != UINT32_MAX && (arg & 1));
+        mp_scene_clock(k_clockOp[i], before, after, k_clockOp[i] != 465 ? 0 : arg == UINT32_MAX ? -1 : (int)(arg & 1));
     }
     return r;
 }

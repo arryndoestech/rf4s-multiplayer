@@ -1447,7 +1447,10 @@ static int clock_write_hook(void *ctx, int region, uint32_t off, void *dst, cons
 #define CAL_SLEEPWORK    48   /* u32: 0 during the ops' fast-forward */
 #define CLOCK_FENCE      (5 * 60)        /* frames: the other PCs' later clock still in flight is ignored */
 #define CLOCK_PAUSE_MAX  (5 * 60 * 60)   /* frames: a stop whose end never came is let go */
-enum { CS_TIME = 1, CS_PAUSE = 2 };
+#define RVA_g_currentSceneContext_mp 0xE3CB10
+#define CTX_STOP_BIT 0x10000u
+enum { CS_TIME = 1, CS_PAUSE = 2,
+       CS_STOPBIT = 3 };   /* op 465 ran on the sender: paused = its bit 0 (1 stop, 0 release), for every PC's scene context */
 #pragma pack(push, 1)
 typedef struct { uint8_t type, from, what, paused; uint32_t t[5]; } MsgClockSet;   /* t = minute, hour, day, season, year */
 #pragma pack(pop)
@@ -1500,6 +1503,16 @@ void mp_scene_clock(int op, const uint32_t before[5], const uint32_t after[5], i
     m.type = M_CLOCKSET;
     m.from = (uint8_t)s_me;
     if (op == 465) {
+        /* The scene context's stop bit (+0x74 0x10000) is each PC's own, and story scenes run on one PC only: the
+         * prologue's stop (bank 211) ran on the host and its release (bank 211 type 15 pc 0x3260, op 465 at 0x32C2)
+         * on another PC, so the host's bit stayed set and it held everyone's clock at 8:00 for good (2026-10-30).
+         * Both go to every PC now; the holder lets go once its clock runs again. */
+        MsgClockSet b;
+        if (pausedNow < 0) return;
+        memset(&b, 0, sizeof b);
+        b.type = M_CLOCKSET; b.from = (uint8_t)s_me; b.what = CS_STOPBIT; b.paused = (uint8_t)pausedNow;
+        clock_send(&b, -1);
+        mp_log("clock: op 465 (%s) ran here; sent to everyone", pausedNow ? "stop" : "release");
         if (!pausedNow || s_pauseFrom == s_me) return;
         m.what = CS_PAUSE; m.paused = 1;
         memcpy(m.t, after, sizeof m.t);   /* the held time: the others take it */
@@ -1540,6 +1553,15 @@ static void on_clockset(int peer, const MsgClockSet *m)
             if (w && !mp_local_scene(1)) w[CAL_RUN] = 1;   /* a scene running here sets it at its end */
             mp_log("clock: player %d's clock runs again; so does this one", from + 1);
         }
+    } else if (m->what == CS_STOPBIT) {
+        uint32_t *ctx74 = (uint32_t *)((uint8_t *)RF4(RVA_g_currentSceneContext_mp) + 0x74);
+        uint8_t *w = cal_work();
+        if (m->paused) *ctx74 |= CTX_STOP_BIT;
+        else {
+            *ctx74 &= ~CTX_STOP_BIT;
+            if (w && s_pauseFrom == s_me && !mp_local_scene(1)) w[CAL_RUN] = 1;   /* this PC held it: it runs again */
+        }
+        mp_log("clock: player %d's op 465 (%s) applied here", from + 1, m->paused ? "stop" : "release");
     } else return;
     if (cfg.mode == MODE_HOST) { MsgClockSet r = *m; r.from = (uint8_t)from; clock_send(&r, peer); }
 }
@@ -1566,8 +1588,6 @@ static void clock_pause_end(const char *why)
  * from the state, not only from the op: a stop made before the session or before a guest joined was never
  * sent, the other clock ran on, and the region's rule put this PC at minute 59 every frame, an hour roll its
  * stopped clock never made: frozen at 8:59 while the guest's time ran (2026-10-30). */
-#define RVA_g_currentSceneContext_mp 0xE3CB10
-#define CTX_STOP_BIT 0x10000u
 static uint32_t s_stopSeenN;
 static int my_story_stop(void)
 {
