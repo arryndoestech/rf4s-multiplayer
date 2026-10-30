@@ -2613,6 +2613,21 @@ static void tick_barrier99(void)
             write_flag(4195, 1, 0); cur = 0;
             mp_log("events: cleared this player's boss barrier flag (zone-2 flag 99) left set in the loaded world (room %u)", room);
         }
+        {   /* the per-PC "a fight / date / town-event fight runs here" flags (state_regions.h): scenes set them and
+             * Map_OnEnter_QueueMapEvents (+0x1EE7F3..+0x1EE81C) clears them on a map entry, the first one not while
+             * g_globalGameStateFlags 0x800000 is set. No such scene runs in a world just loaded; a save made before
+             * the next map entry would keep them (no gates appear, the rematch boxes never fire) */
+            static const struct { int bit; const char *name; } k_entryFlags[] = {
+                { 334, "FLG_QUEST_GEN_STOP" }, { 1041, "FLG_DATE_EVENT_EXEC" },
+                { 1044, "FLG_BOSS_BATTLE_NOW" }, { 1676, "FLG_SUBEV_ALL_DEEAT" },
+            };
+            int k;
+            for (k = 0; k < (int)(sizeof k_entryFlags / sizeof k_entryFlags[0]); k++)
+                if (read_flag(k_entryFlags[k].bit, 1)) {
+                    write_flag(k_entryFlags[k].bit, 1, 0);
+                    mp_log("events: cleared %s (bit %d) left set in the loaded world", k_entryFlags[k].name, k_entryFlags[k].bit);
+                }
+        }
         s_f99.prev = cur;
         return;
     }
@@ -2740,6 +2755,9 @@ int events_save_allowed(void)
     if (!mp_is_host() || !others()) return 1;
     for (p = 1; p < 4 && who < 0; p++)
         if ((s_busyMask & (1u << p)) && s_busySince[p] && !elapsed(s_busySince[p], SAVE_WAIT_MAX)) who = p;
+    /* the busy bit is announced NOTE_AFTER frames after the grant; the token table has the event at once */
+    for (p = 0; p < MAX_TOK && who < 0; p++)
+        if (s_tok[p].used && s_tok[p].owner >= 1 && s_tok[p].owner < 4 && !elapsed(s_tok[p].since, SAVE_WAIT_MAX)) who = s_tok[p].owner;
     if (who < 0) return 1;
     if (s_saveRefusedAt && !elapsed(s_saveRefusedAt, SAVE_FORCE_WINDOW)) {
         s_saveRefusedAt = 0;

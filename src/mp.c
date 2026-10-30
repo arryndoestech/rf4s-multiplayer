@@ -2393,7 +2393,7 @@ static void handle_msg(int peer, uint8_t *msg, int len)
             s_peer[peer].synced = 0;
             if (!resync) {
                 s_peer[peer].place = 0;
-                locks_player_reloaded(peer, s_peer[peer].slotFile < 0); events_player_left(peer);
+                locks_player_reloaded(peer, s_peer[peer].slotFile < 0); events_player_left(peer); desync_player_left(peer);
                 world_player_left(peer); companions_return_monsters(puppet_slot(peer));
                 npcs_forget_player(peer);
                 monsters_forget_player(peer);   /* a room it streamed is adopted now, not after its states go stale */
@@ -3008,7 +3008,7 @@ static void pump_network(void)
             s_peer[i].connected = 0;
             s_peer[i].synced = 0;
             if (cfg.mode == MODE_HOST && i > 0 && s_pauseFrom == i) clock_pause_end("its player left");
-            if (cfg.mode == MODE_HOST && i > 0) { ss_peer_leave(i - 1); locks_player_left(i); events_player_left(i); world_player_left(i); grounditems_player_left(i, 1); sharedfiles_peer_left(i); apsession_host_peer_left(i); }
+            if (cfg.mode == MODE_HOST && i > 0) { ss_peer_leave(i - 1); desync_player_left(i); locks_player_left(i); events_player_left(i); world_player_left(i); grounditems_player_left(i, 1); sharedfiles_peer_left(i); apsession_host_peer_left(i); }
             if (cfg.mode == MODE_HOST && i > 0) {   /* the other guests forget it too (guest_other_left) */
                 MsgPeerLeft pl;
                 int j;
