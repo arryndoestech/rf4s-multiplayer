@@ -23,6 +23,18 @@ static const char *link_name(int link, int host)
     }
 }
 
+/* Session tab, first line (host): the join code with Copy, what a guest needs before anything else */
+extern "C" void natpanel_code_row(void)
+{
+    char code[NET_JOINCODE_LEN];
+    if (net_my_id() != 0 || !net_join_code(code, sizeof code)) return;
+    ImGui::Text("Join code: %s", code);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Copy##joincode_top")) ImGui::SetClipboardText(code);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Give this code to the other players: they enter it when they join.\nA guest behind a router then shows a reply code: enter it under Connection.");
+    ImGui::Separator();
+}
+
 extern "C" void natpanel_draw(void)
 {
     static char reply[64], note[160];

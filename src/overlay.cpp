@@ -72,6 +72,7 @@ int  apsession_status(char *buf, int n);          /* the Archipelago session's p
 int  apsession_prompt(int *count, char *what, int n, int *secsLeft);   /* apguard: unknown code waits for an answer */
 void apsession_prompt_answer(int allow);
 void natpanel_draw(void);                         /* join code, reply code, link kinds (natpanel.cpp) */
+void natpanel_code_row(void);                     /* the host's join code with Copy, first in the Session tab */
 void netstats_draw(void);                         /* netsave: per-peer connection quality (netsave_panel.cpp) */
 void savenag_line_draw(void);                     /* netsave: host: "Last saved: ..." (netsave_panel.cpp) */
 void savenag_draw(void);                          /* netsave: host: the save reminder setting (netsave_panel.cpp) */
@@ -1243,6 +1244,7 @@ static void draw_panel(void)
      * guest got), Options (what the host decides). */
     guest = mp_status(line, sizeof line);
     if (ImGui::BeginTabItem("Session")) {
+    natpanel_code_row();
     overlay_note_text(line);
     ImGui::TextUnformatted(line);
     for (i = 0; i < 4; i++) if (mp_player_row(i, line, sizeof line)) { overlay_note_text(line); ImGui::BulletText("%s", line); }
