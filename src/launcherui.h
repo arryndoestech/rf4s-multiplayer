@@ -33,6 +33,7 @@
 #define IDC_APTRUST    1044   /* join, under Advanced: trust the host's Archipelago patches */
 #define IDC_LOGS       1050
 #define IDC_REPORT     1051
+#define IDC_VSCROLL    1053   /* the scroll bar of the strip between the header band and the button bar */
 #define IDC_HELPTXT    1052   /* no longer created (the Help button was removed) */
 /* Start = IDOK, Quit = IDCANCEL */
 

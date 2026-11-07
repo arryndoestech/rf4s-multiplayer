@@ -32,6 +32,7 @@
 #endif
 
 #define LUI_CLASS  L"RF4MPLauncher"
+#define LUI_VIEW   L"RF4MPLauncherView"   /* the viewport (Ui.view) */
 #define LUI_STYLE  (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN)
 #define LUI_REGKEY L"Software\\rf4mp\\Launcher"   /* HKCU: the Advanced expander's state (not the ini) */
 
@@ -52,6 +53,10 @@ typedef struct {
                                                   (under Advanced in every mode; one set shared by all modes) */
     int advanced, advancedAtOpen;
     HWND wnd, hot;              /* hot: the owner-drawn control under the mouse */
+    HWND view;                  /* the viewport: the strip between the header band and the button bar, parent of
+                                   the cards, the fields, Advanced and the hint; scrolls when the window would be
+                                   taller than the screen (Windows clips its children to it) */
+    HWND mk;                    /* create_children: the parent the next control gets */
     int dpi, dark, hc, iconFont, placed, result, done;
     wchar_t face[LF_FACESIZE], iconFace[LF_FACESIZE];
     HFONT fTitle, fSub, fBody, fBold, fLabel, fSmall, fCard, fIcon;
@@ -60,6 +65,10 @@ typedef struct {
     RECT panel, boxHost, boxName, boxPort, boxRelay, boxPass;
     RECT buildText;                      /* the build label in the button bar (where Help was) */
     int panelOn, barTop;
+    /* taller than the screen's work area: the viewport scrolls (layout); viewTop / viewBottom bound it in
+       the window's client pixels, scrollY is its offset */
+    int inContent, scrolling, scrollY, scrollMax, viewTop, viewBottom;
+    HWND lastFocus;                      /* ui_loop: focus moves scroll the new control into view */
 } Ui;
 
 static Ui *s_ui;                /* for the button subclass */
@@ -76,7 +85,13 @@ static void ini_get(void *ctx, const wchar_t *key, const wchar_t *def, wchar_t *
     GetPrivateProfileStringW(L"mp", key, def, out, (DWORD)n, ((Ui *)ctx)->ini);
 }
 
-static HWND item(Ui *u, int id) { return GetDlgItem(u->wnd, id); }
+/* A control by id: the button bar's and the scroll bar are the window's children, the rest the viewport's
+ * (the scrolling strip between the header band and the button bar). */
+static HWND item(Ui *u, int id)
+{
+    HWND c = GetDlgItem(u->wnd, id);
+    return c || !u->view ? c : GetDlgItem(u->view, id);
+}
 
 /* ------------------------------------------------------------------ system: DPI, theme, fonts */
 
@@ -283,7 +298,7 @@ static int text_extent(HFONT f, const wchar_t *t, int w, UINT flags)
 
 /* ------------------------------------------------------------------ the values */
 
-static void set_hint(Ui *u) { SetDlgItemTextW(u->wnd, IDC_HINT, lc_hint(u->mode, u->slot)); }
+static void set_hint(Ui *u) { SetWindowTextW(item(u, IDC_HINT), lc_hint(u->mode, u->slot)); }
 
 /* The controls as settings (no checks). */
 static void gather(Ui *u, LcSettings *s)
@@ -291,11 +306,11 @@ static void gather(Ui *u, LcSettings *s)
     wchar_t num[16];
     *s = u->saved;
     s->mode = u->mode;
-    GetDlgItemTextW(u->wnd, IDC_HOST, s->host, LC_HOST_CH);    lc_trim(s->host);
-    GetDlgItemTextW(u->wnd, IDC_RELAY, s->relay, LC_RELAY_CH); lc_trim(s->relay);
-    GetDlgItemTextW(u->wnd, IDC_NAME, s->name, LC_NAME_CH);    lc_trim(s->name);
-    GetDlgItemTextW(u->wnd, IDC_PASS, s->password, LC_PASS_CH);   /* as typed */
-    GetDlgItemTextW(u->wnd, IDC_PORT, num, 16);
+    GetWindowTextW(item(u, IDC_HOST), s->host, LC_HOST_CH);    lc_trim(s->host);
+    GetWindowTextW(item(u, IDC_RELAY), s->relay, LC_RELAY_CH); lc_trim(s->relay);
+    GetWindowTextW(item(u, IDC_NAME), s->name, LC_NAME_CH);    lc_trim(s->name);
+    GetWindowTextW(item(u, IDC_PASS), s->password, LC_PASS_CH);   /* as typed */
+    GetWindowTextW(item(u, IDC_PORT), num, 16);
     s->port = lc_parse_port(num);
     s->upnp = u->upnp;
     s->ignorever = u->ignorever;
@@ -310,15 +325,14 @@ static void slot_changed(Ui *u)
 {
     wchar_t name[LC_NAME_CH], host[LC_HOST_CH];
     int slot = u->slot, was = u->slotShown;
-    HWND d = u->wnd;
     if (slot == was) return;
-    GetDlgItemTextW(d, IDC_NAME, name, LC_NAME_CH);
-    GetDlgItemTextW(d, IDC_HOST, host, LC_HOST_CH);
+    GetWindowTextW(item(u, IDC_NAME), name, LC_NAME_CH);
+    GetWindowTextW(item(u, IDC_HOST), host, LC_HOST_CH);
     if (!wcscmp(name, was > 1 ? lc_slot_name(was) : u->saved.name))
-        SetDlgItemTextW(d, IDC_NAME, slot > 1 ? lc_slot_name(slot) : u->saved.name);
-    if (slot > 1 && !host[0]) SetDlgItemTextW(d, IDC_HOST, L"127.0.0.1");
+        SetWindowTextW(item(u, IDC_NAME), slot > 1 ? lc_slot_name(slot) : u->saved.name);
+    if (slot > 1 && !host[0]) SetWindowTextW(item(u, IDC_HOST), L"127.0.0.1");
     else if (slot == 1 && was > 1 && !wcscmp(host, L"127.0.0.1") && wcscmp(u->saved.host, L"127.0.0.1"))
-        SetDlgItemTextW(d, IDC_HOST, u->saved.host);
+        SetWindowTextW(item(u, IDC_HOST), u->saved.host);
     u->slotShown = slot;
 }
 
@@ -345,18 +359,23 @@ static void refresh_group(Ui *u)
 
 /* ------------------------------------------------------------------ layout */
 
+/* layout_content works in the window's client pixels; the viewport's children are placed relative to the
+ * viewport (its top = viewTop) and moved up by the scroll offset. */
+static int scroll_off(Ui *u) { return u->inContent ? u->viewTop + u->scrollY : 0; }
+
 static void place(Ui *u, int id, int x, int y, int w, int h, int show)
 {
     HWND c = item(u, id);
-    if (show) SetWindowPos(c, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    else ShowWindow(c, SW_HIDE);
+    if (!show) { ShowWindow(c, SW_HIDE); return; }
+    y -= scroll_off(u);
+    SetWindowPos(c, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 /* An edit inside its painted box, vertically centred, with padding. */
 static void place_edit(Ui *u, int id, RECT *box, int x, int y, int w, int show)
 {
-    int boxH = S(34), lh = line_height(u->fBody) + S(2);
-    SetRect(box, x, y, x + w, y + boxH);
+    int boxH = S(34), lh = line_height(u->fBody) + S(2), off = scroll_off(u);
+    SetRect(box, x, y - off, x + w, y - off + boxH);
     if (!show) { SetRectEmpty(box); ShowWindow(item(u, id), SW_HIDE); return; }
     place(u, id, x + S(10), y + (boxH - lh) / 2, w - S(20), lh, 1);
 }
@@ -365,7 +384,7 @@ static int button_width(Ui *u, int id, HFONT f, int padX, int minW)
 {
     wchar_t t[64];
     int w;
-    GetDlgItemTextW(u->wnd, id, t, 64);
+    GetWindowTextW(item(u, id), t, 64);
     w = text_extent(f, t, 0, 0) + 2 * padX;
     return w < minW ? minW : w;
 }
@@ -376,16 +395,40 @@ static int header_height(Ui *u)
     return line_height(u->fTitle) + 2 * S(12);
 }
 
-static void layout(Ui *u)
+typedef int (WINAPI *MetricsForDpiFn)(int, UINT);
+
+static int scrollbar_width(Ui *u)
 {
-    unsigned f = lc_fields(u->mode, u->advanced);
+    static MetricsForDpiFn fn;
+    static int looked;
+    if (!looked) { looked = 1; fn = (MetricsForDpiFn)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetSystemMetricsForDpi"); }
+    return fn ? fn(SM_CXVSCROLL, (UINT)u->dpi) : GetSystemMetrics(SM_CXVSCROLL);
+}
+
+/* The scroll bar beside the scrolling strip (inside the right padding, which is wider than the bar). */
+static void place_scrollbar(Ui *u, int W, int contentEnd)
+{
+    HWND sb = item(u, IDC_VSCROLL);
+    SCROLLINFO si;
+    int sbw = scrollbar_width(u);
+    if (!u->scrolling) { ShowWindow(sb, SW_HIDE); return; }
+    SetWindowPos(sb, NULL, W - sbw, u->viewTop, sbw, u->viewBottom - u->viewTop, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    memset(&si, 0, sizeof si);
+    si.cbSize = sizeof si;
+    si.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+    si.nMin = 0;
+    si.nMax = contentEnd - u->viewTop - 1;
+    si.nPage = (UINT)(u->viewBottom - u->viewTop);
+    si.nPos = u->scrollY;
+    SetScrollInfo(sb, SB_CTL, &si, TRUE);
+}
+
+/* The part under the header band: the cards, the fields, Advanced and the hint. y is in unscrolled
+ * client pixels; place / place_edit apply the scroll offset and the clip. Returns where it ends. */
+static int layout_content(Ui *u, unsigned f)
+{
     int W = S(560), pad = S(24), cw = W - 2 * pad, boxH = S(34), lblH = line_height(u->fLabel), lblGap = S(6);
-    int rowGap = S(16), cardGap = S(10), cardW = (cw - 2 * cardGap) / 3, cardH, descH = 0, y, i, x, colW;
-    int hintH, wStart, wQuit, wLogs, wRep, H;
-    RECT r, wa, cur;
-    MONITORINFO mi;
-    HWND fo;
-    SendMessageW(u->wnd, WM_SETREDRAW, FALSE, 0);
+    int rowGap = S(16), cardGap = S(10), cardW = (cw - 2 * cardGap) / 3, cardH, descH = 0, y, i, x, colW, hintH;
 
     y = header_height(u) + S(20);   /* the header band */
     for (i = 0; i < 3; i++) {
@@ -448,8 +491,8 @@ static void layout(Ui *u)
             place(u, IDC_FIXTITLE, ix, iy + lblH + lblGap + boxH + S(4), iw, boxH, f & LCF_FIXES);
             place(u, IDC_FIXMAZE, ix, iy + lblH + lblGap + 2 * (boxH + S(4)), iw, boxH, f & LCF_FIXES);
             if (f & LCF_FIXES) iy += lblH + lblGap + 3 * boxH + 2 * S(4) + S(12);
-            SetRect(&u->panel, pad, y, pad + cw, iy - S(12) + S(14));
-            y = u->panel.bottom + rowGap;
+            SetRect(&u->panel, pad, y - scroll_off(u), pad + cw, iy - S(12) + S(14) - scroll_off(u));
+            y = iy - S(12) + S(14) + rowGap;
         } else y += S(4);
     }
     if (!u->panelOn) {
@@ -463,11 +506,57 @@ static void layout(Ui *u)
     /* the hint, then the button bar */
     {
         wchar_t hint[512];
-        GetDlgItemTextW(u->wnd, IDC_HINT, hint, 512);
+        GetWindowTextW(item(u, IDC_HINT), hint, 512);
         hintH = hint[0] ? text_extent(u->fSmall, hint, cw, DT_NOPREFIX) : 0;
     }
     place(u, IDC_HINT, pad, y, cw, hintH, hintH > 0);   /* an empty hint (solo) takes no room */
     if (hintH > 0) y += hintH + S(20);
+    return y;
+}
+
+static void layout(Ui *u)
+{
+    unsigned f = lc_fields(u->mode, u->advanced);
+    int W = S(560), pad = S(24), boxH = S(34), barH = S(16) + boxH + S(16), y, x, contentEnd, maxH;
+    int wStart, wQuit, wLogs, wRep, H;
+    RECT r, wa, cur;
+    MONITORINFO mi;
+    HWND fo;
+    SendMessageW(u->wnd, WM_SETREDRAW, FALSE, 0);
+
+    /* the screen: the window may not be taller than the monitor's work area */
+    memset(&mi, 0, sizeof mi);
+    mi.cbSize = sizeof mi;
+    GetMonitorInfoW(MonitorFromWindow(u->wnd, MONITOR_DEFAULTTONEAREST), &mi);
+    wa = mi.rcWork;
+    SetRect(&r, 0, 0, W, 0);
+    adjust_rect(&r, u->dpi);
+    maxH = (wa.bottom - wa.top) - (r.bottom - r.top);
+
+    /* the viewport (cards, fields, Advanced, hint) under the header band; when it and the button bar
+     * would be taller than the screen allows, the viewport gets the height that is left and scrolls */
+    u->viewTop = header_height(u);
+    u->inContent = 1;
+    contentEnd = layout_content(u, f);   /* the natural height (independent of the offset) */
+    if (contentEnd + barH > maxH && maxH - barH > u->viewTop + S(80)) {
+        u->scrolling = 1;
+        u->viewBottom = maxH - barH;
+        u->scrollMax = contentEnd - u->viewBottom;
+        if (u->scrollY > u->scrollMax) u->scrollY = u->scrollMax;
+        if (u->scrollY < 0) u->scrollY = 0;
+    } else {
+        u->scrolling = 0;
+        u->scrollY = u->scrollMax = 0;
+        u->viewBottom = contentEnd;
+    }
+    layout_content(u, f);                /* again, with the offset that holds now */
+    u->inContent = 0;
+    SetWindowPos(u->view, NULL, 0, u->viewTop, W - (u->scrolling ? scrollbar_width(u) : 0), u->viewBottom - u->viewTop,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    place_scrollbar(u, W, contentEnd);
+    y = u->viewBottom;
+
+    /* the button bar */
     u->barTop = y;
     wStart = button_width(u, IDOK, u->fBold, S(24), S(112));
     wQuit = button_width(u, IDCANCEL, u->fBody, S(20), S(84));
@@ -479,15 +568,11 @@ static void layout(Ui *u)
     SetRect(&u->buildText, x, y + S(16), W - pad - wStart - S(8) - wQuit - S(4), y + S(16) + boxH);   /* the build label */
     place(u, IDOK, W - pad - wStart, y + S(16), wStart, boxH, 1);
     place(u, IDCANCEL, W - pad - wStart - S(8) - wQuit, y + S(16), wQuit, boxH, 1);
-    H = y + S(16) + boxH + S(16);
+    H = y + barH;
 
     /* the window around that client area: kept where it is, or centred the first time; kept on screen */
     SetRect(&r, 0, 0, W, H);
     adjust_rect(&r, u->dpi);
-    memset(&mi, 0, sizeof mi);
-    mi.cbSize = sizeof mi;
-    GetMonitorInfoW(MonitorFromWindow(u->wnd, MONITOR_DEFAULTTONEAREST), &mi);
-    wa = mi.rcWork;
     GetWindowRect(u->wnd, &cur);
     {
         int ww = r.right - r.left, wh = r.bottom - r.top;
@@ -503,6 +588,48 @@ static void layout(Ui *u)
     fo = GetFocus();
     if (fo && fo != u->wnd && !IsWindowVisible(fo))
         SetFocus(item(u, (f & LCF_ADVANCED) ? IDC_ADVANCED : IDC_SOLO + u->mode));
+}
+
+/* ------------------------------------------------------------------ scrolling */
+
+static void scroll_to(Ui *u, int pos)
+{
+    if (!u->scrolling) return;
+    if (pos > u->scrollMax) pos = u->scrollMax;
+    if (pos < 0) pos = 0;
+    if (pos == u->scrollY) return;
+    u->scrollY = pos;
+    layout(u);
+}
+
+/* A control of the scrolling strip that took the focus (Tab, a mnemonic, a click on its visible part)
+ * is scrolled fully into view. */
+static void scroll_into_view(Ui *u, HWND c)
+{
+    RECT wr;
+    int m = S(12), h = u->viewBottom - u->viewTop;
+    if (!u->scrolling || !c || GetParent(c) != u->view) return;   /* only the viewport's controls scroll */
+    GetWindowRect(c, &wr);
+    MapWindowPoints(NULL, u->view, (POINT *)&wr, 2);
+    if (wr.top < m) scroll_to(u, u->scrollY - (m - wr.top));
+    else if (wr.bottom > h - m) scroll_to(u, u->scrollY + (wr.bottom - (h - m)));
+}
+
+typedef HRESULT (WINAPI *SetThemeFn)(HWND, LPCWSTR, LPCWSTR);
+
+/* The scroll bar in the window's colours: Windows 10+ dark scroll bars when the window is dark. */
+static void scrollbar_theme(Ui *u)
+{
+    static SetThemeFn fn;
+    static int looked;
+    if (!looked) {
+        HMODULE m;
+        looked = 1;
+        m = LoadLibraryExW(L"uxtheme.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!m) m = LoadLibraryW(L"uxtheme.dll");
+        if (m) fn = (SetThemeFn)GetProcAddress(m, "SetWindowTheme");
+    }
+    if (fn) fn(item(u, IDC_VSCROLL), u->dark && !u->hc ? L"DarkMode_Explorer" : NULL, NULL);
 }
 
 /* ------------------------------------------------------------------ painting */
@@ -540,11 +667,8 @@ static void paint(Ui *u)
     HDC dc = BeginPaint(u->wnd, &ps), mem;
     HBITMAP bmp;
     HGDIOBJ ob;
-    HWND fo = GetFocus();
     wchar_t sub[160];
-    int i, lh;
-    RECT *boxes[5];
-    int ids[5];
+    int lh;
     GetClientRect(u->wnd, &cr);
     mem = CreateCompatibleDC(dc);
     bmp = CreateCompatibleBitmap(dc, cr.right, cr.bottom);
@@ -557,17 +681,6 @@ static void paint(Ui *u)
     fill_rect(mem, &r, u->c.header);
     SetRect(&r, S(24), 0, cr.right - S(24), lh);
     draw_text(mem, u->fTitle, u->c.onHeader, L"Rune Factory 4 Special - Online Co-op", &r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-
-    /* the Advanced panel, the edit boxes (an accent border on the focused one) */
-    if (u->panelOn) round_rect(mem, &u->panel, u->c.surface, u->c.border, 1, S(8));
-    boxes[0] = &u->boxHost; boxes[1] = &u->boxName; boxes[2] = &u->boxRelay; boxes[3] = &u->boxPort; boxes[4] = &u->boxPass;
-    ids[0] = IDC_HOST; ids[1] = IDC_NAME; ids[2] = IDC_RELAY; ids[3] = IDC_PORT; ids[4] = IDC_PASS;
-    for (i = 0; i < 5; i++) {
-        int focused;
-        if (IsRectEmpty(boxes[i])) continue;
-        focused = fo == item(u, ids[i]);
-        round_rect(mem, boxes[i], u->c.field, focused ? u->c.accentLine : u->c.border, focused ? S(2) : 1, S(6));
-    }
 
     /* the button bar */
     SetRect(&r, 0, u->barTop, cr.right, cr.bottom);
@@ -585,6 +698,39 @@ static void paint(Ui *u)
     DeleteObject(bmp);
     DeleteDC(mem);
     EndPaint(u->wnd, &ps);
+}
+
+/* The viewport: its background, the Advanced panel and the edit boxes (an accent border on the focused
+ * one), in viewport pixels (layout_content's rects are moved there by place_edit / the panel's SetRect). */
+static void paint_view(Ui *u)
+{
+    PAINTSTRUCT ps;
+    RECT cr;
+    HDC dc = BeginPaint(u->view, &ps), mem;
+    HBITMAP bmp;
+    HGDIOBJ ob;
+    HWND fo = GetFocus();
+    RECT *boxes[5];
+    int ids[5], i;
+    GetClientRect(u->view, &cr);
+    mem = CreateCompatibleDC(dc);
+    bmp = CreateCompatibleBitmap(dc, cr.right > 0 ? cr.right : 1, cr.bottom > 0 ? cr.bottom : 1);
+    ob = SelectObject(mem, bmp);
+    fill_rect(mem, &cr, u->c.bg);
+    if (u->panelOn) round_rect(mem, &u->panel, u->c.surface, u->c.border, 1, S(8));
+    boxes[0] = &u->boxHost; boxes[1] = &u->boxName; boxes[2] = &u->boxRelay; boxes[3] = &u->boxPort; boxes[4] = &u->boxPass;
+    ids[0] = IDC_HOST; ids[1] = IDC_NAME; ids[2] = IDC_RELAY; ids[3] = IDC_PORT; ids[4] = IDC_PASS;
+    for (i = 0; i < 5; i++) {
+        int focused;
+        if (IsRectEmpty(boxes[i])) continue;
+        focused = fo == item(u, ids[i]);
+        round_rect(mem, boxes[i], u->c.field, focused ? u->c.accentLine : u->c.border, focused ? S(2) : 1, S(6));
+    }
+    BitBlt(dc, 0, 0, cr.right, cr.bottom, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, ob);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(u->view, &ps);
 }
 
 /* A person outline (head and shoulders) for the GDI icons. */
@@ -809,7 +955,8 @@ static LRESULT CALLBACK button_proc(HWND b, UINT msg, WPARAM wp, LPARAM lp)
 
 static HWND child(Ui *u, const wchar_t *cls, const wchar_t *text, DWORD style, int id)
 {
-    return CreateWindowExW(0, cls, text, WS_CHILD | style, 0, 0, 10, 10, u->wnd, (HMENU)(INT_PTR)id, GetModuleHandleW(NULL), NULL);
+    return CreateWindowExW(0, cls, text, WS_CHILD | style, 0, 0, 10, 10, u->mk ? u->mk : u->wnd, (HMENU)(INT_PTR)id,
+                           GetModuleHandleW(NULL), NULL);
 }
 
 static void owner_button(Ui *u, const wchar_t *text, int id, DWORD style)
@@ -836,6 +983,11 @@ static void create_children(Ui *u)
 {
     const LcSettings *s = &u->saved;
     wchar_t num[12];
+    /* the viewport first (the tab order runs through it before the button bar; WS_EX_CONTROLPARENT lets
+       IsDialogMessage walk into it), then its children: everything up to the hint */
+    u->view = CreateWindowExW(WS_EX_CONTROLPARENT, LUI_VIEW, L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, 10, 10,
+                              u->wnd, NULL, GetModuleHandleW(NULL), NULL);
+    u->mk = u->view;
     owner_button(u, kModeTitle[0], IDC_SOLO, WS_GROUP);
     owner_button(u, kModeTitle[1], IDC_HOSTGAME, 0);
     owner_button(u, kModeTitle[2], IDC_JOINGAME, 0);
@@ -866,17 +1018,19 @@ static void create_children(Ui *u)
     owner_button(u, L"Fix the crash on Return to Title in the save menu", IDC_FIXTITLE, WS_GROUP | WS_TABSTOP);
     owner_button(u, L"Draw the World of Fields / Sharance Maze minimap", IDC_FIXMAZE, WS_GROUP | WS_TABSTOP);
     child(u, L"STATIC", L"", SS_LEFT | SS_NOPREFIX | WS_GROUP, IDC_HINT);
+    u->mk = u->wnd;   /* the button bar and the scroll bar: the window's own */
     owner_button(u, L"Open logs &folder", IDC_LOGS, WS_GROUP | WS_TABSTOP);
     owner_button(u, L"&Bug report...", IDC_REPORT, WS_GROUP | WS_TABSTOP);
     owner_button(u, L"&Quit", IDCANCEL, WS_GROUP | WS_TABSTOP);
     owner_button(u, L"&Start", IDOK, WS_GROUP | WS_TABSTOP);
+    child(u, L"SCROLLBAR", L"", SBS_VERT, IDC_VSCROLL);   /* shown only while the window scrolls (layout) */
 
-    SetDlgItemTextW(u->wnd, IDC_HOST, s->host);
-    SetDlgItemTextW(u->wnd, IDC_RELAY, s->relay);
-    SetDlgItemTextW(u->wnd, IDC_PASS, s->password);
-    SetDlgItemTextW(u->wnd, IDC_NAME, s->slot > 1 ? lc_slot_name(s->slot) : s->name);
+    SetWindowTextW(item(u, IDC_HOST), s->host);
+    SetWindowTextW(item(u, IDC_RELAY), s->relay);
+    SetWindowTextW(item(u, IDC_PASS), s->password);
+    SetWindowTextW(item(u, IDC_NAME), s->slot > 1 ? lc_slot_name(s->slot) : s->name);
     lc_num(num, s->port);
-    SetDlgItemTextW(u->wnd, IDC_PORT, num);
+    SetWindowTextW(item(u, IDC_PORT), num);
     u->mode = s->mode;
     u->gender = s->gender;
     u->slot = s->slot;
@@ -920,7 +1074,7 @@ static void paste(Ui *u)
     }
     lc_trim(text);
     if (!text[0]) { MessageBoxW(u->wnd, L"The clipboard holds no text. Copy the host's join address or join code first.", L"RF4S multiplayer", MB_OK | MB_ICONINFORMATION); return; }
-    SetDlgItemTextW(u->wnd, IDC_HOST, text);
+    SetWindowTextW(item(u, IDC_HOST), text);
 }
 
 static void open_path(HWND d, const wchar_t *path)
@@ -1016,7 +1170,7 @@ static void command(Ui *u, int id, int code)
         return;
     }
     if (id == IDC_HOST || id == IDC_NAME || id == IDC_RELAY || id == IDC_PORT || id == IDC_PASS) {
-        if (code == EN_SETFOCUS || code == EN_KILLFOCUS) InvalidateRect(u->wnd, NULL, FALSE);
+        if (code == EN_SETFOCUS || code == EN_KILLFOCUS) InvalidateRect(u->view, NULL, FALSE);   /* the box's border */
         if (code == EN_CHANGE && (id == IDC_PORT || id == IDC_RELAY || id == IDC_PASS)) InvalidateRect(item(u, IDC_ADVANCED), NULL, FALSE);
         return;
     }
@@ -1065,23 +1219,39 @@ static LRESULT CALLBACK wnd_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     }
-    case WM_LBUTTONDOWN: {   /* a click in an edit box's padding focuses the edit */
-        POINT pt;
-        RECT *boxes[5];
-        int ids[5], i;
-        pt.x = (short)LOWORD(lp); pt.y = (short)HIWORD(lp);
-        boxes[0] = &u->boxHost; boxes[1] = &u->boxName; boxes[2] = &u->boxRelay; boxes[3] = &u->boxPort; boxes[4] = &u->boxPass;
-        ids[0] = IDC_HOST; ids[1] = IDC_NAME; ids[2] = IDC_RELAY; ids[3] = IDC_PORT; ids[4] = IDC_PASS;
-        for (i = 0; i < 5; i++) if (PtInRect(boxes[i], pt)) { SetFocus(item(u, ids[i])); SendMessageW(item(u, ids[i]), EM_SETSEL, 0, -1); }
-        return 0;
-    }
     case WM_UPDATEUISTATE:   /* Alt shows the mnemonics: repaint the owner-drawn controls */
         DefWindowProcW(w, msg, wp, lp);
         RedrawWindow(w, NULL, NULL, RDW_INVALIDATE | RDW_ALLCHILDREN);
         return 0;
+    case WM_VSCROLL: {   /* the scroll bar beside the scrolling strip */
+        SCROLLINFO si;
+        int page = u->viewBottom - u->viewTop, pos = u->scrollY;
+        if (!u->scrolling) return 0;
+        memset(&si, 0, sizeof si);
+        si.cbSize = sizeof si;
+        si.fMask = SIF_TRACKPOS;
+        GetScrollInfo((HWND)lp, SB_CTL, &si);
+        switch (LOWORD(wp)) {
+        case SB_LINEUP:        pos -= S(40); break;
+        case SB_LINEDOWN:      pos += S(40); break;
+        case SB_PAGEUP:        pos -= page - S(40); break;
+        case SB_PAGEDOWN:      pos += page - S(40); break;
+        case SB_THUMBTRACK:
+        case SB_THUMBPOSITION: pos = si.nTrackPos; break;
+        case SB_TOP:           pos = 0; break;
+        case SB_BOTTOM:        pos = u->scrollMax; break;
+        }
+        scroll_to(u, pos);
+        return 0;
+    }
+    case WM_MOUSEWHEEL:   /* also what a child passes up (DefWindowProc) */
+        if (!u->scrolling) break;
+        scroll_to(u, u->scrollY - GET_WHEEL_DELTA_WPARAM(wp) * S(60) / WHEEL_DELTA);
+        return 0;
     case WM_SETTINGCHANGE: case WM_SYSCOLORCHANGE: case WM_THEMECHANGED:
         make_palette(u);
         title_bar_colours(u);
+        scrollbar_theme(u);
         RedrawWindow(w, NULL, NULL, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
         break;
     case WM_DPICHANGED: {
@@ -1093,6 +1263,31 @@ static LRESULT CALLBACK wnd_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case WM_CLOSE: u->result = IDCANCEL; u->done = 1; return 0;
+    }
+    return DefWindowProcW(w, msg, wp, lp);
+}
+
+/* The viewport's own messages; what its children send (commands, owner drawing, colours) and the mouse
+ * wheel go to the window's procedure, which handles them as before. */
+static LRESULT CALLBACK view_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
+{
+    Ui *u = s_ui;
+    if (!u || !u->wnd || !u->view) return DefWindowProcW(w, msg, wp, lp);
+    switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: paint_view(u); return 0;
+    case WM_COMMAND: case WM_DRAWITEM: case WM_CTLCOLORSTATIC: case WM_CTLCOLOREDIT: case WM_MOUSEWHEEL:
+        return wnd_proc(u->wnd, msg, wp, lp);
+    case WM_LBUTTONDOWN: {   /* a click in an edit box's padding focuses the edit */
+        POINT pt;
+        RECT *boxes[5];
+        int ids[5], i;
+        pt.x = (short)LOWORD(lp); pt.y = (short)HIWORD(lp);
+        boxes[0] = &u->boxHost; boxes[1] = &u->boxName; boxes[2] = &u->boxRelay; boxes[3] = &u->boxPort; boxes[4] = &u->boxPass;
+        ids[0] = IDC_HOST; ids[1] = IDC_NAME; ids[2] = IDC_RELAY; ids[3] = IDC_PORT; ids[4] = IDC_PASS;
+        for (i = 0; i < 5; i++) if (PtInRect(boxes[i], pt)) { SetFocus(item(u, ids[i])); SendMessageW(item(u, ids[i]), EM_SETSEL, 0, -1); }
+        return 0;
+    }
     }
     return DefWindowProcW(w, msg, wp, lp);
 }
@@ -1115,6 +1310,10 @@ static HWND ui_create(Ui *u)
                                    GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
     wc.lpszClassName = LUI_CLASS;
     RegisterClassExW(&wc);
+    wc.lpfnWndProc = view_proc;
+    wc.hIcon = wc.hIconSm = NULL;
+    wc.lpszClassName = LUI_VIEW;
+    RegisterClassExW(&wc);
     _snwprintf(title, 95, L"RF4S multiplayer - build %S", u->label && u->label[0] ? u->label : "unknown");
     title[95] = 0;
     GetCursorPos(&pt);
@@ -1131,6 +1330,7 @@ static HWND ui_create(Ui *u)
     create_children(u);
     make_fonts(u);
     title_bar_colours(u);
+    scrollbar_theme(u);
     layout(u);
     return u->wnd;
 }
@@ -1160,6 +1360,10 @@ static int ui_loop(Ui *u)
             continue;
         }
         if (!IsDialogMessageW(u->wnd, &m)) { TranslateMessage(&m); DispatchMessageW(&m); }
+        if (GetFocus() != u->lastFocus) {   /* a control taking the focus is scrolled into view */
+            u->lastFocus = GetFocus();
+            scroll_into_view(u, u->lastFocus);
+        }
     }
     return u->result == IDOK;
 }
