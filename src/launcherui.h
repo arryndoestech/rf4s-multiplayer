@@ -29,6 +29,7 @@
 #define IDC_FIXLBL     1041   /* solo: the game fixes of rf4mp.ini [fixes] (fixes.c), applied in every mode */
 #define IDC_FIXLIMIT   1042
 #define IDC_FIXTITLE   1043
+#define IDC_FIXMAZE    1045   /* solo: maze_minimap_fix */
 #define IDC_APTRUST    1044   /* join, under Advanced: trust the host's Archipelago patches */
 #define IDC_LOGS       1050
 #define IDC_REPORT     1051

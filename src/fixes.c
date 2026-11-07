@@ -6,6 +6,7 @@
 #include <string.h>
 #include "rf4s.h"
 #include "patch.h"
+#include "fault.h"
 
 /* ------------------------------------------------------------------ frame limiter
  * MageApplication_RenderScreen waits out each 16 ms frame by calling _Thrd_yield in a tight loop
@@ -88,6 +89,118 @@ static void return_to_title_fix(void)
     patch_bytes(RVA_ReturnToTitleLabelCall, call, nop5, 5, "Return to Title crash fix");
 }
 
+/* ------------------------------------------------------------------ maze minimap
+ * Retail PC bug: World of Fields and the Sharance Maze (maps 442..453) show an empty minimap.
+ * Minimap_BuildForMap (+0x13B3F0) gives those maps the blank sheet mini_map_99_dummy (archive 12272, or
+ * 12273 dummy2 on the next floor) and calls rf4TextureEdit_CopyTextureEtc1A4_4x4 (+0x13C040) to paint the
+ * floor's rooms onto it. On PC that function is a stub: it loads the 16 room tiles mini_map_rnd_* (archives
+ * 12287..12302, table +0x4E4CC0), walks the 14 x 10 cell grid (g_currentBossState +0, one byte per cell,
+ * high nibble = open sides 0x10 up / 0x20 down / 0x40 left / 0x80 right) and works out each tile's place
+ * (x 32 + 32 col, y 96 + 32 row, 32 x 32), then only logs "WARNING: %s not implemented". The minimap then
+ * copies the still-blank sheet into its own buffer (work +16) and reveals the room you are in out of it.
+ *
+ * Fix: the maze branch's reveal call (+0x13BE73, call +0x13B2E0 with rdx = work +16) runs once per new floor,
+ * right after that copy; the hook paints the tiles into work +16 first. The shared archive copy of the blank
+ * sheet is never written (69 ordinary maps use mini_map_99_dummy too). Rooms entered later on the same floor
+ * are revealed from work +16 by Minimap_BindRegionForMap (+0x13C480), so they show their tiles too.
+ *
+ * Pixel layout: every .texture here is RGBA8 with its pixels at +0x5C0, stored rotated: the blit
+ * Image_BlitRectAndUploadTexture (+0x1C5DF0) puts picture pixel (x, y) at stored row x, column 511 - y of
+ * the 512-wide sheet. A 32 x 32 tile stored the same way therefore lands as a plain block: tile row r ->
+ * sheet row X + r, columns 480 - Y .. 511 - Y. Every cell of the grid is written (empty cells zeroed, as
+ * the blank sheet is), so nothing of an earlier floor stays. */
+
+#define MZ_SITE_RevealCall        0x13BE73   /* E8 call Minimap_RevealRect in Minimap_BuildForMap's maze branch */
+#define MZ_RVA_Minimap_RevealRect 0x13B2E0   /* (texture image, src pixels, x, y, w, h) in half-scale px */
+#define MZ_RVA_nsFileArchive_Load 0x241A50   /* (index, 0x40, 0, 0) -> data, refcounted */
+#define MZ_RVA_nsFileArchive_Release 0x241B80   /* (index, 0) */
+#define MZ_RVA_nsFileArchiveIndexGetFileSize 0x241E40   /* (index) -> bytes */
+#define MZ_RVA_g_currentBossState 0xE95CF0   /* -> the maze's "dung" work, NULL elsewhere; +0 = the 14 x 10 grid */
+#define MZ_RVA_g_minimapTask      0xE95C50   /* Task_t*; work at task +0xB0 (TASK_WORK_BUFFER) */
+#define MZ_MMW_SHEET_FILE  8                 /* minimap work: u32 archive of the sheet on display */
+#define MZ_MMW_SHEET_COPY  16                /* minimap work: -> the sheet's pixels, copied (the reveal source) */
+#define MZ_ARC_TILE0       12287             /* mini_map_rnd_00; +1..+15 = rnd_10 .. rnd_40 */
+#define MZ_TILE_FILE_SIZE  5696              /* 32 x 32 RGBA8 .texture */
+#define MZ_SHEET_FILE_SIZE 1050176           /* 512 x 512 RGBA8 .texture */
+#define MZ_PIXELS          0x5C0
+#define MZ_COLS            14
+#define MZ_ROWS            10
+
+typedef void  (__fastcall *MzRevealFn)(void *image, uint8_t *src, float x, float y, float w, float h);
+typedef void *(__fastcall *MzLoadFn)(int index, int flags, int64_t a3, int64_t a4);
+typedef void  (__fastcall *MzReleaseFn)(int index, int a2);
+typedef int   (__fastcall *MzSizeFn)(int index);
+
+/* open sides (0x10 up = bit 0, 0x20 down = bit 1, 0x40 left = bit 2, 0x80 right = bit 3) -> tile, as the
+ * stub's switch picks them (0 = no tile): rnd_1x one opening, rnd_2x two, rnd_3x three, rnd_40 all four */
+static const uint8_t k_mzTileForSides[16] = { 0, 1, 3, 6, 4, 7, 10, 14, 2, 5, 8, 11, 9, 12, 13, 15 };
+
+static int s_mzOn;          /* the hook is in and has not faulted */
+static uint32_t s_mzFloors; /* floors painted (log) */
+
+static void maze_paint(uint8_t *copy)
+{
+    const uint8_t *grid = RF4V(const uint8_t *, MZ_RVA_g_currentBossState), *tile[16] = { 0 };
+    uint8_t *task = RF4V(uint8_t *, MZ_RVA_g_minimapTask), *work;
+    int t, col, row, r, rooms = 0;
+    if (!grid || !copy || !task || !(work = *(uint8_t **)(task + TASK_WORK_BUFFER))) return;
+    /* the buffer must be the minimap's copy of a 512 x 512 sheet (Minimap_BuildForMap sizes it from the file) */
+    if (*(uint8_t **)(work + MZ_MMW_SHEET_COPY) != copy
+        || ((MzSizeFn)RF4(MZ_RVA_nsFileArchiveIndexGetFileSize))((int)*(uint32_t *)(work + MZ_MMW_SHEET_FILE)) != MZ_SHEET_FILE_SIZE)
+        return;
+    for (t = 1; t < 16; t++) {
+        if (((MzSizeFn)RF4(MZ_RVA_nsFileArchiveIndexGetFileSize))(MZ_ARC_TILE0 + t) != MZ_TILE_FILE_SIZE) continue;
+        tile[t] = (const uint8_t *)((MzLoadFn)RF4(MZ_RVA_nsFileArchive_Load))(MZ_ARC_TILE0 + t, 0x40, 0, 0);
+    }
+    for (row = 0; row < MZ_ROWS; row++)
+        for (col = 0; col < MZ_COLS; col++) {
+            uint8_t cell = grid[col + MZ_COLS * row];
+            const uint8_t *src = tile[k_mzTileForSides[cell >> 4]];
+            int X = 32 + 32 * col, Y = 96 + 32 * row;
+            for (r = 0; r < 32; r++) {
+                uint8_t *dst = copy + ((size_t)(X + r) * 512 + (size_t)(480 - Y)) * 4;
+                if (src) memcpy(dst, src + MZ_PIXELS + r * 32 * 4, 32 * 4);
+                else memset(dst, 0, 32 * 4);
+            }
+            rooms += src != NULL;
+        }
+    for (t = 1; t < 16; t++)
+        if (tile[t]) ((MzReleaseFn)RF4(MZ_RVA_nsFileArchive_Release))(MZ_ARC_TILE0 + t, 0);
+    if (s_mzFloors++ < 20) mp_log("maze minimap: floor painted (%d rooms)", rooms);
+}
+
+static void __fastcall maze_reveal_hook(void *image, uint8_t *src, float x, float y, float w, float h)
+{
+    if (s_mzOn) {
+        __try { maze_paint(src); }
+        __except (mp_fault_filter(GetExceptionInformation(), "fixes", "maze minimap fix",
+                                  "the World of Fields / Sharance Maze minimap stays blank")) { s_mzOn = 0; }
+    }
+    ((MzRevealFn)RF4(MZ_RVA_Minimap_RevealRect))(image, src, x, y, w, h);
+}
+
+static void maze_minimap_fix(void)
+{
+    static const struct { uint32_t rva; uint8_t b[10]; const char *name; } k[] = {
+        { MZ_RVA_Minimap_RevealRect, {0x48,0x89,0x5C,0x24,0x08,0x57,0x48,0x83,0xEC,0x60}, "Minimap_RevealRect" },
+        { MZ_RVA_nsFileArchive_Load, {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C,0x24,0x10}, "nsFileArchive_Load" },
+        { MZ_RVA_nsFileArchive_Release, {0x40,0x53,0x57,0x41,0x56,0x48,0x83,0xEC,0x40,0x48}, "nsFileArchive_Release" },
+        { MZ_RVA_nsFileArchiveIndexGetFileSize, {0x48,0x89,0x5C,0x24,0x08,0x48,0x89,0x6C,0x24,0x18}, "nsFileArchiveIndexGetFileSize" },
+    };
+    int i;
+    for (i = 0; i < (int)(sizeof k / sizeof k[0]); i++)
+        if (memcmp(g_base + k[i].rva, k[i].b, 10)) {
+            mp_log("maze minimap fix: %s at +%X not as expected; skipped", k[i].name, k[i].rva);
+            return;
+        }
+    if (!hook_call(MZ_SITE_RevealCall, MZ_RVA_Minimap_RevealRect, (void *)maze_reveal_hook)) {
+        mp_log("maze minimap fix: the reveal call at +%X not as expected; skipped", MZ_SITE_RevealCall);
+        return;
+    }
+    s_mzOn = 1;
+    mp_log("maze minimap fix on (World of Fields / Sharance Maze rooms drawn on the minimap)");
+}
+
 /* ------------------------------------------------------------------ */
 
 void fixes_apply(const char *ini)
@@ -99,4 +212,6 @@ void fixes_apply(const char *ini)
     }
     if (GetPrivateProfileIntA("fixes", "return_to_title_fix", 1, ini))
         return_to_title_fix();
+    if (GetPrivateProfileIntA("fixes", "maze_minimap_fix", 1, ini))
+        maze_minimap_fix();
 }

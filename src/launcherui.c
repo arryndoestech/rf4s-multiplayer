@@ -48,7 +48,7 @@ typedef struct {
     LcSettings chosen;          /* filled by Start */
     int slotShown;              /* the extra-game choice the name / host fields were last adjusted for */
     int mode, gender, slot, upnp, ignorever, aptrust;   /* the owner-drawn controls' state */
-    int fixLimit, fixTitle;                    /* rf4mp.ini [fixes] frame_limiter / return_to_title_fix (shown in solo) */
+    int fixLimit, fixTitle, fixMaze;           /* rf4mp.ini [fixes] frame_limiter / return_to_title_fix / maze_minimap_fix (shown in solo) */
     int advanced, advancedAtOpen;
     HWND wnd, hot;              /* hot: the owner-drawn control under the mouse */
     int dpi, dark, hc, iconFont, placed, result, done;
@@ -414,7 +414,8 @@ static void layout(Ui *u)
         place(u, IDC_FIXLBL, pad, y, cw, lblH, solo);
         place(u, IDC_FIXLIMIT, pad, y + lblH + lblGap, cw, boxH, solo);
         place(u, IDC_FIXTITLE, pad, y + lblH + lblGap + boxH + S(4), cw, boxH, solo);
-        if (solo) y += lblH + lblGap + 2 * boxH + S(4) + rowGap;
+        place(u, IDC_FIXMAZE, pad, y + lblH + lblGap + 2 * (boxH + S(4)), cw, boxH, solo);
+        if (solo) y += lblH + lblGap + 3 * boxH + 2 * S(4) + rowGap;
     }
 
     /* Advanced: the expander, and its panel when open */
@@ -703,10 +704,11 @@ static void draw_item(Ui *u, DRAWITEMSTRUCT *di)
         draw_text(dc, sel ? u->fBold : u->fBody, sel ? u->c.onAccent : u->c.text, text, &t,
                   DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | accel);
         draw_focus(di, dc, &r, S(3));
-    } else if (id == IDC_UPNP || id == IDC_IGNOREVER || id == IDC_APTRUST || id == IDC_FIXLIMIT || id == IDC_FIXTITLE) {   /* a check box */
+    } else if (id == IDC_UPNP || id == IDC_IGNOREVER || id == IDC_APTRUST || id == IDC_FIXLIMIT || id == IDC_FIXTITLE
+               || id == IDC_FIXMAZE) {   /* a check box */
         int b = S(18), by = (h - b) / 2;
         int on = id == IDC_UPNP ? u->upnp : id == IDC_IGNOREVER ? u->ignorever : id == IDC_APTRUST ? u->aptrust
-               : id == IDC_FIXLIMIT ? u->fixLimit : u->fixTitle;
+               : id == IDC_FIXLIMIT ? u->fixLimit : id == IDC_FIXTITLE ? u->fixTitle : u->fixMaze;
         RECT box;
         SetRect(&box, S(2), by, S(2) + b, by + b);
         round_rect(dc, &box, on ? u->c.accent : u->c.field, on ? u->c.accent : hot ? u->c.borderHot : u->c.border, 1, S(4));
@@ -844,6 +846,7 @@ static void create_children(Ui *u)
     label(u, L"Game fixes (used in every mode)", IDC_FIXLBL);
     owner_button(u, L"Lighter frame limiter (much lower CPU use)", IDC_FIXLIMIT, WS_GROUP | WS_TABSTOP);
     owner_button(u, L"Fix the crash on Return to Title in the save menu", IDC_FIXTITLE, WS_GROUP | WS_TABSTOP);
+    owner_button(u, L"Draw the World of Fields / Sharance Maze minimap", IDC_FIXMAZE, WS_GROUP | WS_TABSTOP);
     owner_button(u, L"&Advanced", IDC_ADVANCED, WS_GROUP | WS_TABSTOP);
     label(u, L"&Relay (optional)", IDC_RELAYLBL);
     edit(u, IDC_RELAY, LC_RELAY_CH - 1, L"name:47775 (only if you use a relay)", 0);
@@ -879,6 +882,7 @@ static void create_children(Ui *u)
     u->aptrust = s->aptrust;
     u->fixLimit = GetPrivateProfileIntW(L"fixes", L"frame_limiter", 1, u->ini) != 0;        /* fixes.c's defaults */
     u->fixTitle = GetPrivateProfileIntW(L"fixes", L"return_to_title_fix", 1, u->ini) != 0;
+    u->fixMaze = GetPrivateProfileIntW(L"fixes", L"maze_minimap_fix", 1, u->ini) != 0;
     u->slotShown = s->slot;
     refresh_group(u);
     set_hint(u);
@@ -1030,13 +1034,14 @@ static void command(Ui *u, int id, int code)
         return;
     }
     if (code != BN_CLICKED && !(code == BN_DOUBLECLICKED && (id == IDC_UPNP || id == IDC_IGNOREVER || id == IDC_APTRUST || id == IDC_FIXLIMIT
-                                                          || id == IDC_FIXTITLE || id == IDC_ADVANCED))) return;
+                                                          || id == IDC_FIXTITLE || id == IDC_FIXMAZE || id == IDC_ADVANCED))) return;
     switch (id) {
     case IDC_UPNP:     u->upnp = !u->upnp; InvalidateRect(item(u, IDC_UPNP), NULL, FALSE); break;
     case IDC_IGNOREVER: u->ignorever = !u->ignorever; InvalidateRect(item(u, IDC_IGNOREVER), NULL, FALSE); InvalidateRect(item(u, IDC_ADVANCED), NULL, FALSE); break;
     case IDC_APTRUST:  u->aptrust = !u->aptrust; InvalidateRect(item(u, IDC_APTRUST), NULL, FALSE); InvalidateRect(item(u, IDC_ADVANCED), NULL, FALSE); break;
     case IDC_FIXLIMIT: u->fixLimit = !u->fixLimit; InvalidateRect(item(u, IDC_FIXLIMIT), NULL, FALSE); break;
     case IDC_FIXTITLE: u->fixTitle = !u->fixTitle; InvalidateRect(item(u, IDC_FIXTITLE), NULL, FALSE); break;
+    case IDC_FIXMAZE:  u->fixMaze = !u->fixMaze; InvalidateRect(item(u, IDC_FIXMAZE), NULL, FALSE); break;
     case IDC_ADVANCED: u->advanced = !u->advanced; layout(u); break;
     case IDC_PASTE:    paste(u); break;
     case IDC_LOGS:     open_logs(u); break;
@@ -1241,6 +1246,7 @@ int launcherui_run(const wchar_t *gameDir, const wchar_t *exeDir, const char *la
     /* the game fixes, as the solo checkboxes left them (fixes.c reads them in every mode) */
     WritePrivateProfileStringW(L"fixes", L"frame_limiter", u.fixLimit ? L"1" : L"0", u.ini);
     WritePrivateProfileStringW(L"fixes", L"return_to_title_fix", u.fixTitle ? L"1" : L"0", u.ini);
+    WritePrivateProfileStringW(L"fixes", L"maze_minimap_fix", u.fixMaze ? L"1" : L"0", u.ini);
     WritePrivateProfileStringW(NULL, NULL, NULL, u.ini);   /* flushed before the game reads the file */
     return 1;
 }
