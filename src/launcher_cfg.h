@@ -269,7 +269,9 @@ enum {
     LCF_IGNOREVER = 0x100, /* under Advanced: let a different mod build connect */
     LCF_PASSWORD = 0x200,  /* under Advanced: the session password (joinapprove), masked */
     LCF_APTRUST  = 0x400,  /* under Advanced, join: trust the host's Archipelago patches (no allowlist) */
-    LCF_UNDER_ADVANCED = LCF_RELAY | LCF_PORT | LCF_UPNP | LCF_SLOT | LCF_IGNOREVER | LCF_PASSWORD | LCF_APTRUST
+    LCF_FIXES    = 0x800,  /* under Advanced, every mode: the game fixes, rf4mp.ini [fixes] (fixes.c); one
+                              set of check boxes shared by all modes, written on every Start */
+    LCF_UNDER_ADVANCED = LCF_RELAY | LCF_PORT | LCF_UPNP | LCF_SLOT | LCF_IGNOREVER | LCF_PASSWORD | LCF_APTRUST | LCF_FIXES
 };
 
 /* Every field a mode uses, Advanced expanded or not: solo uses none (it writes only mode=off), a host
@@ -283,26 +285,23 @@ static __inline unsigned lc_fields_used(int mode)
     return 0;
 }
 
-/* The fields shown now: the mode's, without the ones under a collapsed Advanced. */
+/* The fields shown now: the mode's, plus Advanced with the game fixes (every mode, solo too: they are
+ * [fixes], not [mp], so lc_fields_used leaves them out), without the ones under a collapsed Advanced. */
 static __inline unsigned lc_fields(int mode, int advancedOpen)
 {
-    unsigned f = lc_fields_used(mode);
+    unsigned f = lc_fields_used(mode) | LCF_ADVANCED | LCF_FIXES;
     return advancedOpen ? f : f & ~(unsigned)LCF_UNDER_ADVANCED;
 }
 
 /* What Start will do, under the fields. */
 static __inline const wchar_t *lc_hint(int mode, int slot)
 {
-    if (mode == LC_SOLO)
-        return L"The normal game with your own saves; no other players. Saved in rf4mp.ini for next time.";
-    if (mode == LC_HOST)
-        return L"Load your save (a new game: save it once at the diary first). Then press F9 in the game: "
-               L"it shows the join address and the join code to give your friends. Saved in rf4mp.ini for next time.";
-    if (slot > 1)
+    /* no hint line for solo, host or join (removed 2026-11-07); only an extra guest game on this PC says
+     * what it does, since it saves nothing */
+    if (mode == LC_JOIN && slot > 1)
         return L"Another game on this PC joins the host game running here (127.0.0.1). It has its own player, "
                L"its own copy of the host's files and its own log. Nothing is saved in rf4mp.ini.";
-    return L"Start when the host is in their world, then press STORY MODE on the title. You play on a copy "
-           L"of the host's saves: yours are not touched. Saved in rf4mp.ini for next time.";
+    return L"";
 }
 
 static __inline void lc_cat(wchar_t *out, int n, const wchar_t *s)
@@ -327,6 +326,20 @@ static __inline void lc_advanced_summary(const LcSettings *s, wchar_t *out, int 
     if (s->mode == LC_JOIN && s->aptrust) lc_cat(out, n, L", trusts the host's AP patches");
     if (s->password[0]) lc_cat(out, n, L", password set");
     if (s->mode == LC_JOIN && s->slot > 1) lc_cat(out, n, s->slot == 2 ? L", guest 2 game" : L", guest 3 game");
+}
+
+/* The game fixes switched off, appended to the collapsed Advanced line's summary (every mode; the fixes
+ * that are on, the default, are not listed): "port 47774, frame limiter off, maze minimap off". */
+static __inline void lc_fixes_summary(int limiter, int titleFix, int mazeFix, wchar_t *out, int n)
+{
+    static const wchar_t *const name[3] = { L"frame limiter off", L"Return to Title fix off", L"maze minimap off" };
+    int on[3], i;
+    on[0] = limiter; on[1] = titleFix; on[2] = mazeFix;
+    for (i = 0; i < 3; i++)
+        if (!on[i]) {
+            if (out[0]) lc_cat(out, n, L", ");
+            lc_cat(out, n, name[i]);
+        }
 }
 
 /* The window is shown unless the start says what to do: --no-launcher, or RF4MP_MODE set (the .bat

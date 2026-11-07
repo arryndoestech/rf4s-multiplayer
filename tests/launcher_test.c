@@ -259,19 +259,21 @@ static void test_fields(void)
     wchar_t sum[200];
     int slot;
 
-    /* solo: nothing but the cards, the hint and the buttons (no Advanced either) */
-    CHECK(lc_fields(LC_SOLO, 0) == 0 && lc_fields(LC_SOLO, 1) == 0);
-    /* host: the name; port, UPnP and relay only under an open Advanced; never the join fields */
+    /* solo: the cards, Advanced with only the game fixes under it, the hint and the buttons */
+    CHECK(lc_fields(LC_SOLO, 0) == LCF_ADVANCED && lc_fields(LC_SOLO, 1) == (LCF_ADVANCED | LCF_FIXES));
+    CHECK(lc_fields_used(LC_SOLO) == 0);   /* the fixes are [fixes], not [mp]: no [mp] key for solo */
+    /* host: the name; port, UPnP, relay and the fixes only under an open Advanced; never the join fields */
     CHECK(lc_fields(LC_HOST, 0) == (LCF_NAME | LCF_ADVANCED));
-    CHECK(lc_fields(LC_HOST, 1) == (LCF_NAME | LCF_ADVANCED | LCF_PORT | LCF_UPNP | LCF_RELAY | LCF_IGNOREVER | LCF_PASSWORD | LCF_APTRUST));
+    CHECK(lc_fields(LC_HOST, 1) == (LCF_NAME | LCF_ADVANCED | LCF_PORT | LCF_UPNP | LCF_RELAY | LCF_IGNOREVER | LCF_PASSWORD | LCF_APTRUST | LCF_FIXES));
     CHECK(!(lc_fields(LC_HOST, 1) & (LCF_HOST | LCF_GENDER | LCF_SLOT)));
     /* join: address, name, character; relay, port and the extra game under Advanced; never UPnP */
     CHECK(lc_fields(LC_JOIN, 0) == (LCF_HOST | LCF_NAME | LCF_GENDER | LCF_ADVANCED));
-    CHECK(lc_fields(LC_JOIN, 1) == (LCF_HOST | LCF_NAME | LCF_GENDER | LCF_ADVANCED | LCF_RELAY | LCF_PORT | LCF_IGNOREVER | LCF_PASSWORD | LCF_APTRUST));
+    CHECK(lc_fields(LC_JOIN, 1) == (LCF_HOST | LCF_NAME | LCF_GENDER | LCF_ADVANCED | LCF_RELAY | LCF_PORT | LCF_IGNOREVER | LCF_PASSWORD | LCF_APTRUST | LCF_FIXES));
     CHECK(!(lc_fields(LC_JOIN, 1) & LCF_UPNP));
     /* a collapsed Advanced hides exactly the fields under it */
-    CHECK((lc_fields(LC_HOST, 1) & ~lc_fields(LC_HOST, 0)) == (lc_fields_used(LC_HOST) & LCF_UNDER_ADVANCED));
-    CHECK((lc_fields(LC_JOIN, 1) & ~lc_fields(LC_JOIN, 0)) == (lc_fields_used(LC_JOIN) & LCF_UNDER_ADVANCED));
+    CHECK((lc_fields(LC_HOST, 1) & ~lc_fields(LC_HOST, 0)) == ((lc_fields_used(LC_HOST) | LCF_FIXES) & LCF_UNDER_ADVANCED));
+    CHECK((lc_fields(LC_JOIN, 1) & ~lc_fields(LC_JOIN, 0)) == ((lc_fields_used(LC_JOIN) | LCF_FIXES) & LCF_UNDER_ADVANCED));
+    CHECK((lc_fields(LC_SOLO, 1) & ~lc_fields(LC_SOLO, 0)) == LCF_FIXES);
 
     /* every value Start writes is in a field the mode shows: per mode, the ini plan and the variables-only one */
     s = base(LC_SOLO); lc_plan(&s, &p); CHECK(plan_fields_shown(&p, LC_SOLO));
@@ -288,10 +290,9 @@ static void test_fields(void)
     }
 
     /* the hints: one per mode, the extra game its own */
-    CHECK(lc_hint(LC_SOLO, 1) && lc_hint(LC_HOST, 1) && lc_hint(LC_JOIN, 1));
-    CHECK(lc_hint(LC_SOLO, 1) != lc_hint(LC_HOST, 1) && lc_hint(LC_HOST, 1) != lc_hint(LC_JOIN, 1));
+    /* no hint for solo, host or join; only an extra guest game on this PC has one */
+    CHECK(!lc_hint(LC_SOLO, 1)[0] && !lc_hint(LC_HOST, 1)[0] && !lc_hint(LC_JOIN, 1)[0]);
     CHECK(wcsstr(lc_hint(LC_JOIN, 2), L"127.0.0.1") != NULL && lc_hint(LC_JOIN, 2) == lc_hint(LC_JOIN, 3));
-    CHECK(wcsstr(lc_hint(LC_JOIN, 1), L"STORY MODE") != NULL);
 
     /* the collapsed Advanced line names what is under it */
     s = base(LC_SOLO); lc_advanced_summary(&s, sum, 200); CHECK(!sum[0]);
@@ -303,6 +304,11 @@ static void test_fields(void)
     s.port = 0; lc_advanced_summary(&s, sum, 200); CHECK(!wcscmp(sum, L"port not valid, guest 3 game"));
     s = base(LC_HOST); wcscpy(s.relay, L"a-rather-long-relay-name.example.org:47775");
     lc_advanced_summary(&s, sum, 16); CHECK(wcslen(sum) == 15);   /* cut to the buffer */
+    /* the game fixes switched off are appended (every mode, solo too); the ones on are not listed */
+    s = base(LC_SOLO); lc_advanced_summary(&s, sum, 200); lc_fixes_summary(1, 1, 1, sum, 200); CHECK(!sum[0]);
+    lc_fixes_summary(0, 1, 0, sum, 200); CHECK(!wcscmp(sum, L"frame limiter off, maze minimap off"));
+    s = base(LC_HOST); lc_advanced_summary(&s, sum, 200); lc_fixes_summary(1, 0, 1, sum, 200);
+    CHECK(!wcscmp(sum, L"port 47774, UPnP on, Return to Title fix off"));
     /* joinapprove: the session password, as typed, in the ini or (extra game) a variable */
     s = base(LC_JOIN); wcscpy(s.host, L"h"); wcscpy(s.password, L" pw ");
     lc_advanced_summary(&s, sum, 200); CHECK(!wcscmp(sum, L"port 47774, password set"));

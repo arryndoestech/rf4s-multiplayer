@@ -48,7 +48,8 @@ typedef struct {
     LcSettings chosen;          /* filled by Start */
     int slotShown;              /* the extra-game choice the name / host fields were last adjusted for */
     int mode, gender, slot, upnp, ignorever, aptrust;   /* the owner-drawn controls' state */
-    int fixLimit, fixTitle, fixMaze;           /* rf4mp.ini [fixes] frame_limiter / return_to_title_fix / maze_minimap_fix (shown in solo) */
+    int fixLimit, fixTitle, fixMaze;           /* rf4mp.ini [fixes] frame_limiter / return_to_title_fix / maze_minimap_fix
+                                                  (under Advanced in every mode; one set shared by all modes) */
     int advanced, advancedAtOpen;
     HWND wnd, hot;              /* hot: the owner-drawn control under the mouse */
     int dpi, dark, hc, iconFont, placed, result, done;
@@ -57,6 +58,7 @@ typedef struct {
     HBRUSH bBg, bPanel, bField;
     Pal c;
     RECT panel, boxHost, boxName, boxPort, boxRelay, boxPass;
+    RECT buildText;                      /* the build label in the button bar (where Help was) */
     int panelOn, barTop;
 } Ui;
 
@@ -231,7 +233,7 @@ static BOOL CALLBACK set_child_font(HWND c, LPARAM lp)
     Ui *u = (Ui *)lp;
     int id = GetDlgCtrlID(c);
     HFONT f = id == IDC_HINT ? u->fSmall
-            : id == IDC_MODELBL || id == IDC_HOSTLBL || id == IDC_NAMELBL || id == IDC_GENDERLBL || id == IDC_RELAYLBL || id == IDC_PASSLBL
+            : id == IDC_HOSTLBL || id == IDC_NAMELBL || id == IDC_GENDERLBL || id == IDC_RELAYLBL || id == IDC_PASSLBL
               || id == IDC_PORTLBL || id == IDC_SLOTLBL || id == IDC_FIXLBL ? u->fLabel : u->fBody;
     SendMessageW(c, WM_SETFONT, (WPARAM)f, FALSE);
     return TRUE;
@@ -368,20 +370,24 @@ static int button_width(Ui *u, int id, HFONT f, int padX, int minW)
     return w < minW ? minW : w;
 }
 
+/* The green header band: the title line with a margin above and below. */
+static int header_height(Ui *u)
+{
+    return line_height(u->fTitle) + 2 * S(12);
+}
+
 static void layout(Ui *u)
 {
     unsigned f = lc_fields(u->mode, u->advanced);
     int W = S(560), pad = S(24), cw = W - 2 * pad, boxH = S(34), lblH = line_height(u->fLabel), lblGap = S(6);
     int rowGap = S(16), cardGap = S(10), cardW = (cw - 2 * cardGap) / 3, cardH, descH = 0, y, i, x, colW;
-    int hintH, wStart, wQuit, wLogs, wRep, wHelp, H;
+    int hintH, wStart, wQuit, wLogs, wRep, H;
     RECT r, wa, cur;
     MONITORINFO mi;
     HWND fo;
     SendMessageW(u->wnd, WM_SETREDRAW, FALSE, 0);
 
-    y = S(78) + S(20);   /* the header band */
-    place(u, IDC_MODELBL, pad, y, cw, lblH, 1);
-    y += lblH + S(8);
+    y = header_height(u) + S(20);   /* the header band */
     for (i = 0; i < 3; i++) {
         int h = text_extent(u->fSmall, kModeDesc[i], cardW - 2 * S(14), DT_NOPREFIX);
         if (h > descH) descH = h;
@@ -407,16 +413,6 @@ static void layout(Ui *u)
         place(u, IDC_GENDER0 + i, x + i * (chipW + S(6)), y + lblH + lblGap, chipW, boxH, f & LCF_GENDER);
     }
     if (f & (LCF_NAME | LCF_GENDER)) y += lblH + lblGap + boxH + rowGap;
-
-    /* solo: the game fixes the mod applies (fixes.c; rf4mp.ini [fixes], used in every mode) */
-    {
-        int solo = u->mode == LC_SOLO;
-        place(u, IDC_FIXLBL, pad, y, cw, lblH, solo);
-        place(u, IDC_FIXLIMIT, pad, y + lblH + lblGap, cw, boxH, solo);
-        place(u, IDC_FIXTITLE, pad, y + lblH + lblGap + boxH + S(4), cw, boxH, solo);
-        place(u, IDC_FIXMAZE, pad, y + lblH + lblGap + 2 * (boxH + S(4)), cw, boxH, solo);
-        if (solo) y += lblH + lblGap + 3 * boxH + 2 * S(4) + rowGap;
-    }
 
     /* Advanced: the expander, and its panel when open */
     place(u, IDC_ADVANCED, pad, y, cw, S(28), f & LCF_ADVANCED);
@@ -446,12 +442,19 @@ static void layout(Ui *u)
                 place(u, IDC_SLOT1 + i, ix + i * (chipW + S(6)), iy + lblH + lblGap, chipW, boxH, f & LCF_SLOT);
             }
             if (f & LCF_SLOT) iy += lblH + lblGap + boxH + S(12);
+            /* the game fixes (fixes.c; rf4mp.ini [fixes]): every mode, one shared set of check boxes */
+            place(u, IDC_FIXLBL, ix, iy, iw, lblH, f & LCF_FIXES);
+            place(u, IDC_FIXLIMIT, ix, iy + lblH + lblGap, iw, boxH, f & LCF_FIXES);
+            place(u, IDC_FIXTITLE, ix, iy + lblH + lblGap + boxH + S(4), iw, boxH, f & LCF_FIXES);
+            place(u, IDC_FIXMAZE, ix, iy + lblH + lblGap + 2 * (boxH + S(4)), iw, boxH, f & LCF_FIXES);
+            if (f & LCF_FIXES) iy += lblH + lblGap + 3 * boxH + 2 * S(4) + S(12);
             SetRect(&u->panel, pad, y, pad + cw, iy - S(12) + S(14));
             y = u->panel.bottom + rowGap;
         } else y += S(4);
     }
     if (!u->panelOn) {
-        static const int under[] = { IDC_RELAYLBL, IDC_PASSLBL, IDC_PORTLBL, IDC_UPNP, IDC_IGNOREVER, IDC_APTRUST, IDC_SLOTLBL, IDC_SLOT1, IDC_SLOT1 + 1, IDC_SLOT1 + 2 };
+        static const int under[] = { IDC_RELAYLBL, IDC_PASSLBL, IDC_PORTLBL, IDC_UPNP, IDC_IGNOREVER, IDC_APTRUST, IDC_SLOTLBL, IDC_SLOT1, IDC_SLOT1 + 1, IDC_SLOT1 + 2,
+                                     IDC_FIXLBL, IDC_FIXLIMIT, IDC_FIXTITLE, IDC_FIXMAZE };
         for (i = 0; i < (int)(sizeof under / sizeof *under); i++) ShowWindow(item(u, under[i]), SW_HIDE);
         ShowWindow(item(u, IDC_RELAY), SW_HIDE); ShowWindow(item(u, IDC_PORT), SW_HIDE); ShowWindow(item(u, IDC_PASS), SW_HIDE);
         SetRectEmpty(&u->boxRelay); SetRectEmpty(&u->boxPort); SetRectEmpty(&u->boxPass); SetRectEmpty(&u->panel);
@@ -461,20 +464,19 @@ static void layout(Ui *u)
     {
         wchar_t hint[512];
         GetDlgItemTextW(u->wnd, IDC_HINT, hint, 512);
-        hintH = text_extent(u->fSmall, hint, cw, DT_NOPREFIX);
+        hintH = hint[0] ? text_extent(u->fSmall, hint, cw, DT_NOPREFIX) : 0;
     }
-    place(u, IDC_HINT, pad, y, cw, hintH, 1);
-    y += hintH + S(20);
+    place(u, IDC_HINT, pad, y, cw, hintH, hintH > 0);   /* an empty hint (solo) takes no room */
+    if (hintH > 0) y += hintH + S(20);
     u->barTop = y;
     wStart = button_width(u, IDOK, u->fBold, S(24), S(112));
     wQuit = button_width(u, IDCANCEL, u->fBody, S(20), S(84));
     wLogs = button_width(u, IDC_LOGS, u->fBody, S(12), 0);
     wRep = button_width(u, IDC_REPORT, u->fBody, S(12), 0);
-    wHelp = button_width(u, IDC_HELPTXT, u->fBody, S(12), 0);
     x = pad - S(12);   /* the ghost buttons' text lines up with the fields */
     place(u, IDC_LOGS, x, y + S(16), wLogs, boxH, 1);   x += wLogs + S(2);
-    place(u, IDC_REPORT, x, y + S(16), wRep, boxH, 1);  x += wRep + S(2);
-    place(u, IDC_HELPTXT, x, y + S(16), wHelp, boxH, 1);
+    place(u, IDC_REPORT, x, y + S(16), wRep, boxH, 1);  x += wRep + S(4);
+    SetRect(&u->buildText, x, y + S(16), W - pad - wStart - S(8) - wQuit - S(4), y + S(16) + boxH);   /* the build label */
     place(u, IDOK, W - pad - wStart, y + S(16), wStart, boxH, 1);
     place(u, IDCANCEL, W - pad - wStart - S(8) - wQuit, y + S(16), wQuit, boxH, 1);
     H = y + S(16) + boxH + S(16);
@@ -549,16 +551,12 @@ static void paint(Ui *u)
     ob = SelectObject(mem, bmp);
     fill_rect(mem, &cr, u->c.bg);
 
-    /* the header band: the mod's name and the build */
-    SetRect(&r, 0, 0, cr.right, S(78));
+    /* the header band: the mod's name (the build is in the button bar) */
+    lh = header_height(u);
+    SetRect(&r, 0, 0, cr.right, lh);
     fill_rect(mem, &r, u->c.header);
-    lh = line_height(u->fTitle);
-    SetRect(&r, S(24), S(15), cr.right - S(24), S(15) + lh);
-    draw_text(mem, u->fTitle, u->c.onHeader, L"Rune Factory 4 Special \x2014 Online Co-op", &r, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
-    _snwprintf(sub, 159, L"Multiplayer mod \x00B7 build %S", u->label && u->label[0] ? u->label : "unknown");
-    sub[159] = 0;
-    SetRect(&r, S(24), S(15) + lh + S(2), cr.right - S(24), S(78));
-    draw_text(mem, u->fSub, u->c.onHeaderMuted, sub, &r, DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    SetRect(&r, S(24), 0, cr.right - S(24), lh);
+    draw_text(mem, u->fTitle, u->c.onHeader, L"Rune Factory 4 Special - Online Co-op", &r, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 
     /* the Advanced panel, the edit boxes (an accent border on the focused one) */
     if (u->panelOn) round_rect(mem, &u->panel, u->c.surface, u->c.border, 1, S(8));
@@ -576,6 +574,11 @@ static void paint(Ui *u)
     fill_rect(mem, &r, u->c.bar);
     SetRect(&r, 0, u->barTop, cr.right, u->barTop + 1);
     fill_rect(mem, &r, u->c.border);
+    if (u->buildText.right > u->buildText.left) {   /* the build, where the Help button was */
+        _snwprintf(sub, 159, L"build %S", u->label && u->label[0] ? u->label : "unknown");
+        sub[159] = 0;
+        draw_text(mem, u->fSmall, u->c.muted, sub, &u->buildText, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
 
     BitBlt(dc, 0, 0, cr.right, cr.bottom, mem, 0, 0, SRCCOPY);
     SelectObject(mem, ob);
@@ -648,7 +651,8 @@ static void draw_focus(DRAWITEMSTRUCT *di, HDC dc, const RECT *r, int inset)
 
 static int in_panel(int id)
 {
-    return id == IDC_RELAYLBL || id == IDC_PASSLBL || id == IDC_PORTLBL || id == IDC_UPNP || id == IDC_IGNOREVER || id == IDC_APTRUST || id == IDC_SLOTLBL || (id >= IDC_SLOT1 && id < IDC_SLOT1 + 3);
+    return id == IDC_RELAYLBL || id == IDC_PASSLBL || id == IDC_PORTLBL || id == IDC_UPNP || id == IDC_IGNOREVER || id == IDC_APTRUST || id == IDC_SLOTLBL || (id >= IDC_SLOT1 && id < IDC_SLOT1 + 3)
+        || id == IDC_FIXLBL || id == IDC_FIXLIMIT || id == IDC_FIXTITLE || id == IDC_FIXMAZE;
 }
 
 static void draw_item(Ui *u, DRAWITEMSTRUCT *di)
@@ -661,7 +665,7 @@ static void draw_item(Ui *u, DRAWITEMSTRUCT *di)
     HDC dc = CreateCompatibleDC(di->hDC);
     HBITMAP bmp = CreateCompatibleBitmap(di->hDC, w, h);
     HGDIOBJ ob = SelectObject(dc, bmp);
-    COLORREF under = (id == IDOK || id == IDCANCEL || id == IDC_LOGS || id == IDC_REPORT || id == IDC_HELPTXT) ? u->c.bar
+    COLORREF under = (id == IDOK || id == IDCANCEL || id == IDC_LOGS || id == IDC_REPORT) ? u->c.bar
                    : in_panel(id) ? u->c.surface : u->c.bg;
     SetRect(&r, 0, 0, w, h);
     fill_rect(dc, &r, under);
@@ -752,6 +756,7 @@ static void draw_item(Ui *u, DRAWITEMSTRUCT *di)
             wchar_t sum[200];
             gather(u, &s);
             lc_advanced_summary(&s, sum, 200);
+            lc_fixes_summary(u->fixLimit, u->fixTitle, u->fixMaze, sum, 200);
             SetRect(&t, S(18) + tw + S(12), 0, w, h);
             draw_text(dc, u->fSmall, u->c.muted, sum, &t, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         }
@@ -831,7 +836,6 @@ static void create_children(Ui *u)
 {
     const LcSettings *s = &u->saved;
     wchar_t num[12];
-    label(u, L"How do you want to play?", IDC_MODELBL);
     owner_button(u, kModeTitle[0], IDC_SOLO, WS_GROUP);
     owner_button(u, kModeTitle[1], IDC_HOSTGAME, 0);
     owner_button(u, kModeTitle[2], IDC_JOINGAME, 0);
@@ -843,10 +847,6 @@ static void create_children(Ui *u)
     label(u, L"&Character", IDC_GENDERLBL);
     owner_button(u, L"Lest", IDC_GENDER0, WS_GROUP);
     owner_button(u, L"Frey", IDC_GENDER0 + 1, 0);
-    label(u, L"Game fixes (used in every mode)", IDC_FIXLBL);
-    owner_button(u, L"Lighter frame limiter (much lower CPU use)", IDC_FIXLIMIT, WS_GROUP | WS_TABSTOP);
-    owner_button(u, L"Fix the crash on Return to Title in the save menu", IDC_FIXTITLE, WS_GROUP | WS_TABSTOP);
-    owner_button(u, L"Draw the World of Fields / Sharance Maze minimap", IDC_FIXMAZE, WS_GROUP | WS_TABSTOP);
     owner_button(u, L"&Advanced", IDC_ADVANCED, WS_GROUP | WS_TABSTOP);
     label(u, L"&Relay (optional)", IDC_RELAYLBL);
     edit(u, IDC_RELAY, LC_RELAY_CH - 1, L"name:47775 (only if you use a relay)", 0);
@@ -861,10 +861,13 @@ static void create_children(Ui *u)
     owner_button(u, L"No (this PC's player)", IDC_SLOT1, WS_GROUP);
     owner_button(u, L"Guest 2", IDC_SLOT1 + 1, 0);
     owner_button(u, L"Guest 3", IDC_SLOT1 + 2, 0);
+    label(u, L"Game fixes", IDC_FIXLBL);
+    owner_button(u, L"Lighter frame limiter (much lower CPU use)", IDC_FIXLIMIT, WS_GROUP | WS_TABSTOP);
+    owner_button(u, L"Fix the crash on Return to Title in the save menu", IDC_FIXTITLE, WS_GROUP | WS_TABSTOP);
+    owner_button(u, L"Draw the World of Fields / Sharance Maze minimap", IDC_FIXMAZE, WS_GROUP | WS_TABSTOP);
     child(u, L"STATIC", L"", SS_LEFT | SS_NOPREFIX | WS_GROUP, IDC_HINT);
     owner_button(u, L"Open logs &folder", IDC_LOGS, WS_GROUP | WS_TABSTOP);
     owner_button(u, L"&Bug report...", IDC_REPORT, WS_GROUP | WS_TABSTOP);
-    owner_button(u, L"&Help", IDC_HELPTXT, WS_GROUP | WS_TABSTOP);
     owner_button(u, L"&Quit", IDCANCEL, WS_GROUP | WS_TABSTOP);
     owner_button(u, L"&Start", IDOK, WS_GROUP | WS_TABSTOP);
 
@@ -975,22 +978,6 @@ static void bug_report(Ui *u)
     open_path(d, path);
 }
 
-static void help(Ui *u)
-{
-    wchar_t path[MAX_PATH];
-    HWND d = u->wnd;
-    _snwprintf(path, MAX_PATH - 1, L"%s\\HOW TO PLAY.txt", u->exeDir); path[MAX_PATH - 1] = 0;
-    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
-        _snwprintf(path, MAX_PATH - 1, L"%s\\HOW TO PLAY.txt", u->gameDir); path[MAX_PATH - 1] = 0;
-    }
-    if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) { open_path(d, path); return; }
-    MessageBoxW(d, L"HOW TO PLAY.txt is in the mod's zip.\n\n"
-                   L"Host: choose Host a game, start, load your save, press F9 and give your friends the join address "
-                   L"(or the join code).\nGuest: choose Join a game, paste that address or code, start once the host is "
-                   L"in their world, and press STORY MODE on the title.",
-                L"RF4S multiplayer", MB_OK | MB_ICONINFORMATION);
-}
-
 static void set_mode(Ui *u, int m)
 {
     if (m == u->mode) return;
@@ -1046,7 +1033,6 @@ static void command(Ui *u, int id, int code)
     case IDC_PASTE:    paste(u); break;
     case IDC_LOGS:     open_logs(u); break;
     case IDC_REPORT:   bug_report(u); break;
-    case IDC_HELPTXT:  help(u); break;
     case IDOK:         if (!u->done && read_controls(u)) { u->result = IDOK; u->done = 1; } break;
     case IDCANCEL:     u->result = IDCANCEL; u->done = 1; break;
     }
@@ -1168,7 +1154,7 @@ static int ui_loop(Ui *u)
             HWND fo = GetFocus();
             int id = fo && IsChild(u->wnd, fo) ? GetDlgCtrlID(fo) : 0;
             if (m.wParam == VK_ESCAPE) command(u, IDCANCEL, BN_CLICKED);
-            else if (id == IDC_PASTE || id == IDC_LOGS || id == IDC_REPORT || id == IDC_HELPTXT || id == IDC_ADVANCED || id == IDCANCEL)
+            else if (id == IDC_PASTE || id == IDC_LOGS || id == IDC_REPORT || id == IDC_ADVANCED || id == IDCANCEL)
                 command(u, id, BN_CLICKED);
             else command(u, IDOK, BN_CLICKED);
             continue;

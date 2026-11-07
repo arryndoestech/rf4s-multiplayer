@@ -530,7 +530,7 @@ static void host_report(ds_ctx *d, int pl, const uint8_t *msg, int len, uint32_t
             } else res.status |= DSR_LIMITED;
         }
         if (res.status & DSR_LIMITED) d->st.limited++;
-        dtoast(d, "World out of sync with Player %d: %s%s \xE2\x80\x94 %s", pl + 1, ssx_region_name(d->e, firstReg),
+        dtoast(d, "World out of sync with Player %d: %s%s - %s", pl + 1, ssx_region_name(d->e, firstReg),
                nregs > 1 ? " and more" : "", (res.status & (DSR_REPAIRED | DSR_RESYNC)) ? "repairing" : "repair shortly");
     }
     memcpy(d->buf, &res, sizeof res);
@@ -606,7 +606,7 @@ static void guest_result(ds_ctx *d, const uint8_t *msg, int len, uint32_t now)
     }
     if (res.ndiff > DS_LOG_RANGES) dlog(d, "desync: ... %d more ranges", res.ndiff - DS_LOG_RANGES);
     if (firstReg >= 0)
-        dtoast(d, "World out of sync: %s%s \xE2\x80\x94 %s", ssx_region_name(d->e, firstReg), more ? " and more" : "",
+        dtoast(d, "World out of sync: %s%s - %s", ssx_region_name(d->e, firstReg), more ? " and more" : "",
                (res.status & (DSR_REPAIRED | DSR_RESYNC)) ? "repairing" : "repair shortly");
     if (res.status & DSR_RESYNC) {
         dlog(d, "desync: fetching the whole world from the host");

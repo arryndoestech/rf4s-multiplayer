@@ -6,7 +6,7 @@
 #define IDC_SOLO       1001   /* the three mode cards, in LC_SOLO / LC_HOST / LC_JOIN order */
 #define IDC_HOSTGAME   1002
 #define IDC_JOINGAME   1003
-#define IDC_MODELBL    1004
+#define IDC_MODELBL    1004   /* no longer created (the "How do you want to play?" line was removed) */
 #define IDC_HOST       1010
 #define IDC_HOSTLBL    1011
 #define IDC_PASTE      1012
@@ -26,14 +26,14 @@
 #define IDC_SLOT1      1035   /* extra-game chips: this PC's player, guest 2, guest 3 (1035..1037) */
 #define IDC_ADVANCED   1039
 #define IDC_HINT       1040
-#define IDC_FIXLBL     1041   /* solo: the game fixes of rf4mp.ini [fixes] (fixes.c), applied in every mode */
+#define IDC_FIXLBL     1041   /* under Advanced, every mode: the game fixes of rf4mp.ini [fixes] (fixes.c) */
 #define IDC_FIXLIMIT   1042
 #define IDC_FIXTITLE   1043
-#define IDC_FIXMAZE    1045   /* solo: maze_minimap_fix */
+#define IDC_FIXMAZE    1045   /* maze_minimap_fix */
 #define IDC_APTRUST    1044   /* join, under Advanced: trust the host's Archipelago patches */
 #define IDC_LOGS       1050
 #define IDC_REPORT     1051
-#define IDC_HELPTXT    1052
+#define IDC_HELPTXT    1052   /* no longer created (the Help button was removed) */
 /* Start = IDOK, Quit = IDCANCEL */
 
 #ifndef RC_INVOKED
