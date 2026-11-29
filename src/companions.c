@@ -58,6 +58,7 @@
 #include "rf4s.h"
 #include "patch.h"
 #include "puppet.h"
+#include "bodysfx.h"   /* the player's own timeline sounds go out with its state */
 #include "companions.h"
 #include "charmodel.h"
 #include "spellfx.h"
@@ -859,7 +860,7 @@ static int64_t __fastcall op45_hook(void *animTask)
 {
     __try {
         uint8_t *t = (uint8_t *)animTask, *a = t ? AT(uint8_t *, t, 0x20) : NULL, *op = t ? AT(uint8_t *, t, 0x18) : NULL;
-        if (a && op) sfx_note_actor(a, AT(uint32_t, op, 4));
+        if (a && op) { sfx_note_actor(a, AT(uint32_t, op, 4)); bodysfx_note_timeline(a, AT(uint32_t, op, 4)); }
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
     return ((AnimOpFn)RF4(CMP_RVA_AnimEvent_Op45))(animTask);
 }
@@ -1221,6 +1222,44 @@ static int64_t __fastcall op42_hook(void *animTask)
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
     return ((AnimOpFn)RF4(CMP_RVA_AnimEvent_Op42))(animTask);
 }
+
+/* v5, sender: Effect_ApplyByKindAndSpawn called straight from the player's state code instead of op 43: the
+ * fishing cast's splash (Player_TickFishingCast_WaitRecoveryThenSpawnLure, E8 at +0x174534: kind 99 at clip frame
+ * 25). Recorded as op43_hook records a cast (the sentinel in g_currentEffectKind tells a cast from a refusal) and
+ * replayed on the puppet the same way. */
+static void __fastcall direct_cast_hook(void *task, uint16_t kind, int16_t level)
+{
+    uint8_t *a = NULL, *oldKids[PFX_ROOT_CHILDREN];
+    int oldN = 0, me = 0;
+    uint16_t kind0 = 0, f9c = 0, f9e = 0;
+    uint64_t rng = 0;
+    int32_t pos[3] = {0, 0, 0};
+    __try {
+        a = task ? AT(uint8_t *, task, T_WORK) : NULL;
+        me = s_ok && s_capPfx43 && a && world_ok() && a == party()[0] && sfx_kind_replayable(kind);
+        if (me) {
+            f9c = AT(uint16_t, a, A_FACING);
+            f9e = AT(uint16_t, a, A_FACING2);
+            rng = RF4V(uint64_t, CMP_RVA_g_mmixRandomState);
+            pos[0] = AT(int32_t, a, A_X); pos[1] = AT(int32_t, a, A_Y); pos[2] = AT(int32_t, a, A_DEPTH);
+            kind0 = RF4V(uint16_t, CMP_RVA_g_currentEffectKind);
+            RF4V(uint16_t, CMP_RVA_g_currentEffectKind) = COMP_FX_NONE;
+            oldN = pfx_children(AT(uint8_t *, a, A_TASK), oldKids);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { me = 0; }
+    ((EffectFn)RF4(CMP_RVA_Effect_ApplyByKindAndSpawn))(task, kind, level);
+    if (me) __try {
+        uint16_t k = RF4V(uint16_t, CMP_RVA_g_currentEffectKind);
+        if (k == COMP_FX_NONE) RF4V(uint16_t, CMP_RVA_g_currentEffectKind) = kind0;   /* refused by a gate: nothing cast */
+        else if (k == kind) {
+            uint8_t seq = pfx_push(PFX_OP_EFFECT, k, RF4V(int16_t, CMP_RVA_g_currentEffectLevel), a, f9c, f9e, rng, pos);
+            pfx_roots_added(s_pfxRoots, AT(uint8_t *, a, A_TASK), oldKids, oldN, seq);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+static const uint32_t k_directCastSites[] = {
+    0x174534,   /* Player_TickFishingCast_WaitRecoveryThenSpawnLure: kind 99, the cast's splash */
+};
 
 /* v5, receiver: MagicEffect_TriggerByDispatchIndex(target's task, slot, payload) with the target's stats block
  * (+0x130) hidden for the call: the contact branch of EffectTask_BindDescriptorAndApply (+0xED450, slot 14's
@@ -2111,6 +2150,10 @@ int companions_install(void)
             s_capPfx42 = 1;
     }
     if (!s_capPfx42) mp_log("companions: anim-event op 42 not hooked; the player's weapon-skill visuals are not sent");
+    if (s_capPfx43)   /* bodysfx (2026-11-29): the player's casts made without op 43 (the fishing splash) */
+        for (i = 0; i < (int)(sizeof k_directCastSites / sizeof k_directCastSites[0]); i++)
+            if (!hook_call(k_directCastSites[i], CMP_RVA_Effect_ApplyByKindAndSpawn, (void *)direct_cast_hook))
+                mp_log("companions: the player's cast at +%X is not sent", k_directCastSites[i]);
     s_okPfx = s_pairOk && !memcmp(RF4(CMP_RVA_MagicEffect_TriggerByDispatchIndex), s_sigDispatch, sizeof s_sigDispatch)
               && !memcmp(RF4(CMP_RVA_Action_TriggerAttacker), s_sigTrigger, sizeof s_sigTrigger)
               && RF4V(void *, CMP_RVA_g_effectKindSpawnTable) == RF4(CMP_RVA_Kind0Handler)

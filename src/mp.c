@@ -38,6 +38,7 @@
 #include "events.h"
 #include "upnp.h"
 #include "companions.h"
+#include "bodysfx.h"   /* the other players' body sounds and fishing lure */
 #include "charmodel.h"
 #include "savepack.h"
 #include "quickjoin.h"
@@ -2555,7 +2556,11 @@ static void handle_msg(int peer, uint8_t *msg, int len)
                 m->from = (uint8_t)peer;
                 for (i = 1; i < MAX_PEERS; i++) if (i != peer && s_peer[i].synced) send_to(i, 0, m, len);
             } else if (!s_guestSynced) break;
-            if (options_get(OPT_SHOW_PLAYERS)) puppet_update(puppet_slot(from), &m->st);
+            if (options_get(OPT_SHOW_PLAYERS)) {
+                puppet_update(puppet_slot(from), &m->st);
+                bodysfx_receive(puppet_slot(from), m->st.seq, len > (int)sizeof(MsgPlayer) ? msg + sizeof(MsgPlayer) : NULL,
+                                len - (int)sizeof(MsgPlayer));
+            }
         }
         break;
     case M_LOADED:
@@ -3400,7 +3405,7 @@ static void session_frame(void)
         wasReady = ready;
         if (!ready) {   /* back at the title (or reloading) */
             upload_last_self();
-            puppet_world_unloading(); monsters_world_unloading(); companions_world_unloading(); npcs_world_unloading();
+            puppet_world_unloading(); bodysfx_world_unloading(); monsters_world_unloading(); companions_world_unloading(); npcs_world_unloading();
             locks_reset(); events_reset(); grounditems_reset();
             ss_reset(); world_reset(); mapreveal_reset();
             night_reset();
@@ -3424,15 +3429,18 @@ static void session_frame(void)
 
     /* my player state, every frame */
     if (ready) {
-        MsgPlayer m;
-        memset(&m, 0, sizeof m);
-        m.type = M_PLAYER;
-        m.from = (uint8_t)s_me;
-        m.flags = (uint8_t)(s_myFlags | PF_IN_WORLD);
-        m.slotFile = (int16_t)s_curSlotFile;
-        puppet_capture(&m.st);
-        if (cfg.mode == MODE_HOST) { for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_to(i, 0, &m, sizeof m); }
-        else if (s_guestSynced) send_to(0, 0, &m, sizeof m);
+        struct { MsgPlayer m; BodySfxBlock x; } pm;   /* bodysfx: sounds and lure after the state (older builds ignore them) */
+        MsgPlayer *m = &pm.m;
+        int len;
+        memset(&pm, 0, sizeof pm);
+        m->type = M_PLAYER;
+        m->from = (uint8_t)s_me;
+        m->flags = (uint8_t)(s_myFlags | PF_IN_WORLD);
+        m->slotFile = (int16_t)s_curSlotFile;
+        puppet_capture(&m->st);
+        len = (int)sizeof(MsgPlayer) + bodysfx_capture(&pm.x);
+        if (cfg.mode == MODE_HOST) { for (i = 1; i < MAX_PEERS; i++) if (s_peer[i].synced) send_to(i, 0, &pm, len); }
+        else if (s_guestSynced) send_to(0, 0, &pm, len);
     }
     if (ready && s_tick % COMP_SEND_EVERY == 0) {   /* my companions and mount */
         MsgCompanions mc;
@@ -3444,6 +3452,7 @@ static void session_frame(void)
         }
     }
     GUARDED("puppet", puppet_tick());
+    GUARDED("bodysfx", bodysfx_tick());
     GUARDED("companions", companions_tick());
     GUARDED("pvp", pvp_frame());
     GUARDED("monsters", monsters_tick());
@@ -3874,7 +3883,7 @@ static void local_frame(void)
         static GuestPayload g;
         if (capture_self(&g)) { g.is_frey = !g.is_frey; apply_self(&g); }
     }
-    if (ready != wasReady) { wasReady = ready; if (!ready) { puppet_world_unloading(); monsters_world_unloading(); companions_world_unloading(); } ss_reset(); world_reset(); events_reset(); locks_reset(); grounditems_reset(); }
+    if (ready != wasReady) { wasReady = ready; if (!ready) { puppet_world_unloading(); bodysfx_world_unloading(); monsters_world_unloading(); companions_world_unloading(); } ss_reset(); world_reset(); events_reset(); locks_reset(); grounditems_reset(); }
     if (ready && s_tick % (uint32_t)cfg.sync_every == 0) {
         int n = ss_collect(s_scratch, SCRATCH_BYTES);
         if (n > 0 && getenv("RF4MP_TRACE")) mp_log("frame %u: local world changes: %d bytes", s_tick, n);
@@ -3884,9 +3893,11 @@ static void local_frame(void)
     GUARDED("events", events_tick());
     if (ready && options_get(OPT_SHOW_PLAYERS)) puppet_local_echo(30, 32 << 12);
     else if (ready) puppet_forget_peer(1);   /* show_players off: despawn the echo (puppet_world_unloading only unlinks it, leaving it standing) */
-    else puppet_world_unloading();           /* not monsters_world_unloading: it ran every frame here and dropped every mirror */
+    else { puppet_world_unloading(); bodysfx_world_unloading(); }   /* not monsters_world_unloading: it ran every frame here and dropped every mirror */
     companions_local_echo(ready && options_get(OPT_SHOW_PLAYERS), 30, 32 << 12);
+    bodysfx_local_echo(ready && options_get(OPT_SHOW_PLAYERS), 32 << 12);
     GUARDED("puppet", puppet_tick());
+    GUARDED("bodysfx", bodysfx_tick());
     GUARDED("companions", companions_tick());
     {   /* friendly fire on the echo: my hits on it come back to me */
         PvpHit h;
@@ -3934,7 +3945,7 @@ static void leave_session(const char *why)
             npcs_forget_player(j);
         }
     }
-    puppet_world_unloading(); companions_world_unloading();   /* nothing left to forget; resets their state */
+    puppet_world_unloading(); bodysfx_world_unloading(); companions_world_unloading();   /* nothing left to forget; resets their state */
     locks_reset(); events_reset(); grounditems_session_end();
     {   int j; for (j = 0; j < MAX_PEERS; j++) hud_player_left(j); }
     hud_toast("You left the session");
@@ -4007,6 +4018,7 @@ static const struct { const char *name, *feature; uint8_t restart; } k_guard[] =
     { "events",        "shared story and town events",          FL_WORLD },   /* events_reset */
     { "world",         "the shared world refresh",              FL_WORLD },   /* world_reset */
     { "puppet",        "the other players' characters",         FL_WORLD },   /* puppet_world_unloading */
+    { "bodysfx",       "the other players' sounds and lure",    FL_WORLD },   /* bodysfx_world_unloading */
     { "companions",    "companions and mounts",                 FL_WORLD },   /* companions_world_unloading */
     { "pvp",           "friendly fire",                         FL_NEVER },   /* no reset: hit queue, grab state */
     { "monsters",      "shared monsters",                       FL_WORLD },   /* monsters_world_unloading */
@@ -4561,6 +4573,7 @@ void mp_init(void)
     }
     if (!puppet_install()) install_failed("puppet", "puppets disabled (unexpected code bytes)");
     if (!companions_install()) install_failed("companions", "companion puppets disabled (unexpected code bytes)");
+    if (!bodysfx_install()) install_failed("bodysfx", "the other players' sounds and lure are off (unexpected code bytes)");
     if (!npcs_install(M_NPC)) install_failed("npcs", "villager sync disabled (unexpected code bytes)");
     barnsync_install();
     if (!grounditems_install()) install_failed("ground items", "shared ground items disabled");

@@ -46,6 +46,8 @@ static const OptDesc s_desc[OPT_COUNT] = {
     { "lvl_scale",        "Monsters and bosses gain levels with more players", 1, 0 },
     /* deadly birds: a joke option, off by default */
     { "deadly_birds",     "Deadly bird mode",                         1, 0, "Who knew birds could be so dangerous" },
+    /* bodysfx: the other players' body sounds, on by default */
+    { "player_sounds",    "Hear the other players",                   0, 1, "Footsteps, voices, swings, tools and fishing of the players on your map." },
 };
 
 static volatile LONG s_val[OPT_COUNT];

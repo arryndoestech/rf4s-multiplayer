@@ -27,6 +27,7 @@ enum {
     /* lvlscale: monster / boss level scaling with the player count */
     OPT_LVL_SCALE,         /* session: shared field monsters and bosses gain levels per extra player (monsters.c, OPTV_LVL_*) */
     OPT_DEADLY_BIRDS,      /* session: a thrown bird hits for the game's damage cap (pvp.c throw_hook) */
+    OPT_PLAYER_SOUNDS,     /* this PC: the other players' footsteps, voices, swings, tools and fishing are heard here (bodysfx.c) */
     OPT_COUNT
 };
 
